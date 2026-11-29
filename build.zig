@@ -208,7 +208,6 @@ pub fn dev(b: *std.Build, tools: type) void {
 
     preflight.addCi(b, p, .{
         .tests = test_step,
-        .portable_tests = true,
         .hardened = .{ .fuzz_step = "wire", .tsan_step = "unit" },
         // The TLS interop tests' peer, on the riscv64 machine as on every
         // hosted runner.
