@@ -408,7 +408,7 @@ pub const SystemTrust = struct {
 
 const testing = std.testing;
 const test_io = @import("../testing/io.zig");
-const Unwiped = @import("../testing/Unwiped.zig");
+const Unwiped = @import("shakedown").alloc.Unwiped;
 
 test "routes are equal without case in the host, and a low-speed window's need is its rate times its length" {
     const a: Route = try .init(true, "Example.com", 443, null);
@@ -446,12 +446,12 @@ test "an environment proxy's password is in no freed memory unwiped" {
     var env: std.process.Environ.Map = .init(testing.allocator);
     defer env.deinit();
     try env.put("http_proxy", "http://user:pwtoken%21@proxy.test:3128");
-    var unwiped: Unwiped = .init(testing.allocator, "pwtoken");
+    var unwiped: Unwiped = .init(testing.allocator, &.{"pwtoken"});
     var p: Proxies = .init(unwiped.allocator(), .{ .environment = .{ .env = &env, .rules = .lowercase } });
     const slot = (try p.forUrl(io, try url_mod.parse("http://git.test/x"))).?;
     try testing.expectEqualStrings("proxy.test", slot.proxy.host);
     try testing.expectEqualStrings("user", slot.proxy.credential.?.user);
     try testing.expectEqualStrings("pwtoken!", slot.proxy.credential.?.password);
     p.deinit(io);
-    try testing.expect(!unwiped.found);
+    try unwiped.expectNone();
 }

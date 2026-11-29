@@ -394,7 +394,7 @@ fn inCidr(a: IpAddress, entry: []const u8, slash: usize) bool {
 }
 
 const testing = std.testing;
-const Unwiped = @import("../testing/Unwiped.zig");
+const Unwiped = @import("shakedown").alloc.Unwiped;
 
 test "proxy URLs keep IPv6 hosts and decoded credentials, and default their ports by rules" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -419,7 +419,7 @@ test "proxy URLs keep IPv6 hosts and decoded credentials, and default their port
 }
 
 test "a kept parse leaves the password in its secret and in no freed memory unwiped" {
-    var unwiped: Unwiped = .init(testing.allocator, "pwtoken");
+    var unwiped: Unwiped = .init(testing.allocator, &.{"pwtoken"});
     var arena: std.heap.ArenaAllocator = .init(unwiped.allocator());
     var credential: ?aegis.SecretBytes = null;
     const p = try parseKept(unwiped.allocator(), arena.allocator(), &credential, "http://us%65r:pwtoken%21@proxy.test:3128", .lowercase);
@@ -429,7 +429,7 @@ test "a kept parse leaves the password in its secret and in no freed memory unwi
     try testing.expectEqualStrings("userpwtoken!", credential.?.expose());
     credential.?.deinit(unwiped.allocator());
     arena.deinit();
-    try testing.expect(!unwiped.found);
+    try unwiped.expectNone();
     var none: ?aegis.SecretBytes = null;
     var plain: std.heap.ArenaAllocator = .init(testing.allocator);
     defer plain.deinit();

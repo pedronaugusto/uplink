@@ -285,7 +285,7 @@ pub fn refreshNonce(oa: *OriginAuth, io: Io, e: *Entry, challenges: []const auth
 
 const testing = std.testing;
 const test_io = @import("../testing/io.zig");
-const Unwiped = @import("../testing/Unwiped.zig");
+const Unwiped = @import("shakedown").alloc.Unwiped;
 
 const Store = struct {
     filled: u32 = 0,
@@ -391,7 +391,7 @@ test "a forgotten answer is wiped before it is freed" {
     const io = test_io.io();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    var unwiped: Unwiped = .init(testing.allocator, "Circle of Life");
+    var unwiped: Unwiped = .init(testing.allocator, &.{"Circle of Life"});
     var oa: OriginAuth = .init(unwiped.allocator());
     var store: Store = .{};
     const url = try url_mod.parse("https://git.test/repo");
@@ -401,12 +401,12 @@ test "a forgotten answer is wiped before it is freed" {
     const sent = (try oa.writeField(io, &w, url, "GET", "/repo")).?;
     // A 401 to the answer refuses and forgets it; the last request frees it.
     oa.settle(io, sent, store.credentials(), false);
-    try testing.expect(!unwiped.found);
+    try unwiped.expectNone();
     // One replaced by another answer is wiped as well.
     try testing.expect(try oa.answer(io, store.credentials(), url, "https://git.test/repo", try challengesOf(arena.allocator(), "Basic realm=\"git\"")));
     try testing.expect(try oa.answer(io, store.credentials(), url, "https://git.test/repo", try challengesOf(arena.allocator(), "Basic realm=\"git\"")));
     oa.deinit(io);
-    try testing.expect(!unwiped.found);
+    try unwiped.expectNone();
 }
 
 test "an answer leaves nothing allocated when allocation stops" {

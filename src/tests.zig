@@ -10,7 +10,6 @@ test {
     _ = @import("coding.zig");
     _ = @import("pool.zig");
     _ = @import("client.zig");
-    _ = @import("testing/Unwiped.zig");
     _ = @import("client/client_test.zig");
     _ = @import("client/policy_test.zig");
     _ = @import("client/cache_test.zig");

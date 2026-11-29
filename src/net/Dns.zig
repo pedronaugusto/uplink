@@ -659,17 +659,13 @@ test "the system's configuration is read: its servers, at most three" {
     for (sys.serverList()) |server| try std.testing.expectEqual(53, server.getPort());
 }
 
-fn closeServer(server: *Io.net.Server, io: Io) void {
-    server.deinit(io);
-}
-
 /// A name server on loopback for the tests: `small.test` has an A and an
 /// AAAA record and an HTTPS record; `big.test` is a CNAME to `many.test`,
 /// whose three A records come truncated over UDP and whole over TCP; any
 /// other name does not exist.
 const FakeServer = struct {
     udp: Io.net.Socket,
-    tcp: aegis.own.OwnedIo(Io.net.Server, closeServer),
+    tcp: aegis.own.Server,
     address: IpAddress,
     udp_task: Io.Future(void),
     tcp_task: Io.Future(void),
