@@ -205,7 +205,9 @@ fn acceptLoop(s: *Server, io: Io, listener: Listener, result: *ServeError!void) 
                             return;
                         },
                         error.SystemResources => continue,
-                        error.Unexpected => {
+                        // A hooked `Io` has no named pipes to accept on: as
+                        // the system's refusal, the listener has failed.
+                        error.NamedPipeUnsupported, error.Unexpected => {
                             result.* = error.AcceptFailed;
                             return;
                         },

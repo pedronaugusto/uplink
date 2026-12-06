@@ -36,7 +36,7 @@ test "a client and a server speak HTTP over a named pipe, the connection kept" {
     io.random(&random);
     var name_buffer: [64]u8 = undefined;
     const name = try std.mem.print(&name_buffer, "\\\\.\\pipe\\uplink-test-{x}", .{&random});
-    var listener = try reactor.net.listenPipe(name, .{ .security = .{ .sddl = "D:P(A;;GA;;;OW)(A;;GA;;;SY)" } });
+    var listener = try reactor.net.listenPipe(io, name, .{ .security = .{ .sddl = "D:P(A;;GA;;;OW)(A;;GA;;;SY)" } });
     defer listener.deinit(io);
     var server: Server = .init(gpa, .{}, .of(named));
     defer server.deinit(io);
