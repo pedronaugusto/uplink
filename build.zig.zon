@@ -33,7 +33,7 @@
         },
 
         .warp = .{
-            .url = "git+https://github.com/pedronaugusto/warp#4226e7019daa056949668e549b2a3fbf59a411d6",
+            .url = "git+https://github.com/pedronaugusto/warp#721f1d2848e24a22ce34e8b79ee56c4a4d026db9",
             .hash = "warp-0.5.1-JASxFYhvMQAtk548EFSoHDOSPlWJ6EtsQzHAdDtct3rt",
             .lazy = true,
         },
@@ -56,8 +56,8 @@
         },
 
         .shakedown = .{
-            .url = "git+https://github.com/pedronaugusto/shakedown#f0a774c863ea766fc160e6084a9b580a8c0eb93b",
-            .hash = "shakedown-0.7.0-BR8U42nOHACeWEaVduefdoCZ7pmy2kI55wo4oZwMGg5Q",
+            .url = "git+https://github.com/pedronaugusto/shakedown#1f0ff62b777d6db0ca06d627daa30e121c71517f",
+            .hash = "shakedown-0.7.0-BR8U443UHABxOaOoPuWWAPcpB6yZo--Hyq6q_I7hCuOF",
         },
     },
 }
