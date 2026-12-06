@@ -33,8 +33,8 @@
         },
 
         .warp = .{
-            .url = "git+https://github.com/pedronaugusto/warp#721f1d2848e24a22ce34e8b79ee56c4a4d026db9",
-            .hash = "warp-0.5.1-JASxFYhvMQAtk548EFSoHDOSPlWJ6EtsQzHAdDtct3rt",
+            .url = "git+https://github.com/pedronaugusto/warp#82b38668840a7b3ff62655226922c337a03297a4",
+            .hash = "warp-0.5.1-JASxFY50MQAi2V2-4emlGeJwHif0vIKGeWGVHyxfzfmG",
             .lazy = true,
         },
 
