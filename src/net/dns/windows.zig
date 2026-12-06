@@ -58,7 +58,7 @@ extern "iphlpapi" fn GetAdaptersAddresses(family: Ulong, flags: Ulong, reserved:
 /// `buffer` for the system's records; how many, or null when the system
 /// could not say (a buffer too small for its records among the reasons).
 pub fn load(servers: []IpAddress, buffer: []align(8) u8) ?usize {
-    if (builtin.os.tag != .windows) unreachable; // unreachable: `Dns.System.load` calls this on Windows alone
+    if (builtin.target.os.tag != .windows) unreachable; // unreachable: `Dns.System.load` calls this on Windows alone
     var size: Ulong = @intCast(@min(buffer.len, std.math.maxInt(Ulong))); // safe: clamped to a Ulong
     const first: *Adapter = @ptrCast(buffer.ptr); // the system writes its adapter records into this 8-aligned buffer
     const status = GetAdaptersAddresses(0, gaa_flag_skip_unicast | gaa_flag_skip_anycast | gaa_flag_skip_multicast | gaa_flag_skip_friendly_name, null, first, &size);

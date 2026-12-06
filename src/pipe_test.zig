@@ -15,7 +15,7 @@ const Request = @import("server/Request.zig");
 const Response = @import("server/Response.zig");
 
 test "off Windows a named pipe is refused by name, nothing sent" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const io = test_io.io();
     var client: Client = .init(testing.allocator, .{ .dial = .{ .named_pipe = "\\\\.\\pipe\\uplink-test" } });
     defer client.deinit(io);
@@ -29,7 +29,7 @@ fn named(io: Io, request: *Request, response: *Response) anyerror!void {
 }
 
 test "a client and a server speak HTTP over a named pipe, the connection kept" {
-    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    if (builtin.target.os.tag != .windows) return error.SkipZigTest;
     const gpa = testing.allocator;
     const io = test_io.io();
     var random: [8]u8 = undefined;

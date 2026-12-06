@@ -55,5 +55,5 @@ test "records are placed inside the buffer, at the offset asked" {
     try std.testing.expectEqual(@as(usize, 3), words.len);
     try std.testing.expectEqual(@as(*u8, &buffer[16]), @as(*u8, @ptrCast(&words[0])));
     one(u32, bytes, 60).* = 7;
-    try std.testing.expectEqual(@as(u32, 7), std.mem.readInt(u32, buffer[60..64], @import("builtin").cpu.arch.endian()));
+    try std.testing.expectEqual(@as(u32, 7), std.mem.readInt(u32, buffer[60..64], @import("builtin").target.cpu.arch.endian()));
 }

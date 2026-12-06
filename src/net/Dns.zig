@@ -483,7 +483,7 @@ pub const System = struct {
     /// it is while it is used.
     pub fn load(sys: *System, io: Io) LoadError!void {
         sys.* = .{};
-        if (@import("builtin").os.tag == .windows) {
+        if (@import("builtin").target.os.tag == .windows) {
             const n = windows_dns.load(&sys.servers, &sys.text) orelse return error.ConfigurationUnreadable;
             sys.server_count = @intCast(n); // safe: at most three servers
             return;
@@ -691,7 +691,7 @@ const FakeServer = struct {
                 tcp.deinit(io);
                 const refused = switch (err) {
                     error.AddressInUse, error.AccessDenied => true,
-                    error.Unexpected => @import("builtin").os.tag == .windows,
+                    error.Unexpected => @import("builtin").target.os.tag == .windows,
                     else => false,
                 };
                 if (!refused or tries == 16) return err;
