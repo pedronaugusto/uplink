@@ -226,7 +226,7 @@ pub fn dev(b: *std.Build, tools: type) void {
     // cloak and warp (and what they depend on) to fetch: the build a
     // client's user gets.
     const packages: []const *std.Build.Dependency = &.{ aegis_package, reactor_package, cloak_package, warp_package, xenoglyph_package, airlock_package };
-    preflight.addConsumerCheck(b, p, .{ .package = "uplink", .program = p.path("ci/consumer.zig"), .modules = &.{ "uplink", "uplink.wire" }, .packages = packages });
+    preflight.addConsumerCheck(b, p, .{ .package = "uplink", .program = p.path("ci/consumer.zig"), .modules = &.{ "uplink", "uplink.wire" } });
     addWireConsumerCheck(b, p, packages);
     addColdConsumerCheck(b, p);
 }
