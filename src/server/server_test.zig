@@ -1168,11 +1168,15 @@ test "past max_connections a connection waits for one to end" {
 }
 
 /// `curl` with `args` against the running server; its output, or null
-/// without curl, which only a hosted runner must have.
+/// without curl, which only a hosted runner must have. Never through a proxy
+/// the environment names (`--noproxy '*'`): the server is on this machine, and
+/// curl took `http_proxy` for its loopback requests too, so a run under a
+/// proxy failed both curl tests (`curl: (7) Failed to connect to 127.0.0.1
+/// port 9`, the gates' dead proxy).
 fn curl(gpa: std.mem.Allocator, args: []const []const u8) !?[]u8 {
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(gpa);
-    try argv.appendSlice(gpa, &.{ "curl", "-sS", "--max-time", "20" });
+    try argv.appendSlice(gpa, &.{ "curl", "-sS", "--max-time", "20", "--noproxy", "*" });
     try argv.appendSlice(gpa, args);
     const result = std.process.run(gpa, test_io.io(), .{ .argv = argv.items }) catch return null;
     defer gpa.free(result.stderr);
