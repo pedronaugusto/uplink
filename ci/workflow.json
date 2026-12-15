@@ -9,5 +9,8 @@
     "x86_64-macos",
     "aarch64-macos"
   ],
-  "hardened": true
+  "hardened": true,
+  "shards": {
+    "riscv64": 4
+  }
 }
