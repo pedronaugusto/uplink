@@ -8,6 +8,13 @@
 //! hands on in pieces. Brotli's encoder grows its own buffers, which its
 //! block keeps and its next body reuses. So a server compressing its
 //! responses allocates nothing once it is warm.
+//!
+//! A program compiles the codecs it names and no others: a pool works through
+//! `Codecs`, made by `offer` from the codings at compile time. warp's encoders are
+//! most of a program's code where they are compiled (zstd's matchers alone are 39
+//! specializations), and a server that offered every coding at run time carried all
+//! four into every program that linked it, compressing or not: 9% of what LLVM was
+//! handed for relic's test binary, which compresses nothing (consolidate-4, 2026-12-15).
 
 const std = @import("std");
 const place = @import("../place.zig");
@@ -20,6 +27,8 @@ const ContentCoding = @import("uplink.wire").coding.ContentCoding;
 const Encoder = @This();
 
 coding: Coding,
+/// Private: the codec work, of the codings the pool offers.
+codecs: *const Codecs,
 /// Private: the codec's state, in the block before this value.
 state: State,
 /// Private: the codec's writer, staging input.
@@ -85,7 +94,7 @@ fn brotliOptions(s: Settings) warp.brotli.Compress.Options {
 
 /// The codec's part of a block for `coding`: none for Brotli, whose encoder
 /// holds its own.
-fn codecLen(s: Settings, coding: Coding) usize {
+fn codecLenOf(comptime coding: Coding, s: Settings) usize {
     const n = switch (coding) {
         .gzip => warp.Deflate.memory(deflateOptions(s, .gzip)),
         .deflate => warp.Deflate.memory(deflateOptions(s, .zlib)),
@@ -95,8 +104,104 @@ fn codecLen(s: Settings, coding: Coding) usize {
     return std.mem.alignForward(usize, n, 64);
 }
 
-fn blockLen(s: Settings, coding: Coding) usize {
-    return std.mem.alignForward(usize, codecLen(s, coding) + stage_len, @alignOf(Encoder)) + @sizeOf(Encoder);
+fn blockLen(codecs: *const Codecs, s: Settings, coding: Coding) usize {
+    return std.mem.alignForward(usize, codecs.codec_len(s, coding) + stage_len, @alignOf(Encoder)) + @sizeOf(Encoder);
+}
+
+/// Start `e` as a `coding` encoder in its block, onto `output`. `kept`: the block was
+/// given back before, and a Brotli encoder in it starts over on the buffers it grew.
+fn startOf(comptime coding: Coding, p: *Pool, e: *Encoder, memory: []align(64) u8, stage: *[stage_len]u8, output: *Io.Writer, kept: bool) Allocator.Error!void {
+    switch (coding) {
+        .gzip, .deflate => {
+            e.state = .{ .flate = warp.Deflate.initBuffer(memory, deflateOptions(p.settings, if (coding == .gzip) .gzip else .zlib)) catch aegis.assert.never("the codec memory is what Deflate.memory asks for these options") };
+            e.writer_ = .{ .flate = warp.Deflate.Writer.init(&e.state.flate, output, stage) catch aegis.assert.never("the stage is stage_len, the 4 KiB a Deflate writer needs") };
+        },
+        .zstd => {
+            e.state = .{ .zstd = warp.zstd.Compress.initBuffer(memory, zstdOptions(p.settings)) catch aegis.assert.never("the codec memory is what zstd.Compress.memory asks for these options") };
+            e.writer_ = .{ .zstd = .init(&e.state.zstd, output, stage) };
+        },
+        .br => {
+            if (kept) {
+                e.state.brotli.reset(brotliOptions(p.settings)) catch |err| {
+                    p.free(e.block, coding);
+                    return err;
+                };
+            } else {
+                e.state = .{ .brotli = warp.brotli.Compress.init(p.gpa, brotliOptions(p.settings)) catch |err| {
+                    p.gpa.free(e.block);
+                    return err;
+                } };
+            }
+            e.writer_ = .{ .brotli = .init(&e.state.brotli, output, stage) };
+        },
+    }
+}
+
+fn finishOf(comptime coding: Coding, e: *Encoder) Io.Writer.Error!void {
+    return switch (coding) {
+        .gzip, .deflate => e.writer_.flate.finish(),
+        .zstd => e.writer_.zstd.finish(),
+        .br => e.writer_.brotli.finish(),
+    };
+}
+
+/// What an encoder of `coding` holds outside its block: Brotli's grown buffers.
+fn dropOf(comptime coding: Coding, e: *Encoder) void {
+    if (coding == .br) e.state.brotli.deinit();
+}
+
+/// The codec work of the codings a pool offers, compiled for those alone (`offer`).
+pub const Codecs = struct {
+    /// The codings offered, the server's preference first.
+    offered: []const Coding,
+    /// Private: the codec's part of a block.
+    codec_len: *const fn (s: Settings, coding: Coding) usize,
+    /// Private: start an encoder in its block.
+    start: *const fn (p: *Pool, e: *Encoder, memory: []align(64) u8, stage: *[stage_len]u8, output: *Io.Writer, kept: bool) Allocator.Error!void,
+    /// Private: end an encoder's stream.
+    finish: *const fn (e: *Encoder) Io.Writer.Error!void,
+    /// Private: free what an encoder holds outside its block.
+    drop: *const fn (e: *Encoder) void,
+};
+
+/// The codec work of `codings`, each named once, the preferred first: a program
+/// compiles these codecs and no others.
+pub fn offer(comptime codings: []const Coding) *const Codecs {
+    comptime {
+        if (codings.len == 0) @compileError("offer at least one coding");
+        for (codings, 0..) |a, i| for (codings[i + 1 ..]) |b| if (a == b) @compileError("each coding is offered once: " ++ @tagName(a));
+    }
+    const Offered = struct {
+        const list = codings[0..codings.len].*;
+        fn offers(comptime c: Coding) bool {
+            return std.mem.findScalar(Coding, codings, c) != null;
+        }
+        fn codecLenOffered(s: Settings, coding: Coding) usize {
+            return switch (coding) {
+                inline else => |c| if (comptime offers(c)) codecLenOf(c, s) else notOffered(),
+            };
+        }
+        fn startOffered(p: *Pool, e: *Encoder, memory: []align(64) u8, stage: *[stage_len]u8, output: *Io.Writer, kept: bool) Allocator.Error!void {
+            return switch (e.coding) {
+                inline else => |c| if (comptime offers(c)) startOf(c, p, e, memory, stage, output, kept) else notOffered(),
+            };
+        }
+        fn finishOffered(e: *Encoder) Io.Writer.Error!void {
+            return switch (e.coding) {
+                inline else => |c| if (comptime offers(c)) finishOf(c, e) else notOffered(),
+            };
+        }
+        fn dropOffered(e: *Encoder) void {
+            switch (e.coding) {
+                inline else => |c| if (comptime offers(c)) dropOf(c, e) else notOffered(),
+            }
+        }
+        fn notOffered() noreturn {
+            aegis.assert.never("a pool makes encoders of the codings it offers alone");
+        }
+        const codecs: Codecs = .{ .offered = &list, .codec_len = codecLenOffered, .start = startOffered, .finish = finishOffered, .drop = dropOffered };
+    };
+    return &Offered.codecs;
 }
 
 /// The encoder's writer: what is written to it is encoded onto the
@@ -112,16 +217,14 @@ pub fn writer(e: *Encoder) *Io.Writer {
 /// Encode everything written and end the stream, its trailer and
 /// checksum written to the output.
 pub fn finish(e: *Encoder) Io.Writer.Error!void {
-    return switch (e.coding) {
-        .gzip, .deflate => e.writer_.flate.finish(),
-        .zstd => e.writer_.zstd.finish(),
-        .br => e.writer_.brotli.finish(),
-    };
+    return e.codecs.finish(e);
 }
 
 /// Blocks kept for the next body, per coding.
 pub const Pool = struct {
     gpa: Allocator,
+    /// The codings it makes encoders of, and their code.
+    codecs: *const Codecs,
     settings: Settings,
     /// Private: the free blocks, reached only through the lock beside them.
     lists: aegis.BlockingGuarded(Lists),
@@ -136,8 +239,8 @@ pub const Pool = struct {
     /// A free block's first bytes: the next free one, and the block itself.
     const Node = struct { next: ?*Node, block: []align(64) u8 };
 
-    pub fn init(gpa: Allocator, settings: Settings, max_free: u32) Pool {
-        return .{ .gpa = gpa, .settings = settings, .lists = .init(.{}), .max_free = max_free };
+    pub fn init(gpa: Allocator, codecs: *const Codecs, settings: Settings, max_free: u32) Pool {
+        return .{ .gpa = gpa, .codecs = codecs, .settings = settings, .lists = .init(.{}), .max_free = max_free };
     }
 
     /// Free every kept block. Encoders still out must not be given back.
@@ -145,10 +248,10 @@ pub const Pool = struct {
         var held = p.lists.acquireUncancelable(io);
         const lists = held.value();
         for (&lists.free, 0..) |*head, i| {
-            const len = blockLen(p.settings, @fromBackingInt(@intCast(i)));
+            // Only an offered coding has blocks, and only its length is known.
             while (head.*) |node| {
                 head.* = node.next;
-                aegis.assert.invariant(node.block.len == len, "node.block.len == len");
+                aegis.assert.invariant(node.block.len == blockLen(p.codecs, p.settings, @fromBackingInt(@intCast(i))), "node.block.len == len");
                 p.free(node.block, @fromBackingInt(@intCast(i)));
             }
         }
@@ -158,14 +261,17 @@ pub const Pool = struct {
 
     /// Free a block that is kept or given back, what its encoder holds with it.
     fn free(p: *Pool, block: []align(64) u8, coding: Coding) void {
-        if (coding == .br) place.one(Encoder, block, block.len - @sizeOf(Encoder)).state.brotli.deinit();
+        const e = place.one(Encoder, block, block.len - @sizeOf(Encoder));
+        aegis.assert.invariant(e.coding == coding, "a block's encoder is of the coding it is kept under");
+        p.codecs.drop(e);
         p.gpa.free(block);
     }
 
-    /// An encoder for `coding` writing onto `output`, in a kept block when
-    /// there is one.
+    /// An encoder for `coding`, one the pool offers, writing onto `output`, in a
+    /// kept block when there is one.
     pub fn acquire(p: *Pool, io: Io, coding: Coding, output: *Io.Writer) Allocator.Error!*Encoder {
-        const len = blockLen(p.settings, coding);
+        aegis.assert.invariant(std.mem.findScalar(Coding, p.codecs.offered, coding) != null, "the pool offers the coding asked for");
+        const len = blockLen(p.codecs, p.settings, coding);
         const kept: ?[]align(64) u8 = taken: {
             var held = p.lists.acquireUncancelable(io);
             defer held.deinit(io);
@@ -180,37 +286,12 @@ pub const Pool = struct {
             break :taken null;
         };
         const block: []align(64) u8 = kept orelse try p.gpa.alignedAlloc(u8, .@"64", len);
-        const codec = codecLen(p.settings, coding);
+        const codec = p.codecs.codec_len(p.settings, coding);
         const e = place.one(Encoder, block, len - @sizeOf(Encoder));
-        const stage = block[codec..][0..stage_len];
-        const memory: []align(64) u8 = block[0..codec];
         e.coding = coding;
+        e.codecs = p.codecs;
         e.block = block;
-        switch (coding) {
-            .gzip, .deflate => {
-                e.state = .{ .flate = warp.Deflate.initBuffer(memory, deflateOptions(p.settings, if (coding == .gzip) .gzip else .zlib)) catch aegis.assert.never("the codec memory is what Deflate.memory asks for these options") };
-                e.writer_ = .{ .flate = warp.Deflate.Writer.init(&e.state.flate, output, stage) catch aegis.assert.never("the stage is stage_len, the 4 KiB a Deflate writer needs") };
-            },
-            .zstd => {
-                e.state = .{ .zstd = warp.zstd.Compress.initBuffer(memory, zstdOptions(p.settings)) catch aegis.assert.never("the codec memory is what zstd.Compress.memory asks for these options") };
-                e.writer_ = .{ .zstd = .init(&e.state.zstd, output, stage) };
-            },
-            .br => {
-                // A kept block's encoder starts over on the buffers it grew.
-                if (kept != null) {
-                    e.state.brotli.reset(brotliOptions(p.settings)) catch |err| {
-                        p.free(block, coding);
-                        return err;
-                    };
-                } else {
-                    e.state = .{ .brotli = warp.brotli.Compress.init(p.gpa, brotliOptions(p.settings)) catch |err| {
-                        p.gpa.free(block);
-                        return err;
-                    } };
-                }
-                e.writer_ = .{ .brotli = .init(&e.state.brotli, output, stage) };
-            },
-        }
+        try p.codecs.start(p, e, block[0..codec], block[codec..][0..stage_len], output, kept != null);
         return e;
     }
 
@@ -240,7 +321,7 @@ const test_io = @import("../testing/io.zig");
 test "Brotli encoders past what the pool keeps are freed with what they grew" {
     const gpa = testing.allocator;
     const io = test_io.io();
-    var pool: Pool = .init(gpa, .{}, 1);
+    var pool: Pool = .init(gpa, offer(&.{.br}), .{}, 1);
     defer pool.deinit(io);
     var out: Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
@@ -255,7 +336,7 @@ test "Brotli encoders past what the pool keeps are freed with what they grew" {
 test "each coding encodes a body that its decoder reads back, checksums included" {
     const gpa = testing.allocator;
     const io = test_io.io();
-    var pool: Pool = .init(gpa, .{}, 1);
+    var pool: Pool = .init(gpa, offer(&.{ .gzip, .deflate, .zstd, .br }), .{}, 1);
     defer pool.deinit(io);
     const text = "a response body worth compressing, repeated, repeated, repeated, repeated";
     for ([_]Coding{ .gzip, .deflate, .zstd, .br }) |coding| {
@@ -287,5 +368,24 @@ test "each coding encodes a body that its decoder reads back, checksums included
             };
             try testing.expectEqualStrings(text ++ text, plain[0..n]);
         }
+    }
+}
+
+test "a pool offers the codings it was made with, the preferred first, and encodes each" {
+    const gpa = testing.allocator;
+    const io = test_io.io();
+    const codecs = offer(&.{ .zstd, .gzip });
+    try testing.expectEqualSlices(Coding, &.{ .zstd, .gzip }, codecs.offered);
+    try testing.expect(offer(&.{ .zstd, .gzip }) == codecs);
+    var pool: Pool = .init(gpa, codecs, .{}, 1);
+    defer pool.deinit(io);
+    for (codecs.offered) |coding| {
+        var out: Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        const e = try pool.acquire(io, coding, &out.writer);
+        try e.writer().writeAll("offered");
+        try e.finish();
+        pool.release(io, e);
+        try testing.expect(out.written().len > 0);
     }
 }

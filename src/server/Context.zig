@@ -107,9 +107,12 @@ pub const Options = struct {
 
 /// Which responses go compressed, and how.
 pub const Compression = struct {
-    /// The codings offered, the server's preference first; the client's
-    /// weights decide between them.
-    codings: []const Encoder.Coding = &.{ .zstd, .gzip },
+    /// The codings offered and their codecs, the server's preference first; the
+    /// client's weights decide between them. Made by `Server.offer` from codings
+    /// named at compile time (`Server.offer(&.{ .zstd, .gzip })`), so a program
+    /// compiles the codecs it offers and no others: no default, as a default
+    /// would compile its codecs into every server.
+    codecs: *const Encoder.Codecs,
     settings: Encoder.Settings = .{},
     /// A shorter body goes as it is: a coding's framing costs more than it
     /// saves on a few hundred bytes.
@@ -223,7 +226,6 @@ pub const Entry = struct {
 pub fn init(gpa: Allocator, options: Options) Context {
     aegis.assert.invariant(options.limits.max_head.compare(.literal("64KiB")) != .gt, "a request head is at most 64 KiB");
     aegis.assert.invariant(options.limits.max_fields <= Head.field_limit, "a request head has at most 256 fields");
-    if (options.compression) |c| aegis.assert.invariant(c.codings.len <= std.enums.values(Encoder.Coding).len, "each coding is offered once");
     const own: ?tls.ServerOptions.Rotation = if (options.tls) |t| switch (t.tickets) {
         .own => |r| r,
         .none, .keys => null,
@@ -238,7 +240,7 @@ pub fn init(gpa: Allocator, options: Options) Context {
         .options = options,
         .buffers = .init(gpa, options.max_free_buffers),
         .windows = .init(options.max_zstd_window, options.max_brotli_window),
-        .encoders = if (options.compression) |c| .init(gpa, c.settings, options.max_free_buffers) else null,
+        .encoders = if (options.compression) |c| .init(gpa, c.codecs, c.settings, options.max_free_buffers) else null,
         .tickets = if (own) |r| cloak.tls.TicketKeys.init(gpa, .{ .lifetime = span.toIo(r.lifetime), .rotation = span.toIo(r.rotation) }) catch aegis.assert.never("both spans were checked above") else null,
         .key_log = if (options.tls) |t| if (t.key_log) |w| .init(w) else null else null,
         .live = .init(.{}),

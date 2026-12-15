@@ -202,7 +202,7 @@ test "a flushed response reaches its client as it is written, without a coding" 
             const gpa = testing.allocator;
             const io = test_io.io();
             first_read = .unset;
-            const running = try Running.start(gpa, .{ .compression = .{ .min_size = .literal("1B") } }, .of(events));
+            const running = try Running.start(gpa, .{ .compression = .{ .codecs = Server.offer(&.{ .zstd, .gzip }), .min_size = .literal("1B") } }, .of(events));
             defer running.stop();
             var client: Client = .init(gpa, .{});
             defer client.deinit(io);
@@ -499,7 +499,7 @@ test "responses go compressed when the client accepts a coding, and as they are 
         fn inSim() !void {
             const gpa = testing.allocator;
             const io = test_io.io();
-            const running = try Running.start(gpa, .{ .compression = .{} }, .of(page));
+            const running = try Running.start(gpa, .{ .compression = .{ .codecs = Server.offer(&.{ .zstd, .gzip }) } }, .of(page));
             defer running.stop();
             var client: Client = .init(gpa, .{});
             defer client.deinit(io);
@@ -538,7 +538,7 @@ test "a server offering Brotli writes it and a client reads it back, whole and s
         fn inSim() !void {
             const gpa = testing.allocator;
             const io = test_io.io();
-            const running = try Running.start(gpa, .{ .compression = .{ .codings = &.{.br} } }, .of(page));
+            const running = try Running.start(gpa, .{ .compression = .{ .codecs = Server.offer(&.{.br}) } }, .of(page));
             defer running.stop();
             var client: Client = .init(gpa, .{});
             defer client.deinit(io);

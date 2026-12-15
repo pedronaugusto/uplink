@@ -232,7 +232,7 @@ fn page(io: Io, _: *Request, response: *Response) anyerror!void {
 
 test "bodies coded gzip, zstd and Brotli are decoded" {
     const io = test_io.io();
-    for ([_]Server.Compression{ .{ .codings = &.{.gzip} }, .{ .codings = &.{.zstd} }, .{ .codings = &.{.br} } }) |compression| {
+    for ([_]Server.Compression{ .{ .codecs = Server.offer(&.{.gzip}) }, .{ .codecs = Server.offer(&.{.zstd}) }, .{ .codecs = Server.offer(&.{.br}) } }) |compression| {
         var running: Running = undefined;
         try running.start(.{ .compression = compression }, .of(page));
         defer running.stop();
@@ -241,7 +241,7 @@ test "bodies coded gzip, zstd and Brotli are decoded" {
         var buf: [64]u8 = undefined;
         var response = try client.send(io, .{ .url = running.url(&buf, "http", "/") });
         defer response.deinit(io);
-        try testing.expectEqualStrings(@tagName(compression.codings[0]), response.headers.get("content-encoding").?);
+        try testing.expectEqualStrings(@tagName(compression.codecs.offered[0]), response.headers.get("content-encoding").?);
         const body = try response.collect(testing.allocator, io, .limited(1 << 16));
         defer testing.allocator.free(body);
         try testing.expectEqualStrings(page_text, body);

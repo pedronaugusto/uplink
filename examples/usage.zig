@@ -40,7 +40,7 @@ pub fn main(init: std.process.Init) !void {
     var router: uplink.server.Router = .init(gpa);
     defer router.deinit();
     try router.add("POST /echo/{name}", .of(Echo.handle));
-    var server: uplink.Server = .init(gpa, .{ .compression = .{} }, router.handler());
+    var server: uplink.Server = .init(gpa, .{ .compression = .{ .codecs = uplink.Server.offer(&.{ .zstd, .gzip }) } }, router.handler());
     defer server.deinit(io);
     var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);

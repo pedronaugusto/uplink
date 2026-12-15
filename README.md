@@ -79,7 +79,7 @@ const Echo = struct {
 var router: uplink.server.Router = .init(gpa);
 defer router.deinit();
 try router.add("POST /echo/{name}", .of(Echo.handle));
-var server: uplink.Server = .init(gpa, .{ .compression = .{} }, router.handler());
+var server: uplink.Server = .init(gpa, .{ .compression = .{ .codecs = uplink.Server.offer(&.{ .zstd, .gzip }) } }, router.handler());
 defer server.deinit(io);
 var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
 defer listener.deinit(io);
@@ -290,7 +290,7 @@ it has its connection cut, so its client sees a truncation and never a short
 success. `100 Continue` goes out when the handler first reads the body.
 Request bodies under gzip, deflate or zstd are decoded, their checksums
 verified, and responses of a compressible type are compressed when the client
-accepts zstd or gzip (`Options.compression`). Every wait is bounded: the whole
+accepts one the server offers (`Options.compression`, its codecs named at compile time by `Server.offer`, so a server that compresses nothing compiles no encoder). Every wait is bounded: the whole
 of a request's head (10 seconds, however slowly it trickles in), the time
 between requests (60), each read and write while answering (30), the TLS
 handshake (10), by the same reactor deadlines the client keeps. `shutdown`

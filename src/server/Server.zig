@@ -46,6 +46,11 @@ pub const Options = Context.Options;
 pub const Timeouts = Context.Timeouts;
 /// Which responses go compressed, and how.
 pub const Compression = Context.Compression;
+/// A content coding a server can offer.
+pub const Coding = @import("../coding/Encoder.zig").Coding;
+/// The codecs of `codings`, named at compile time, for `Compression.codecs`: a
+/// program compiles these and no others.
+pub const offer = @import("../coding/Encoder.zig").offer;
 /// Every request as it is answered.
 pub const Observer = Context.Observer;
 /// How plain connections may speak HTTP/2.
