@@ -358,7 +358,7 @@ fn addWireConsumerCheck(b: *std.Build, p: *std.Build, dependencies: []const *std
     for (closure.keys()) |hash| {
         if (!fetchedByHash(hash)) continue;
         const entry = std.Build.package_map.get(hash) orelse unreachable; // gather puts only hashes it found
-        _ = packages.addCopyDirectory(.{ .cwd_relative = entry.build_root }, hash, .{});
+        _ = packages.addCopyDirectory(b.graph.cwdRelativePath(entry.build_root), hash, .{});
     }
     const run = b.addRunArtifact(generator);
     run.addArg(b.graph.zig_exe);
