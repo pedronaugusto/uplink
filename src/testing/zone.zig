@@ -39,7 +39,7 @@ pub const Zone = struct {
     fn exchange(_: Io, t: *Dns.Transport, query: []const u8, answer: []u8) Dns.ExchangeError![]u8 {
         const z: *Zone = @alignCast(@fieldParentPtr("exchanging", t));
         sync.bump(&z.asked);
-        return z.respond(query, answer) catch error.NoAnswer;
+        return z.respond(query, answer) catch error.InvalidQuery;
     }
 
     fn respond(z: *const Zone, query: []const u8, out: []u8) ![]u8 {

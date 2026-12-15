@@ -43,14 +43,40 @@ pub const Transport = struct {
     }
 };
 
-/// Why a query got no answer.
-pub const ExchangeError = error{
-    /// No server answered in time, or every one failed.
-    NoAnswer,
+/// Why a query got no answer: with several servers, why the last one asked
+/// gave none.
+pub const ExchangeError = ExchangeFailure || error{
     /// No task and no bound of the `Io`'s own could keep a wait's timeout:
     /// nothing was asked.
     ConcurrencyUnavailable,
     Canceled,
+};
+
+/// What went wrong with a query that was asked, each named apart, so that a
+/// caller, and a test, can say which.
+pub const ExchangeFailure = error{
+    /// The transport has no server to ask.
+    NoServers,
+    /// The query is none a transport sends: shorter than a header, or
+    /// longer than a query is.
+    InvalidQuery,
+    /// The query could not be sent: no socket could be had for it, or its
+    /// send or its connection failed.
+    SendFailed,
+    /// Reading the answer failed, or the connection ended before it.
+    ReceiveFailed,
+    /// No answer to the query came before the timeout, and nothing else
+    /// came either.
+    TimedOut,
+    /// Replies came, from another address than the server's or answering
+    /// another question, and no answer to the query before the timeout.
+    StrayReplies,
+    /// What came back is no answer to the query: it does not parse as DNS,
+    /// is longer than any DNS message, or answers another question.
+    BadAnswer,
+    /// The server refused the query: over HTTPS, a status other than 200,
+    /// or a body that is not a DNS message.
+    Refused,
 };
 
 pub fn resolver(d: *Dns) Resolver {
@@ -81,8 +107,9 @@ fn lookupFn(io: Io, interface: *Resolver.Interface, host: []const u8, port: u16,
             error.Canceled => return error.Canceled,
             error.InvalidName => return error.InvalidHostName,
             error.NoName => continue,
-            // SERVFAIL, REFUSED, an unreadable answer, or none in time.
-            error.NoAnswer => return error.NameServerFailure,
+            // SERVFAIL, REFUSED, an unreadable answer, or none, and why:
+            // reactor's one name for them, as `Resolver.lookup` gives it.
+            error.NoAnswer, error.NoServers, error.InvalidQuery, error.SendFailed, error.ReceiveFailed, error.TimedOut, error.StrayReplies, error.BadAnswer, error.Refused => return error.NameServerFailure,
             error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
         };
         // NOERROR with no record of the family asked for.
@@ -93,7 +120,10 @@ fn lookupFn(io: Io, interface: *Resolver.Interface, host: []const u8, port: u16,
     return error.UnknownHostName;
 }
 
-const NameError = error{ InvalidName, NoName, NoAnswer, ConcurrencyUnavailable, Canceled };
+/// A name's question failed: `NoAnswer` when a server answered with a
+/// failure (SERVFAIL, REFUSED) or an answer whose records could not be read;
+/// `ExchangeFailure` when no answer came, by why.
+const NameError = ExchangeFailure || error{ InvalidName, NoName, NoAnswer, ConcurrencyUnavailable, Canceled };
 
 /// `name`'s addresses, IPv6 first, into `out`; how many.
 fn lookupName(d: *const Dns, io: Io, name: []const u8, port: u16, family: ?IpAddress.Family, out: []IpAddress) NameError!usize {
@@ -114,7 +144,7 @@ fn lookupName(d: *const Dns, io: Io, name: []const u8, port: u16, family: ?IpAdd
     const aaaa_found: NameError!Found = if (aaaa_task) |*t| t.await(io) else d.ask(io, name, .aaaa, port, v6[0..half]);
     const six: usize = switch (aaaa_found catch |err| switch (err) {
         // One family failing leaves the other's answer.
-        error.NoAnswer => Found{ .addresses = 0 },
+        error.NoAnswer, error.NoServers, error.InvalidQuery, error.SendFailed, error.ReceiveFailed, error.TimedOut, error.StrayReplies, error.BadAnswer, error.Refused => Found{ .addresses = 0 },
         else => |e| return e,
     }) {
         .addresses => |n| n,
@@ -139,11 +169,7 @@ fn ask(d: *const Dns, io: Io, name: []const u8, kind: dns.Type, port: u16, out: 
     const query = dns.writeQuery(&query_buf, id, name, kind) catch return error.InvalidName;
     var answer_buf: [dns.max_message]u8 = undefined;
     // Transport.exchange's contract returns the part of `answer` it wrote; a transport is any implementor's, behind a function pointer
-    const answer = d.transport.exchange(io, query, &answer_buf) catch |err| return switch (err) {
-        error.NoAnswer => error.NoAnswer,
-        error.ConcurrencyUnavailable => error.ConcurrencyUnavailable,
-        error.Canceled => error.Canceled,
-    };
+    const answer = try d.transport.exchange(io, query, &answer_buf);
     const m = dns.Message.parse(answer) catch return error.NoAnswer;
     if (!(m.answers(id, name, kind) catch false)) return error.NoAnswer;
     switch (m.flags.rcode) {
@@ -207,11 +233,7 @@ pub fn https(d: *const Dns, io: Io, gpa: Allocator, host: []const u8) (NameError
         const query = dns.writeQuery(&query_buf, id, name, .https) catch return error.InvalidName;
         var answer_buf: [dns.max_message]u8 = undefined;
         // Transport.exchange's contract returns the part of `answer` it wrote; a transport is any implementor's, behind a function pointer
-        const answer = d.transport.exchange(io, query, &answer_buf) catch |err| return switch (err) {
-            error.NoAnswer => error.NoAnswer,
-            error.ConcurrencyUnavailable => error.ConcurrencyUnavailable,
-            error.Canceled => error.Canceled,
-        };
+        const answer = try d.transport.exchange(io, query, &answer_buf);
         const m = dns.Message.parse(answer) catch return error.NoAnswer;
         if (!(m.answers(id, name, .https) catch false)) return error.NoAnswer;
         switch (m.flags.rcode) {
@@ -263,8 +285,9 @@ fn serviceFn(io: Io, interface: *Resolver.Interface, gpa: Allocator, name: []con
     return d.https(io, gpa, name) catch |err| switch (err) {
         error.Canceled => error.Canceled,
         error.OutOfMemory => error.OutOfMemory,
-        // RFC 9460 §3: records DNS does not give are none.
-        error.InvalidName, error.NoName, error.NoAnswer => null,
+        // RFC 9460 §3: records DNS does not give are none, whatever kept
+        // them (`Dns.https` names it).
+        error.InvalidName, error.NoName, error.NoAnswer, error.NoServers, error.InvalidQuery, error.SendFailed, error.ReceiveFailed, error.TimedOut, error.StrayReplies, error.BadAnswer, error.Refused => null,
         // Not DNS's answer but this `Io`'s refusal to bound the query.
         error.ConcurrencyUnavailable => error.ConcurrencyUnavailable,
     };
@@ -328,33 +351,46 @@ pub const Stub = struct {
 
     fn exchange(io: Io, t: *Transport, query: []const u8, answer: []u8) ExchangeError![]u8 {
         const s: *Stub = @alignCast(@fieldParentPtr("exchanging", t));
-        if (s.servers.len == 0) return error.NoAnswer;
+        if (s.servers.len == 0) return error.NoServers;
         const first: usize = if (s.rotate) turnOf(s.turn.fetchAddWrapping(.fromRaw(1), .monotonic), s.servers.len) else 0;
+        // Why the last server asked gave no answer: what the query fails with.
+        var failure: ExchangeFailure = error.TimedOut;
         for (0..s.attempts) |_| for (0..s.servers.len) |i| {
             const server = s.servers[(first + i) % s.servers.len];
             const got = s.overUdp(io, server, query, answer) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
                 error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
-                error.Failed => continue,
+                else => |e| {
+                    failure = e;
+                    continue;
+                },
             };
             // An answer that does not parse is no answer: the next server is asked.
-            const message = (dns.Message.parse(got) catch null) orelse continue;
+            const message = dns.Message.parse(got) catch {
+                failure = error.BadAnswer;
+                continue;
+            };
             if (!message.flags.truncated) return got;
             return s.overTcp(io, server, query, answer) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
                 error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
-                error.Failed => continue,
+                else => |e| {
+                    failure = e;
+                    continue;
+                },
             };
         };
-        return error.NoAnswer;
+        return failure;
     }
 
-    const TryError = error{ Failed, ConcurrencyUnavailable, Canceled };
+    /// Why one server gave no answer, or why the query ended.
+    const TryError = error{ SendFailed, ReceiveFailed, TimedOut, StrayReplies, BadAnswer, ConcurrencyUnavailable, Canceled };
 
     /// The answer to `query` from `server` over UDP: a datagram from that
     /// address with the query's id and question, waited for until the
     /// timeout, which reactor's `Deadlines` end the wait at on any socket;
-    /// others are dropped.
+    /// others are dropped, and the timeout then says they came
+    /// (`StrayReplies`).
     fn overUdp(s: *Stub, io: Io, server: IpAddress, query: []const u8, answer: []u8) TryError![]u8 {
         const any: IpAddress = switch (server) {
             .ip4 => .{ .ip4 = .unspecified(0) },
@@ -362,15 +398,16 @@ pub const Stub = struct {
         };
         const socket = any.bind(io, .{ .mode = .dgram }) catch |err| return switch (err) {
             error.Canceled => error.Canceled,
-            else => error.Failed,
+            else => error.SendFailed,
         };
         defer socket.close(io);
         socket.send(io, &server, query) catch |err| return switch (err) {
             error.Canceled => error.Canceled,
-            else => error.Failed,
+            else => error.SendFailed,
         };
         var timed: Timed = .init(.ofSocket(.{ .socket = socket }));
         const deadline = Io.Clock.awake.now(io).addDuration(span.toIo(s.timeout));
+        var strays = false;
         while (true) {
             var message: Io.net.IncomingMessage = .init;
             const result = timed.perform(io, .{ .net_receive = .{
@@ -379,14 +416,21 @@ pub const Stub = struct {
                 .data_buffer = answer,
                 .flags = .{},
             } }, deadline) catch |err| return switch (err) {
-                error.TimedOut => error.Failed,
+                error.TimedOut => if (strays) error.StrayReplies else error.TimedOut,
                 error.ConcurrencyUnavailable => error.ConcurrencyUnavailable,
                 error.Canceled => error.Canceled,
             };
             const maybe_err, const count = result.net_receive;
-            if (maybe_err != null or count != 1) return error.Failed;
-            if (!message.from.eql(&server) or message.flags.trunc) continue;
-            if (sameQuestion(query, message.data)) return message.data;
+            if (maybe_err) |err| return switch (err) {
+                error.Canceled => error.Canceled,
+                else => error.ReceiveFailed,
+            };
+            if (count != 1) return error.ReceiveFailed;
+            if (!message.from.eql(&server) or message.flags.trunc or !sameQuestion(query, message.data)) {
+                strays = true;
+                continue;
+            }
+            return message.data;
         }
     }
 
@@ -396,7 +440,9 @@ pub const Stub = struct {
         const deadline = Io.Clock.awake.now(io).addDuration(span.toIo(s.timeout));
         var connected = reactor.net.connect(io, &server, .{ .mode = .stream, .timeout = .{ .deadline = .{ .raw = deadline, .clock = .awake } } }) catch |err| return switch (err) {
             error.Canceled => error.Canceled,
-            else => error.Failed,
+            error.Timeout => error.TimedOut,
+            error.ConcurrencyUnavailable => error.ConcurrencyUnavailable,
+            else => error.SendFailed,
         };
         defer connected.stream.deinit(io);
         const stream = connected.stream.borrow().*;
@@ -420,17 +466,17 @@ pub const Stub = struct {
                 n += 1;
             }
             const result = timed.perform(io, .{ .net_write = .{ .socket_handle = stream.socket.handle, .data = rest[0..n] } }, deadline) catch |err| return switch (err) {
-                error.TimedOut => error.Failed,
+                error.TimedOut => error.TimedOut,
                 error.ConcurrencyUnavailable => error.ConcurrencyUnavailable,
                 error.Canceled => error.Canceled,
             };
-            sent += result.net_write catch return error.Failed;
+            sent += result.net_write catch return error.SendFailed;
         }
         try readExact(io, &timed, stream, &length, deadline);
         const len = std.mem.readInt(u16, &length, .big);
-        if (len > answer.len) return error.Failed;
+        if (len > answer.len) return error.BadAnswer;
         try readExact(io, &timed, stream, answer[0..len], deadline);
-        if (!sameQuestion(query, answer[0..len])) return error.Failed;
+        if (!sameQuestion(query, answer[0..len])) return error.BadAnswer;
         return answer[0..len];
     }
 
@@ -439,12 +485,13 @@ pub const Stub = struct {
         while (got < into.len) {
             var data = [_][]u8{into[got..]};
             const result = timed.perform(io, .{ .net_read = .{ .socket_handle = stream.socket.handle, .data = &data } }, deadline) catch |err| return switch (err) {
-                error.TimedOut => error.Failed,
+                error.TimedOut => error.TimedOut,
                 error.ConcurrencyUnavailable => error.ConcurrencyUnavailable,
                 error.Canceled => error.Canceled,
             };
-            const n = (result.net_read catch return error.Failed).data_len;
-            if (n == 0) return error.Failed;
+            const n = (result.net_read catch return error.ReceiveFailed).data_len;
+            // The connection ended before the whole answer.
+            if (n == 0) return error.ReceiveFailed;
             got += n;
         }
     }
@@ -575,6 +622,13 @@ test "a server that never answers fails the lookup at the stub's timeout" {
     var d: Dns = .{ .transport = stub.transport() };
     var out: [8]IpAddress = undefined;
     try testing.expectError(error.NameServerFailure, d.resolver().lookup(io, "silent.test", 80, .ip4, &out));
+    // The stub says why.
+    var query_buf: [dns.max_name + 64]u8 = undefined;
+    const query = try dns.writeQuery(&query_buf, 7, "silent.test", .a);
+    var answer: [dns.max_message]u8 = undefined;
+    try testing.expectError(error.TimedOut, stub.transport().exchange(io, query, &answer));
+    var none: Stub = .init(&.{}, .{});
+    try testing.expectError(error.NoServers, none.transport().exchange(io, query, &answer));
 }
 
 /// An `Io` with no task to spare and no bound of its own on an operation.
@@ -607,7 +661,9 @@ test "a service lookup on an Io with no task to spare and no bound of its own is
     var d: Dns = .{ .transport = stub.transport() };
     var layer: Unbounding = .init(base, 0);
     // reactor bounds the stub's datagram receive on the calling thread.
-    var binding = (try d.resolver().service(layer.io(), testing.allocator, "small.test", 443)).?;
+    // `Dns.https` is the lookup `service` makes, and names why it found
+    // nothing, which `service` reads as no records.
+    var binding = (try d.https(layer.io(), testing.allocator, "small.test")) orelse return error.NoServiceBinding;
     defer binding.deinit(testing.allocator);
     try testing.expect(binding.records.len != 0);
 }

@@ -28,11 +28,11 @@ const media_type = "application/dns-message";
 
 fn exchange(io: Io, t: *Dns.Transport, query: []const u8, answer: []u8) Dns.ExchangeError![]u8 {
     const d: *Doh = @alignCast(@fieldParentPtr("exchanging", t));
-    if (query.len < dns.header_len or query.len > dns.max_message) return error.NoAnswer;
+    if (query.len < dns.header_len or query.len > dns.max_message) return error.InvalidQuery;
     // The id goes as 0, so equal queries are equal requests a cache can
     // answer (§4.1); the answer gets the query's own back.
     var sent: [dns.max_name + 64]u8 = undefined;
-    if (query.len > sent.len) return error.NoAnswer;
+    if (query.len > sent.len) return error.InvalidQuery;
     @memcpy(sent[0..query.len], query);
     sent[0] = 0;
     sent[1] = 0;
@@ -43,20 +43,22 @@ fn exchange(io: Io, t: *Dns.Transport, query: []const u8, answer: []u8) Dns.Exch
         .body = .{ .bytes = sent[0..query.len] },
     }) catch |err| return switch (err) {
         error.Canceled => error.Canceled,
-        else => error.NoAnswer,
+        error.TimedOut => error.TimedOut,
+        // The request was not sent, or its response did not come.
+        else => error.SendFailed,
     };
     defer response.deinit(io);
-    if (response.status != .ok) return error.NoAnswer;
-    const content_type = response.headers.get("content-type") orelse return error.NoAnswer;
-    if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, content_type, " \t"), media_type)) return error.NoAnswer;
+    if (response.status != .ok) return error.Refused;
+    const content_type = response.headers.get("content-type") orelse return error.Refused;
+    if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, content_type, " \t"), media_type)) return error.Refused;
     const r = response.reader(io);
     const n = r.readSliceShort(answer) catch |err| return switch (err) {
-        error.ReadFailed => if (response.failure() == error.Canceled) error.Canceled else error.NoAnswer,
+        error.ReadFailed => if (response.failure() == error.Canceled) error.Canceled else error.ReceiveFailed,
     };
     // An answer longer than any DNS message is no DNS answer.
-    if (n == answer.len and (r.discardRemaining() catch 1) != 0) return error.NoAnswer;
+    if (n == answer.len and (r.discardRemaining() catch 1) != 0) return error.BadAnswer;
     const got = answer[0..n];
-    if (!Dns.sameQuestion(sent[0..query.len], got)) return error.NoAnswer;
+    if (!Dns.sameQuestion(sent[0..query.len], got)) return error.BadAnswer;
     got[0] = query[0];
     got[1] = query[1];
     return got;
