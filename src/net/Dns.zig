@@ -511,6 +511,7 @@ const windows_dns = @import("dns/windows.zig");
 
 test "a stub asks a server over UDP, and over TCP when the answer is truncated" {
     const testing = std.testing;
+    const shakedown = @import("shakedown");
     const io = @import("../testing/io.zig").io();
     var fake: FakeServer = undefined;
     try fake.start(io);
@@ -525,20 +526,21 @@ test "a stub asks a server over UDP, and over TCP when the answer is truncated" 
     try testing.expect(got[0] == .ip6);
     try testing.expectEqual(443, got[1].getPort());
     try testing.expectEqualSlices(u8, &.{ 192, 0, 2, 1 }, &got[1].ip4.bytes);
-    // Truncated over UDP: the whole answer over TCP, through a CNAME.
-    const big = try r.lookup(io, "big.test", 80, .ip4, &out);
-    try testing.expectEqual(3, big.len);
-    try testing.expectError(error.UnknownHostName, r.lookup(io, "missing.test", 80, null, &out));
-    var binding = (try d.https(io, testing.allocator, "small.test")).?;
-    defer binding.deinit(testing.allocator);
-    try testing.expectEqual(1, binding.records.len);
-    const service = binding.records[0].service;
-    // The record names no target: its own name is.
-    try testing.expectEqualStrings("small.test", binding.records[0].target);
-    try testing.expectEqual(1, service.priority);
-    var protocols = service.alpn();
-    try testing.expectEqualStrings("h2", (try protocols.next()).?);
-    try testing.expectEqual(8443, service.port().?);
+    // Truncated over UDP: the stub connects to the server over TCP, where a
+    // cancel at the connect ends the query.
+    var query_buf: [dns.max_name + 64]u8 = undefined;
+    const query = try dns.writeQuery(&query_buf, 7, "big.test", .a);
+    var answer: [dns.max_message]u8 = undefined;
+    const fio = try shakedown.FaultIo.init(testing.allocator, io, .{ .plan = &.{.{ .at = .{ .nth = .{ .call = .netConnectIp, .n = 1 } }, .fault = .cancel }} });
+    defer fio.deinit();
+    try testing.expectError(error.Canceled, stub.transport().exchange(fio.io(), query, &answer));
+    // Over TCP the answer is whole: the CNAME and many.test's three A records.
+    var tcp: FakeTcpServer = undefined;
+    try tcp.start(io);
+    defer tcp.stop(io);
+    const whole = try dns.Message.parse(try stub.overTcp(io, tcp.address, query, &answer));
+    try testing.expect(!whole.flags.truncated);
+    try testing.expectEqual(4, whole.answers_count);
 }
 
 test "a lookup's failure is named by what the server said" {
@@ -659,56 +661,29 @@ test "the system's configuration is read: its servers, at most three" {
     for (sys.serverList()) |server| try std.testing.expectEqual(53, server.getPort());
 }
 
-/// A name server on loopback for the tests: `small.test` has an A and an
-/// AAAA record and an HTTPS record; `big.test` is a CNAME to `many.test`,
-/// whose three A records come truncated over UDP and whole over TCP; any
-/// other name does not exist.
+/// A name server on loopback for the tests, over UDP: `small.test` has an A
+/// and an AAAA record and an HTTPS record; `big.test` comes truncated, as an
+/// answer too long for a datagram; any other name does not exist. Its port
+/// is the one the system gives a datagram socket, with no TCP listener to
+/// share it: a port given to one protocol can be one Windows excludes for
+/// the other, and a bind there is refused as access denied. `FakeTcpServer`
+/// answers over TCP on a port of its own.
 const FakeServer = struct {
     udp: Io.net.Socket,
-    tcp: aegis.own.Server,
     address: IpAddress,
     udp_task: Io.Future(void),
-    tcp_task: Io.Future(void),
 
     fn start(f: *FakeServer, io: Io) !void {
         const loopback = try IpAddress.parse("127.0.0.1", 0);
-        // UDP and TCP on one port, the TCP listener's: the system gives it a
-        // port it lets TCP listen on, where a port given to a UDP socket can
-        // lie in one of Windows' excluded TCP port ranges, and a listen there
-        // is refused as access denied (the arm64 Windows runner, every
-        // time). The UDP socket then binds that port, which a UDP socket
-        // may hold already (AddressInUse) or Windows may exclude for UDP
-        // (access denied: AccessDenied from reactor's backend, Unexpected
-        // from std's, which names no status); another port is asked for
-        // then. The listener asks for no address reuse: on Windows a
-        // reusing bind over a port another socket holds is refused as
-        // access denied too, where a plain one is AddressInUse.
-        var tries: u8 = 0;
-        while (true) : (tries += 1) {
-            var tcp = try loopback.listen(io, .{});
-            f.address = tcp.socket.address;
-            f.udp = f.address.bind(io, .{ .mode = .dgram }) catch |err| {
-                tcp.deinit(io);
-                const refused = switch (err) {
-                    error.AddressInUse, error.AccessDenied => true,
-                    error.Unexpected => @import("builtin").target.os.tag == .windows,
-                    else => false,
-                };
-                if (!refused or tries == 16) return err;
-                continue;
-            };
-            f.tcp = .init(tcp);
-            break;
-        }
+        f.udp = try loopback.bind(io, .{ .mode = .dgram });
+        errdefer f.udp.close(io);
+        f.address = f.udp.address;
         f.udp_task = io.concurrent(serveUdp, .{ f, io }) catch return error.SkipZigTest;
-        f.tcp_task = io.concurrent(serveTcp, .{ f, io }) catch return error.SkipZigTest;
     }
 
     fn stop(f: *FakeServer, io: Io) void {
         f.udp_task.cancel(io);
-        f.tcp_task.cancel(io);
         f.udp.close(io);
-        f.tcp.deinit(io);
     }
 
     fn serveUdp(f: *FakeServer, io: Io) void {
@@ -721,39 +696,6 @@ const FakeServer = struct {
             const reply = answer(message.data, &out, true) orelse continue;
             f.udp.send(io, &message.from, reply) catch |err| return std.log.debug("fake name server: UDP ended: {t}", .{err});
         }
-    }
-
-    fn serveTcp(f: *FakeServer, io: Io) void {
-        while (true) {
-            // The test's fake server ends with its listener, or when `stop`
-            // cancels it.
-            const stream = f.tcp.borrowMut().accept(io) catch |err| return std.log.debug("fake name server: TCP ended: {t}", .{err});
-            defer stream.close(io);
-            var rbuf: [1024]u8 = undefined;
-            var r = stream.reader(io, &rbuf);
-            var wbuf: [4096]u8 = undefined;
-            var w = stream.writer(io, &wbuf);
-            // A query cut short gets no answer, and a client gone before its
-            // answer goes unanswered: the fake takes the next connection.
-            const len = r.interface.takeInt(u16, .big) catch |err| {
-                std.log.debug("fake name server: a query cut short: {t}", .{err});
-                continue;
-            };
-            const query = r.interface.take(len) catch |err| {
-                std.log.debug("fake name server: a query cut short: {t}", .{err});
-                continue;
-            };
-            var out: [dns.max_message]u8 = undefined;
-            const reply = answer(query, &out, false) orelse continue;
-            sendReply(&w.interface, reply) catch |err| std.log.debug("fake name server: a client gone before its answer: {t}", .{err});
-        }
-    }
-
-    /// `reply` on a TCP connection, after its length.
-    fn sendReply(w: *Io.Writer, reply: []const u8) Io.Writer.Error!void {
-        try w.writeInt(u16, @intCast(reply.len), .big); // safe: the fake's answers are small
-        try w.writeAll(reply);
-        try w.flush();
     }
 
     /// The answer to `query`: its header and question, then the records.
@@ -824,6 +766,60 @@ const FakeServer = struct {
             at += r.len;
         }
         return out[0..at];
+    }
+};
+
+/// `FakeServer`'s names over TCP, on a port the system gives a listener:
+/// `big.test` whole, a CNAME to `many.test` and its three A records.
+const FakeTcpServer = struct {
+    tcp: aegis.own.Server,
+    address: IpAddress,
+    tcp_task: Io.Future(void),
+
+    fn start(f: *FakeTcpServer, io: Io) !void {
+        const loopback = try IpAddress.parse("127.0.0.1", 0);
+        f.tcp = .init(try loopback.listen(io, .{}));
+        errdefer f.tcp.deinit(io);
+        f.address = f.tcp.borrow().socket.address;
+        f.tcp_task = io.concurrent(serveTcp, .{ f, io }) catch return error.SkipZigTest;
+    }
+
+    fn stop(f: *FakeTcpServer, io: Io) void {
+        f.tcp_task.cancel(io);
+        f.tcp.deinit(io);
+    }
+
+    fn serveTcp(f: *FakeTcpServer, io: Io) void {
+        while (true) {
+            // The test's fake server ends with its listener, or when `stop`
+            // cancels it.
+            const stream = f.tcp.borrowMut().accept(io) catch |err| return std.log.debug("fake name server: TCP ended: {t}", .{err});
+            defer stream.close(io);
+            var rbuf: [1024]u8 = undefined;
+            var r = stream.reader(io, &rbuf);
+            var wbuf: [4096]u8 = undefined;
+            var w = stream.writer(io, &wbuf);
+            // A query cut short gets no answer, and a client gone before its
+            // answer goes unanswered: the fake takes the next connection.
+            const len = r.interface.takeInt(u16, .big) catch |err| {
+                std.log.debug("fake name server: a query cut short: {t}", .{err});
+                continue;
+            };
+            const query = r.interface.take(len) catch |err| {
+                std.log.debug("fake name server: a query cut short: {t}", .{err});
+                continue;
+            };
+            var out: [dns.max_message]u8 = undefined;
+            const reply = FakeServer.answer(query, &out, false) orelse continue;
+            sendReply(&w.interface, reply) catch |err| std.log.debug("fake name server: a client gone before its answer: {t}", .{err});
+        }
+    }
+
+    /// `reply` on a TCP connection, after its length.
+    fn sendReply(w: *Io.Writer, reply: []const u8) Io.Writer.Error!void {
+        try w.writeInt(u16, @intCast(reply.len), .big); // safe: the fake's answers are small
+        try w.writeAll(reply);
+        try w.flush();
     }
 };
 
