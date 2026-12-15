@@ -22,7 +22,7 @@ are public and do no I/O.
 
 ## Install
 
-Requires Zig 0.17.0. Fetch with `zig fetch --save
+Requires Zig 0.17.1. Fetch with `zig fetch --save
 git+https://github.com/pedronaugusto/uplink` and add the `uplink` module to
 your module's imports. It depends on `std`,
 [aegis](https://github.com/pedronaugusto/aegis),
@@ -432,7 +432,7 @@ reactor's runtime both are kept on every system.
 
 ## Built with
 
-- [Zig](https://ziglang.org) 0.17.0 and its standard library; nothing else is
+- [Zig](https://ziglang.org) 0.17.1 and its standard library; nothing else is
   linked into the module, except that cloak links the platform's own trust
   store on macOS and Windows.
 - [cloak](https://github.com/pedronaugusto/cloak) is the TLS engine, with the

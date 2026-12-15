@@ -1,7 +1,7 @@
 .{
     .name = .uplink,
     .version = "0.10.3",
-    .minimum_zig_version = "0.17.0",
+    .minimum_zig_version = "0.17.1",
     .fingerprint = 0x4179bf32652e5d1,
     // What a consumer fetches: the module and its documents. The tests,
     // benchmarks, examples and CI stay in the repository, behind build.zig's
