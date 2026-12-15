@@ -73,6 +73,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- On reactor b1abb53, a DNS lookup on a runtime's task through a layer over the runtime that has no task to spare waits for its reply on the task's own loop, where it held the task's processor: on io_uring a server answering from a task of that processor was not heard, and the lookup timed out.
 - Requires Zig 0.17.1 (`minimum_zig_version`), the family's Zig.
 - Pins aegis 0.5.0, reactor 1482daf and warp 82b3866, the heads on aegis 0.5.0 the train releases, and airlock 0.8.0, the one they pin; development on preflight fab26f2 and shakedown 1f0ff62 until the train tags them, and the workflow generated for that preflight's ci, release and nightly tiers. A named pipe's accept that reactor refuses under a hooked `Io` (`NamedPipeUnsupported`) ends `servePipe` with `AcceptFailed`, as the system's refusal does; the pipe test makes its listener through the `Io`, which `listenPipe` takes first.
 - uplink's own development holds it to the family's policy: `"policy": "family"` in ci/preflight.json, beside the hardened profile ci/workflow.json declares; the hardened and hardened-tsan legs pass.
