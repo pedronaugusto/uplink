@@ -39,8 +39,8 @@
         },
 
         .xenoglyph = .{
-            .url = "git+https://github.com/pedronaugusto/xenoglyph#362403430b768efe5bc89ada5f76b2fa54c2ff9b",
-            .hash = "xenoglyph-0.6.2-YKXZlVQGVABc1BIFjVo9Nmz2KqVGCvvnT3dnxlSZ9Pz1",
+            .url = "git+https://github.com/pedronaugusto/xenoglyph?ref=v0.6.2#d0b47641552f0af54612cdd09bf14e9e85da17fe",
+            .hash = "xenoglyph-0.6.2-YKXZlVYGVACQTYyvTA7CrKG4FjdnoF6-TVafb1ENuf7F",
             .lazy = true,
         },
         .airlock = .{
