@@ -363,6 +363,7 @@ fn addWireConsumerCheck(b: *std.Build, p: *std.Build, dependencies: []const *std
     const run = b.addRunArtifact(generator);
     run.addArg(b.graph.zig_exe);
     run.addDirectoryArg2(b.graph.path(.local_cache, "uplink-wire-consumer"), .{});
+    run.addDirectoryArg2(b.graph.path(.global_cache, ""), .{});
     run.addDirectoryArg2(packages.getDirectory(), .{});
     run.addDirectoryArg2(p.path("."), .{});
     run.addFileArg(p.path("ci/wire_program.zig"));
@@ -411,6 +412,7 @@ fn addColdConsumerCheck(b: *std.Build, p: *std.Build) void {
     const run = b.addRunArtifact(generator);
     run.addArg(b.graph.zig_exe);
     run.addDirectoryArg2(b.graph.path(.local_cache, "uplink-cold-consumer"), .{});
+    run.addDirectoryArg2(b.graph.path(.global_cache, ""), .{});
     run.addDirectoryArg2(p.path("."), .{});
     run.addDirectoryArg2(p.path("."), .{});
     run.addFileArg(p.path("ci/cold_program.zig"));
