@@ -1,4 +1,6 @@
 {
+  "release_legs": "one",
+  "links_in_one_job": ["windows"],
   "compile_step": "check",
   "targets": [
     "x86_64-linux-gnu",
