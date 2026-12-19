@@ -6,6 +6,7 @@
 const std = @import("std");
 const Io = std.Io;
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 const test_io = @import("testing/io.zig");
 const ws = @import("ws.zig");
 const wire = @import("uplink.wire");
@@ -106,7 +107,7 @@ test "a ping interval the Io cannot keep refuses the connection at setup, never 
             if (ws.connect(&opened, &client, gpa, bare, running.url(&buf, "/"), .{ .conn = .{ .ping_interval = .literal("1s") } })) |_| {
                 opened.deinit(bare);
                 return error.TestUnexpectedResult;
-            } else |err| try testing.expectEqual(@as(anyerror, error.ConcurrencyUnavailable), @as(anyerror, err));
+            } else |err| try expect.equal(@as(anyerror, error.ConcurrencyUnavailable), @as(anyerror, err));
         }
     }.inSim, .{});
 }
@@ -125,7 +126,7 @@ test "messages of every kind and size come back whole, compressed or not" {
                 try open(running, &client, &opened, .{ .protocols = &.{ "echo", "chat" }, .compression = compression });
                 defer opened.deinit(io);
                 try testing.expectEqualStrings("chat", opened.protocol.?);
-                try testing.expectEqual(compression != null, opened.conn.deflate != null);
+                try expect.equal(compression != null, opened.conn.deflate != null);
                 const big = try gpa.alloc(u8, 300_000);
                 defer gpa.free(big);
                 for (big, 0..) |*b, i| b.* = @truncate(i % 251);
@@ -133,8 +134,8 @@ test "messages of every kind and size come back whole, compressed or not" {
                     try opened.conn.send(io, case[0], case[1]);
                     const kind, const back = (try opened.conn.readMessage(io, gpa, .limited(1 << 24))).?;
                     defer gpa.free(back);
-                    try testing.expectEqual(case[0], kind);
-                    try testing.expectEqualSlices(u8, case[1], back);
+                    try expect.equal(case[0], kind);
+                    try expect.equalSlices(u8, case[1], back);
                 }
                 // In pieces, a ping between them.
                 var piece_buf: [64]u8 = undefined;
@@ -144,11 +145,11 @@ test "messages of every kind and size come back whole, compressed or not" {
                 try mw.end();
                 const kind, const back = (try opened.conn.readMessage(io, gpa, .limited(1 << 24))).?;
                 defer gpa.free(back);
-                try testing.expectEqual(ws.Conn.Kind.text, kind);
+                try expect.equal(ws.Conn.Kind.text, kind);
                 try testing.expect(std.mem.startsWith(u8, back, "piece 0; piece 1; "));
                 try testing.expect(std.mem.endsWith(u8, back, "piece 49; "));
                 try opened.conn.close(io, wire.ws.Close.normal, "done");
-                try testing.expectEqual(wire.ws.Close.normal, opened.conn.peer_close.?.code);
+                try expect.equal(wire.ws.Close.normal, opened.conn.peer_close.?.code);
             }
         }
     }.inSim, .{});
@@ -223,7 +224,7 @@ test "frames RFC 6455 forbids are refused with the close code it names" {
             for (cases) |case| {
                 const got = try rawExchange(running, gpa, case[0]);
                 defer gpa.free(got);
-                try testing.expectEqual(case[1], closeCode(got).?);
+                try expect.equal(case[1], closeCode(got).?);
             }
         }
     }.inSim, .{});
@@ -245,9 +246,9 @@ test "a ping is answered with its payload, and a close with the same code" {
             const got = try rawExchange(running, gpa, frames[0 .. ping.len + close.len]);
             defer gpa.free(got);
             const h, const size = (try wire.ws.parseHeader(got)).?;
-            try testing.expectEqual(wire.ws.Opcode.pong, h.opcode);
+            try expect.equal(wire.ws.Opcode.pong, h.opcode);
             try testing.expectEqualStrings("are you there", got[size..][0..@intCast(h.len)]);
-            try testing.expectEqual(@as(u16, 4000), closeCode(got).?);
+            try expect.equal(@as(u16, 4000), closeCode(got).?);
         }
     }.inSim, .{});
 }
@@ -353,7 +354,7 @@ test "a WebSocket opens over HTTP/2 by an extended CONNECT, its frames the strea
                 }
             }
             const h, const size = (try wire.ws.parseHeader(got.items)).?;
-            try testing.expectEqual(wire.ws.Opcode.text, h.opcode);
+            try expect.equal(wire.ws.Opcode.text, h.opcode);
             try testing.expectEqualStrings("hello over h2", got.items[size..][0..@intCast(h.len)]);
             // A close ends it: the server answers with its own and ends the stream.
             var close_payload: [2]u8 = undefined;
@@ -373,7 +374,7 @@ test "a WebSocket opens over HTTP/2 by an extended CONNECT, its frames the strea
                     else => {},
                 }
             }
-            try testing.expectEqual(@as(?u16, 1000), closeCode(got.items));
+            try expect.equal(@as(?u16, 1000), closeCode(got.items));
         }
     }.inSim, .{});
 }
@@ -429,7 +430,7 @@ test "the client opens a WebSocket over HTTP/2 when the server takes an extended
             defer second.deinit(io);
             try testing.expect(first.stream.carrier == .stream);
             try testing.expect(second.stream.carrier == .stream);
-            try testing.expectEqual(first.stream.carrier.stream.h2, second.stream.carrier.stream.h2);
+            try expect.equal(first.stream.carrier.stream.h2, second.stream.carrier.stream.h2);
             try testing.expectEqualStrings("echo", first.protocol.?);
             const big = try gpa.alloc(u8, 300_000);
             defer gpa.free(big);
@@ -439,12 +440,12 @@ test "the client opens a WebSocket over HTTP/2 when the server takes an extended
                     try o.conn.send(io, .binary, payload);
                     _, const back = (try o.conn.readMessage(io, gpa, .limited(1 << 24))).?;
                     defer gpa.free(back);
-                    try testing.expectEqualSlices(u8, payload, back);
+                    try expect.equalSlices(u8, payload, back);
                 }
             }
             try first.conn.close(io, wire.ws.Close.normal, "done");
-            try testing.expectEqual(wire.ws.Close.normal, first.conn.peer_close.?.code);
-            try testing.expectEqual(@as(u64, 1), client.stats().connections_opened);
+            try expect.equal(wire.ws.Close.normal, first.conn.peer_close.?.code);
+            try expect.equal(@as(u64, 1), client.stats().connections_opened);
 
             // A client in HTTP/1.1 asks by Upgrade, over a connection of its own.
             var plain: Client = .init(gpa, .{});
@@ -469,13 +470,13 @@ test "a stream that failed for a cancelation says so on reads and writes, and on
         defer conn.deinit();
         const want: anyerror = if (canceled) error.Canceled else error.ConnectionFailed;
         var buffer: [64]u8 = undefined;
-        try testing.expectError(want, conn.next(io, &buffer));
-        try testing.expectError(want, conn.send(io, .text, "hello"));
+        try expect.failure(want, conn.next(io, &buffer));
+        try expect.failure(want, conn.send(io, .text, "hello"));
         // A message written in pieces keeps why a frame it drained failed.
         var piece: [4]u8 = undefined;
         var mw = conn.writer(io, .binary, &piece);
-        try testing.expectError(error.WriteFailed, mw.interface.writeAll("more than four bytes"));
-        try testing.expectError(want, mw.end());
+        try expect.failure(error.WriteFailed, mw.interface.writeAll("more than four bytes"));
+        try expect.failure(want, mw.end());
     }
 }
 
@@ -514,11 +515,11 @@ test "a message left part read is skipped without its buffer, which its caller m
     // Past a page, so freeing it unmaps it: a read of it after faults.
     const first = try gpa.alloc(u8, 64 << 10);
     const m = (try conn.next(io, first)).?;
-    try testing.expectEqual(@as(u8, 'x'), try m.reader().takeByte());
+    try expect.equal(@as(u8, 'x'), try m.reader().takeByte());
     gpa.free(first);
     var second: [16]u8 = undefined;
     const n = (try conn.next(io, &second)).?;
-    try testing.expectEqual(ws.Conn.Kind.text, n.kind);
+    try expect.equal(ws.Conn.Kind.text, n.kind);
     try testing.expectEqualStrings("hi", try n.reader().take(2));
 }
 
@@ -532,9 +533,9 @@ test "a whole message too long for its limit leaves the connection reading the n
     var frames: Frames = .{ .reader = undefined };
     const conn = frames.open(&bytes);
     defer conn.deinit();
-    try testing.expectError(error.StreamTooLong, conn.readMessage(io, testing.allocator, .limited(10)));
+    try expect.failure(error.StreamTooLong, conn.readMessage(io, testing.allocator, .limited(10)));
     const kind, const payload = (try conn.readMessage(io, testing.allocator, .limited(10))).?;
     defer testing.allocator.free(payload);
-    try testing.expectEqual(ws.Conn.Kind.text, kind);
+    try expect.equal(ws.Conn.Kind.text, kind);
     try testing.expectEqualStrings("hi", payload);
 }

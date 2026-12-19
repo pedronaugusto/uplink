@@ -91,22 +91,23 @@ pub fn writeContentRange(w: *std.Io.Writer, span: Span, length: u64) std.Io.Writ
 }
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 
 test "ranges are read against the length, as RFC 9110 writes them" {
     var out: [max_ranges]Span = undefined;
     const one = parse("bytes=0-499", 1000, &out).some;
-    try testing.expectEqual(@as(usize, 1), one.len);
-    try testing.expectEqual(Span{ .first = 0, .last = 499 }, one[0]);
+    try expect.equal(@as(usize, 1), one.len);
+    try expect.equal(Span{ .first = 0, .last = 499 }, one[0]);
     const many = parse("bytes=500-599, -100, 990-", 1000, &out).some;
-    try testing.expectEqual(Span{ .first = 900, .last = 999 }, many[1]);
-    try testing.expectEqual(Span{ .first = 990, .last = 999 }, many[2]);
-    try testing.expectEqual(Span{ .first = 10, .last = 99 }, parse("bytes=10-5000", 100, &out).some[0]);
-    try testing.expectEqual(Ranges.unsatisfiable, parse("bytes=1000-", 1000, &out));
-    try testing.expectEqual(Ranges.whole, parse("items=0-1", 1000, &out));
-    try testing.expectEqual(Ranges.whole, parse("bytes=5-1", 1000, &out));
-    try testing.expectEqual(Ranges.whole, parse("bytes=a-1", 1000, &out));
+    try expect.equal(Span{ .first = 900, .last = 999 }, many[1]);
+    try expect.equal(Span{ .first = 990, .last = 999 }, many[2]);
+    try expect.equal(Span{ .first = 10, .last = 99 }, parse("bytes=10-5000", 100, &out).some[0]);
+    try expect.equal(Ranges.unsatisfiable, parse("bytes=1000-", 1000, &out));
+    try expect.equal(Ranges.whole, parse("items=0-1", 1000, &out));
+    try expect.equal(Ranges.whole, parse("bytes=5-1", 1000, &out));
+    try expect.equal(Ranges.whole, parse("bytes=a-1", 1000, &out));
     // Overlapping ranges asking for more than the whole are answered whole.
-    try testing.expectEqual(Ranges.whole, parse("bytes=0-999,0-999", 1000, &out));
+    try expect.equal(Ranges.whole, parse("bytes=0-999,0-999", 1000, &out));
     var buf: [64]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     try writeContentRange(&w, .{ .first = 0, .last = 499 }, 1000);

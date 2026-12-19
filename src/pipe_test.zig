@@ -7,6 +7,7 @@ const builtin = @import("builtin");
 const std = @import("std");
 const Io = std.Io;
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 const reactor = @import("reactor");
 const test_io = @import("testing/io.zig");
 const Client = @import("client/Client.zig");
@@ -19,7 +20,7 @@ test "off Windows a named pipe is refused by name, nothing sent" {
     const io = test_io.io();
     var client: Client = .init(testing.allocator, .{ .dial = .{ .named_pipe = "\\\\.\\pipe\\uplink-test" } });
     defer client.deinit(io);
-    try testing.expectError(error.NamedPipeUnsupported, client.send(io, .{ .url = "http://daemon/v1.45/version" }));
+    try expect.failure(error.NamedPipeUnsupported, client.send(io, .{ .url = "http://daemon/v1.45/version" }));
 }
 
 /// Answer with the path asked for, and whether the peer had an address.
@@ -52,11 +53,11 @@ test "a client and a server speak HTTP over a named pipe, the connection kept" {
         var url_buffer: [64]u8 = undefined;
         var response = try client.send(io, .{ .url = try std.mem.print(&url_buffer, "http://docker{s}", .{path}) });
         defer response.deinit(io);
-        try testing.expectEqual(std.http.Status.ok, response.status);
+        try expect.equal(std.http.Status.ok, response.status);
         try testing.expectEqualStrings("none", response.headers.get("x-remote").?);
         const body = try response.collect(gpa, io, .limited(1 << 10));
         defer gpa.free(body);
         try testing.expectEqualStrings(path, body);
     }
-    try testing.expectEqual(@as(u64, 1), client.stats().connections_opened);
+    try expect.equal(@as(u64, 1), client.stats().connections_opened);
 }

@@ -452,6 +452,7 @@ fn unescapeName(text: []u8) []u8 {
 }
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 
 test "a body of fields and a file is written as RFC 7578 lays it out, at its known length" {
     var buf: [512]u8 = undefined;
@@ -468,7 +469,7 @@ test "a body of fields and a file is written as RFC 7578 lays it out, at its kno
             "\r\n--AaB03x--\r\n",
         out.buffered(),
     );
-    try testing.expectEqual(@as(u64, out.end), length(boundary, &.{
+    try expect.equal(@as(u64, out.end), length(boundary, &.{
         .{ .head = .{ .name = "submit-name" }, .length = 5 },
         .{ .head = .{ .name = "files", .filename = "file1.txt", .content_type = "text/plain" }, .length = 29 },
     }));
@@ -481,12 +482,12 @@ test "names cannot end their quoted string or line, and a bad content type is re
     try w.part(.{ .name = "a\"b\r\nc", .filename = "x\".txt" });
     try w.end();
     try testing.expect(std.mem.find(u8, out.buffered(), "name=\"a%22b%0D%0Ac\"; filename=\"x%22.txt\"") != null);
-    try testing.expectEqual(@as(u64, out.end), length("b", &.{.{ .head = .{ .name = "a\"b\r\nc", .filename = "x\".txt" }, .length = 0 }}));
-    try testing.expectError(error.InvalidPart, w.part(.{ .name = "n", .content_type = "text/plain\r\nX: y" }));
+    try expect.equal(@as(u64, out.end), length("b", &.{.{ .head = .{ .name = "a\"b\r\nc", .filename = "x\".txt" }, .length = 0 }}));
+    try expect.failure(error.InvalidPart, w.part(.{ .name = "n", .content_type = "text/plain\r\nX: y" }));
     out = .fixed(&buf);
     var empty: Writer = .init(&out, "b");
     try empty.end();
-    try testing.expectEqual(@as(u64, out.end), length("b", &.{}));
+    try expect.equal(@as(u64, out.end), length("b", &.{}));
 }
 
 test "boundaries are made from random bytes and checked against RFC 2046" {
@@ -528,10 +529,10 @@ test "a body is read part by part as it arrives, whatever the pieces it comes in
         try testing.expectEqualStrings("text/plain", second.content_type.?);
         const m = try r.body().readSliceShort(&data);
         try testing.expectEqualStrings("... contents of file1.txt, with \r\n--AaB03 in it ...", data[0..m]);
-        try testing.expectEqual(null, try r.next());
+        try expect.equal(null, try r.next());
     }
     try testing.expectEqualStrings("AaB03x", boundaryFrom("multipart/form-data; boundary=\"AaB03x\"").?);
-    try testing.expectEqual(null, boundaryFrom("text/plain"));
+    try expect.equal(null, boundaryFrom("text/plain"));
 }
 
 test "a part not read is skipped, a preamble ignored, and a body cut short refused" {
@@ -544,10 +545,10 @@ test "a part not read is skipped, a preamble ignored, and a body cut short refus
     try testing.expectEqualStrings("c", (try r.next()).?.name);
     var data: [16]u8 = undefined;
     try testing.expectEqualStrings("kept", data[0..try r.body().readSliceShort(&data)]);
-    try testing.expectEqual(null, try r.next());
+    try expect.equal(null, try r.next());
     var cut: Io.Reader = .fixed("--b\r\nContent-Disposition: form-data; name=a\r\n\r\nno end");
     var r2: Reader = .init(&cut, "b", &head_buf, &part_buf);
     _ = try r2.next();
-    try testing.expectError(error.ReadFailed, r2.body().readSliceShort(&data));
-    try testing.expectEqual(ReadError.Malformed, r2.failure.?);
+    try expect.failure(error.ReadFailed, r2.body().readSliceShort(&data));
+    try expect.equal(ReadError.Malformed, r2.failure.?);
 }

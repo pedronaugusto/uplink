@@ -131,6 +131,7 @@ pub fn notActedOn(status: std.http.Status) bool {
 }
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 
 test "redirects change the method as RFC 9110 and every browser do" {
     try testing.expect(hop(301, .post).?.method.eql(.get));
@@ -140,8 +141,8 @@ test "redirects change the method as RFC 9110 and every browser do" {
     try testing.expect(hop(303, .head).?.method.eql(.head));
     try testing.expect(hop(307, .post).?.keep_body);
     try testing.expect(hop(308, .post).?.method.eql(.post));
-    try testing.expectEqual(null, hop(304, .get));
-    try testing.expectEqual(null, hop(300, .get));
+    try expect.equal(null, hop(304, .get));
+    try expect.equal(null, hop(300, .get));
 }
 
 test "a redirect is refused past its count, from https to http, and off its origin when asked" {
@@ -149,35 +150,35 @@ test "a redirect is refused past its count, from https to http, and off its orig
     const plain = try url_mod.parse("http://a.test/");
     const other = try url_mod.parse("https://b.test/");
     try testing.expect(try mayFollow(.{}, a, other, 9));
-    try testing.expectError(error.TooManyRedirects, mayFollow(.{}, a, other, 10));
-    try testing.expectError(error.InsecureRedirect, mayFollow(.{}, a, plain, 0));
+    try expect.failure(error.TooManyRedirects, mayFollow(.{}, a, other, 10));
+    try expect.failure(error.InsecureRedirect, mayFollow(.{}, a, plain, 0));
     try testing.expect(try mayFollow(.{ .allow_downgrade = true }, a, plain, 0));
     try testing.expect(try mayFollow(.{}, plain, a, 0));
     try testing.expect(!try mayFollow(.{ .same_origin_only = true }, a, other, 0));
-    try testing.expectError(error.TooManyRedirects, mayFollow(.{ .max = 0 }, a, a, 0));
+    try expect.failure(error.TooManyRedirects, mayFollow(.{ .max = 0 }, a, a, 0));
 }
 
 test "backoff grows from its base to its cap, at random below each" {
     const r: Retries = .{ .base = .literal("100ms"), .cap = .literal("1s") };
-    try testing.expectEqual(@as(u64, 100 * std.time.ns_per_ms), r.backoff(2, 100 * std.time.ns_per_ms).raw());
-    try testing.expectEqual(@as(u64, 0), r.backoff(2, 100 * std.time.ns_per_ms + 1).raw());
+    try expect.equal(@as(u64, 100 * std.time.ns_per_ms), r.backoff(2, 100 * std.time.ns_per_ms).raw());
+    try expect.equal(@as(u64, 0), r.backoff(2, 100 * std.time.ns_per_ms + 1).raw());
     for (2..60) |n| {
         const d = r.backoff(@intCast(n), 0xdead_beef_cafe);
         try testing.expect(d.compare(.literal("1s")) != .gt);
     }
-    try testing.expectEqual(@as(u64, 0), (Retries{ .base = .fromRaw(0) }).backoff(3, 7).raw());
+    try expect.equal(@as(u64, 0), (Retries{ .base = .fromRaw(0) }).backoff(3, 7).raw());
     // A cap at the longest Duration: no overflow past it.
     const unbounded: Retries = .{ .base = .fromRaw(std.math.maxInt(u64) / 2 + 1), .cap = .fromRaw(std.math.maxInt(u64)) };
-    try testing.expectEqual(@as(u64, 12345), unbounded.backoff(2, 12345).raw());
-    try testing.expectEqual(@as(u64, 12345), unbounded.backoff(40, 12345).raw());
+    try expect.equal(@as(u64, 12345), unbounded.backoff(2, 12345).raw());
+    try expect.equal(@as(u64, 12345), unbounded.backoff(40, 12345).raw());
     try testing.expect(r.retriesStatus(.ok) == false);
     try testing.expect((Retries{ .statuses = Retries.transient }).retriesStatus(.service_unavailable));
 }
 
 test "Retry-After is read as seconds or as a date" {
-    try testing.expectEqual(Duration.literal("120s"), retryAfter(" 120 ", .fromRaw(0)).?);
-    try testing.expectEqual(Duration.literal("37s"), retryAfter("Sun, 06 Nov 1994 08:49:37 GMT", .fromRaw(784111740)).?);
-    try testing.expectEqual(@as(u64, 0), retryAfter("Sun, 06 Nov 1994 08:49:37 GMT", .fromRaw(784111800)).?.raw());
-    try testing.expectEqual(null, retryAfter("soon", .fromRaw(0)));
-    try testing.expectEqual(null, retryAfter("-1", .fromRaw(0)));
+    try expect.equal(Duration.literal("120s"), retryAfter(" 120 ", .fromRaw(0)).?);
+    try expect.equal(Duration.literal("37s"), retryAfter("Sun, 06 Nov 1994 08:49:37 GMT", .fromRaw(784111740)).?);
+    try expect.equal(@as(u64, 0), retryAfter("Sun, 06 Nov 1994 08:49:37 GMT", .fromRaw(784111800)).?.raw());
+    try expect.equal(null, retryAfter("soon", .fromRaw(0)));
+    try expect.equal(null, retryAfter("-1", .fromRaw(0)));
 }

@@ -593,6 +593,7 @@ fn older(_: void, a: *Cookie, b: *Cookie) bool {
 }
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 const test_io = @import("../testing/io.zig");
 const shakedown = @import("shakedown");
 
@@ -619,7 +620,7 @@ test "cookies go back to their host, domain and path, longest path first" {
     try testing.expectEqualStrings("Cookie: wide=2\r\n", try field(&jar, io, "http://api.example.com/docs"));
     try testing.expectEqualStrings("Cookie: host=1; wide=2\r\n", try field(&jar, io, "http://WWW.example.com/docs"));
     try testing.expectEqualStrings("", try field(&jar, io, "https://example.org/"));
-    try testing.expectEqual(@as(u32, 4), jar.count());
+    try expect.equal(@as(u32, 4), jar.count());
 }
 
 test "the store's rules refuse what a browser refuses" {
@@ -635,11 +636,11 @@ test "the store's rules refuse what a browser refuses" {
     try jar.store(io, secure, "__Secure-d=1");
     try jar.store(io, secure, "__Host-e=1; Secure; Domain=example.com");
     try jar.store(io, secure, "__Host-f=1; Secure; Path=/sub");
-    try testing.expectEqual(@as(u32, 0), jar.count());
+    try expect.equal(@as(u32, 0), jar.count());
     try jar.store(io, secure, "__Host-ok=1; Secure; Path=/");
     try jar.store(io, secure, "s=secret; Secure");
     try jar.store(io, plain, "s=shadow");
-    try testing.expectEqual(@as(u32, 2), jar.count());
+    try expect.equal(@as(u32, 2), jar.count());
     // A domain of one label is a suffix, but may still be the host's own.
     const local = try url_mod.parse("http://localhost/");
     try jar.store(io, local, "l=1; Domain=localhost");
@@ -660,7 +661,7 @@ test "a cookie is replaced by name, domain and path, and expires as it says" {
     try testing.expectEqualStrings("Cookie: b=2\r\n", try field(&jar, io, "http://h.test/"));
     try jar.store(io, url, "b=gone; Max-Age=0");
     try testing.expectEqualStrings("", try field(&jar, io, "http://h.test/"));
-    try testing.expectEqual(@as(u32, 0), jar.count());
+    try expect.equal(@as(u32, 0), jar.count());
     try jar.store(io, url, "x=1; Expires=Thu, 01 Jan 2099 00:00:00 GMT");
     try jar.store(io, url, "y=1; Expires=Thu, 01 Jan 2000 00:00:00 GMT");
     try testing.expectEqualStrings("Cookie: x=1\r\n", try field(&jar, io, "http://h.test/"));
@@ -679,7 +680,7 @@ test "a domain keeps its cap, and the jar its own, by dropping the oldest" {
     try testing.expectEqualStrings("Cookie: two=2; three=3\r\n", try field(&jar, io, "http://a.test/"));
     try jar.store(io, b, "four=4");
     try jar.store(io, b, "five=5");
-    try testing.expectEqual(@as(u32, 3), jar.count());
+    try expect.equal(@as(u32, 3), jar.count());
     try testing.expectEqualStrings("Cookie: three=3\r\n", try field(&jar, io, "http://a.test/"));
 }
 
@@ -698,7 +699,7 @@ test "the Netscape file is read and written in its tab-separated form" {
         "broken line\n";
     var in: Io.Reader = .fixed(file);
     try jar.load(io, &in);
-    try testing.expectEqual(@as(u32, 3), jar.count());
+    try expect.equal(@as(u32, 3), jar.count());
     try testing.expectEqualStrings("Cookie: sid=s1; wide=w\r\n", try field(&jar, io, "https://host.example.com/app/x"));
     var buf: [512]u8 = undefined;
     var w: Io.Writer = .fixed(&buf);
@@ -713,9 +714,9 @@ test "the Netscape file is read and written in its tab-separated form" {
     try jar.save(io, &w, .{ .session = true });
     try testing.expect(std.mem.find(u8, w.buffered(), "session.example.com\tFALSE\t/\tFALSE\t0\tsess\t\n") != null);
     jar.clearSession(io);
-    try testing.expectEqual(@as(u32, 2), jar.count());
+    try expect.equal(@as(u32, 2), jar.count());
     jar.clear(io);
-    try testing.expectEqual(@as(u32, 0), jar.count());
+    try expect.equal(@as(u32, 0), jar.count());
 }
 
 test "a cookie file's Set-Cookie lines are read as curl 8.5 reads them" {
@@ -732,7 +733,7 @@ test "a cookie file's Set-Cookie lines are read as curl 8.5 reads them" {
         "Set-Cookie: gone=5; Max-Age=0\n";
     var in: Io.Reader = .fixed(file);
     try jar.load(io, &in);
-    try testing.expectEqual(@as(u32, 3), jar.count());
+    try expect.equal(@as(u32, 3), jar.count());
     // A cookie with no domain goes where curl's table keeps such cookies:
     // to an address, and to a name that hashes beside them (`ak.test`), not
     // to others. The loopback host is a secure context, as curl has it.
@@ -754,7 +755,7 @@ test "a Secure cookie is set and sent over plain HTTP to the loopback host alone
     defer jar.deinit(io);
     try jar.store(io, try url_mod.parse("http://localhost:8080/"), "a=1; Secure");
     try jar.store(io, try url_mod.parse("http://example.com/"), "b=2; Secure");
-    try testing.expectEqual(@as(u32, 1), jar.count());
+    try expect.equal(@as(u32, 1), jar.count());
     try testing.expectEqualStrings("Cookie: a=1\r\n", try field(&jar, io, "http://LOCALHOST:8080/"));
 }
 

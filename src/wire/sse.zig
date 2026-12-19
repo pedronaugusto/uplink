@@ -420,6 +420,7 @@ pub const EventWriter = struct {
 };
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 
 fn collect(stream: []const u8, piece: usize, out: *std.ArrayList(u8)) !void {
     var buf: [256]u8 = undefined;
@@ -459,7 +460,7 @@ test "an event with no data is not dispatched, and an id with NUL is ignored" {
 test "data past the buffer is refused by name, and the reader stops at the end" {
     var small: [4]u8 = undefined;
     var p: Parser = .init(&small);
-    try testing.expectError(error.DataTooLong, p.feed("data: too long\n\n"));
+    try expect.failure(error.DataTooLong, p.feed("data: too long\n\n"));
     var in: Io.Reader = .fixed("id: 9\ndata: a\n\ndata: b\n\n");
     var buf: [32]u8 = undefined;
     var r: Reader = .init(.causeless(&in), &buf);
@@ -467,7 +468,7 @@ test "data past the buffer is refused by name, and the reader stops at the end" 
     const second = (try r.next()).?;
     try testing.expectEqualStrings("b", second.data);
     try testing.expectEqualStrings("9", second.id);
-    try testing.expectEqual(null, try r.next());
+    try expect.equal(null, try r.next());
 }
 
 test "a written event reads back as itself" {
@@ -482,10 +483,10 @@ test "a written event reads back as itself" {
     try testing.expectEqualStrings("update", e.type);
     try testing.expectEqualStrings("line one\nline two\nline three", e.data);
     try testing.expectEqualStrings("42", e.id);
-    try testing.expectEqual(@as(?Retry, .literal("100ms")), e.retry);
+    try expect.equal(@as(?Retry, .literal("100ms")), e.retry);
     const empty = (try r.next()).?;
     try testing.expectEqualStrings("", empty.data);
-    try testing.expectError(error.InvalidField, writeEvent(&w, .{ .type = "a\nb", .data = "" }));
+    try expect.failure(error.InvalidField, writeEvent(&w, .{ .type = "a\nb", .data = "" }));
 }
 
 test "an event written in pieces is the event written whole" {
@@ -531,7 +532,7 @@ test "fuzz: any stream is read in pieces as it is read whole" {
             if (a) |_| {
                 try b;
                 try testing.expectEqualStrings(whole.items, pieces.items);
-            } else |err| try testing.expectError(err, b);
+            } else |err| try expect.failure(err, b);
         }
     }.one, .{});
 }
@@ -556,5 +557,5 @@ test "an event stream whose read was canceled is Canceled, not a failed read" {
     var canceled: CanceledRead = .{};
     var data: [64]u8 = undefined;
     var r: Reader = .init(canceled.end(), &data);
-    try std.testing.expectError(error.Canceled, r.next());
+    try expect.failure(error.Canceled, r.next());
 }

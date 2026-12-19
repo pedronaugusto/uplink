@@ -148,6 +148,7 @@ pub fn awaitReadable(io: Io, endpoint: Endpoint, r: *Io.Reader, timeout: Io.Dura
 }
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 const test_io = @import("../testing/io.zig");
 
 /// Whether a test's read under way has ended.
@@ -180,7 +181,7 @@ test "a read and a write under way at once each end at their own deadline" {
     try io.sleep(.fromMilliseconds(50), .awake);
     const far = Io.Clock.awake.now(io).addDuration(.fromSeconds(60));
     const wrote = try timed.perform(io, .{ .net_write = .{ .socket_handle = client.socket.handle, .header = "", .data = &.{"x"}, .splat = 1 } }, far);
-    try testing.expectEqual(@as(usize, 1), try wrote.net_write);
+    try expect.equal(@as(usize, 1), try wrote.net_write);
 
     // Ten times the read's deadline, then the test stops waiting.
     var waited: u32 = 0;
@@ -190,7 +191,7 @@ test "a read and a write under way at once each end at their own deadline" {
         _ = reading.cancel(io) catch {};
         return error.TestUnexpectedResult;
     }
-    try testing.expectError(error.TimedOut, reading.await(io));
+    try expect.failure(error.TimedOut, reading.await(io));
     try testing.expect(timed.fired());
 }
 
@@ -227,7 +228,7 @@ test "with no task to spare and no bound of the Io's own, a write is sent and a 
     var timed: Timed = .init(.ofSocket(client));
     const far = Io.Clock.awake.now(base).addDuration(.fromSeconds(60));
     const wrote = try timed.perform(io, .{ .net_write = .{ .socket_handle = client.socket.handle, .header = "", .data = &.{"x"}, .splat = 1 } }, far);
-    try testing.expectEqual(@as(usize, 1), try wrote.net_write);
+    try expect.equal(@as(usize, 1), try wrote.net_write);
     var peer: Timed = .init(.ofSocket(server));
     var buf: [4]u8 = undefined;
     var data: [1][]u8 = .{&buf};
@@ -236,6 +237,6 @@ test "with no task to spare and no bound of the Io's own, a write is sent and a 
     try testing.expectEqualStrings("x", buf[0..got.data_len]);
     // Nothing more comes: the read ends at its deadline.
     const soon = Io.Clock.awake.now(base).addDuration(.fromMilliseconds(50));
-    try testing.expectError(error.TimedOut, peer.perform(io, read, soon));
+    try expect.failure(error.TimedOut, peer.perform(io, read, soon));
     try testing.expect(peer.fired());
 }

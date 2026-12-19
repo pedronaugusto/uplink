@@ -7,6 +7,7 @@
 //! holds every `T` placed.
 
 const std = @import("std");
+const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
 const wire = @import("uplink.wire");
 const message = wire.h2.message;
@@ -52,8 +53,8 @@ test "records are placed inside the buffer, at the offset asked" {
     var buffer: [64]u8 align(8) = undefined;
     const bytes: []align(8) u8 = &buffer;
     const words = many(u64, bytes, 16, 3);
-    try std.testing.expectEqual(@as(usize, 3), words.len);
-    try std.testing.expectEqual(@as(*u8, &buffer[16]), @as(*u8, @ptrCast(&words[0])));
+    try expect.equal(@as(usize, 3), words.len);
+    try expect.equal(@as(*u8, &buffer[16]), @as(*u8, @ptrCast(&words[0])));
     one(u32, bytes, 60).* = 7;
-    try std.testing.expectEqual(@as(u32, 7), std.mem.readInt(u32, buffer[60..64], @import("builtin").target.cpu.arch.endian()));
+    try expect.equal(@as(u32, 7), std.mem.readInt(u32, buffer[60..64], @import("builtin").target.cpu.arch.endian()));
 }

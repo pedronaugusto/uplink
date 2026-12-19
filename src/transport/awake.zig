@@ -26,10 +26,10 @@ pub fn of(t: Io.Timestamp) Instant {
     };
 }
 
-const testing = std.testing;
+const expect = @import("shakedown").expect;
 
 test "a timestamp keeps its nanoseconds, and one past an i64 is the latest instant" {
-    try testing.expectEqual(@as(i64, 1500), of(.fromNanoseconds(1500)).raw());
-    try testing.expectEqual(std.math.maxInt(i64), of(.fromNanoseconds(@as(i96, std.math.maxInt(i64)) + 1)).raw());
-    try testing.expectEqual(std.math.minInt(i64), of(.fromNanoseconds(@as(i96, std.math.minInt(i64)) - 1)).raw());
+    try expect.equal(@as(i64, 1500), of(.fromNanoseconds(1500)).raw());
+    try expect.equal(std.math.maxInt(i64), of(.fromNanoseconds(@as(i96, std.math.maxInt(i64)) + 1)).raw());
+    try expect.equal(std.math.minInt(i64), of(.fromNanoseconds(@as(i96, std.math.minInt(i64)) - 1)).raw());
 }

@@ -126,6 +126,7 @@ pub fn kept(p: *BufferPool, io: Io, class: Class) u32 {
 }
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 const test_io = @import("../testing/io.zig");
 
 test "a given-back buffer is handed out again, and past the cap it is freed" {
@@ -134,16 +135,16 @@ test "a given-back buffer is handed out again, and past the cap it is freed" {
     defer pool.deinit(io);
     const a = try pool.acquire(io, .small);
     const b = try pool.acquire(io, .small);
-    try testing.expectEqual(@as(usize, 4096), a.len);
+    try expect.equal(@as(usize, 4096), a.len);
     pool.release(io, a);
     pool.release(io, b);
-    try testing.expectEqual(@as(u32, 1), pool.kept(io, .small));
+    try expect.equal(@as(u32, 1), pool.kept(io, .small));
     const c = try pool.acquire(io, .small);
-    try testing.expectEqual(a.ptr, c.ptr);
+    try expect.equal(a.ptr, c.ptr);
     pool.release(io, c);
     const r = try pool.acquire(io, .record);
     try testing.expect(r.len >= tls.record_buffer_len);
     pool.release(io, r);
-    try testing.expectEqual(BufferPool.Class.large, BufferPool.Class.fitting(20 << 10).?);
-    try testing.expectEqual(null, BufferPool.Class.fitting((72 << 10) + 1));
+    try expect.equal(BufferPool.Class.large, BufferPool.Class.fitting(20 << 10).?);
+    try expect.equal(null, BufferPool.Class.fitting((72 << 10) + 1));
 }

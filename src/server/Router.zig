@@ -470,6 +470,7 @@ fn clean(path: []const u8, out: []u8) []const u8 {
 }
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 
 fn nop(_: Io, _: *Request, _: *Response) anyerror!void {}
 
@@ -505,11 +506,11 @@ test "conflicting patterns are refused, naming the one already there" {
     defer r.deinit();
     const h: *Handler = .of(nop);
     try r.add("/a/{x}", h);
-    try testing.expectError(error.Conflict, r.add("/a/{y}", h));
+    try expect.failure(error.Conflict, r.add("/a/{y}", h));
     try testing.expectEqualStrings("/a/{x}", r.conflict.?);
     try r.add("/{z}/b/", h);
-    try testing.expectError(error.Conflict, r.add("GET /{q}/b", h));
-    try testing.expectError(error.InvalidPattern, r.add("GET {h}/b", h));
+    try expect.failure(error.Conflict, r.add("GET /{q}/b", h));
+    try expect.failure(error.InvalidPattern, r.add("GET {h}/b", h));
     try r.add("POST /a/{x}", h);
 }
 
@@ -521,13 +522,13 @@ test "a path under another method is gathered for Allow, and captures come back 
     try r.add("GET /items/{id}", h);
     try r.add("GET /users/{user}/repos/{repo...}", h);
     var allowed: Allowed = .{};
-    try testing.expectEqual(null, r.match(.delete, "h", "/items/7", &allowed));
-    try testing.expectEqual(@as(usize, 3), allowed.sorted().len);
+    try expect.equal(null, r.match(.delete, "h", "/items/7", &allowed));
+    try expect.equal(@as(usize, 3), allowed.sorted().len);
     try testing.expectEqualStrings("GET", allowed.sorted()[0]);
     try testing.expectEqualStrings("HEAD", allowed.sorted()[1]);
     allowed = .{};
     const m = r.match(.get, "h", "/users/ann/repos/zig/std", &allowed).?;
-    try testing.expectEqual(@as(u8, 2), m.len);
+    try expect.equal(@as(u8, 2), m.len);
     try testing.expectEqualStrings("ann", m.values[0]);
     try testing.expectEqualStrings("zig/std", m.values[1]);
 }

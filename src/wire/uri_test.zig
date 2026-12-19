@@ -8,6 +8,7 @@ const shakedown = @import("shakedown");
 const json_schema = @import("json_schema");
 const uri = @import("uri.zig");
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 const Untrusted = aegis.input.Untrusted([]const u8);
 
 const Case = struct { description: []const u8, data: std.json.Value, valid: bool };
@@ -33,7 +34,7 @@ test "JSON-Schema-Test-Suite's uri, uri-reference, iri and iri-reference cases" 
     try testing.expectEqualStrings("23.2.0\n", json_schema.version);
     const n = try suite(json_schema.uri, .uri, .uri) + try suite(json_schema.@"uri-reference", .reference, .uri) +
         try suite(json_schema.iri, .uri, .iri) + try suite(json_schema.@"iri-reference", .reference, .iri);
-    try testing.expectEqual(43, n);
+    try expect.equal(43, n);
 }
 
 fn parse(s: []const u8, form: uri.Form, charset: uri.Charset) !uri.Reference {
@@ -55,13 +56,13 @@ test "the components, each pointing into the text" {
     for ([_][]const u8{ r.scheme.?, a.userinfo.?, a.host_text, a.port.?, r.path, r.query.?, r.fragment.? }) |c| {
         try testing.expect(@intFromPtr(c.ptr) >= @intFromPtr(text.ptr) and @intFromPtr(c.ptr) + c.len <= @intFromPtr(text.ptr) + text.len);
     }
-    try testing.expectEqual(uri.Form.uri, r.form());
-    try testing.expectEqual([4]u8{ 192, 0, 2, 1 }, (try parse("http://192.0.2.1/", .uri, .uri)).authority.?.host.ipv4);
+    try expect.equal(uri.Form.uri, r.form());
+    try expect.equal([4]u8{ 192, 0, 2, 1 }, (try parse("http://192.0.2.1/", .uri, .uri)).authority.?.host.ipv4);
     // An all-digit name that is no IPv4 address is a reg-name.
     try testing.expectEqualStrings("256.0.0.1", (try parse("http://256.0.0.1/", .uri, .uri)).authority.?.host.name);
     try testing.expectEqualStrings("v1.x:y", (try parse("http://[v1.x:y]/", .uri, .uri)).authority.?.host.ipv_future);
-    try testing.expectEqual(uri.Form.absolute, (try parse("mailto:a@b.c", .uri, .uri)).form());
-    try testing.expectEqual(uri.Form.relative, (try parse("../a?b", .reference, .uri)).form());
+    try expect.equal(uri.Form.absolute, (try parse("mailto:a@b.c", .uri, .uri)).form());
+    try expect.equal(uri.Form.relative, (try parse("../a?b", .reference, .uri)).form());
 }
 
 test "every RFC 3986 IPv6 form, and near misses" {
@@ -85,7 +86,7 @@ test "every RFC 3986 IPv6 form, and near misses" {
         var buffer: [64]u8 = undefined;
         const text = try std.mem.print(&buffer, "http://[{s}]/", .{v});
         errdefer std.debug.print("accepted {s}\n", .{v});
-        try testing.expectError(error.Invalid, parse(text, .uri, .uri));
+        try expect.failure(error.Invalid, parse(text, .uri, .uri));
     }
 }
 
@@ -101,11 +102,11 @@ test "what RFC 3986 refuses, and where" {
     };
     for (refused) |c| {
         errdefer std.debug.print("accepted {s}\n", .{c[0]});
-        try testing.expectError(error.Invalid, uri.parse(Untrusted.init(c[0]), c[1], .uri, &d));
+        try expect.failure(error.Invalid, uri.parse(Untrusted.init(c[0]), c[1], .uri, &d));
     }
-    try testing.expectError(error.Invalid, uri.parse(Untrusted.init("http://a/b%g0"), .uri, .uri, &d));
+    try expect.failure(error.Invalid, uri.parse(Untrusted.init("http://a/b%g0"), .uri, .uri, &d));
     // At the '%'.
-    try testing.expectEqual(10, d.offset);
+    try expect.equal(10, d.offset);
     // What it takes: an empty authority, an empty port, an empty path, a bare fragment.
     for ([_][]const u8{ "file:///etc", "http://a:/", "a:", "a:#", "a:?", "urn:isbn:0-486-27557-4", "tel:+1-816-555-1212", "http:////a" }) |s| _ = try parse(s, .uri, .uri);
     for ([_][]const u8{ "", "#", "?", "../g", "g;x=1/../y", "//g", "/", ".", "./g:h" }) |s| _ = try parse(s, .reference, .uri);
@@ -114,16 +115,16 @@ test "what RFC 3986 refuses, and where" {
 test "IRIs: ucschar everywhere, iprivate in the query alone, no bidi formatting" {
     _ = try parse("http://例え.テスト/パス?クエリ#フラグ", .uri, .iri);
     _ = try parse("http://a/?\u{E000}", .uri, .iri);
-    try testing.expectError(error.Invalid, parse("http://a/\u{E000}", .uri, .iri));
-    try testing.expectError(error.Invalid, parse("http://a/#\u{E000}", .uri, .iri));
-    try testing.expectError(error.Invalid, parse("http://a/\u{200E}", .uri, .iri));
-    try testing.expectError(error.Invalid, parse("http://a/\u{FFFE}", .uri, .iri));
-    try testing.expectError(error.Invalid, parse("http://a/\u{1FFFF}", .uri, .iri));
-    try testing.expectError(error.Invalid, parse("http://a/\xc3", .uri, .iri));
-    try testing.expectError(error.Invalid, parse("http://[\u{0661}::1]/", .uri, .iri));
+    try expect.failure(error.Invalid, parse("http://a/\u{E000}", .uri, .iri));
+    try expect.failure(error.Invalid, parse("http://a/#\u{E000}", .uri, .iri));
+    try expect.failure(error.Invalid, parse("http://a/\u{200E}", .uri, .iri));
+    try expect.failure(error.Invalid, parse("http://a/\u{FFFE}", .uri, .iri));
+    try expect.failure(error.Invalid, parse("http://a/\u{1FFFF}", .uri, .iri));
+    try expect.failure(error.Invalid, parse("http://a/\xc3", .uri, .iri));
+    try expect.failure(error.Invalid, parse("http://[\u{0661}::1]/", .uri, .iri));
     _ = try parse("http://a/\u{10000}\u{E1000}", .uri, .iri);
-    try testing.expectError(error.Invalid, parse("http://a/\u{E0001}", .uri, .iri));
-    try testing.expectError(error.Invalid, parse("http://a/é", .uri, .uri));
+    try expect.failure(error.Invalid, parse("http://a/\u{E0001}", .uri, .iri));
+    try expect.failure(error.Invalid, parse("http://a/é", .uri, .uri));
 }
 
 const examples = [_][]const u8{
@@ -162,9 +163,9 @@ test "Appendix B's split takes any text apart, unchecked" {
     try testing.expectEqualStrings("x?y", s.query.?);
     try testing.expectEqualStrings("f#g", s.fragment.?);
     const relative = uri.split("a/b:c");
-    try testing.expectEqual(@as(?[]const u8, null), relative.scheme);
+    try expect.equal(@as(?[]const u8, null), relative.scheme);
     try testing.expectEqualStrings("a/b:c", relative.path);
-    try testing.expectEqual(@as(?[]const u8, null), uri.split(":x").scheme);
+    try expect.equal(@as(?[]const u8, null), uri.split(":x").scheme);
     try testing.expectEqualStrings("1a", uri.split("1a://h").scheme.?);
     const empty = uri.split("");
     try testing.expect(empty.scheme == null and empty.authority == null and empty.query == null and empty.fragment == null);
@@ -186,11 +187,11 @@ fn anySplit(_: void, case: *shakedown.Case) !void {
     try testing.expectEqualStrings(s, w.buffered());
     // A reference `parse` accepts splits into the same parts.
     const r = parse(s, .reference, .iri) catch return;
-    try testing.expectEqualDeep(r.scheme, parts.scheme);
-    try testing.expectEqualDeep(r.path, parts.path);
-    try testing.expectEqualDeep(r.query, parts.query);
-    try testing.expectEqualDeep(r.fragment, parts.fragment);
-    try testing.expectEqual(r.authority != null, parts.authority != null);
+    try expect.equalDeep(r.scheme, parts.scheme);
+    try expect.equalDeep(r.path, parts.path);
+    try expect.equalDeep(r.query, parts.query);
+    try expect.equalDeep(r.fragment, parts.fragment);
+    try expect.equal(r.authority != null, parts.authority != null);
 }
 
 test "fuzz: split puts back to the text, and agrees with parse where parse accepts" {
@@ -220,7 +221,7 @@ test "RFC 3986 §5.4: all 42 resolution examples, 23 normal and 19 abnormal" {
         // A strict parser takes the scheme as written (§5.4.2's last example).
         .{ "http:g", "http:g" },
     };
-    try testing.expectEqual(42, cases.len);
+    try expect.equal(42, cases.len);
     for (cases) |e| {
         var out: [64]u8 = undefined;
         const ref = try parse(e[0], .reference, .uri);
@@ -228,9 +229,9 @@ test "RFC 3986 §5.4: all 42 resolution examples, 23 normal and 19 abnormal" {
         try testing.expectEqualStrings(e[1], try uri.resolve(base, ref, &out));
     }
     var small: [8]u8 = undefined;
-    try testing.expectError(error.NoSpaceLeft, uri.resolve(base, try parse("g", .reference, .uri), &small));
+    try expect.failure(error.NoSpaceLeft, uri.resolve(base, try parse("g", .reference, .uri), &small));
     var out: [64]u8 = undefined;
-    try testing.expectError(error.NotAbsolute, uri.resolve(try parse("/a", .reference, .uri), try parse("g", .reference, .uri), &out));
+    try expect.failure(error.NotAbsolute, uri.resolve(try parse("/a", .reference, .uri), try parse("g", .reference, .uri), &out));
     // A base with an authority and no path merges onto "/"; a base's fragment is dropped.
     try testing.expectEqualStrings("http://a/g", try uri.resolve(try parse("http://a", .uri, .uri), try parse("g", .reference, .uri), &out));
     try testing.expectEqualStrings("http://a/b/g", try uri.resolve(try parse("http://a/b/c#f", .uri, .uri), try parse("g", .reference, .uri), &out));

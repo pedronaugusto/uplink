@@ -4,6 +4,7 @@
 //! to drop at any time.
 
 const std = @import("std");
+const expect = @import("shakedown").expect;
 const Io = std.Io;
 const cloak = @import("cloak");
 
@@ -79,8 +80,8 @@ test "offered schemes are cut to the buffer and say so" {
     try std.testing.expect(!d.proxy_offered.truncated);
     const long: [300]u8 = @splat('a');
     d.proxy_offered.set(&long, false);
-    try std.testing.expectEqual(@as(usize, 256), d.proxy_offered.slice().len);
+    try expect.equal(@as(usize, 256), d.proxy_offered.slice().len);
     try std.testing.expect(d.proxy_offered.truncated);
     d.reset();
-    try std.testing.expectEqual(@as(usize, 0), d.proxy_offered.slice().len);
+    try expect.equal(@as(usize, 0), d.proxy_offered.slice().len);
 }

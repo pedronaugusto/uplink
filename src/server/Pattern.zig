@@ -329,6 +329,7 @@ fn optionalEql(a: ?[]const u8, b: ?[]const u8) bool {
 }
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 
 fn parsed(text: []const u8, storage: []Segment, scratch: []u8) !Pattern {
     return parse(text, storage, scratch);
@@ -340,19 +341,19 @@ test "patterns are read as Go 1.22 writes them" {
     const p = try parse("GET example.com/a/{id}/b%20c/{rest...}", &seg, &scratch);
     try testing.expectEqualStrings("GET", p.method.?);
     try testing.expectEqualStrings("example.com", p.host.?);
-    try testing.expectEqual(@as(usize, 4), p.segments.len);
+    try expect.equal(@as(usize, 4), p.segments.len);
     try testing.expectEqualStrings("b c", p.segments[2].text);
-    try testing.expectEqual(Segment.Kind.multi, p.segments[3].kind);
+    try expect.equal(Segment.Kind.multi, p.segments[3].kind);
     const tree = try parse("/static/", &seg, &scratch);
-    try testing.expectEqual(Segment.Kind.multi, tree.segments[1].kind);
-    try testing.expectEqual(Segment.Kind.end, (try parse("/{$}", &seg, &scratch)).segments[0].kind);
+    try expect.equal(Segment.Kind.multi, tree.segments[1].kind);
+    try expect.equal(Segment.Kind.end, (try parse("/{$}", &seg, &scratch)).segments[0].kind);
     for ([_][]const u8{ "", "GET", "{h}/a", "/{x...}/y", "/{$}/y", "/a{x}", "/{1x}", "/{x}/{x}", "/a//b", "/%zz", " /a" }) |bad| {
-        testing.expectError(error.InvalidPattern, parse(bad, &seg, &scratch)) catch |err| {
+        expect.failure(error.InvalidPattern, parse(bad, &seg, &scratch)) catch |err| {
             std.debug.print("accepted {s}\n", .{bad});
             return err;
         };
     }
-    try testing.expectEqual(@as(usize, 3), countSegments("GET /a/b/"));
+    try expect.equal(@as(usize, 3), countSegments("GET /a/b/"));
 }
 
 test "specificity and conflicts follow Go's rules" {
@@ -378,11 +379,11 @@ test "specificity and conflicts follow Go's rules" {
     for (cases) |case| {
         const a = try parsed(case[0], &s1, &x1);
         const b = try parsed(case[1], &s2, &x2);
-        testing.expectEqual(case[2], a.compare(&b)) catch |err| {
+        expect.equal(case[2], a.compare(&b)) catch |err| {
             std.debug.print("{s} vs {s}\n", .{ case[0], case[1] });
             return err;
         };
-        try testing.expectEqual(case[2].inverse(), b.compare(&a));
+        try expect.equal(case[2].inverse(), b.compare(&a));
     }
     try testing.expect((try parsed("/a/{x}", &s1, &x1)).conflicts(&try parsed("/a/{y}", &s2, &x2)));
     try testing.expect(!(try parsed("h.com/a", &s1, &x1)).conflicts(&try parsed("/a", &s2, &x2)));
@@ -397,7 +398,7 @@ test "a request segment matches a literal with its escapes undone" {
     try testing.expect(!eqlEscaped("a", "%4"));
     var out: [8]u8 = undefined;
     try testing.expectEqualStrings("a b", unescape("a%20b", &out).?);
-    try testing.expectEqual(null, unescape("a%2", &out));
+    try expect.equal(null, unescape("a%2", &out));
 }
 
 test "a path is matched segment by segment, its captures in order" {
@@ -405,17 +406,17 @@ test "a path is matched segment by segment, its captures in order" {
     var scratch: [32]u8 = undefined;
     var values: [max_wildcards][]const u8 = undefined;
     const p = try parse("/a/{x}/c/{rest...}", &seg, &scratch);
-    try testing.expectEqual(@as(?u8, 2), p.matchPath("/a/b%2F/c/d/e", &values));
+    try expect.equal(@as(?u8, 2), p.matchPath("/a/b%2F/c/d/e", &values));
     try testing.expectEqualStrings("b%2F", values[0]);
     try testing.expectEqualStrings("d/e", values[1]);
-    try testing.expectEqual(@as(?u8, 2), p.matchPath("/a/b/c/", &values));
+    try expect.equal(@as(?u8, 2), p.matchPath("/a/b/c/", &values));
     try testing.expectEqualStrings("", values[1]);
-    try testing.expectEqual(null, p.matchPath("/a/b/c", &values));
-    try testing.expectEqual(null, p.matchPath("/a//c/d", &values));
+    try expect.equal(null, p.matchPath("/a/b/c", &values));
+    try expect.equal(null, p.matchPath("/a//c/d", &values));
     const end = try parse("/a/{$}", &seg, &scratch);
-    try testing.expectEqual(@as(?u8, 0), end.matchPath("/a/", &values));
-    try testing.expectEqual(null, end.matchPath("/a/b", &values));
+    try expect.equal(@as(?u8, 0), end.matchPath("/a/", &values));
+    try expect.equal(null, end.matchPath("/a/b", &values));
     const exact = try parse("/a", &seg, &scratch);
-    try testing.expectEqual(@as(?u8, 0), exact.matchPath("/a", &values));
-    try testing.expectEqual(null, exact.matchPath("/a/", &values));
+    try expect.equal(@as(?u8, 0), exact.matchPath("/a", &values));
+    try expect.equal(null, exact.matchPath("/a/", &values));
 }

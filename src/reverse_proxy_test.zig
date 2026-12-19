@@ -5,6 +5,7 @@
 const std = @import("std");
 const Io = std.Io;
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 const test_io = @import("testing/io.zig");
 const ReverseProxy = @import("ReverseProxy.zig");
 const Client = @import("client/Client.zig");
@@ -248,7 +249,7 @@ test "coded bodies pass as they came, both ways, whatever either end decodes" {
             try testing.expectEqualStrings("gzip", response.headers.get("content-encoding").?);
             const back = try response.collect(gpa, io, .limited(1 << 10));
             defer gpa.free(back);
-            try testing.expectEqualSlices(u8, gzip, back);
+            try expect.equalSlices(u8, gzip, back);
         }
     }.inSim, .{});
 }
@@ -272,7 +273,7 @@ test "a redirect comes back to the client, not followed" {
             var buf: [64]u8 = undefined;
             var response = try client.send(io, .{ .url = f.front.url(&buf, "/") });
             defer response.deinit(io);
-            try testing.expectEqual(std.http.Status.found, response.status);
+            try expect.equal(std.http.Status.found, response.status);
             try testing.expectEqualStrings("/elsewhere", response.headers.get("location").?);
         }
     }.inSim, .{});
@@ -296,7 +297,7 @@ test "an upstream that cannot be reached is a 502, and one out of time a 504" {
             var buf: [64]u8 = undefined;
             var late = try client.send(io, .{ .url = f.front.url(&buf, "/") });
             defer late.deinit(io);
-            try testing.expectEqual(std.http.Status.gateway_timeout, late.status);
+            try expect.equal(std.http.Status.gateway_timeout, late.status);
 
             // A port nothing listens on: the one a closed listener had.
             var closed = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
@@ -308,7 +309,7 @@ test "an upstream that cannot be reached is a 502, and one out of time a 504" {
             defer front.stop();
             var gone = try client.send(io, .{ .url = front.url(&buf, "/") });
             defer gone.deinit(io);
-            try testing.expectEqual(std.http.Status.bad_gateway, gone.status);
+            try expect.equal(std.http.Status.bad_gateway, gone.status);
         }
     }.inSim, .{});
 }
@@ -322,13 +323,13 @@ test "a proxy refuses a client that would add to what it forwards" {
             defer jar.deinit(io);
             var with_jar: Client = .init(gpa, .{ .cookies = &jar });
             defer with_jar.deinit(io);
-            try testing.expectError(error.ClientKeepsCookies, ReverseProxy.init(gpa, &with_jar, .{ .upstream = "http://127.0.0.1/" }));
+            try expect.failure(error.ClientKeepsCookies, ReverseProxy.init(gpa, &with_jar, .{ .upstream = "http://127.0.0.1/" }));
             var named: Client = .init(gpa, .{ .user_agent = "me" });
             defer named.deinit(io);
-            try testing.expectError(error.ClientNamesItself, ReverseProxy.init(gpa, &named, .{ .upstream = "http://127.0.0.1/" }));
+            try expect.failure(error.ClientNamesItself, ReverseProxy.init(gpa, &named, .{ .upstream = "http://127.0.0.1/" }));
             var plain: Client = .init(gpa, .{});
             defer plain.deinit(io);
-            try testing.expectError(error.InvalidUpstream, ReverseProxy.init(gpa, &plain, .{ .upstream = "ftp://127.0.0.1/" }));
+            try expect.failure(error.InvalidUpstream, ReverseProxy.init(gpa, &plain, .{ .upstream = "ftp://127.0.0.1/" }));
         }
     }.inSim, .{});
 }
@@ -438,7 +439,7 @@ test "an upgrade passes through: the upstream's 101, then each side's bytes to t
             var buf: [64]u8 = undefined;
             var response = try client.send(io, .{ .url = f.front.url(&buf, "/"), .headers = &.{ .{ .name = "Connection", .value = "Upgrade" }, .{ .name = "Upgrade", .value = "echo" } } });
             defer response.deinit(io);
-            try testing.expectEqual(std.http.Status.switching_protocols, response.status);
+            try expect.equal(std.http.Status.switching_protocols, response.status);
             try testing.expectEqualStrings("echo", response.headers.get("upgrade").?);
             var upgraded = try response.upgrade(io);
             defer upgraded.close(io);
@@ -452,7 +453,7 @@ test "an upgrade passes through: the upstream's 101, then each side's bytes to t
             // An upstream that switches to a protocol not asked for is a 502.
             var wrong = try client.send(io, .{ .url = f.front.url(&buf, "/"), .headers = &.{ .{ .name = "Connection", .value = "Upgrade" }, .{ .name = "Upgrade", .value = "wrong" } } });
             defer wrong.deinit(io);
-            try testing.expectEqual(std.http.Status.bad_gateway, wrong.status);
+            try expect.equal(std.http.Status.bad_gateway, wrong.status);
         }
     }.inSim, .{});
 }
@@ -511,7 +512,7 @@ test "a tunnel whose read is canceled ends its exchange as canceled, both sides 
             const got = try r.raw(gpa, "GET / HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n");
             defer gpa.free(got);
             try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 101"));
-            try testing.expectEqual(@as(u32, 1), seen.count.load(.monotonic));
+            try expect.equal(@as(u32, 1), seen.count.load(.monotonic));
         }
     }.inSim, .{});
 }

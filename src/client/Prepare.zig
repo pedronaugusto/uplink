@@ -6,6 +6,7 @@
 //! retry rather than once and then stale.
 
 const std = @import("std");
+const expect = @import("shakedown").expect;
 const Io = std.Io;
 const wire = @import("uplink.wire");
 const h1 = wire.h1;
@@ -76,9 +77,9 @@ pub const Attempt = struct {
 test "a hook adds checked fields, up to its limit" {
     var a: Attempt = .{ .method = .get, .url = "https://h/", .headers = &.{}, .body = null, .number = 1 };
     try a.add(.{ .name = "X-Signature", .value = "abc" });
-    try std.testing.expectError(error.InvalidHeader, a.add(.{ .name = "Host", .value = "evil" }));
-    try std.testing.expectError(error.InvalidHeader, a.add(.{ .name = "X", .value = "a\r\nb" }));
+    try expect.failure(error.InvalidHeader, a.add(.{ .name = "Host", .value = "evil" }));
+    try expect.failure(error.InvalidHeader, a.add(.{ .name = "X", .value = "a\r\nb" }));
     for (1..Attempt.max_added) |_| try a.add(.{ .name = "X-Pad", .value = "1" });
-    try std.testing.expectError(error.TooManyHeaders, a.add(.{ .name = "X-More", .value = "1" }));
+    try expect.failure(error.TooManyHeaders, a.add(.{ .name = "X-More", .value = "1" }));
     try std.testing.expectEqualStrings("X-Signature", a.addedHeaders()[0].name);
 }

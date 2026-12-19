@@ -803,40 +803,41 @@ pub const LengthWriter = struct {
 };
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 const repeat = @import("shakedown").corpus.repeat;
 
 test "a response head is parsed in place, its fields indexed and its framing decided" {
     var bytes = "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nContent-Encoding: gzip\r\nLocation: /x\r\n\r\nbody".*;
     var fields: [8]Field = undefined;
     const parsed = (try parseResponse(&bytes, &fields, .{})).?;
-    try testing.expectEqual(bytes.len - 4, parsed.len);
+    try expect.equal(bytes.len - 4, parsed.len);
     const head = &parsed.head;
-    try testing.expectEqual(Status.ok, head.status);
-    try testing.expectEqual(Version.http1_1, head.version);
+    try expect.equal(Status.ok, head.status);
+    try expect.equal(Version.http1_1, head.version);
     try testing.expectEqualStrings("OK", head.reason);
     try testing.expectEqualStrings("/x", head.headers.get("location").?);
     const f = try responseFraming(.get, head);
-    try testing.expectEqual(@as(u64, 12), f.framing.length);
+    try expect.equal(@as(u64, 12), f.framing.length);
     try testing.expect(f.keep_alive);
-    try testing.expectEqual(Framing.none, (try responseFraming(.head, head)).framing);
+    try expect.equal(Framing.none, (try responseFraming(.head, head)).framing);
 }
 
 test "a head not yet whole is asked for more, and one past the limit is refused" {
     var fields: [8]Field = undefined;
     var partial = "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n".*;
-    try testing.expectEqual(null, try parseResponse(&partial, &fields, .{}));
+    try expect.equal(null, try parseResponse(&partial, &fields, .{}));
     var long = ("HTTP/1.1 200 OK\r\nX: " ++ repeat("a", 100)).*;
-    try testing.expectError(error.HeadTooLarge, parseResponse(&long, &fields, .{ .max_head = .fromRaw(64) }));
+    try expect.failure(error.HeadTooLarge, parseResponse(&long, &fields, .{ .max_head = .fromRaw(64) }));
     var many = ("HTTP/1.1 200 OK\r\n" ++ repeat("A: b\r\n", 9) ++ "\r\n").*;
-    try testing.expectError(error.TooManyFields, parseResponse(&many, &fields, .{}));
-    try testing.expectError(error.TooManyFields, parseResponse(&many, &fields, .{ .max_fields = 3 }));
+    try expect.failure(error.TooManyFields, parseResponse(&many, &fields, .{}));
+    try expect.failure(error.TooManyFields, parseResponse(&many, &fields, .{ .max_fields = 3 }));
 }
 
 test "a response is read leniently: bare LF, a folded value, a missing reason" {
     var bytes = "HTTP/1.1 200\nX-Fold: first\r\n  second\n\tthird\nB : spaced\n\n".*;
     var fields: [8]Field = undefined;
     const parsed = (try parseResponse(&bytes, &fields, .{})).?;
-    try testing.expectEqual(bytes.len, parsed.len);
+    try expect.equal(bytes.len, parsed.len);
     try testing.expectEqualStrings("", parsed.head.reason);
     const folded = parsed.head.headers.get("x-fold").?;
     try testing.expect(std.mem.startsWith(u8, folded, "first"));
@@ -858,24 +859,24 @@ test "a URL's target with bytes past ASCII is written as the request parser take
     try testing.expectEqualStrings("/caf%C3%A9?q=%C3%A9", parsed.head.target);
     // Written as the URL holds it, the parser refuses the line.
     var raw = "GET /caf\xc3\xa9 HTTP/1.1\r\nHost: h\r\n\r\n".*;
-    try testing.expectError(error.InvalidStartLine, parseRequest(&raw, &fields, .{}));
+    try expect.failure(error.InvalidStartLine, parseRequest(&raw, &fields, .{}));
 }
 
 test "a request is read strictly: bare LF, folding and spaced names are refused" {
     var fields: [8]Field = undefined;
     var ok = "\r\nGET /a?b HTTP/1.1\r\nHost: x\r\n\r\n".*;
     const parsed = (try parseRequest(&ok, &fields, .{})).?;
-    try testing.expectEqual(ok.len, parsed.len);
+    try expect.equal(ok.len, parsed.len);
     try testing.expect(parsed.head.method.eql(.get));
     try testing.expectEqualStrings("/a?b", parsed.head.target);
     var bare = "GET / HTTP/1.1\nHost: x\r\n\r\n".*;
-    try testing.expectError(error.BareLineFeed, parseRequest(&bare, &fields, .{}));
+    try expect.failure(error.BareLineFeed, parseRequest(&bare, &fields, .{}));
     var fold = "GET / HTTP/1.1\r\nA: b\r\n c\r\n\r\n".*;
-    try testing.expectError(error.ObsoleteLineFolding, parseRequest(&fold, &fields, .{}));
+    try expect.failure(error.ObsoleteLineFolding, parseRequest(&fold, &fields, .{}));
     var spaced = "GET / HTTP/1.1\r\nA : b\r\n\r\n".*;
-    try testing.expectError(error.InvalidFieldName, parseRequest(&spaced, &fields, .{}));
+    try expect.failure(error.InvalidFieldName, parseRequest(&spaced, &fields, .{}));
     var double = "GET  / HTTP/1.1\r\n\r\n".*;
-    try testing.expectError(error.InvalidStartLine, parseRequest(&double, &fields, .{}));
+    try expect.failure(error.InvalidStartLine, parseRequest(&double, &fields, .{}));
 }
 
 test "status lines are three digits and a space, versions HTTP/1.x only" {
@@ -892,14 +893,14 @@ test "status lines are three digits and a space, versions HTTP/1.x only" {
         "HTTP/1.1 200 O\x00K\r\n\r\n",
     }) |text| {
         var bytes = text.*;
-        try testing.expectError(error.InvalidStartLine, parseResponse(&bytes, &fields, .{}));
+        try expect.failure(error.InvalidStartLine, parseResponse(&bytes, &fields, .{}));
     }
     var two = "HTTP/2.0 200 OK\r\n\r\n".*;
-    try testing.expectError(error.UnsupportedVersion, parseResponse(&two, &fields, .{}));
+    try expect.failure(error.UnsupportedVersion, parseResponse(&two, &fields, .{}));
     var later = "HTTP/1.7 599 Odd\r\n\r\n".*;
     const parsed = (try parseResponse(&later, &fields, .{})).?;
-    try testing.expectEqual(Version.http1_1, parsed.head.version);
-    try testing.expectEqual(@as(u10, 599), @backingInt(parsed.head.status));
+    try expect.equal(Version.http1_1, parsed.head.version);
+    try expect.equal(@as(u10, 599), @backingInt(parsed.head.status));
 }
 
 test "fields with no colon, a bad name or a control character are refused" {
@@ -914,7 +915,7 @@ test "fields with no colon, a bad name or a control character are refused" {
         .{ "HTTP/1.1 200 OK\r\nA: v\r\r\n\r\n", error.InvalidFieldValue },
     }) |case| {
         var bytes = case[0].*;
-        try testing.expectError(case[1], parseResponse(&bytes, &fields, .{}));
+        try expect.failure(case[1], parseResponse(&bytes, &fields, .{}));
     }
 }
 
@@ -940,11 +941,11 @@ test "framing follows RFC 9112 §6.3 in its order" {
         defer testing.allocator.free(copy);
         const parsed = (try parseResponse(copy, &fields, .{})).?;
         const f = try responseFraming(case[1], &parsed.head);
-        testing.expectEqual(case[2], f.framing) catch |err| {
+        expect.equal(case[2], f.framing) catch |err| {
             std.debug.print("{s}\n", .{case[0]});
             return err;
         };
-        try testing.expectEqual(case[3], f.keep_alive);
+        try expect.equal(case[3], f.keep_alive);
     }
     inline for (.{
         .{ "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n", error.ConflictingContentLength },
@@ -956,7 +957,7 @@ test "framing follows RFC 9112 §6.3 in its order" {
     }) |case| {
         var bytes = case[0].*;
         const parsed = (try parseResponse(&bytes, &fields, .{})).?;
-        try testing.expectError(case[1], responseFraming(.get, &parsed.head));
+        try expect.failure(case[1], responseFraming(.get, &parsed.head));
     }
 }
 
@@ -970,10 +971,10 @@ test "request framing refuses the smuggling patterns" {
     }) |case| {
         var bytes = case[0].*;
         const parsed = (try parseRequest(&bytes, &fields, .{})).?;
-        try testing.expectError(case[1], requestFraming(&parsed.head));
+        try expect.failure(case[1], requestFraming(&parsed.head));
     }
     var chunked = "POST / HTTP/1.1\r\nTransfer-Encoding: gzip, Chunked\r\n\r\n".*;
-    try testing.expectEqual(Framing.chunked, try requestFraming(&(try parseRequest(&chunked, &fields, .{})).?.head));
+    try expect.equal(Framing.chunked, try requestFraming(&(try parseRequest(&chunked, &fields, .{})).?.head));
 }
 
 /// Decode `in` whole through `d`, one byte or all at once.
@@ -1025,7 +1026,7 @@ test "the trailer section is handed over apart from the framing, and its fields 
     }
     var none = "\r\n".*;
     var fields: [1]Field = undefined;
-    try testing.expectEqual(@as(usize, 0), (try parseTrailer(&none, &fields)).count());
+    try expect.equal(@as(usize, 0), (try parseTrailer(&none, &fields)).count());
 }
 
 test "chunk sizes are hex only and overflow is refused; data must end its line" {
@@ -1043,7 +1044,7 @@ test "chunk sizes are hex only and overflow is refused; data must end its line" 
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(testing.allocator);
         var d: ChunkedDecoder = .{};
-        try testing.expectError(case[1], decodeAll(&d, case[0], &out, 1));
+        try expect.failure(case[1], decodeAll(&d, case[0], &out, 1));
     }
     var long_ext: [ChunkedDecoder.max_extension + 8]u8 = @splat('a');
     long_ext[0] = '1';
@@ -1051,12 +1052,12 @@ test "chunk sizes are hex only and overflow is refused; data must end its line" 
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(testing.allocator);
     var d: ChunkedDecoder = .{};
-    try testing.expectError(error.ChunkExtensionTooLong, decodeAll(&d, &long_ext, &out, 64));
+    try expect.failure(error.ChunkExtensionTooLong, decodeAll(&d, &long_ext, &out, 64));
     // Strict decoding, as a request's body is decoded, wants CRLF, and
     // extensions as RFC 9112 writes them.
     for ([_][]const u8{ "1\na\r\n", "5;\r\n", "5;a b\r\n", "5;a=\r\n", "5 \r\n", "5;a=b \r\n", "5;=b\r\n", "5;a=\"b\r\n", "5;a@b\r\n" }) |bad| {
         var strict: ChunkedDecoder = .{ .lenience = .request };
-        try testing.expectError(error.InvalidChunkSize, decodeAll(&strict, bad, &out, 4));
+        try expect.failure(error.InvalidChunkSize, decodeAll(&strict, bad, &out, 4));
     }
     for ([_][]const u8{ "1;a\r\nx\r\n0\r\n\r\n", "1 ; a = b ; c=\"d;\\\"e\"\r\nx\r\n0\r\n\r\n", "1;a;b=c\r\nx\r\n0\r\n\r\n" }) |good| {
         out.clearRetainingCapacity();
@@ -1093,8 +1094,8 @@ test "a request head is written with its framing, and nothing unchecked reaches 
     };
     for (bad) |case| {
         w = .fixed(&buffer);
-        try testing.expectError(case[1], writeRequestHead(&w, case[0]));
-        try testing.expectEqual(@as(usize, 0), w.end);
+        try expect.failure(case[1], writeRequestHead(&w, case[0]));
+        try expect.equal(@as(usize, 0), w.end);
     }
 }
 
@@ -1115,7 +1116,7 @@ test "a written request head parses back to what was written" {
         try testing.expectEqualStrings(h.name, parsed.head.headers.fields[i].name);
         try testing.expectEqualStrings(h.value, parsed.head.headers.fields[i].value);
     }
-    try testing.expectEqual(Framing.chunked, try requestFraming(&parsed.head));
+    try expect.equal(Framing.chunked, try requestFraming(&parsed.head));
 }
 
 test "chunked and length writers frame what passes through them" {
@@ -1137,8 +1138,8 @@ test "chunked and length writers frame what passes through them" {
     var lw: LengthWriter = .init(&out, 5, &small);
     try lw.interface.writeAll("abc");
     try lw.interface.flush();
-    try testing.expectEqual(@as(u64, 2), lw.remaining);
-    try testing.expectError(error.WriteFailed, lw.interface.writeAll("defgh"));
+    try expect.equal(@as(u64, 2), lw.remaining);
+    try expect.failure(error.WriteFailed, lw.interface.writeAll("defgh"));
     try testing.expect(lw.overflowed);
 }
 
@@ -1180,10 +1181,10 @@ test "fuzz: a chunked body fed in any pieces decodes as it does whole" {
             var b: ChunkedDecoder = .{};
             const piece_result = decodeAll(&b, in, &pieces, 3);
             if (whole_result) |n| {
-                try testing.expectEqual(n, try piece_result);
+                try expect.equal(n, try piece_result);
                 try testing.expectEqualStrings(whole.items, pieces.items);
-                try testing.expectEqual(a.done(), b.done());
-            } else |err| try testing.expectError(err, piece_result);
+                try expect.equal(a.done(), b.done());
+            } else |err| try expect.failure(err, piece_result);
         }
     }.one, .{});
 }
@@ -1203,16 +1204,16 @@ test "a request target's writer refuses exactly the bytes its reader refuses" {
         var out_buffer: [64]u8 = undefined;
         var w: Io.Writer = .fixed(&out_buffer);
         const written = if (writeRequestHead(&w, .{ .method = .get, .target = &.{ "/", &piece }, .host = "h" })) |_| true else |err| refused: {
-            try testing.expectEqual(error.InvalidRequestLine, err);
-            try testing.expectEqual(0, w.buffered().len);
+            try expect.equal(error.InvalidRequestLine, err);
+            try expect.equal(0, w.buffered().len);
             break :refused false;
         };
         var line_buffer: [64]u8 = undefined;
         const line = try std.mem.print(&line_buffer, "GET /{c} HTTP/1.1\r\nHost: h\r\n\r\n", .{c});
         var fields: [4]Field = undefined;
         const read = if (parseRequest(line, &fields, .{})) |parsed| parsed != null else |_| false;
-        try testing.expectEqual(written, read);
-        try testing.expectEqual(written, isTargetByte(c));
+        try expect.equal(written, read);
+        try expect.equal(written, isTargetByte(c));
     }
 }
 
@@ -1222,8 +1223,8 @@ test "a status line's writer refuses exactly the codes its reader refuses" {
         var out_buffer: [64]u8 = undefined;
         var w: Io.Writer = .fixed(&out_buffer);
         const written = if (writeStatusLine(&w, @fromBackingInt(code))) |_| true else |err| refused: {
-            try testing.expectEqual(error.InvalidStatusLine, err);
-            try testing.expectEqual(0, w.buffered().len);
+            try expect.equal(error.InvalidStatusLine, err);
+            try expect.equal(0, w.buffered().len);
             break :refused false;
         };
         var line_buffer: [96]u8 = undefined;
@@ -1233,7 +1234,7 @@ test "a status line's writer refuses exactly the codes its reader refuses" {
             try std.mem.print(&line_buffer, "HTTP/1.1 {d} \r\n\r\n", .{code});
         var fields: [4]Field = undefined;
         const parsed = parseResponse(line, &fields, .{}) catch null;
-        try testing.expectEqual(written, parsed != null);
-        if (parsed) |p| try testing.expectEqual(code, @backingInt(p.head.status));
+        try expect.equal(written, parsed != null);
+        if (parsed) |p| try expect.equal(code, @backingInt(p.head.status));
     }
 }

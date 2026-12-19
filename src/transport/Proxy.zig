@@ -394,6 +394,7 @@ fn inCidr(a: IpAddress, entry: []const u8, slash: usize) bool {
 }
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 const Unwiped = @import("shakedown").alloc.Unwiped;
 
 test "proxy URLs keep IPv6 hosts and decoded credentials, and default their ports by rules" {
@@ -402,19 +403,19 @@ test "proxy URLs keep IPv6 hosts and decoded credentials, and default their port
     const a = arena.allocator();
     const p = try parse(a, "SOCKS5H://us%65r:p%40ss@[::1]", .lowercase);
     try testing.expectEqualStrings("::1", p.host);
-    try testing.expectEqual(@as(u16, 1080), p.port);
-    try testing.expectEqual(Kind.socks5h, p.kind);
+    try expect.equal(@as(u16, 1080), p.port);
+    try expect.equal(Kind.socks5h, p.kind);
     try testing.expectEqualStrings("user", p.credential.?.user);
     try testing.expectEqualStrings("p@ss", p.credential.?.password);
-    try testing.expectEqual(@as(u16, 1080), (try parse(a, "proxy.example", .lowercase)).port);
-    try testing.expectEqual(@as(u16, 80), (try parse(a, "proxy.example", .uppercase)).port);
-    try testing.expectEqual(@as(u16, 443), (try parse(a, "https://proxy.example", .uppercase)).port);
-    try testing.expectEqual(Kind.https, (try parse(a, "HTTPS://proxy.example:8443", .lowercase)).kind);
+    try expect.equal(@as(u16, 1080), (try parse(a, "proxy.example", .lowercase)).port);
+    try expect.equal(@as(u16, 80), (try parse(a, "proxy.example", .uppercase)).port);
+    try expect.equal(@as(u16, 443), (try parse(a, "https://proxy.example", .uppercase)).port);
+    try expect.equal(Kind.https, (try parse(a, "HTTPS://proxy.example:8443", .lowercase)).kind);
     for ([_][]const u8{ "unsupported://host", "socks5://", "socks5://host:bad", "socks5://h%00st", "ftp://h" }) |text| {
-        try testing.expectError(error.InvalidProxy, parse(a, text, .lowercase));
+        try expect.failure(error.InvalidProxy, parse(a, text, .lowercase));
     }
     const explicit = try parse(a, "socks4://user@host:7777", .lowercase);
-    try testing.expectEqual(@as(u16, 7777), explicit.port);
+    try expect.equal(@as(u16, 7777), explicit.port);
     try testing.expectEqualStrings("", explicit.credential.?.password);
 }
 
@@ -448,7 +449,7 @@ test "parsed proxy strings outlive the text they came from" {
         try testing.expectEqualStrings("::1", proxy.host);
         try testing.expectEqualStrings("user", proxy.credential.?.user);
         try testing.expectEqualStrings("secret", proxy.credential.?.password);
-        try testing.expectEqual(@as(u16, 3128), proxy.port);
+        try expect.equal(@as(u16, 3128), proxy.port);
     }
 }
 
@@ -462,7 +463,7 @@ test "the lower-case rules: lower-case http_proxy only, https's own list, no_pro
     var env: std.process.Environ.Map = .init(testing.allocator);
     defer env.deinit();
     try env.put("HTTP_PROXY", "http://upper:1");
-    if (cased) try testing.expectEqual(null, try fromEnvironment(a, &env, "http://git.example/x", .lowercase));
+    if (cased) try expect.equal(null, try fromEnvironment(a, &env, "http://git.example/x", .lowercase));
     try testing.expectEqualStrings("upper", (try fromEnvironment(a, &env, "http://git.example/x", .uppercase)).?.host);
     try env.put("http_proxy", "http://lower:2");
     try env.put("HTTPS_PROXY", "http://secure:3");
@@ -470,11 +471,11 @@ test "the lower-case rules: lower-case http_proxy only, https's own list, no_pro
     try testing.expectEqualStrings("secure", (try fromEnvironment(a, &env, "https://git.example/x", .lowercase)).?.host);
     try env.put("NO_PROXY", "other.example");
     try env.put("no_proxy", ".example");
-    try testing.expectEqual(null, try fromEnvironment(a, &env, "https://git.example/x", .lowercase));
+    try expect.equal(null, try fromEnvironment(a, &env, "https://git.example/x", .lowercase));
     // The upper-case rules read NO_PROXY first, which does not name git.example.
     if (cased) try testing.expect((try fromEnvironment(a, &env, "https://git.example/x", .uppercase)) != null);
-    try testing.expectEqual(null, try fromEnvironment(a, &env, "http://localhost:8080/", .uppercase));
-    try testing.expectError(error.InvalidUrl, fromEnvironment(a, &env, "ftp://x/", .lowercase));
+    try expect.equal(null, try fromEnvironment(a, &env, "http://localhost:8080/", .uppercase));
+    try expect.failure(error.InvalidUrl, fromEnvironment(a, &env, "ftp://x/", .lowercase));
 }
 
 test "no_proxy is read as each set of rules reads it" {
@@ -522,7 +523,7 @@ test "the upper-case rules go around the proxy for loopback, and for what NO_PRO
         .{ .host = "fd00::1", .list = "fd00::/8", .around = true },
         .{ .host = "10.1.2.3", .list = "10.1.2.3.example", .around = false },
     }) |case| {
-        testing.expectEqual(case.around, bypassed(case.list, case.host, case.port, .uppercase)) catch |err| {
+        expect.equal(case.around, bypassed(case.list, case.host, case.port, .uppercase)) catch |err| {
             std.debug.print("{s}:{d} with NO_PROXY={s}\n", .{ case.host, case.port, case.list });
             return err;
         };

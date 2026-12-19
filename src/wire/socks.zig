@@ -202,6 +202,7 @@ fn requestTo(w: *Io.Writer, version: Version, host: []const u8, port: u16, addre
 }
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 
 test "SOCKS replies consume the whole bound address and leave the tunnel's bytes" {
     for ([_][]const u8{
@@ -211,15 +212,15 @@ test "SOCKS replies consume the whole bound address and leave the tunnel's bytes
     }) |bytes| {
         var r: Io.Reader = .fixed(bytes);
         try reply(.causeless(&r), .socks5, null);
-        try testing.expectEqual(@as(u8, 42), try r.takeByte());
+        try expect.equal(@as(u8, 42), try r.takeByte());
         for (0..bytes.len - 1) |len| {
             var short: Io.Reader = .fixed(bytes[0..len]);
-            try testing.expectError(error.EndOfStream, reply(.causeless(&short), .socks5, null));
+            try expect.failure(error.EndOfStream, reply(.causeless(&short), .socks5, null));
         }
     }
     var r: Io.Reader = .fixed(&.{ 0, 90, 0, 80, 127, 0, 0, 1, 42 });
     try reply(.causeless(&r), .socks4, null);
-    try testing.expectEqual(@as(u8, 42), try r.takeByte());
+    try expect.equal(@as(u8, 42), try r.takeByte());
 }
 
 test "SOCKS refusals have names and preserve the peer's reply code" {
@@ -227,12 +228,12 @@ test "SOCKS refusals have names and preserve the peer's reply code" {
     for (errors, 1..) |err, code| {
         var r: Io.Reader = .fixed(&.{ 5, @intCast(code), 0, 1 });
         var status: u16 = 0;
-        try testing.expectError(err, reply(.causeless(&r), .socks5, &status));
-        try testing.expectEqual(code, status);
+        try expect.failure(err, reply(.causeless(&r), .socks5, &status));
+        try expect.equal(code, status);
     }
     for ([_][]const u8{ &.{ 4, 0, 0, 1 }, &.{ 5, 0, 1, 1 }, &.{ 5, 0, 0, 2 } }) |bytes| {
         var r: Io.Reader = .fixed(bytes);
-        try testing.expectError(error.SocksProtocolError, reply(.causeless(&r), .socks5, null));
+        try expect.failure(error.SocksProtocolError, reply(.causeless(&r), .socks5, null));
     }
 }
 
@@ -240,14 +241,14 @@ test "SOCKS framing distinguishes local addresses from proxy-resolved names" {
     var buffer: [1024]u8 = undefined;
     var w: Io.Writer = .fixed(&buffer);
     try request(.causeless(&w), .socks5h, "remote.invalid", 443, null, null);
-    try testing.expectEqualSlices(u8, &.{ 5, 1, 0, 3, 14, 'r', 'e', 'm', 'o', 't', 'e', '.', 'i', 'n', 'v', 'a', 'l', 'i', 'd', 1, 187 }, w.buffered());
+    try expect.equalSlices(u8, &.{ 5, 1, 0, 3, 14, 'r', 'e', 'm', 'o', 't', 'e', '.', 'i', 'n', 'v', 'a', 'l', 'i', 'd', 1, 187 }, w.buffered());
     w.end = 0;
     try request(.causeless(&w), .socks5, "localhost", 80, try Io.net.IpAddress.parse("127.0.0.1", 80), null);
-    try testing.expectEqualSlices(u8, &.{ 5, 1, 0, 1, 127, 0, 0, 1, 0, 80 }, w.buffered());
+    try expect.equalSlices(u8, &.{ 5, 1, 0, 1, 127, 0, 0, 1, 0, 80 }, w.buffered());
     w.end = 0;
     try request(.causeless(&w), .socks4a, "remote.invalid", 80, null, .{ .user = "u", .password = "ignored" });
-    try testing.expectEqualSlices(u8, &.{ 4, 1, 0, 80, 0, 0, 0, 1, 'u', 0, 'r', 'e', 'm', 'o', 't', 'e', '.', 'i', 'n', 'v', 'a', 'l', 'i', 'd', 0 }, w.buffered());
-    try testing.expectError(error.ProxyAddressUnsupported, request(.causeless(&w), .socks4, "::1", 80, try Io.net.IpAddress.parse("::1", 80), null));
+    try expect.equalSlices(u8, &.{ 4, 1, 0, 80, 0, 0, 0, 1, 'u', 0, 'r', 'e', 'm', 'o', 't', 'e', '.', 'i', 'n', 'v', 'a', 'l', 'i', 'd', 0 }, w.buffered());
+    try expect.failure(error.ProxyAddressUnsupported, request(.causeless(&w), .socks4, "::1", 80, try Io.net.IpAddress.parse("::1", 80), null));
 }
 
 test "SOCKS authentication follows the selected method and bounds credential lengths" {
@@ -255,15 +256,15 @@ test "SOCKS authentication follows the selected method and bounds credential len
     var w: Io.Writer = .fixed(&buffer);
     var r: Io.Reader = .fixed(&.{ 5, 2, 1, 0 });
     try authenticate(.causeless(&r), .causeless(&w), .{ .user = "user", .password = "pass" });
-    try testing.expectEqualSlices(u8, &.{ 5, 2, 0, 2, 1, 4, 'u', 's', 'e', 'r', 4, 'p', 'a', 's', 's' }, w.buffered());
+    try expect.equalSlices(u8, &.{ 5, 2, 0, 2, 1, 4, 'u', 's', 'e', 'r', 4, 'p', 'a', 's', 's' }, w.buffered());
     for ([_][]const u8{ &.{ 5, 255 }, &.{ 5, 2, 1, 1 } }) |bytes| {
         r = .fixed(bytes);
-        try testing.expectError(error.ProxyAuthenticationRequired, authenticate(.causeless(&r), .causeless(&w), .{ .user = "user", .password = "pass" }));
+        try expect.failure(error.ProxyAuthenticationRequired, authenticate(.causeless(&r), .causeless(&w), .{ .user = "user", .password = "pass" }));
     }
     r = .fixed(&.{ 5, 2 });
-    try testing.expectError(error.ProxyAuthenticationRequired, authenticate(.causeless(&r), .causeless(&w), .{ .user = &@as([256]u8, @splat('u')), .password = "pass" }));
+    try expect.failure(error.ProxyAuthenticationRequired, authenticate(.causeless(&r), .causeless(&w), .{ .user = &@as([256]u8, @splat('u')), .password = "pass" }));
     r = .fixed(&.{ 5, 1 });
-    try testing.expectError(error.ProxyAuthMethodUnsupported, authenticate(.causeless(&r), .causeless(&w), null));
+    try expect.failure(error.ProxyAuthMethodUnsupported, authenticate(.causeless(&r), .causeless(&w), null));
 }
 
 test "fuzz: a SOCKS reply is consumed exactly or refused by name" {
@@ -301,5 +302,5 @@ const CanceledRead = struct {
 
 test "a reply whose read was canceled is Canceled, not a failed read" {
     var canceled: CanceledRead = .{};
-    try std.testing.expectError(error.Canceled, reply(canceled.end(), .socks5, null));
+    try expect.failure(error.Canceled, reply(canceled.end(), .socks5, null));
 }

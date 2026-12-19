@@ -266,6 +266,7 @@ pub const ListIterator = struct {
 };
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 
 test "tokens, values and control characters are told apart as RFC 9110 says" {
     try testing.expect(isToken("Content-Length"));
@@ -292,13 +293,13 @@ test "tokens, values and control characters are told apart as RFC 9110 says" {
 }
 
 test "known names are found without case, and only whole" {
-    try testing.expectEqual(Known.@"content-length", Known.of("Content-Length").?);
-    try testing.expectEqual(Known.te, Known.of("TE").?);
-    try testing.expectEqual(Known.@"www-authenticate", Known.of("WWW-Authenticate").?);
-    try testing.expectEqual(null, Known.of("Content-Lengths"));
-    try testing.expectEqual(null, Known.of("content-lengt"));
-    try testing.expectEqual(null, Known.of("x"));
-    try testing.expectEqual(null, Known.of(""));
+    try expect.equal(Known.@"content-length", Known.of("Content-Length").?);
+    try expect.equal(Known.te, Known.of("TE").?);
+    try expect.equal(Known.@"www-authenticate", Known.of("WWW-Authenticate").?);
+    try expect.equal(null, Known.of("Content-Lengths"));
+    try expect.equal(null, Known.of("content-lengt"));
+    try expect.equal(null, Known.of("x"));
+    try expect.equal(null, Known.of(""));
 }
 
 test "a view finds the first value, every element, and keeps order" {
@@ -311,29 +312,29 @@ test "a view finds the first value, every element, and keeps order" {
     const h: Headers = .init(&fields);
     try testing.expectEqualStrings("keep-alive, Upgrade", h.get("CONNECTION").?);
     try testing.expectEqualStrings("one", h.get("X-THING").?);
-    try testing.expectEqual(null, h.get("Absent"));
-    try testing.expectEqual(null, h.get("content-length"));
-    try testing.expectEqual(@as(usize, 4), h.count());
+    try expect.equal(null, h.get("Absent"));
+    try expect.equal(null, h.get("content-length"));
+    try expect.equal(@as(usize, 4), h.count());
     var it = h.values("connection");
     for ([_][]const u8{ "keep-alive", "Upgrade", "\"quoted, comma\"", "close" }) |want| {
         try testing.expectEqualStrings(want, it.next().?);
     }
-    try testing.expectEqual(null, it.next());
+    try expect.equal(null, it.next());
     try testing.expect(h.hasToken("Connection", "CLOSE"));
     try testing.expect(!h.hasToken("Connection", "quoted"));
     var unknown = h.values("x-thing");
     try testing.expectEqualStrings("one", unknown.next().?);
     try testing.expectEqualStrings("two", unknown.next().?);
-    try testing.expectEqual(null, unknown.next());
+    try expect.equal(null, unknown.next());
     var all = h.iterator();
     var n: usize = 0;
     while (all.next()) |_| n += 1;
-    try testing.expectEqual(@as(usize, 4), n);
+    try expect.equal(@as(usize, 4), n);
 }
 
 test "a list with an unterminated quote or a trailing escape ends at the text's end" {
     var it: ListIterator = .{ .text = "a, \"open, b\\" };
     try testing.expectEqualStrings("a", it.next().?);
     try testing.expectEqualStrings("\"open, b\\", it.next().?);
-    try testing.expectEqual(null, it.next());
+    try expect.equal(null, it.next());
 }

@@ -316,6 +316,7 @@ pub const Pool = struct {
 };
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 const test_io = @import("../testing/io.zig");
 
 test "Brotli encoders past what the pool keeps are freed with what they grew" {
@@ -375,7 +376,7 @@ test "a pool offers the codings it was made with, the preferred first, and encod
     const gpa = testing.allocator;
     const io = test_io.io();
     const codecs = offer(&.{ .zstd, .gzip });
-    try testing.expectEqualSlices(Coding, &.{ .zstd, .gzip }, codecs.offered);
+    try expect.equalSlices(Coding, &.{ .zstd, .gzip }, codecs.offered);
     try testing.expect(offer(&.{ .zstd, .gzip }) == codecs);
     var pool: Pool = .init(gpa, codecs, .{}, 1);
     defer pool.deinit(io);

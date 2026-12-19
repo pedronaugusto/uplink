@@ -7,6 +7,7 @@
 //! none pays for no clock reads.
 
 const std = @import("std");
+const expect = @import("shakedown").expect;
 const Io = std.Io;
 const Duration = @import("../span.zig").Duration;
 
@@ -83,5 +84,5 @@ test "an observer is handed each event" {
     const o = &count.observing;
     o.emit(.{ .head = .{ .status = 200, .wait = .fromRaw(0) } });
     o.emit(.{ .tunnel = .{ .took = .fromRaw(0) } });
-    try std.testing.expectEqual(@as(u32, 1), count.n);
+    try expect.equal(@as(u32, 1), count.n);
 }

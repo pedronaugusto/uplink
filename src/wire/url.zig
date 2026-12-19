@@ -231,7 +231,7 @@ test "a URL's host is replaced, the rest kept" {
     const replaced = try withHost(text, u, "xn--bcher-kva.example", &out);
     try std.testing.expectEqualStrings("https://xn--bcher-kva.example:8443/a?b#c", replaced);
     try std.testing.expectEqualStrings("xn--bcher-kva.example", (try parse(replaced)).host);
-    try std.testing.expectError(error.NoSpaceLeft, withHost(text, u, "xn--bcher-kva.example", out[0..10]));
+    try expect.failure(error.NoSpaceLeft, withHost(text, u, "xn--bcher-kva.example", out[0..10]));
 }
 
 /// Whether two URLs have the same origin (RFC 6454): scheme, host without
@@ -409,12 +409,13 @@ fn removeDotSegments(p: []u8) []u8 {
 }
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 
 test "a URL gives its host, port and origin-form target" {
     const u = try parse("https://Git.Example.com:8443/team/repo.git/info/refs?service=git-upload-pack#frag");
     try testing.expect(u.secure);
     try testing.expectEqualStrings("Git.Example.com", u.host);
-    try testing.expectEqual(@as(u16, 8443), u.port);
+    try expect.equal(@as(u16, 8443), u.port);
     try testing.expectEqualStrings("/team/repo.git/info/refs?service=git-upload-pack", u.target);
     const bare = try parse("http://example.com");
     var target_buf: [64]u8 = undefined;
@@ -424,7 +425,7 @@ test "a URL gives its host, port and origin-form target" {
     target = .fixed(&target_buf);
     try (try parse("http://example.com?q=1#f")).writeTarget(&target);
     try testing.expectEqualStrings("/?q=1", target.buffered());
-    try testing.expectEqual(@as(u16, 80), bare.port);
+    try expect.equal(@as(u16, 80), bare.port);
     try testing.expect(bare.defaultPort());
     const v6 = try parse("http://[::1]:8080/a%20b");
     try testing.expectEqualStrings("::1", v6.host);
@@ -441,7 +442,7 @@ test "a URL that could smuggle a byte onto the wire, or names another scheme, is
         for ([_][]const u8{ "http://exa{s}mple.com/", "http://example.com/a{s}b", "http://example.com/?q={s}" }) |shape| {
             const text = try std.mem.replaceOwned(u8, testing.allocator, shape, "{s}", c);
             defer testing.allocator.free(text);
-            testing.expectError(error.InvalidUrl, parse(text)) catch |err| {
+            expect.failure(error.InvalidUrl, parse(text)) catch |err| {
                 std.debug.print("taken: {any}\n", .{text});
                 return err;
             };
@@ -455,9 +456,9 @@ test "a URL that could smuggle a byte onto the wire, or names another scheme, is
         "http:///path",
         "http://ex%41mple.com/",
         "not a url",
-    }) |text| try testing.expectError(error.InvalidUrl, parse(text));
-    try testing.expectError(error.UnsupportedScheme, parse("ftp://example.com/"));
-    try testing.expectError(error.UnsupportedScheme, parse("ws://example.com/"));
+    }) |text| try expect.failure(error.InvalidUrl, parse(text));
+    try expect.failure(error.UnsupportedScheme, parse("ftp://example.com/"));
+    try expect.failure(error.UnsupportedScheme, parse("ws://example.com/"));
 }
 
 test "references resolve as RFC 3986's examples resolve" {
@@ -508,9 +509,9 @@ test "a target's bytes past ASCII are written percent-encoded, the rest as they 
     var named: [64]u8 = undefined;
     try testing.expectEqualStrings("/caf%C3%A9/%41?q=%C3%A9&r=[1]", try u.originTarget(&named));
     const plain = try parse("http://h/a?b");
-    try testing.expectEqual(plain.target.ptr, (try plain.originTarget(&named)).ptr);
+    try expect.equal(plain.target.ptr, (try plain.originTarget(&named)).ptr);
     try testing.expectEqualStrings("/?q", try (try parse("http://h?q")).originTarget(&named));
-    try testing.expectError(error.NoSpaceLeft, u.originTarget(named[0..8]));
+    try expect.failure(error.NoSpaceLeft, u.originTarget(named[0..8]));
 }
 
 test "the forbidden domain code points are the URL Standard's set" {
@@ -518,7 +519,7 @@ test "the forbidden domain code points are the URL Standard's set" {
     for (0..0x80) |i| {
         const c: u8 = @intCast(i);
         const want = c < 0x20 or std.mem.findScalar(u8, set, c) != null;
-        try testing.expectEqual(want, forbiddenDomainCodePoint(c));
+        try expect.equal(want, forbiddenDomainCodePoint(c));
     }
     for ("az09-._~!$&'()*+,;=") |c| try testing.expect(!forbiddenDomainCodePoint(c));
 }
@@ -528,9 +529,9 @@ test "a redirect keeps the request's fragment and encodes what a URL cannot hold
     try testing.expectEqualStrings("https://h/new#top", try resolve("https://h/old#top", "/new", &buf));
     try testing.expectEqualStrings("https://h/a%20b/caf%C3%A9", try resolve("https://h/x", "/a b/caf\xc3\xa9", &buf));
     try testing.expectEqualStrings("http://h", try resolve("http://h", "", &buf));
-    try testing.expectError(error.InvalidUrl, resolve("/relative", "x", &buf));
+    try expect.failure(error.InvalidUrl, resolve("/relative", "x", &buf));
     var tiny: [8]u8 = undefined;
-    try testing.expectError(error.NoSpaceLeft, resolve("http://host/", "/long/path", &tiny));
+    try expect.failure(error.NoSpaceLeft, resolve("http://host/", "/long/path", &tiny));
     try testing.expect(sameOrigin(try parse("http://A.example/x"), try parse("http://a.example:80/y")));
     try testing.expect(!sameOrigin(try parse("http://a.example/"), try parse("https://a.example/")));
     try testing.expect(!sameOrigin(try parse("http://a.example/"), try parse("http://a.example:8080/")));
@@ -569,21 +570,21 @@ test "differential: parse and parts read every text as the standard library's UR
             const text = if (gen.boolean(case.source)) inputs.draw(case, &raw, &seeds, 24) else urlish(case, &raw);
             if (before(text)) |want| {
                 const got = try parse(text);
-                try testing.expectEqual(want.secure, got.secure);
-                try testing.expectEqual(want.port, got.port);
-                try testing.expectEqual(want.host.ptr, got.host.ptr);
-                try testing.expectEqual(want.host.len, got.host.len);
-                try testing.expectEqual(want.target.ptr, got.target.ptr);
-                try testing.expectEqual(want.target.len, got.target.len);
-            } else |err| try testing.expectError(err, parse(text));
+                try expect.equal(want.secure, got.secure);
+                try expect.equal(want.port, got.port);
+                try expect.equal(want.host.ptr, got.host.ptr);
+                try expect.equal(want.host.len, got.host.len);
+                try expect.equal(want.target.ptr, got.target.ptr);
+                try expect.equal(want.target.len, got.target.len);
+            } else |err| try expect.failure(err, parse(text));
             const std_uri = std.Uri.parse(text) catch {
-                try testing.expectError(error.InvalidUrl, parts(text));
+                try expect.failure(error.InvalidUrl, parts(text));
                 return;
             };
             const got = try parts(text);
-            try testing.expectEqual(std_uri.scheme.ptr, got.scheme.ptr);
-            try testing.expectEqual(std_uri.scheme.len, got.scheme.len);
-            try testing.expectEqual(std_uri.port, got.port);
+            try expect.equal(std_uri.scheme.ptr, got.scheme.ptr);
+            try expect.equal(std_uri.scheme.len, got.scheme.len);
+            try expect.equal(std_uri.port, got.port);
             try same(std_uri.user, got.user);
             try same(std_uri.password, got.password);
             try same(std_uri.host, got.host);
@@ -599,12 +600,12 @@ test "differential: parse and parts read every text as the standard library's UR
 
         /// The same component, as written and decoded.
         fn same(want: ?std.Uri.Component, got: ?[]const u8) !void {
-            const w = want orelse return testing.expectEqual(null, got);
+            const w = want orelse return expect.equal(null, got);
             const written = switch (w) {
                 .raw, .percent_encoded => |s| s,
             };
-            try testing.expectEqual(written.ptr, got.?.ptr);
-            try testing.expectEqual(written.len, got.?.len);
+            try expect.equal(written.ptr, got.?.ptr);
+            try expect.equal(written.len, got.?.len);
             var want_buf: [96]u8 = undefined;
             var writer: std.Io.Writer = .fixed(&want_buf);
             try w.formatRaw(&writer);
@@ -645,12 +646,12 @@ test "parts reads a URL's userinfo, bracketed host and port as written" {
     try testing.expectEqualStrings("us%65r", p.user.?);
     try testing.expectEqualStrings("p@ss", p.password.?);
     try testing.expectEqualStrings("[::1]", p.host.?);
-    try testing.expectEqual(@as(?u16, 1080), p.port);
+    try expect.equal(@as(?u16, 1080), p.port);
     try testing.expectEqualStrings("/x?y", p.target);
-    try testing.expectEqual(@as(?[]const u8, null), (try parts("http://u:@h")).password);
-    try testing.expectEqual(@as(?[]const u8, null), (try parts("http:///p")).host);
+    try expect.equal(@as(?[]const u8, null), (try parts("http://u:@h")).password);
+    try expect.equal(@as(?[]const u8, null), (try parts("http:///p")).host);
     for ([_][]const u8{ "http://", "http://?q", "1a://h", "/a:b", "http://]h", "http://[::1", "http://h:x", "http://h:65536", "http://u@:1" }) |text| {
-        try testing.expectError(error.InvalidUrl, parts(text));
+        try expect.failure(error.InvalidUrl, parts(text));
     }
     var buf: [16]u8 = undefined;
     try testing.expectEqualStrings("a b%2%zz%", percentDecode(&buf, "a%20b%2%zz%"));

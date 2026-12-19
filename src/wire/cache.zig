@@ -338,6 +338,7 @@ pub fn use(kind: Kind, stored: *const fields.Headers, life: u32, current_age: u3
 }
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 
 fn headersOf(list: []const fields.Field) fields.Headers {
     return .init(list);
@@ -345,26 +346,26 @@ fn headersOf(list: []const fields.Field) fields.Headers {
 
 test "directives are read with their values, quoted or not, names without case" {
     const r = parse("Max-Age=\"600\", no-cache=\"Set-Cookie, X\", public, stale-if-error=86400, unknown=1, immutable");
-    try testing.expectEqual(@as(?u32, 600), r.max_age);
+    try expect.equal(@as(?u32, 600), r.max_age);
     try testing.expect(r.no_cache and r.public and r.immutable);
-    try testing.expectEqual(@as(?u32, 86400), r.stale_if_error);
+    try expect.equal(@as(?u32, 86400), r.stale_if_error);
     try testing.expect(!r.conflicting);
     var it: Iterator = .init("a, b=\"x,y\" ,c=1");
     try testing.expectEqualStrings("a", it.next().?.name);
     try testing.expectEqualStrings("x,y", it.next().?.value.?);
     try testing.expectEqualStrings("1", it.next().?.value.?);
-    try testing.expectEqual(@as(?Directive, null), it.next());
+    try expect.equal(@as(?Directive, null), it.next());
 }
 
 test "seconds past 2^31 are capped; a bad or repeated value makes the response stale" {
-    try testing.expectEqual(@as(?u32, max_seconds), parse("max-age=99999999999999999999").max_age);
-    try testing.expectEqual(@as(?u32, null), deltaSeconds("-1"));
-    try testing.expectEqual(@as(?u32, null), deltaSeconds("1.5"));
+    try expect.equal(@as(?u32, max_seconds), parse("max-age=99999999999999999999").max_age);
+    try expect.equal(@as(?u32, null), deltaSeconds("-1"));
+    try expect.equal(@as(?u32, null), deltaSeconds("1.5"));
     try testing.expect(parse("max-age=abc").conflicting);
     try testing.expect(parse("max-age").conflicting);
     const twice = parse("max-age=60, max-age=3600");
     try testing.expect(twice.conflicting);
-    try testing.expectEqual(@as(?u32, 60), twice.max_age);
+    try expect.equal(@as(?u32, 60), twice.max_age);
 }
 
 test "a private cache's freshness: max-age less Age, else Expires less Date, none under no-store" {
@@ -373,20 +374,20 @@ test "a private cache's freshness: max-age less Age, else Expires less Date, non
         .{ .name = "cache-control", .value = "max-age=3600" },
         .{ .name = "Age", .value = "100" },
     });
-    try testing.expectEqual(@as(?u32, 3500), freshFor(&h));
+    try expect.equal(@as(?u32, 3500), freshFor(&h));
     const expires = headersOf(&.{
         .{ .name = "Date", .value = "Sun, 06 Nov 1994 08:49:37 GMT" },
         .{ .name = "Expires", .value = "Sun, 06 Nov 1994 09:49:37 GMT" },
     });
-    try testing.expectEqual(@as(?u32, 3600), freshFor(&expires));
+    try expect.equal(@as(?u32, 3600), freshFor(&expires));
     const past = headersOf(&.{.{ .name = "Expires", .value = "0" }});
-    try testing.expectEqual(@as(?u32, 0), freshFor(&past));
+    try expect.equal(@as(?u32, 0), freshFor(&past));
     const none = headersOf(&.{.{ .name = "Content-Type", .value = "application/json" }});
-    try testing.expectEqual(@as(?u32, null), freshFor(&none));
+    try expect.equal(@as(?u32, null), freshFor(&none));
     const store = headersOf(&.{.{ .name = "Cache-Control", .value = "no-store, max-age=60" }});
-    try testing.expectEqual(@as(?u32, 0), freshFor(&store));
+    try expect.equal(@as(?u32, 0), freshFor(&store));
     const old = headersOf(&.{ .{ .name = "Cache-Control", .value = "max-age=60" }, .{ .name = "Age", .value = "90" } });
-    try testing.expectEqual(@as(?u32, 0), freshFor(&old));
+    try expect.equal(@as(?u32, 0), freshFor(&old));
 }
 
 test "fuzz: any Cache-Control value reads without fault, and its lifetime never exceeds max-age" {
@@ -401,7 +402,7 @@ test "fuzz: any Cache-Control value reads without fault, and its lifetime never 
             const h = headersOf(&.{.{ .name = "Cache-Control", .value = text }});
             const fresh = freshFor(&h);
             if (r.max_age) |max| try testing.expect(fresh.? <= max);
-            if (r.no_store or r.conflicting) try testing.expectEqual(@as(?u32, 0), fresh);
+            if (r.no_store or r.conflicting) try expect.equal(@as(?u32, 0), fresh);
         }
     }.one, .{});
 }
@@ -409,9 +410,9 @@ test "fuzz: any Cache-Control value reads without fault, and its lifetime never 
 test "a request's directives, Pragma's no-cache with none, a bad value read strictly" {
     const h = headersOf(&.{.{ .name = "Cache-Control", .value = "max-age=60, max-stale, min-fresh=5, only-if-cached" }});
     const r = readRequest(&h);
-    try testing.expectEqual(@as(?u32, 60), r.max_age);
-    try testing.expectEqual(@as(?u32, max_seconds), r.max_stale);
-    try testing.expectEqual(@as(?u32, 5), r.min_fresh);
+    try expect.equal(@as(?u32, 60), r.max_age);
+    try expect.equal(@as(?u32, max_seconds), r.max_stale);
+    try expect.equal(@as(?u32, 5), r.min_fresh);
     try testing.expect(r.only_if_cached and !r.no_cache);
     const pragma = headersOf(&.{.{ .name = "Pragma", .value = "no-cache" }});
     try testing.expect(readRequest(&pragma).no_cache);
@@ -419,9 +420,9 @@ test "a request's directives, Pragma's no-cache with none, a bad value read stri
     try testing.expect(!readRequest(&both).no_cache);
     const bad = headersOf(&.{.{ .name = "Cache-Control", .value = "max-age=x, max-stale=y, min-fresh=z" }});
     const strict = readRequest(&bad);
-    try testing.expectEqual(@as(?u32, 0), strict.max_age);
-    try testing.expectEqual(@as(?u32, 0), strict.max_stale);
-    try testing.expectEqual(@as(?u32, max_seconds), strict.min_fresh);
+    try expect.equal(@as(?u32, 0), strict.max_age);
+    try expect.equal(@as(?u32, 0), strict.max_stale);
+    try expect.equal(@as(?u32, max_seconds), strict.min_fresh);
 }
 
 test "what may be stored: GET, a final understood status, no no-store, a shared cache's private and Authorization" {
@@ -450,17 +451,17 @@ test "what may be stored: GET, a final understood status, no no-store, a shared 
 
 test "a lifetime from s-maxage for a shared cache, max-age, Expires less Date, and the heuristic" {
     const both = headersOf(&.{.{ .name = "Cache-Control", .value = "max-age=60, s-maxage=600" }});
-    try testing.expectEqual(@as(?u32, 600), lifetime(.shared, 200, &both, 86400));
-    try testing.expectEqual(@as(?u32, 60), lifetime(.private, 200, &both, 86400));
+    try expect.equal(@as(?u32, 600), lifetime(.shared, 200, &both, 86400));
+    try expect.equal(@as(?u32, 60), lifetime(.private, 200, &both, 86400));
     const modified = headersOf(&.{
         .{ .name = "Date", .value = "Sun, 06 Nov 1994 08:49:37 GMT" },
         .{ .name = "Last-Modified", .value = "Fri, 04 Nov 1994 08:49:37 GMT" },
     });
     // Two days since modified: a tenth is 17280 s, under the cap.
-    try testing.expectEqual(@as(?u32, 17280), lifetime(.private, 200, &modified, 86400));
-    try testing.expectEqual(@as(?u32, 3600), lifetime(.private, 200, &modified, 3600));
-    try testing.expectEqual(@as(?u32, null), lifetime(.private, 302, &modified, 86400));
-    try testing.expectEqual(@as(?u32, null), lifetime(.private, 200, &headersOf(&.{}), 86400));
+    try expect.equal(@as(?u32, 17280), lifetime(.private, 200, &modified, 86400));
+    try expect.equal(@as(?u32, 3600), lifetime(.private, 200, &modified, 3600));
+    try expect.equal(@as(?u32, null), lifetime(.private, 302, &modified, 86400));
+    try expect.equal(@as(?u32, null), lifetime(.private, 200, &headersOf(&.{}), 86400));
 }
 
 test "the current age: the larger of the apparent and the corrected age, plus the time resident" {
@@ -471,30 +472,30 @@ test "the current age: the larger of the apparent and the corrected age, plus th
     const dated = date.parse("Sun, 06 Nov 1994 08:49:37 GMT").?;
     // Arrived 30 s after its Date, asked for 2 s before: apparent 30, corrected 12.
     const times: Times = .{ .requested = dated.saturatingAdd(.fromRaw(28)), .received = dated.saturatingAdd(.fromRaw(30)) };
-    try testing.expectEqual(@as(u32, 30), currentAge(&h, times, dated.saturatingAdd(.fromRaw(30))));
-    try testing.expectEqual(@as(u32, 130), currentAge(&h, times, dated.saturatingAdd(.fromRaw(130))));
+    try expect.equal(@as(u32, 30), currentAge(&h, times, dated.saturatingAdd(.fromRaw(30))));
+    try expect.equal(@as(u32, 130), currentAge(&h, times, dated.saturatingAdd(.fromRaw(130))));
     // A Date in the future of arrival: the corrected age stands.
     const early: Times = .{ .requested = dated.saturatingSub(.fromRaw(5)), .received = dated.saturatingSub(.fromRaw(3)) };
-    try testing.expectEqual(@as(u32, 12), currentAge(&h, early, dated.saturatingSub(.fromRaw(3))));
+    try expect.equal(@as(u32, 12), currentAge(&h, early, dated.saturatingSub(.fromRaw(3))));
 }
 
 test "a stored response's use: fresh, stale under max-stale, revalidated under no-cache, max-age, min-fresh and must-revalidate" {
     const plain = headersOf(&.{.{ .name = "Cache-Control", .value = "max-age=100" }});
-    try testing.expectEqual(Use.fresh, use(.private, &plain, 100, 50, .{}));
-    try testing.expectEqual(Use.revalidate, use(.private, &plain, 100, 150, .{}));
-    try testing.expectEqual(Use.stale, use(.private, &plain, 100, 150, .{ .max_stale = 60 }));
-    try testing.expectEqual(Use.revalidate, use(.private, &plain, 100, 150, .{ .max_stale = 40 }));
-    try testing.expectEqual(Use.revalidate, use(.private, &plain, 100, 50, .{ .no_cache = true }));
-    try testing.expectEqual(Use.revalidate, use(.private, &plain, 100, 50, .{ .max_age = 40 }));
-    try testing.expectEqual(Use.revalidate, use(.private, &plain, 100, 50, .{ .min_fresh = 60 }));
-    try testing.expectEqual(Use.fresh, use(.private, &plain, 100, 50, .{ .min_fresh = 40 }));
+    try expect.equal(Use.fresh, use(.private, &plain, 100, 50, .{}));
+    try expect.equal(Use.revalidate, use(.private, &plain, 100, 150, .{}));
+    try expect.equal(Use.stale, use(.private, &plain, 100, 150, .{ .max_stale = 60 }));
+    try expect.equal(Use.revalidate, use(.private, &plain, 100, 150, .{ .max_stale = 40 }));
+    try expect.equal(Use.revalidate, use(.private, &plain, 100, 50, .{ .no_cache = true }));
+    try expect.equal(Use.revalidate, use(.private, &plain, 100, 50, .{ .max_age = 40 }));
+    try expect.equal(Use.revalidate, use(.private, &plain, 100, 50, .{ .min_fresh = 60 }));
+    try expect.equal(Use.fresh, use(.private, &plain, 100, 50, .{ .min_fresh = 40 }));
     const must = headersOf(&.{.{ .name = "Cache-Control", .value = "max-age=100, must-revalidate" }});
-    try testing.expectEqual(Use.revalidate, use(.private, &must, 100, 150, .{ .max_stale = max_seconds }));
+    try expect.equal(Use.revalidate, use(.private, &must, 100, 150, .{ .max_stale = max_seconds }));
     const proxy = headersOf(&.{.{ .name = "Cache-Control", .value = "max-age=100, proxy-revalidate" }});
-    try testing.expectEqual(Use.stale, use(.private, &proxy, 100, 150, .{ .max_stale = max_seconds }));
-    try testing.expectEqual(Use.revalidate, use(.shared, &proxy, 100, 150, .{ .max_stale = max_seconds }));
+    try expect.equal(Use.stale, use(.private, &proxy, 100, 150, .{ .max_stale = max_seconds }));
+    try expect.equal(Use.revalidate, use(.shared, &proxy, 100, 150, .{ .max_stale = max_seconds }));
     const no_cache = headersOf(&.{.{ .name = "Cache-Control", .value = "no-cache, max-age=100" }});
-    try testing.expectEqual(Use.revalidate, use(.private, &no_cache, 100, 1, .{}));
+    try expect.equal(Use.revalidate, use(.private, &no_cache, 100, 1, .{}));
 }
 
 test "fuzz: any request Cache-Control reads without fault, and a stored response's use never serves past what it allows" {

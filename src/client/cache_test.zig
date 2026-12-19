@@ -4,6 +4,7 @@
 const std = @import("std");
 const Io = std.Io;
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 const test_io = @import("../testing/io.zig");
 const Client = @import("Client.zig");
 const Cache = @import("Cache.zig");
@@ -65,8 +66,8 @@ fn get(f: *Fixture, io: Io, url: []const u8, headers: []const std.http.Header) !
 
 fn expectGot(got: Got, status: u16, cache: Response.CacheStatus, body: []const u8) !void {
     defer testing.allocator.free(got.body);
-    try testing.expectEqual(status, got.status);
-    try testing.expectEqual(cache, got.cache);
+    try expect.equal(status, got.status);
+    try expect.equal(cache, got.cache);
     try testing.expectEqualStrings(body, got.body);
 }
 
@@ -86,13 +87,13 @@ fn freshServed(kind: Kind) !void {
     try expectGot(try get(&f, io, url, &.{}), 200, .miss, "one");
     var response = try f.client.send(io, .{ .url = url });
     defer response.deinit(io);
-    try testing.expectEqual(Response.CacheStatus.hit, response.cache);
+    try expect.equal(Response.CacheStatus.hit, response.cache);
     try testing.expect(response.headers.get("age") != null);
     try testing.expectEqualStrings("3", response.headers.get("content-length").?);
     const body = try response.collect(testing.allocator, io, .limited(64));
     defer testing.allocator.free(body);
     try testing.expectEqualStrings("one", body);
-    try testing.expectEqual(@as(u64, 1), server.requests.load(.monotonic).raw());
+    try expect.equal(@as(u64, 1), server.requests.load(.monotonic).raw());
 }
 
 /// A body far past what a response's reader holds, so one read in part
@@ -119,7 +120,7 @@ fn partNeverStored(kind: Kind) !void {
         try response.reader(io).readSliceAll(&two);
     }
     try expectGot(try get(&f, io, url, &.{}), 200, .miss, &large);
-    try testing.expectEqual(@as(u64, 2), server.requests.load(.monotonic).raw());
+    try expect.equal(@as(u64, 2), server.requests.load(.monotonic).raw());
     // Read whole, it is.
     try expectGot(try get(&f, io, url, &.{}), 200, .hit, &large);
 
@@ -129,7 +130,7 @@ fn partNeverStored(kind: Kind) !void {
     const nurl = never.url(&nbuf, "/");
     try expectGot(try get(&f, io, nurl, &.{}), 200, .miss, "no");
     try expectGot(try get(&f, io, nurl, &.{}), 200, .miss, "no");
-    try testing.expectEqual(@as(u64, 2), never.requests.load(.monotonic).raw());
+    try expect.equal(@as(u64, 2), never.requests.load(.monotonic).raw());
 }
 
 /// An origin with an entity tag: a 200 stale at once, then 304s to a
@@ -159,8 +160,8 @@ fn revalidated(kind: Kind) !void {
     {
         var response = try f.client.send(io, .{ .url = url });
         defer response.deinit(io);
-        try testing.expectEqual(Response.CacheStatus.revalidated, response.cache);
-        try testing.expectEqual(@as(u16, 200), @backingInt(response.status));
+        try expect.equal(Response.CacheStatus.revalidated, response.cache);
+        try expect.equal(@as(u16, 200), @backingInt(response.status));
         try testing.expectEqualStrings("yes", response.headers.get("x-checked").?);
         const body = try response.collect(testing.allocator, io, .limited(64));
         defer testing.allocator.free(body);
@@ -171,7 +172,7 @@ fn revalidated(kind: Kind) !void {
     try testing.expect(std.mem.find(u8, seen, "If-None-Match: \"v1\"\r\n") != null);
     // The 304's max-age is the variant's now.
     try expectGot(try get(&f, io, url, &.{}), 200, .hit, "one");
-    try testing.expectEqual(@as(u64, 2), server.requests.load(.monotonic).raw());
+    try expect.equal(@as(u64, 2), server.requests.load(.monotonic).raw());
 }
 
 /// An origin whose answer varies by language.
@@ -203,7 +204,7 @@ fn varyVariants(kind: Kind) !void {
     try expectGot(try get(&f, io, url, en), 200, .hit, "hello");
     try expectGot(try get(&f, io, url, fr), 200, .hit, "bonjour");
     try expectGot(try get(&f, io, url, &.{}), 200, .miss, "hello");
-    try testing.expectEqual(@as(u64, 3), server.requests.load(.monotonic).raw());
+    try expect.equal(@as(u64, 3), server.requests.load(.monotonic).raw());
 }
 
 test "an unsafe method's success removes what is stored for its URL" {
@@ -226,7 +227,7 @@ fn unsafeRemoves(kind: Kind) !void {
         response.deinit(io);
     }
     try expectGot(try get(&f, io, url, &.{}), 200, .miss, "ok");
-    try testing.expectEqual(@as(u64, 3), server.requests.load(.monotonic).raw());
+    try expect.equal(@as(u64, 3), server.requests.load(.monotonic).raw());
 }
 
 test "only-if-cached with nothing stored is a 504 the cache makes, and the server is never asked" {
@@ -242,7 +243,7 @@ fn onlyIfCached(kind: Kind) !void {
     defer f.deinit(io);
     var buf: [64]u8 = undefined;
     try expectGot(try get(&f, io, server.url(&buf, "/none"), &.{.{ .name = "Cache-Control", .value = "only-if-cached" }}), 504, .synthesized, "");
-    try testing.expectEqual(@as(u64, 0), server.requests.load(.monotonic).raw());
+    try expect.equal(@as(u64, 0), server.requests.load(.monotonic).raw());
 }
 
 /// An origin that answers once, then fails.
@@ -288,11 +289,11 @@ test "a store keeps no more than its bound, the least recently used evicted" {
         try store.commit(io, w);
     }
     var out: [Cache.max_variants]Cache.Entry = undefined;
-    try testing.expectEqual(@as(usize, 0), try store.lookup(io, "a", &out));
+    try expect.equal(@as(usize, 0), try store.lookup(io, "a", &out));
     const n = try store.lookup(io, "c", &out);
-    try testing.expectEqual(@as(usize, 1), n);
+    try expect.equal(@as(usize, 1), n);
     // A variant held while it is removed stays readable until released.
     try store.remove(io, "c");
-    try testing.expectEqual(@as(usize, 200), out[0].body.bytes.len);
+    try expect.equal(@as(usize, 200), out[0].body.bytes.len);
     store.release(io, &out[0]);
 }

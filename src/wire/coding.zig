@@ -133,7 +133,7 @@ pub const Codings = struct {
     }
 };
 
-const testing = std.testing;
+const expect = @import("shakedown").expect;
 const Field = @import("fields.zig").Field;
 
 test "codings are read in the order they were applied, identity left out" {
@@ -143,23 +143,23 @@ test "codings are read in the order they were applied, identity left out" {
     };
     const h: Headers = .init(&fields);
     const c = try Codings.of(&h);
-    try testing.expectEqualSlices(ContentCoding, &.{ .gzip, .gzip }, c.slice());
+    try expect.equalSlices(ContentCoding, &.{ .gzip, .gzip }, c.slice());
     const unknown = [_]Field{.{ .name = "Content-Encoding", .value = "snappy" }};
-    try testing.expectError(error.UnknownCoding, Codings.of(&Headers.init(&unknown)));
+    try expect.failure(error.UnknownCoding, Codings.of(&Headers.init(&unknown)));
     const many = [_]Field{.{ .name = "Content-Encoding", .value = "gzip, br, zstd, deflate, gzip" }};
-    try testing.expectError(error.TooManyCodings, Codings.of(&Headers.init(&many)));
-    try testing.expectEqual(ContentCoding.br, ContentCoding.parse("BR").?);
-    try testing.expectEqual(null, ContentCoding.parse("gzip2"));
+    try expect.failure(error.TooManyCodings, Codings.of(&Headers.init(&many)));
+    try expect.equal(ContentCoding.br, ContentCoding.parse("BR").?);
+    try expect.equal(null, ContentCoding.parse("gzip2"));
 }
 
 test "a coding is chosen by the client's weights, then the server's order" {
     const offered: []const ContentCoding = &.{ .zstd, .gzip };
-    try testing.expectEqual(ContentCoding.zstd, negotiate("gzip, deflate, br, zstd", offered).?);
-    try testing.expectEqual(ContentCoding.gzip, negotiate("gzip;q=1.0, zstd;q=0.5", offered).?);
-    try testing.expectEqual(ContentCoding.gzip, negotiate("zstd;q=0, *", offered).?);
-    try testing.expectEqual(null, negotiate("br", offered));
-    try testing.expectEqual(null, negotiate("gzip;q=0, zstd;q=0.000", offered));
-    try testing.expectEqual(null, negotiate(null, offered));
-    try testing.expectEqual(ContentCoding.zstd, negotiate("*;q=0.1", offered).?);
-    try testing.expectEqual(ContentCoding.gzip, negotiate("x-gzip", offered).?);
+    try expect.equal(ContentCoding.zstd, negotiate("gzip, deflate, br, zstd", offered).?);
+    try expect.equal(ContentCoding.gzip, negotiate("gzip;q=1.0, zstd;q=0.5", offered).?);
+    try expect.equal(ContentCoding.gzip, negotiate("zstd;q=0, *", offered).?);
+    try expect.equal(null, negotiate("br", offered));
+    try expect.equal(null, negotiate("gzip;q=0, zstd;q=0.000", offered));
+    try expect.equal(null, negotiate(null, offered));
+    try expect.equal(ContentCoding.zstd, negotiate("*;q=0.1", offered).?);
+    try expect.equal(ContentCoding.gzip, negotiate("x-gzip", offered).?);
 }

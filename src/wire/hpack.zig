@@ -438,6 +438,7 @@ fn writeString(w: *Io.Writer, text: []const u8) Io.Writer.Error!void {
 }
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 
 fn fromHex(comptime hex: []const u8) [hex.len / 2]u8 {
     var out: [hex.len / 2]u8 = undefined;
@@ -456,12 +457,12 @@ test "RFC 7541's examples decode: a literal indexed under a new name, and Huffma
     const got = try d.decode(&c21, &out, &fields);
     try testing.expectEqualStrings("custom-key", got[0].name);
     try testing.expectEqualStrings("custom-header", got[0].value);
-    try testing.expectEqual(@as(usize, 55), d.table.size);
+    try expect.equal(@as(usize, 55), d.table.size);
     // C.4.1, a fresh decoder.
     var d2: Decoder = .init(.init(&bytes, &entries, 4096));
     const c41 = fromHex("828684418cf1e3c2e5f23a6ba0ab90f4ff");
     const req = try d2.decode(&c41, &out, &fields);
-    try testing.expectEqual(@as(usize, 4), req.len);
+    try expect.equal(@as(usize, 4), req.len);
     try testing.expectEqualStrings(":authority", req[3].name);
     try testing.expectEqualStrings("www.example.com", req[3].value);
     // C.4.2: the authority from the table, and a Huffman-coded value.
@@ -495,13 +496,13 @@ test "what the encoder writes the decoder reads, across blocks, with a small tab
         var w: Io.Writer = .fixed(&block);
         try e.encode(&w, &sent);
         const got = try d.decode(w.buffered(), &out, &fields);
-        try testing.expectEqual(sent.len, got.len);
+        try expect.equal(sent.len, got.len);
         for (sent, got) |s, g| {
             try testing.expectEqualStrings(s.name, g.name);
             try testing.expectEqualStrings(s.value, g.value);
-            try testing.expectEqual(s.never_index, g.never_index);
+            try expect.equal(s.never_index, g.never_index);
         }
-        try testing.expectEqual(e.table.size, d.table.size);
+        try expect.equal(e.table.size, d.table.size);
     }
 }
 
@@ -511,18 +512,18 @@ test "broken blocks are refused, and a block past its buffer is too large" {
     var d: Decoder = .init(.init(&bytes, &entries, 4096));
     var out: [8]u8 = undefined;
     var fields: [4]Field = undefined;
-    try testing.expectError(error.Compression, d.decode(&.{0x80}, &out, &fields));
-    try testing.expectError(error.Compression, d.decode(&.{0xbf}, &out, &fields));
-    try testing.expectError(error.Compression, d.decode(&.{ 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f }, &out, &fields));
-    try testing.expectError(error.Compression, d.decode(&.{ 0x3f, 0xe2, 0x1f }, &out, &fields));
-    try testing.expectError(error.HeaderListTooLarge, d.decode(&fromHex("400a637573746f6d2d6b65790d637573746f6d2d686561646572"), &out, &fields));
+    try expect.failure(error.Compression, d.decode(&.{0x80}, &out, &fields));
+    try expect.failure(error.Compression, d.decode(&.{0xbf}, &out, &fields));
+    try expect.failure(error.Compression, d.decode(&.{ 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f }, &out, &fields));
+    try expect.failure(error.Compression, d.decode(&.{ 0x3f, 0xe2, 0x1f }, &out, &fields));
+    try expect.failure(error.HeaderListTooLarge, d.decode(&fromHex("400a637573746f6d2d6b65790d637573746f6d2d686561646572"), &out, &fields));
     // A Huffman string padded with a zero bit.
     var out2: [64]u8 = undefined;
-    try testing.expectError(error.Compression, huffmanDecode(&.{0x00}, &out2));
+    try expect.failure(error.Compression, huffmanDecode(&.{0x00}, &out2));
     var enc: [64]u8 = undefined;
     var w: Io.Writer = .fixed(&enc);
     try huffmanEncode(&w, "www.example.com");
-    try testing.expectEqualSlices(u8, &fromHex("f1e3c2e5f23a6ba0ab90f4ff"), w.buffered());
+    try expect.equalSlices(u8, &fromHex("f1e3c2e5f23a6ba0ab90f4ff"), w.buffered());
 }
 
 test "fuzz: any block decodes or is refused, and what the encoder writes decodes back" {
@@ -559,10 +560,10 @@ test "fuzz: any block decodes or is refused, and what the encoder writes decodes
             var w: Io.Writer = .fixed(&wire_buf);
             try e.encode(&w, sent[0..count]);
             const got = try d2.decode(w.buffered(), &out, &fields);
-            try testing.expectEqual(count, got.len);
+            try expect.equal(count, got.len);
             for (sent[0..count], got) |a, b| {
                 try testing.expectEqualStrings(a.name, b.name);
-                try testing.expectEqualSlices(u8, a.value, b.value);
+                try expect.equalSlices(u8, a.value, b.value);
             }
         }
         const gen = shakedown.gen;

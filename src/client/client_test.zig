@@ -4,6 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 const test_io = @import("../testing/io.zig");
 const Client = @import("Client.zig");
 const Server = @import("../testing/Server.zig");
@@ -37,11 +38,11 @@ test "requests to one server go over one kept connection" {
                 try testing.expectEqualStrings("ok", body);
             }
             const stats = client.stats();
-            try testing.expectEqual(@as(u64, 1), stats.connections_opened);
-            try testing.expectEqual(@as(u64, 19), stats.reused);
-            try testing.expectEqual(@as(u32, 1), stats.idle);
-            try testing.expectEqual(@as(u32, 0), stats.in_use);
-            try testing.expectEqual(@as(u64, 1), server.accepted.load(.monotonic).raw());
+            try expect.equal(@as(u64, 1), stats.connections_opened);
+            try expect.equal(@as(u64, 19), stats.reused);
+            try expect.equal(@as(u32, 1), stats.idle);
+            try expect.equal(@as(u32, 0), stats.in_use);
+            try expect.equal(@as(u64, 1), server.accepted.load(.monotonic).raw());
         }
     }.inSim, .{});
 }
@@ -68,17 +69,17 @@ test "a request's head is written exactly, with nothing unchecked" {
             const want = try std.mem.print(&want_buf, "POST /repo.git/git-upload-pack?x=1 HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nUser-Agent: uplink-test\r\nGit-Protocol: version=2\r\nContent-Length: 4\r\n\r\n0000", .{server.port});
             try testing.expectEqualStrings(want, seen);
             for ([_][]const u8{ "X: a\r\nInjected: b", "a\x00b" }) |value| {
-                try testing.expectError(error.InvalidHeader, client.send(io, .{ .url = server.url(&buf, "/"), .headers = &.{.{ .name = "X", .value = value }} }));
+                try expect.failure(error.InvalidHeader, client.send(io, .{ .url = server.url(&buf, "/"), .headers = &.{.{ .name = "X", .value = value }} }));
             }
-            try testing.expectError(error.InvalidHeader, client.send(io, .{ .url = server.url(&buf, "/"), .headers = &.{.{ .name = "Host", .value = "evil" }} }));
-            try testing.expectError(error.InvalidUrl, client.send(io, .{ .url = "http://127.0.0.1/a b" }));
+            try expect.failure(error.InvalidHeader, client.send(io, .{ .url = server.url(&buf, "/"), .headers = &.{.{ .name = "Host", .value = "evil" }} }));
+            try expect.failure(error.InvalidUrl, client.send(io, .{ .url = "http://127.0.0.1/a b" }));
             // A tab is refused in the target, and in the host before IDNA reads it (its URL
             // mode passes a tab).
             for ([_][]const u8{ "http://127.0.0.1/a\tb", "http://127.0.0.1/?q=\t", "http://exa\tmple.com/" }) |text| {
-                try testing.expectError(error.InvalidUrl, client.send(io, .{ .url = text }));
+                try expect.failure(error.InvalidUrl, client.send(io, .{ .url = text }));
             }
-            try testing.expectError(error.UnsupportedScheme, client.send(io, .{ .url = "ftp://127.0.0.1/" }));
-            try testing.expectEqual(@as(u64, 1), server.requests.load(.monotonic).raw());
+            try expect.failure(error.UnsupportedScheme, client.send(io, .{ .url = "ftp://127.0.0.1/" }));
+            try expect.equal(@as(u64, 1), server.requests.load(.monotonic).raw());
         }
     }.inSim, .{});
 }
@@ -110,14 +111,14 @@ test "an extended CONNECT on a connection in HTTP/1.1 is refused with nothing se
             var client: Client = .init(testing.allocator, .{});
             defer client.deinit(io);
             var buf: [64]u8 = undefined;
-            try testing.expectError(error.ExtendedConnectUnsupported, client.send(io, .{ .method = .connect, .url = server.url(&buf, "/"), .protocol = "websocket" }));
-            try testing.expectError(error.InvalidHeader, client.send(io, .{ .url = server.url(&buf, "/"), .protocol = "websocket" }));
-            try testing.expectError(error.InvalidHeader, client.send(io, .{ .method = .connect, .url = server.url(&buf, "/"), .protocol = "web socket" }));
+            try expect.failure(error.ExtendedConnectUnsupported, client.send(io, .{ .method = .connect, .url = server.url(&buf, "/"), .protocol = "websocket" }));
+            try expect.failure(error.InvalidHeader, client.send(io, .{ .url = server.url(&buf, "/"), .protocol = "websocket" }));
+            try expect.failure(error.InvalidHeader, client.send(io, .{ .method = .connect, .url = server.url(&buf, "/"), .protocol = "web socket" }));
             const body = try get(&client, io, server.url(&buf, "/"));
             defer testing.allocator.free(body);
             try testing.expectEqualStrings("ok", body);
-            try testing.expectEqual(@as(u64, 1), server.requests.load(.monotonic).raw());
-            try testing.expectEqual(@as(u64, 1), client.stats().connections_opened);
+            try expect.equal(@as(u64, 1), server.requests.load(.monotonic).raw());
+            try expect.equal(@as(u64, 1), client.stats().connections_opened);
         }
     }.inSim, .{});
 }
@@ -133,11 +134,11 @@ test "a 101 not taken over gives its connection to no later request" {
             var buf: [64]u8 = undefined;
             for (0..2) |_| {
                 var response = try client.send(io, .{ .url = server.url(&buf, "/"), .headers = &.{ .{ .name = "Connection", .value = "Upgrade" }, .{ .name = "Upgrade", .value = "other" } } });
-                try testing.expectEqual(std.http.Status.switching_protocols, response.status);
+                try expect.equal(std.http.Status.switching_protocols, response.status);
                 response.deinit(io);
             }
-            try testing.expectEqual(@as(u64, 2), client.stats().connections_opened);
-            try testing.expectEqual(@as(u32, 0), client.stats().idle);
+            try expect.equal(@as(u64, 2), client.stats().connections_opened);
+            try expect.equal(@as(u32, 0), client.stats().idle);
         }
     }.inSim, .{});
 }
@@ -214,7 +215,7 @@ test "gzip and deflate bodies are decoded, and other codings handed over as they
                     defer gpa.free(body);
                     try testing.expectEqualStrings(text, body);
                 }
-                try testing.expectEqual(@as(u64, 1), client.stats().connections_opened);
+                try expect.equal(@as(u64, 1), client.stats().connections_opened);
                 const seen = try server.received(gpa);
                 defer gpa.free(seen);
                 try testing.expect(std.mem.find(u8, seen, "Accept-Encoding: gzip, deflate, zstd, br\r\n") != null);
@@ -222,13 +223,13 @@ test "gzip and deflate bodies are decoded, and other codings handed over as they
                 defer raw.deinit(io);
                 const undecoded = try get(&raw, io, server.url(&buf, "/"));
                 defer gpa.free(undecoded);
-                try testing.expectEqualSlices(u8, coded, undecoded);
+                try expect.equalSlices(u8, coded, undecoded);
                 // A request that names its own codings reads them as they came.
                 var asked = try client.send(io, .{ .url = server.url(&buf, "/"), .headers = &.{.{ .name = "Accept-Encoding", .value = case[1] }} });
                 defer asked.deinit(io);
                 const kept = try asked.collect(gpa, io, .limited(1 << 20));
                 defer gpa.free(kept);
-                try testing.expectEqualSlices(u8, coded, kept);
+                try expect.equalSlices(u8, coded, kept);
             }
             // `a` in one uncompressed meta-block, as the brotli tool writes it.
             const br = try bodyOf("HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: 5\r\n\r\n\x0b\x00\x80a\x03", .{});
@@ -237,7 +238,7 @@ test "gzip and deflate bodies are decoded, and other codings handed over as they
             // A coding uplink does not read is handed over as it came.
             const other = try bodyOf("HTTP/1.1 200 OK\r\nContent-Encoding: compress\r\nContent-Length: 4\r\n\r\n\x1f\x9d\x90\x61", .{});
             defer gpa.free(other);
-            try testing.expectEqualSlices(u8, "\x1f\x9d\x90\x61", other);
+            try expect.equalSlices(u8, "\x1f\x9d\x90\x61", other);
         }
     }.inSim, .{});
 }
@@ -247,7 +248,7 @@ test "a Brotli window past the client's cap is refused as it is read" {
         fn inSim() !void {
             // WBITS 22 before an empty last meta-block: a window of 4 MiB asked for.
             const head = "HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: 1\r\n\r\n";
-            try testing.expectError(error.BadContentEncoding, bodyOf(head ++ "\x0b", .{ .max_brotli_window = .fromRaw(1 << 20) }));
+            try expect.failure(error.BadContentEncoding, bodyOf(head ++ "\x0b", .{ .max_brotli_window = .fromRaw(1 << 20) }));
         }
     }.inSim, .{});
 }
@@ -274,8 +275,8 @@ test "zstd bodies are decoded, and one whose window passes the client's cap refu
             const megabyte = try bodyOf(head ++ comptime rawFrame(20), .{});
             defer gpa.free(megabyte);
             try testing.expectEqualStrings("hello", megabyte);
-            try testing.expectError(error.BadContentEncoding, bodyOf(head ++ comptime rawFrame(24), .{}));
-            try testing.expectError(error.BadContentEncoding, bodyOf(head ++ comptime rawFrame(20), .{ .max_zstd_window = .fromRaw(512 << 10) }));
+            try expect.failure(error.BadContentEncoding, bodyOf(head ++ comptime rawFrame(24), .{}));
+            try expect.failure(error.BadContentEncoding, bodyOf(head ++ comptime rawFrame(20), .{ .max_zstd_window = .fromRaw(512 << 10) }));
         }
     }.inSim, .{});
 }
@@ -305,8 +306,8 @@ test "a coded body whose checksum is not its data's is refused, and says why" {
             var buf: [64]u8 = undefined;
             var response = try client.send(io, .{ .url = server.url(&buf, "/") });
             defer response.deinit(io);
-            try testing.expectError(error.BadContentEncoding, response.collect(gpa, io, .limited(1 << 20)));
-            try testing.expectEqual(error.ChecksumMismatch, response.decodingFailure().?);
+            try expect.failure(error.BadContentEncoding, response.collect(gpa, io, .limited(1 << 20)));
+            try expect.equal(error.ChecksumMismatch, response.decodingFailure().?);
         }
     }.inSim, .{});
 }
@@ -371,9 +372,9 @@ test "a body read through the caller's buffer is peeked as far as that buffer ho
             const r = response.readerBuffered(io, buffer);
             // A pkt-line is up to 65520 bytes, read whole where it lies.
             const line = try r.peek(65520);
-            try testing.expectEqualSlices(u8, answer[head.len..][0..65520], line);
-            try testing.expectEqual(body_len, try r.discardRemaining());
-            try testing.expectEqual(@as(u32, 1), client.stats().in_use);
+            try expect.equalSlices(u8, answer[head.len..][0..65520], line);
+            try expect.equal(body_len, try r.discardRemaining());
+            try expect.equal(@as(u32, 1), client.stats().in_use);
         }
     }.inSim, .{});
 }
@@ -416,9 +417,9 @@ test "a head longer than the connection's buffer is read, and one past the limit
             try testing.expectEqualStrings("ok", body);
             const big: [70 << 10]u8 = @splat('b');
             const too_long = "HTTP/1.1 200 OK\r\nX-Pad: " ++ big ++ "\r\nContent-Length: 2\r\n\r\nok";
-            try testing.expectError(error.HttpProtocolError, bodyOf(too_long, .{}));
-            try testing.expectError(error.HttpProtocolError, bodyOf("HTTP/1.1 2000 OK\r\nContent-Length: 0\r\n\r\n", .{}));
-            try testing.expectError(error.HttpProtocolError, bodyOf("HTTP/1.1 200 OK\r\nContent-Length: 1_0\r\n\r\n", .{}));
+            try expect.failure(error.HttpProtocolError, bodyOf(too_long, .{}));
+            try expect.failure(error.HttpProtocolError, bodyOf("HTTP/1.1 2000 OK\r\nContent-Length: 0\r\n\r\n", .{}));
+            try expect.failure(error.HttpProtocolError, bodyOf("HTTP/1.1 200 OK\r\nContent-Length: 1_0\r\n\r\n", .{}));
         }
     }.inSim, .{});
 }
@@ -462,9 +463,9 @@ test "a body from a reader goes with its length, or in chunks, and a short one i
                 try testing.expectEqualStrings("true", response.headers.get("x-chunked").?);
             }
             var short: Io.Reader = .fixed("short");
-            try testing.expectError(error.BodyIncomplete, client.send(io, .{ .method = .put, .url = url, .body = .{ .reader = .{ .reader = &short, .length = 10 } } }));
-            try testing.expectError(error.InvalidBody, client.send(io, .{ .url = url, .body = .{ .streamed = .{} } }));
-            try testing.expectEqual(@as(u32, 0), client.stats().in_use);
+            try expect.failure(error.BodyIncomplete, client.send(io, .{ .method = .put, .url = url, .body = .{ .reader = .{ .reader = &short, .length = 10 } } }));
+            try expect.failure(error.InvalidBody, client.send(io, .{ .url = url, .body = .{ .streamed = .{} } }));
+            try expect.equal(@as(u32, 0), client.stats().in_use);
         }
     }.inSim, .{});
 }
@@ -497,22 +498,22 @@ test "a body the caller writes goes exactly at its length, or in chunks" {
                 var response = try out.finish(io);
                 defer response.deinit(io);
                 try testing.expectEqualStrings("true", response.headers.get("x-chunked").?);
-                try testing.expectError(error.ExchangeOver, out.finish(io));
+                try expect.failure(error.ExchangeOver, out.finish(io));
             }
             {
                 var out = try client.begin(io, .{ .method = .post, .url = url, .body = .{ .streamed = .{ .length = 3 } } });
                 defer out.deinit(io);
                 // Past the length: the write fails, and `finish` says why.
-                try testing.expectError(error.WriteFailed, writeAndFlush(out.writer(), "four"));
-                try testing.expectError(error.BodyTooLong, out.finish(io));
+                try expect.failure(error.WriteFailed, writeAndFlush(out.writer(), "four"));
+                try expect.failure(error.BodyTooLong, out.finish(io));
             }
             {
                 var out = try client.begin(io, .{ .method = .post, .url = url, .body = .{ .streamed = .{ .length = 3 } } });
                 defer out.deinit(io);
                 try out.writer().writeAll("tw");
-                try testing.expectError(error.BodyIncomplete, out.finish(io));
+                try expect.failure(error.BodyIncomplete, out.finish(io));
             }
-            try testing.expectEqual(@as(u32, 0), client.stats().in_use);
+            try expect.equal(@as(u32, 0), client.stats().in_use);
         }
     }.inSim, .{});
 }
@@ -539,8 +540,8 @@ test "a body write a cancel stops is Canceled at finish, not a body cut short" {
             defer client.deinit(io);
             var out = try client.begin(io, .{ .method = .post, .url = url, .body = .{ .streamed = .{ .length = body.len } } });
             defer out.deinit(io);
-            try testing.expectError(error.WriteFailed, out.writer().writeAll(body));
-            try testing.expectError(error.Canceled, out.finish(io));
+            try expect.failure(error.WriteFailed, out.writer().writeAll(body));
+            try expect.failure(error.Canceled, out.finish(io));
         }
     }.inSim, .{});
 }
@@ -573,8 +574,8 @@ test "a kept connection the server closed is noticed before it is used, or repla
                     testing.allocator.free(body);
                     try io.sleep(.fromMilliseconds(20), .awake);
                 }
-                try testing.expectEqual(@as(u64, 3), client.stats().connections_opened);
-                try testing.expectEqual(@as(u64, 0), client.stats().reused);
+                try expect.equal(@as(u64, 3), client.stats().connections_opened);
+                try expect.equal(@as(u64, 0), client.stats().reused);
             }
             {
                 // Closed after the request arrived, with no answer: a GET goes
@@ -585,9 +586,9 @@ test "a kept connection the server closed is noticed before it is used, or repla
                 testing.allocator.free(first);
                 const again = try get(&client, io, server.url(&buf, "/keep"));
                 testing.allocator.free(again);
-                try testing.expectEqual(@as(u64, 2), client.stats().connections_opened);
-                try testing.expectError(error.ConnectionFailed, client.send(io, .{ .method = .post, .url = server.url(&buf, "/keep"), .body = .{ .bytes = "x" } }));
-                try testing.expectEqual(@as(u32, 0), client.stats().in_use);
+                try expect.equal(@as(u64, 2), client.stats().connections_opened);
+                try expect.failure(error.ConnectionFailed, client.send(io, .{ .method = .post, .url = server.url(&buf, "/keep"), .body = .{ .bytes = "x" } }));
+                try expect.equal(@as(u32, 0), client.stats().in_use);
             }
         }
     }.inSim, .{});
@@ -603,12 +604,12 @@ test "an answer that stops coming is given up on at the activity timeout, and it
             defer client.deinit(io);
             var buf: [64]u8 = undefined;
             var diagnostics: Diagnostics = .{};
-            try testing.expectError(error.TimedOut, client.send(io, .{ .url = server.url(&buf, "/"), .diagnostics = &diagnostics }));
-            try testing.expectEqual(Diagnostics.Timeout.activity, diagnostics.timeout.?);
-            try testing.expectEqual(Diagnostics.Stage.head, diagnostics.stage);
+            try expect.failure(error.TimedOut, client.send(io, .{ .url = server.url(&buf, "/"), .diagnostics = &diagnostics }));
+            try expect.equal(Diagnostics.Timeout.activity, diagnostics.timeout.?);
+            try expect.equal(Diagnostics.Stage.head, diagnostics.stage);
             const stats = client.stats();
-            try testing.expectEqual(@as(u32, 0), stats.idle);
-            try testing.expectEqual(@as(u32, 0), stats.in_use);
+            try expect.equal(@as(u32, 0), stats.idle);
+            try expect.equal(@as(u32, 0), stats.in_use);
         }
     }.inSim, .{});
 }
@@ -644,7 +645,7 @@ test "with no task to spare, reads are bounded by the Io where it can" {
                 // proved by the transport's own test.
                 return error.SkipZigTest;
             }
-            try testing.expectError(error.TimedOut, client.send(io, .{ .url = server.url(&buf, "/") }));
+            try expect.failure(error.TimedOut, client.send(io, .{ .url = server.url(&buf, "/") }));
         }
     }.inSim, .{});
 }
@@ -702,8 +703,8 @@ test "a request on a warm client allocates nothing" {
                 const n = try response.reader(io).readSliceShort(&body);
                 try testing.expectEqualStrings("ok", body[0..n]);
             }
-            try testing.expectEqual(@as(u64, 0), counting.allocations);
-            try testing.expectEqual(@as(u64, 0), counting.frees);
+            try expect.equal(@as(u64, 0), counting.allocations);
+            try expect.equal(@as(u64, 0), counting.frees);
         }
     }.inSim, .{});
 }
@@ -750,11 +751,11 @@ test "a small exchange on a kept connection is one write and one read, and a loo
         var body: [8]u8 = undefined;
         _ = try response.reader(io).readSliceShort(&body);
     }
-    try testing.expectEqual(@as(u32, 10), counted.state.writes.load(.monotonic));
-    try testing.expectEqual(@as(u32, 10), counted.state.reads.load(.monotonic));
+    try expect.equal(@as(u32, 10), counted.state.writes.load(.monotonic));
+    try expect.equal(@as(u32, 10), counted.state.reads.load(.monotonic));
     // The look is a `recv` that peeks, past the `Io`; Windows has none, and
     // asks the `Io` instead.
-    try testing.expectEqual(@as(u32, if (builtin.target.os.tag == .windows) 10 else 0), counted.state.polls.load(.monotonic));
+    try expect.equal(@as(u32, if (builtin.target.os.tag == .windows) 10 else 0), counted.state.polls.load(.monotonic));
 }
 
 test "a request through an HTTP proxy is sent whole, and the proxy's Digest challenge answered" {
@@ -804,12 +805,12 @@ test "a host with a forbidden domain code point is refused before it reaches an 
                 if (!url_mod.forbiddenDomainCodePoint(c) or std.mem.findScalar(u8, "/?#", c) != null) continue;
                 var host_url: [32]u8 = undefined;
                 const text = try std.mem.print(&host_url, "http://a{c}b.example/", .{c});
-                testing.expectError(error.InvalidUrl, client.send(io, .{ .url = text })) catch |err| {
+                expect.failure(error.InvalidUrl, client.send(io, .{ .url = text })) catch |err| {
                     std.debug.print("host with 0x{x:0>2} taken\n", .{c});
                     return err;
                 };
             }
-            try testing.expectEqual(@as(u64, 0), proxy.accepted.load(.monotonic).raw());
+            try expect.equal(@as(u64, 0), proxy.accepted.load(.monotonic).raw());
         }
     }.inSim, .{});
 }
@@ -828,13 +829,13 @@ test "a proxy is refused by name: schemes not spoken, a refusal, credentials ref
                 var client: Client = .init(gpa, .{ .proxy = .{ .fixed = try Proxy.parse(arena.allocator(), try std.mem.print(&url_buf, "http://a:b@127.0.0.1:{d}", .{proxy.port}), .lowercase) } });
                 defer client.deinit(io);
                 var diagnostics: Diagnostics = .{};
-                try testing.expectError(error.ProxyAuthMethodUnsupported, client.send(io, .{ .url = "https://git.test/", .diagnostics = &diagnostics }));
+                try expect.failure(error.ProxyAuthMethodUnsupported, client.send(io, .{ .url = "https://git.test/", .diagnostics = &diagnostics }));
                 try testing.expectEqualStrings("Negotiate, NTLM", diagnostics.proxy_offered.slice());
-                try testing.expectEqual(@as(?u16, 407), diagnostics.proxy_status);
+                try expect.equal(@as(?u16, 407), diagnostics.proxy_status);
                 diagnostics = .{};
-                try testing.expectError(error.ProxyAuthMethodUnsupported, client.send(io, .{ .url = "http://git.test/", .diagnostics = &diagnostics }));
+                try expect.failure(error.ProxyAuthMethodUnsupported, client.send(io, .{ .url = "http://git.test/", .diagnostics = &diagnostics }));
                 try testing.expectEqualStrings("Negotiate, NTLM", diagnostics.proxy_offered.slice());
-                try testing.expectEqual(@as(u32, 0), client.stats().in_use);
+                try expect.equal(@as(u32, 0), client.stats().in_use);
             }
             {
                 const proxy = try TestProxy.start(gpa, io, .{ .refuse = 403 });
@@ -842,16 +843,16 @@ test "a proxy is refused by name: schemes not spoken, a refusal, credentials ref
                 var client: Client = .init(gpa, .{ .proxy = .{ .fixed = try Proxy.parse(arena.allocator(), try std.mem.print(&url_buf, "127.0.0.1:{d}", .{proxy.port}), .lowercase) } });
                 defer client.deinit(io);
                 var diagnostics: Diagnostics = .{};
-                try testing.expectError(error.ProxyRefused, client.send(io, .{ .url = "https://git.test/", .diagnostics = &diagnostics }));
-                try testing.expectEqual(@as(?u16, 403), diagnostics.proxy_status);
-                try testing.expectEqual(Diagnostics.Stage.tunnel, diagnostics.stage);
+                try expect.failure(error.ProxyRefused, client.send(io, .{ .url = "https://git.test/", .diagnostics = &diagnostics }));
+                try expect.equal(@as(?u16, 403), diagnostics.proxy_status);
+                try expect.equal(Diagnostics.Stage.tunnel, diagnostics.stage);
             }
             {
                 const proxy = try TestProxy.start(gpa, io, .{ .kind = .socks, .credential = "user:right" });
                 defer proxy.stop();
                 var client: Client = .init(gpa, .{ .proxy = .{ .fixed = try Proxy.parse(arena.allocator(), try std.mem.print(&url_buf, "socks5h://user:wrong@127.0.0.1:{d}", .{proxy.port}), .lowercase) } });
                 defer client.deinit(io);
-                try testing.expectError(error.ProxyAuthenticationRequired, client.send(io, .{ .url = "http://git.test/" }));
+                try expect.failure(error.ProxyAuthenticationRequired, client.send(io, .{ .url = "http://git.test/" }));
             }
         }
     }.inSim, .{});
@@ -912,10 +913,10 @@ test "a SOCKS5 refusal is named by its reply code, which the diagnostics keep" {
                 var client: Client = .init(gpa, .{ .proxy = .{ .fixed = try Proxy.parse(arena.allocator(), try std.mem.print(&url_buf, "socks5h://127.0.0.1:{d}", .{proxy.port}), .lowercase) } });
                 defer client.deinit(io);
                 var diagnostics: Diagnostics = .{};
-                try testing.expectError(expected, client.send(io, .{ .url = "http://git.test/", .diagnostics = &diagnostics }));
-                try testing.expectEqual(@as(?u16, @intCast(code)), diagnostics.proxy_status);
-                try testing.expectEqual(Diagnostics.Stage.tunnel, diagnostics.stage);
-                try testing.expectEqual(@as(u32, 0), client.stats().in_use);
+                try expect.failure(expected, client.send(io, .{ .url = "http://git.test/", .diagnostics = &diagnostics }));
+                try expect.equal(@as(?u16, @intCast(code)), diagnostics.proxy_status);
+                try expect.equal(Diagnostics.Stage.tunnel, diagnostics.stage);
+                try expect.equal(@as(u32, 0), client.stats().in_use);
             }
         }
     }.inSim, .{});
@@ -942,8 +943,8 @@ test "a SOCKS negotiation that stalls is given up on at the connect timeout, and
                 });
                 defer client.deinit(io);
                 var diagnostics: Diagnostics = .{};
-                try testing.expectError(error.TimedOut, client.send(io, .{ .url = "http://git.test/", .diagnostics = &diagnostics }));
-                try testing.expectEqual(@as(?Diagnostics.Timeout, case[1]), diagnostics.timeout);
+                try expect.failure(error.TimedOut, client.send(io, .{ .url = "http://git.test/", .diagnostics = &diagnostics }));
+                try expect.equal(@as(?Diagnostics.Timeout, case[1]), diagnostics.timeout);
             }
         }
     }.inSim, .{});

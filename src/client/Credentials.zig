@@ -5,6 +5,7 @@
 //! one, as git's `approve` and `reject` do.
 
 const std = @import("std");
+const expect = @import("shakedown").expect;
 const Io = std.Io;
 const wire = @import("uplink.wire");
 const auth = wire.auth;
@@ -98,5 +99,5 @@ test "a .netrc answers for its machine, and for no other without a default" {
     try std.testing.expectEqualStrings("pa ss", secret.password.password);
     var other = asked;
     other.host = "example.org";
-    try std.testing.expectEqual(null, try c.fill(io, other));
+    try expect.equal(null, try c.fill(io, other));
 }

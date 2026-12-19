@@ -170,16 +170,17 @@ pub fn format(at: Second, out: *[formatted_len]u8) []const u8 {
 }
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 
 test "the three forms of RFC 9110's example name one instant" {
     const want: ?Second = .fromRaw(784111777);
-    try testing.expectEqual(want, parse("Sun, 06 Nov 1994 08:49:37 GMT"));
-    try testing.expectEqual(want, parse("Sunday, 06-Nov-94 08:49:37 GMT"));
-    try testing.expectEqual(want, parse("Sun Nov  6 08:49:37 1994"));
-    try testing.expectEqual(want, parse("  Sun, 06 Nov 1994 08:49:37 UTC "));
-    try testing.expectEqual(@as(?Second, .fromRaw(0)), parse("Thu, 01 Jan 1970 00:00:00 GMT"));
-    try testing.expectEqual(@as(?Second, .fromRaw(1767225600)), parse("Thursday, 01-Jan-26 00:00:00 GMT"));
-    try testing.expectEqual(@as(?Second, .fromRaw(951782400)), parse("Tue Feb 29 00:00:00 2000"));
+    try expect.equal(want, parse("Sun, 06 Nov 1994 08:49:37 GMT"));
+    try expect.equal(want, parse("Sunday, 06-Nov-94 08:49:37 GMT"));
+    try expect.equal(want, parse("Sun Nov  6 08:49:37 1994"));
+    try expect.equal(want, parse("  Sun, 06 Nov 1994 08:49:37 UTC "));
+    try expect.equal(@as(?Second, .fromRaw(0)), parse("Thu, 01 Jan 1970 00:00:00 GMT"));
+    try expect.equal(@as(?Second, .fromRaw(1767225600)), parse("Thursday, 01-Jan-26 00:00:00 GMT"));
+    try expect.equal(@as(?Second, .fromRaw(951782400)), parse("Tue Feb 29 00:00:00 2000"));
 }
 
 test "a date that is not one of the forms, or not a real date, is refused" {
@@ -198,7 +199,7 @@ test "a date that is not one of the forms, or not a real date, is refused" {
         "Sun Nov 31 08:49:37 1994",
         "Mon Feb 29 00:00:00 1900",
     }) |bad| {
-        testing.expectEqual(@as(?Second, null), parse(bad)) catch |err| {
+        expect.equal(@as(?Second, null), parse(bad)) catch |err| {
             std.debug.print("{s}\n", .{bad});
             return err;
         };
@@ -214,7 +215,7 @@ test "a written date reads back as the same second, across the calendar" {
     var prng: std.Random.DefaultPrng = .init(0x0da7e);
     for (0..2000) |_| {
         const s: Second = .fromRaw(prng.random().intRangeAtMost(i64, -2208988800, 4102444800));
-        try testing.expectEqual(@as(?Second, s), parse(format(s, &buf)));
+        try expect.equal(@as(?Second, s), parse(format(s, &buf)));
     }
 }
 
@@ -228,7 +229,7 @@ test "fuzz: any text is a date or is not, and never a crash" {
             const text = inputs.draw(case, &buf, &seeds, 32);
             if (parse(text)) |s| {
                 var out: [formatted_len]u8 = undefined;
-                try testing.expectEqual(@as(?Second, s), parse(format(s, &out)));
+                try expect.equal(@as(?Second, s), parse(format(s, &out)));
             }
         }
     }.one, .{});

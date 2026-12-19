@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 const h1 = @import("h1.zig");
 const fields = @import("fields.zig");
 const reference = @import("../testing/reference_h1.zig");
@@ -38,10 +39,10 @@ fn agree(input: []const u8) !void {
             std.debug.print("refused {any} as {t}; the reference accepts it\n", .{ input, err });
             return error.TestUnexpectedResult;
         }) orelse return error.TestUnexpectedResult;
-        try testing.expectEqual(head.len, parsed.len);
-        try testing.expectEqual(head.status, @backingInt(parsed.head.status));
+        try expect.equal(head.len, parsed.len);
+        try expect.equal(head.status, @backingInt(parsed.head.status));
         try testing.expectEqualStrings(head.reason, parsed.head.reason);
-        try testing.expectEqual(head.fields.len, parsed.head.headers.count());
+        try expect.equal(head.fields.len, parsed.head.headers.count());
         for (head.fields, parsed.head.headers.fields) |want, got| {
             try testing.expectEqualStrings(want.name, got.name);
             try testing.expectEqualStrings(try collapsed(arena, want.value), try collapsed(arena, got.value));
@@ -53,7 +54,7 @@ fn agree(input: []const u8) !void {
                 std.debug.print("refused {any} as {t}; the reference waits for more\n", .{ input, e });
                 return error.TestUnexpectedResult;
             };
-            try testing.expectEqual(null, parsed);
+            try expect.equal(null, parsed);
         },
         error.Invalid => {
             if (ours) |parsed| {

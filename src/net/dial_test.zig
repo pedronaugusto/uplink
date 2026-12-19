@@ -18,6 +18,7 @@ const dialHttps = dialing.dialHttps;
 const dialUnix = dialing.dialUnix;
 const interleave = dialing.interleave;
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 const test_io = @import("../testing/io.zig");
 const shakedown = @import("shakedown");
 
@@ -45,11 +46,11 @@ test "a dial with no task to spare tries a name's addresses one after another" {
     by_address.stream.deinit(io);
     // A timeout no task can keep refuses the dial before it connects, never
     // a connect that waits unbounded.
-    try testing.expectError(error.ConcurrencyUnavailable, dial(serial.io(), "127.0.0.1", port, .{ .timeout = .literal("5s") }));
+    try expect.failure(error.ConcurrencyUnavailable, dial(serial.io(), "127.0.0.1", port, .{ .timeout = .literal("5s") }));
     // A name is looked up on a target that can do it without a task, and
     // refused on one that cannot; it never waits on itself.
     var by_name = dial(serial.io(), "localhost", port, .{}) catch |err| {
-        try testing.expectEqual(error.ConcurrencyUnavailable, err);
+        try expect.equal(error.ConcurrencyUnavailable, err);
         return;
     };
     by_name.stream.deinit(io);
@@ -88,7 +89,7 @@ test "a connection expires at its controlled connect deadline and cancels the at
             try testing.expect(!Hang.canceled.load(.acquire));
             clock.advance(.fromMilliseconds(1));
             task.await(test_io.io());
-            try testing.expectError(error.TimedOut, result);
+            try expect.failure(error.TimedOut, result);
             try testing.expect(Hang.canceled.load(.acquire));
         }
     }.inSim, .{});
@@ -159,9 +160,9 @@ test "a name whose every address stays silent is TimedOut, and so is one whose f
                 // Both deadlines are the one limit's end.
                 clock.advance(left);
                 task.await(io);
-                try testing.expectError(error.TimedOut, result);
-                try testing.expectEqual(@as(u32, 2), Silent.attempts.load(.acquire));
-                try testing.expectEqual(@as(u32, if (refuse) 1 else 2), Silent.canceled.load(.acquire));
+                try expect.failure(error.TimedOut, result);
+                try expect.equal(@as(u32, 2), Silent.attempts.load(.acquire));
+                try expect.equal(@as(u32, if (refuse) 1 else 2), Silent.canceled.load(.acquire));
             }
         }
     }.inSim, .{});
@@ -177,7 +178,7 @@ test "a dial with a timeout is bounded, on a runtime by the kernel with no fallb
     dialed.stream.deinit(io);
     // The peer is the listener, not the stream's own end.
     try testing.expect(dialed.peer.?.eql(&listener.socket.address));
-    if (test_io.evented) try testing.expectEqual(before, reactor.fallbacks());
+    if (test_io.evented) try expect.equal(before, reactor.fallbacks());
 }
 
 test "addresses are tried with the families alternating from the first's" {
@@ -188,10 +189,10 @@ test "addresses are tried with the families alternating from the first's" {
             var out: [8]IpAddress = undefined;
             const mixed = interleave(&.{ v6, v4[0], v4[1], v4[2] }, &out);
             const ports = [_]u16{ 9, 1, 2, 3 };
-            for (mixed, ports) |a, p| try testing.expectEqual(p, a.getPort());
+            for (mixed, ports) |a, p| try expect.equal(p, a.getPort());
             const from_four = interleave(&.{ v4[0], v4[1], v6 }, &out);
-            for (from_four, [_]u16{ 1, 9, 2 }) |a, p| try testing.expectEqual(p, a.getPort());
-            try testing.expectEqual(@as(usize, 0), interleave(&.{}, &out).len);
+            for (from_four, [_]u16{ 1, 9, 2 }) |a, p| try expect.equal(p, a.getPort());
+            try expect.equal(@as(usize, 0), interleave(&.{}, &out).len);
         }
     }.inSim, .{});
 }
@@ -273,21 +274,21 @@ test "a black-holed first address costs one attempt delay, and a refused one non
                     try Eyeballs.first_ran.waitTimeout(io, wait);
                     try clock.awaitArmed(1, wait);
                     clock.advance(.fromMilliseconds(99));
-                    try testing.expectEqual(@as(u32, 1), Eyeballs.count.load(.acquire));
+                    try expect.equal(@as(u32, 1), Eyeballs.count.load(.acquire));
                     clock.advance(.fromMilliseconds(1));
                 }
                 task.await(io);
                 var d = try result;
                 d.stream.deinit(io);
-                try testing.expectEqual(@as(u8, 2), d.addresses);
-                try testing.expectEqual(@as(u32, 2), Eyeballs.count.load(.acquire));
+                try expect.equal(@as(u8, 2), d.addresses);
+                try expect.equal(@as(u32, 2), Eyeballs.count.load(.acquire));
                 const gap = Eyeballs.starts[1] - Eyeballs.starts[0];
                 if (refuse) {
                     // The refusal started the next attempt at once, on a clock
                     // that never moved.
-                    try testing.expectEqual(@as(i96, 0), gap);
+                    try expect.equal(@as(i96, 0), gap);
                 } else {
-                    try testing.expectEqual(@as(i96, delay.raw()), gap);
+                    try expect.equal(@as(i96, delay.raw()), gap);
                     try testing.expect(Eyeballs.abandoned.load(.acquire));
                 }
             }
@@ -307,7 +308,7 @@ test "a Unix socket is connected by its path, and a missing one named" {
             defer server.deinit(io);
             var d = try dialUnix(io, path, .{ .timeout = .literal("5s") });
             d.stream.deinit(io);
-            try testing.expectError(error.FileNotFound, dialUnix(io, "/run/none.sock", .{}));
+            try expect.failure(error.FileNotFound, dialUnix(io, "/run/none.sock", .{}));
         }
     }.inSim, .{});
 }
@@ -335,9 +336,9 @@ test "an origin is dialed as it is when its endpoints fail, unless one publishes
             const protocols: []const []const u8 = &.{"http/1.1"};
             var plain = try dialHttps(io, gpa, "origin.test", port, .{ .protocols = protocols, .ech = false }, options);
             plain.dialed.stream.deinit(io);
-            try testing.expectEqual(null, plain.binding);
-            try testing.expectEqual(null, plain.record);
-            try testing.expectError(error.UnknownHostName, dialHttps(io, gpa, "origin.test", port, .{ .protocols = protocols, .ech = true }, options));
+            try expect.equal(null, plain.binding);
+            try expect.equal(null, plain.record);
+            try expect.failure(error.UnknownHostName, dialHttps(io, gpa, "origin.test", port, .{ .protocols = protocols, .ech = true }, options));
         }
     }.inSim, .{});
 }
@@ -402,7 +403,7 @@ test "a cancel in an endpoint's lookup is the dial's, never a turn to its hints"
             var z: zone.Zone = .{ .entries = &entries };
             var d: Dns = .{ .transport = z.transport() };
             var canceling: Canceling = .{ .inner = d.resolver() };
-            try testing.expectError(error.Canceled, dialHttps(io, gpa, "hinted.test", 443, .{ .protocols = &.{"http/1.1"}, .ech = false }, .{ .resolver = .{ .interface = &canceling.resolving }, .timeout = .literal("5s") }));
+            try expect.failure(error.Canceled, dialHttps(io, gpa, "hinted.test", 443, .{ .protocols = &.{"http/1.1"}, .ech = false }, .{ .resolver = .{ .interface = &canceling.resolving }, .timeout = .literal("5s") }));
         }
     }.inSim, .{});
 }
@@ -429,10 +430,10 @@ test "a dial's socket is made with the options it asked for, told to reactor" {
             try testing.expect(dialed.peer.?.eql(&listener.socket.address));
             // The options, told once, as the socket is made.
             const asked = test_io.asked();
-            try testing.expectEqual(before + 1, asked.count);
-            try testing.expectEqual(@as(?bool, true), asked.last.?.nodelay);
-            try testing.expectEqual(@as(?bool, true), asked.last.?.keepalive);
-            try testing.expectEqual(@as(?u32, 96 << 10), asked.last.?.receive_buffer);
+            try expect.equal(before + 1, asked.count);
+            try expect.equal(@as(?bool, true), asked.last.?.nodelay);
+            try expect.equal(@as(?bool, true), asked.last.?.keepalive);
+            try expect.equal(@as(?u32, 96 << 10), asked.last.?.receive_buffer);
         }
     }.inSim, .{});
 }
@@ -454,13 +455,13 @@ test "a dial from a local address goes from it, to the name's addresses of its f
             defer dialed.stream.deinit(io);
             // Both addresses were found; the IPv6 one alone was dialed, from
             // the bound endpoint.
-            try testing.expectEqual(@as(u8, 2), dialed.addresses);
+            try expect.equal(@as(u8, 2), dialed.addresses);
             try testing.expect(dialed.peer.?.eql(&six.socket.address));
             const accepted = try six.accept(io);
             defer accepted.close(io);
             try testing.expect(accepted.socket.address.eql(&local));
             try testing.expect(dialed.stream.borrow().socket.get().socket.address.eql(&local));
-            try testing.expectError(error.AddressFamilyMismatch, dial(io, "127.0.0.1", port, .{ .local_address = local }));
+            try expect.failure(error.AddressFamilyMismatch, dial(io, "127.0.0.1", port, .{ .local_address = local }));
         }
     }.inSim, .{});
 }

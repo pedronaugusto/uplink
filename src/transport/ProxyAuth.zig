@@ -121,6 +121,7 @@ fn cnonce(io: Io) [44]u8 {
 }
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 const test_io = @import("../testing/io.zig");
 
 fn headersOf(comptime challenge: []const u8) fields.Headers {
@@ -158,7 +159,7 @@ test "a Digest challenge is answered, a stale nonce answered again, and a refusa
     try testing.expect(!try pa.challenged(testing.allocator, io, credential, &headersOf("Digest realm=\"p\", nonce=\"n3\""), &offered));
     var unanswered: ProxyAuth = .init;
     defer unanswered.deinit(io);
-    try testing.expectError(error.ProxyAuthMethodUnsupported, unanswered.challenged(testing.allocator, io, credential, &headersOf("Negotiate"), &offered));
+    try expect.failure(error.ProxyAuthMethodUnsupported, unanswered.challenged(testing.allocator, io, credential, &headersOf("Negotiate"), &offered));
     try testing.expectEqualStrings("Negotiate", offered.buffered());
     try testing.expect(!try unanswered.challenged(testing.allocator, io, null, &headersOf("Basic"), &offered));
 }

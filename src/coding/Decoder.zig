@@ -200,6 +200,7 @@ pub fn deinit(d: *Decoder, io: Io, gpa: Allocator, buffers: *BufferPool, windows
 }
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 const test_io = @import("../testing/io.zig");
 
 /// `text` compressed under `container`, by warp.
@@ -304,20 +305,20 @@ test "a checksum that is not the data's, a stream cut short and a window past th
         // after it): flip a bit of the CRC or the Adler-32.
         const at = if (case[0] == .gzip) coded.len - 8 else coded.len - 1;
         coded[at] ^= 1;
-        try testing.expectError(error.ChecksumMismatch, decoded(gpa, &.{case[1]}, coded));
+        try expect.failure(error.ChecksumMismatch, decoded(gpa, &.{case[1]}, coded));
         coded[at] ^= 1;
-        try testing.expectError(error.Truncated, decoded(gpa, &.{case[1]}, coded[0 .. coded.len - 2]));
+        try expect.failure(error.Truncated, decoded(gpa, &.{case[1]}, coded[0 .. coded.len - 2]));
     }
     const z = try zstdFrame(gpa, text);
     defer gpa.free(z);
     z[z.len - 1] ^= 1;
-    try testing.expectError(error.ChecksumMismatch, decoded(gpa, &.{.zstd}, z));
+    try expect.failure(error.ChecksumMismatch, decoded(gpa, &.{.zstd}, z));
     z[z.len - 1] ^= 1;
-    try testing.expectError(error.Truncated, decoded(gpa, &.{.zstd}, z[0 .. z.len - 3]));
+    try expect.failure(error.Truncated, decoded(gpa, &.{.zstd}, z[0 .. z.len - 3]));
     // `hello` in one raw block, in a frame declaring a window of 2^24, past
     // the test's cap of 1 MiB.
     const wide = "\x28\xb5\x2f\xfd\x00" ++ .{@as(u8, 24 - 10) << 3} ++ "\x29\x00\x00hello";
-    try testing.expectError(error.WindowTooLarge, decoded(gpa, &.{.zstd}, wide));
+    try expect.failure(error.WindowTooLarge, decoded(gpa, &.{.zstd}, wide));
 }
 
 test "a Brotli stream cut short, one that breaks the format and a window past the cap are refused, and a chain over it undone" {
@@ -325,14 +326,14 @@ test "a Brotli stream cut short, one that breaks the format and a window past th
     const text = "a body worth compressing: repeated repeated repeated repeated";
     const b = try brotliStream(gpa, text, 18);
     defer gpa.free(b);
-    try testing.expectError(error.Truncated, decoded(gpa, &.{.br}, b[0 .. b.len - 1]));
+    try expect.failure(error.Truncated, decoded(gpa, &.{.br}, b[0 .. b.len - 1]));
     // A stream asking for 2^22 of history, past the test's cap of 1 MiB.
     const wide = try brotliStream(gpa, text, 22);
     defer gpa.free(wide);
-    try testing.expectError(error.WindowTooLarge, decoded(gpa, &.{.br}, wide));
+    try expect.failure(error.WindowTooLarge, decoded(gpa, &.{.br}, wide));
     // WBITS 16, then a metadata block's header with its reserved bit set
     // (RFC 7932 §9.2 says it must be zero).
-    try testing.expectError(error.InvalidStream, decoded(gpa, &.{.br}, "\x1c\xff\xff"));
+    try expect.failure(error.InvalidStream, decoded(gpa, &.{.br}, "\x1c\xff\xff"));
     const inner = try compressed(gpa, .gzip, text);
     defer gpa.free(inner);
     const outer = try brotliStream(gpa, inner, 18);

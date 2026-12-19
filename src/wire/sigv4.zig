@@ -18,6 +18,7 @@
 //! inner runs of spaces made one. The time is the caller's.
 
 const std = @import("std");
+const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
 const Writer = std.Io.Writer;
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -486,14 +487,14 @@ test "the date is written as SigV4 writes it" {
 
 test "a time past the year 9999 is no request to sign" {
     var buf: [16]u8 = undefined;
-    try std.testing.expectEqual(null, formatDate(max_time + 1, &buf));
-    try std.testing.expectEqual(null, formatDate(std.math.maxInt(i64), &buf));
+    try expect.equal(null, formatDate(max_time + 1, &buf));
+    try expect.equal(null, formatDate(std.math.maxInt(i64), &buf));
     const text = "https://examplebucket.s3.amazonaws.com/test.txt";
     var signed: Signed = undefined;
-    try std.testing.expectError(error.InvalidRequest, example.sign(.{ .method = "GET", .url = try url_mod.parse(text) }, max_time + 1, &signed));
+    try expect.failure(error.InvalidRequest, example.sign(.{ .method = "GET", .url = try url_mod.parse(text) }, max_time + 1, &signed));
     var out: [512]u8 = undefined;
     var w: Writer = .fixed(&out);
-    try std.testing.expectError(error.InvalidRequest, example.presign(&w, text, .{ .method = "GET", .url = try url_mod.parse(text) }, max_time + 1, 60));
+    try expect.failure(error.InvalidRequest, example.presign(&w, text, .{ .method = "GET", .url = try url_mod.parse(text) }, max_time + 1, 60));
 }
 
 test "a GET is signed as AWS's example signs it" {
@@ -554,7 +555,7 @@ test "a session's token is signed and sent" {
     try signer.sign(.{ .method = "HEAD", .url = try url_mod.parse(text) }, example_time, &signed);
     var fields_out: [4]std.http.Header = undefined;
     const sent = signed.headers(&fields_out);
-    try std.testing.expectEqual(@as(usize, 4), sent.len);
+    try expect.equal(@as(usize, 4), sent.len);
     try std.testing.expect(std.mem.find(u8, signed.authorization(), "SignedHeaders=host;x-amz-content-sha256;x-amz-date;x-amz-security-token,") != null);
-    try std.testing.expectError(error.InvalidRequest, signer.presign(&w, text, .{ .method = "GET", .url = try url_mod.parse(text) }, example_time, 8 * 24 * 3600));
+    try expect.failure(error.InvalidRequest, signer.presign(&w, text, .{ .method = "GET", .url = try url_mod.parse(text) }, example_time, 8 * 24 * 3600));
 }

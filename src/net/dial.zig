@@ -480,17 +480,17 @@ fn connectOne(io: Io, address: IpAddress, deadline: Io.Timeout, local: Local) re
     return .{ .stream = .init(.ofSocket(stream)), .address = address };
 }
 
-const testing = std.testing;
+const expect = @import("shakedown").expect;
 
 test "a refused option ends the dial at once, named, and AccessDenied is named only when every address was denied" {
     var once: Failures = .{};
-    try testing.expectEqual(@as(?DialError, error.OptionUnsupported), once.add(error.OptionUnsupported));
+    try expect.equal(@as(?DialError, error.OptionUnsupported), once.add(error.OptionUnsupported));
     var denied: Failures = .{};
-    try testing.expectEqual(@as(?DialError, null), denied.add(error.AccessDenied));
-    try testing.expectEqual(@as(?DialError, null), denied.add(error.AccessDenied));
-    try testing.expectEqual(error.AccessDenied, denied.result());
+    try expect.equal(@as(?DialError, null), denied.add(error.AccessDenied));
+    try expect.equal(@as(?DialError, null), denied.add(error.AccessDenied));
+    try expect.equal(error.AccessDenied, denied.result());
     var mixed: Failures = .{};
     _ = mixed.add(error.AccessDenied);
     _ = mixed.add(error.ConnectionRefused);
-    try testing.expectEqual(error.ConnectionFailed, mixed.result());
+    try expect.equal(error.ConnectionFailed, mixed.result());
 }

@@ -102,6 +102,7 @@ pub fn sendAlone(o: *Outbox, sink: anytype) bool {
 }
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
 const test_io = @import("../testing/io.zig");
 
@@ -156,9 +157,9 @@ test "a sender writes what was encoded in order, the lock released while it writ
     try testing.expect(held.value().outbox.ready());
     try testing.expect(Outbox.send(io, &lock, &held, &sending, &sink));
     try testing.expect(!held.value().outbox.busy);
-    try testing.expectEqual(@as(usize, 0), held.value().outbox.backlog());
+    try expect.equal(@as(usize, 0), held.value().outbox.backlog());
     try testing.expectEqualStrings("first second third", sink.recorder.got.items);
-    try testing.expectEqual(@as(u32, 2), sink.rounds);
+    try expect.equal(@as(u32, 2), sink.rounds);
 }
 
 test "a failed write drops what was pending and gives the role back" {

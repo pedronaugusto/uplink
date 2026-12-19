@@ -9,6 +9,7 @@
 const std = @import("std");
 const Io = std.Io;
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 const shakedown = @import("shakedown");
 const Sim = shakedown.Sim;
 const Case = shakedown.Case;
@@ -202,7 +203,7 @@ const Exchange = struct {
 fn askHello(e: *Exchange, io: Io, client: *Client) anyerror!void {
     var response = try client.send(io, .{ .url = urlOf(e.pki) });
     defer response.deinit(io);
-    try testing.expectEqual(std.http.Status.ok, response.status);
+    try expect.equal(std.http.Status.ok, response.status);
     const body = try response.collect(testing.allocator, io, .limited(1 << 10));
     defer testing.allocator.free(body);
     try testing.expectEqualStrings(greeting, body);
@@ -215,7 +216,7 @@ fn askMany(e: *Exchange, io: Io, client: *Client) anyerror!void {
         fn ask(cl: *Client, one_io: Io, target: []const u8) anyerror!void {
             var response = try cl.send(one_io, .{ .url = target });
             defer response.deinit(one_io);
-            try testing.expectEqual(std.http.Status.ok, response.status);
+            try expect.equal(std.http.Status.ok, response.status);
             try testing.expect(response.version == .h2);
             const body = try response.collect(testing.allocator, one_io, .limited(1 << 10));
             defer testing.allocator.free(body);
@@ -235,7 +236,7 @@ fn askMany(e: *Exchange, io: Io, client: *Client) anyerror!void {
     for (&results) |*result| try group.concurrent(io, Each.ask, .{ client, io, urlOf(e.pki), result });
     try group.await(io);
     for (results) |result| try result;
-    try testing.expectEqual(@as(u64, 1), e.server.?.stats(io).accepted);
+    try expect.equal(@as(u64, 1), e.server.?.stats(io).accepted);
 }
 
 /// The run ended with every task finished; anything else is the test's failure.
@@ -268,8 +269,8 @@ test "an HTTP/1.1 exchange runs on the simulated network, seed by seed, its sock
         try finished(sim.run(Exchange.run, .{&e}));
         try testing.expect(e.done);
         // The client and the server each asked nodelay of their socket; nothing was set on a system.
-        try testing.expectEqual(@as(?bool, true), e.client_seam.asked().last.?.nodelay);
-        try testing.expectEqual(@as(?bool, true), e.server_seam.asked().last.?.nodelay);
+        try expect.equal(@as(?bool, true), e.client_seam.asked().last.?.nodelay);
+        try expect.equal(@as(?bool, true), e.server_seam.asked().last.?.nodelay);
     }
 }
 
@@ -330,7 +331,7 @@ const Cut = struct {
         {
             var response = try client.send(io, .{ .url = urlOf(e.pki) });
             defer response.deinit(io);
-            try testing.expectEqual(std.http.Status.ok, response.status);
+            try expect.equal(std.http.Status.ok, response.status);
             const body = response.reader(io);
             var part: [first_part.len]u8 = undefined;
             try body.readSliceAll(&part);
@@ -339,8 +340,8 @@ const Cut = struct {
             if (body.allocRemaining(testing.allocator, .limited(1 << 10))) |whole| {
                 testing.allocator.free(whole);
                 return error.TestUnexpectedResult;
-            } else |err| try testing.expectEqual(error.ReadFailed, err);
-            try testing.expectEqual(error.ConnectionFailed, response.failure());
+            } else |err| try expect.equal(error.ReadFailed, err);
+            try expect.equal(error.ConnectionFailed, response.failure());
             cut.case.reached("reset arrived mid-body");
         }
         // The reset connection is not kept: the next request dials again and is answered whole.
@@ -512,7 +513,7 @@ fn typedOrWhole(result: anyerror!void, cancel: bool, server_faulted: bool) !void
     const err = if (result) |_| return else |e| e;
     if (server_faulted and err == ErrorStatus) return;
     if (!inSet(Client.SendError, err) and !inSet(@import("client/Response.zig").CollectError, err)) return err;
-    if (cancel) try testing.expectEqual(error.Canceled, err);
+    if (cancel) try expect.equal(error.Canceled, err);
 }
 
 /// Whether the run's fault fell before `boundary`, the step the second
@@ -750,7 +751,7 @@ const ServerSweep = struct {
         // A cancel that reached the accept loop ends serve, as one from shutdown would.
         if (s.served) |_| {} else |err| {
             try testing.expect(cancel);
-            try testing.expectEqual(error.Canceled, err);
+            try expect.equal(error.Canceled, err);
         }
         if (injected == null or faultedBefore(injected, s.boundary)) {
             try typedOrWhole(s.first, false, true);
@@ -964,8 +965,8 @@ const CanceledHandshake = struct {
         // The cancel landed in the handshake, and the canceled connection
         // made no call after it but its close: no linger's half close, no
         // read waiting on the client.
-        try testing.expectEqual(@as(usize, 1), fio.fired().len);
-        try testing.expectEqual(@as(u64, 0), fio.count(.netShutdown));
+        try expect.equal(@as(usize, 1), fio.fired().len);
+        try expect.equal(@as(u64, 0), fio.count(.netShutdown));
     }
 };
 

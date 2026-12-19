@@ -122,6 +122,7 @@ fn hexValue(c: u8) ?u8 {
 }
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 
 test "a form is written as browsers write it, and its length known first" {
     var buf: [128]u8 = undefined;
@@ -133,7 +134,7 @@ test "a form is written as browsers write it, and its length known first" {
     };
     try encode(&w, &pairs);
     try testing.expectEqualStrings("q=zig+%26+http&name*=caf%C3%A9%7E%2F&=", w.buffered());
-    try testing.expectEqual(@as(u64, w.end), encodedLength(&pairs));
+    try expect.equal(@as(u64, w.end), encodedLength(&pairs));
 }
 
 test "a form is read pair by pair and each piece decoded in place" {
@@ -146,7 +147,7 @@ test "a form is read pair by pair and each piece decoded in place" {
         @memcpy(value_buf[0..p.value.len], p.value);
         try testing.expectEqualStrings(w[1], decode(value_buf[0..p.value.len]));
     }
-    try testing.expectEqual(null, it.next());
+    try expect.equal(null, it.next());
 }
 
 test "fuzz: what is encoded decodes to itself" {
@@ -160,8 +161,8 @@ test "fuzz: what is encoded decodes to itself" {
             var buf: [256]u8 = undefined;
             var w: Io.Writer = .fixed(&buf);
             try encodeText(&w, text);
-            try testing.expectEqual(@as(u64, w.end), textLength(text));
-            try testing.expectEqualSlices(u8, text, decode(w.buffered()));
+            try expect.equal(@as(u64, w.end), textLength(text));
+            try expect.equalSlices(u8, text, decode(w.buffered()));
         }
     }.one, .{});
 }

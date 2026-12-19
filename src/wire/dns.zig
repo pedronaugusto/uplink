@@ -618,6 +618,7 @@ pub const Candidates = struct {
 };
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 
 /// A response to `query`, with `records` (each a whole record whose owner
 /// is a pointer to the question's name) in its answer section.
@@ -640,19 +641,19 @@ fn testResponse(out: []u8, query: []const u8, rcode: u4, records: []const []cons
 test "a query is written with its name, type and EDNS, and names are refused as DNS refuses them" {
     var buf: [512]u8 = undefined;
     const q = try writeQuery(&buf, 0xbeef, "Example.com.", .aaaa);
-    try testing.expectEqualSlices(u8, &.{ 0xbe, 0xef, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 1 }, q[0..12]);
-    try testing.expectEqualSlices(u8, "\x07Example\x03com\x00\x00\x1c\x00\x01", q[12..29]);
-    try testing.expectEqualSlices(u8, &.{ 0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0, 0, 0 }, q[29..]);
-    try testing.expectError(error.InvalidName, writeQuery(&buf, 1, "a..b", .a));
-    try testing.expectError(error.InvalidName, writeQuery(&buf, 1, "", .a));
-    try testing.expectError(error.InvalidName, writeQuery(&buf, 1, "a b.c", .a));
+    try expect.equalSlices(u8, &.{ 0xbe, 0xef, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 1 }, q[0..12]);
+    try expect.equalSlices(u8, "\x07Example\x03com\x00\x00\x1c\x00\x01", q[12..29]);
+    try expect.equalSlices(u8, &.{ 0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0, 0, 0 }, q[29..]);
+    try expect.failure(error.InvalidName, writeQuery(&buf, 1, "a..b", .a));
+    try expect.failure(error.InvalidName, writeQuery(&buf, 1, "", .a));
+    try expect.failure(error.InvalidName, writeQuery(&buf, 1, "a b.c", .a));
     var long_label: [64]u8 = @splat('a');
-    try testing.expectError(error.InvalidName, writeQuery(&buf, 1, &long_label, .a));
+    try expect.failure(error.InvalidName, writeQuery(&buf, 1, &long_label, .a));
     var long_name: [254]u8 = @splat('a');
     for (1..long_name.len / 2) |i| long_name[i * 2 - 1] = '.';
-    try testing.expectError(error.InvalidName, writeQuery(&buf, 1, &long_name, .a));
+    try expect.failure(error.InvalidName, writeQuery(&buf, 1, &long_name, .a));
     var small: [20]u8 = undefined;
-    try testing.expectError(error.NoSpaceLeft, writeQuery(&small, 1, "example.com", .a));
+    try expect.failure(error.NoSpaceLeft, writeQuery(&small, 1, "example.com", .a));
 }
 
 test "a response's records are read, names decompressed, and the question checked" {
@@ -671,26 +672,26 @@ test "a response's records are read, names decompressed, and the question checke
     const first = (try it.next()).?;
     var name_buf: [max_name]u8 = undefined;
     try testing.expectEqualStrings("cdn.example.com", try cnameTarget(r, first, &name_buf));
-    try testing.expectEqual(@as(u32, 300), first.ttl);
+    try expect.equal(@as(u32, 300), first.ttl);
     const second = (try it.next()).?;
     try testing.expectEqualStrings("cdn.example.com", try readName(r, second.name_at, &name_buf));
-    try testing.expectEqual(Address{ .ip4 = .{ 93, 184, 216, 34 } }, Address.of(second).?);
-    try testing.expectEqual(null, try it.next());
+    try expect.equal(Address{ .ip4 = .{ 93, 184, 216, 34 } }, Address.of(second).?);
+    try expect.equal(null, try it.next());
 }
 
 test "names that loop, point forward, or pass their bounds are malformed" {
     var out: [max_name]u8 = undefined;
     // A pointer to itself, one forward, one past the end.
     const header: [12]u8 = @splat(0);
-    try testing.expectError(error.Malformed, readName(&header ++ "\xc0\x0c", 12, &out));
-    try testing.expectError(error.Malformed, readName(&header ++ "\xc0\x0e\x00", 12, &out));
-    try testing.expectError(error.Malformed, readName(&header ++ "\xc0", 12, &out));
+    try expect.failure(error.Malformed, readName(&header ++ "\xc0\x0c", 12, &out));
+    try expect.failure(error.Malformed, readName(&header ++ "\xc0\x0e\x00", 12, &out));
+    try expect.failure(error.Malformed, readName(&header ++ "\xc0", 12, &out));
     // Two names pointing at each other.
-    try testing.expectError(error.Malformed, readName(&header ++ "\x01a\xc0\x10\x01b\xc0\x0c", 16, &out));
+    try expect.failure(error.Malformed, readName(&header ++ "\x01a\xc0\x10\x01b\xc0\x0c", 16, &out));
     // A label past the message, and the reserved label types.
-    try testing.expectError(error.Malformed, readName(&header ++ "\x05ab", 12, &out));
-    try testing.expectError(error.Malformed, readName(&header ++ "\x40", 12, &out));
-    try testing.expectError(error.Malformed, readName(&header ++ "\x80", 12, &out));
+    try expect.failure(error.Malformed, readName(&header ++ "\x05ab", 12, &out));
+    try expect.failure(error.Malformed, readName(&header ++ "\x40", 12, &out));
+    try expect.failure(error.Malformed, readName(&header ++ "\x80", 12, &out));
     // Past 255 bytes through pointers back.
     var long: [12 + 4 * 64 + 1]u8 = undefined;
     @memcpy(long[0..12], &header);
@@ -699,8 +700,8 @@ test "names that loop, point forward, or pass their bounds are malformed" {
         @memset(long[12 + i * 64 + 1 ..][0..63], 'x');
     }
     long[long.len - 1] = 0;
-    try testing.expectError(error.Malformed, readName(&long, 12, &out));
-    try testing.expectError(error.Malformed, Message.parse("\x00\x01"));
+    try expect.failure(error.Malformed, readName(&long, 12, &out));
+    try expect.failure(error.Malformed, Message.parse("\x00\x01"));
 }
 
 test "an HTTPS record's parameters are read, and broken ones refused" {
@@ -714,17 +715,17 @@ test "an HTTPS record's parameters are read, and broken ones refused" {
     const record: Record = .{ .name_at = 0, .kind = .https, .class = 1, .ttl = 1, .data_at = 0, .data = bytes };
     var out: [max_name]u8 = undefined;
     const s = try Service.parse(record, &out);
-    try testing.expectEqual(1, s.priority);
+    try expect.equal(1, s.priority);
     try testing.expectEqualStrings("", s.target);
     try testing.expect(s.usable());
     var protocols = s.alpn();
     try testing.expectEqualStrings("h2", (try protocols.next()).?);
     try testing.expectEqualStrings("h3", (try protocols.next()).?);
-    try testing.expectEqual(null, try protocols.next());
-    try testing.expectEqual(443, s.port().?);
-    try testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4 }, s.ipv4Hints());
+    try expect.equal(null, try protocols.next());
+    try expect.equal(443, s.port().?);
+    try expect.equalSlices(u8, &.{ 1, 2, 3, 4 }, s.ipv4Hints());
     try testing.expectEqualStrings("ech", s.ech().?);
-    try testing.expectEqual(16, s.ipv6Hints().len);
+    try expect.equal(16, s.ipv6Hints().len);
     const bad = [_][]const u8{
         "\x00\x01\x00\x00\x03\x00\x02\x01\xbb\x00\x01\x00\x03\x02h2", // keys out of order
         "\x00\x01\x00\x00\x03\x00\x01\x01", // port of one byte
@@ -737,7 +738,7 @@ test "an HTTPS record's parameters are read, and broken ones refused" {
     };
     for (bad) |b| {
         const r: Record = .{ .name_at = 0, .kind = .https, .class = 1, .ttl = 1, .data_at = 0, .data = b };
-        try testing.expectError(error.Malformed, Service.parse(r, &out));
+        try expect.failure(error.Malformed, Service.parse(r, &out));
     }
     // A mandatory key this does not read makes the record unusable; an
     // alias names its target.
@@ -746,7 +747,7 @@ test "an HTTPS record's parameters are read, and broken ones refused" {
     try testing.expect(!u.usable());
     const alias = "\x00\x00\x03svc\x07example\x00";
     const al = try Service.parse(.{ .name_at = 0, .kind = .https, .class = 1, .ttl = 1, .data_at = 0, .data = alias }, &out);
-    try testing.expectEqual(0, al.priority);
+    try expect.equal(0, al.priority);
     try testing.expectEqualStrings("svc.example", al.target);
     try testing.expect(!al.usable());
 }
@@ -763,25 +764,25 @@ test "resolv.conf is read as the C library reads it, and names are tried in its 
         \\options ndots:2 timeout:3 attempts:9 rotate unknown
         \\bogus line
     );
-    try testing.expectEqual(3, c.serverList().len);
+    try expect.equal(3, c.serverList().len);
     try testing.expectEqualStrings("2001:db8::1", c.serverList()[1]);
-    try testing.expectEqual(2, c.searchList().len);
-    try testing.expectEqual(2, c.ndots);
-    try testing.expectEqual(aegis.units.Duration(.nanosecond, u64).literal("3s"), c.timeout);
-    try testing.expectEqual(5, c.attempts);
+    try expect.equal(2, c.searchList().len);
+    try expect.equal(2, c.ndots);
+    try expect.equal(aegis.units.Duration(.nanosecond, u64).literal("3s"), c.timeout);
+    try expect.equal(5, c.attempts);
     try testing.expect(c.rotate);
     var buf: [max_name]u8 = undefined;
     var short = c.candidates("db");
     try testing.expectEqualStrings("db.corp.example", short.next(&buf).?);
     try testing.expectEqualStrings("db.lab.example", short.next(&buf).?);
     try testing.expectEqualStrings("db", short.next(&buf).?);
-    try testing.expectEqual(null, short.next(&buf));
+    try expect.equal(null, short.next(&buf));
     var long = c.candidates("www.example.com");
     try testing.expectEqualStrings("www.example.com", long.next(&buf).?);
     try testing.expectEqualStrings("www.example.com.corp.example", long.next(&buf).?);
     var absolute = c.candidates("db.");
     try testing.expectEqualStrings("db.", absolute.next(&buf).?);
-    try testing.expectEqual(null, absolute.next(&buf));
+    try expect.equal(null, absolute.next(&buf));
 }
 
 test "fuzz: any message is read or refused, never past its bytes" {

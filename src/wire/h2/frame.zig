@@ -250,14 +250,15 @@ pub fn writeFrame(w: *Io.Writer, h: Head, payload: []const []const u8) Io.Writer
 }
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 
 test "frame heads round-trip, the reserved bit ignored" {
     var buf: [head_len]u8 = undefined;
     const h: Head = .{ .len = 0x123456, .type = .headers, .flags = Flags.end_headers | Flags.end_stream, .stream = 0x7fffffff };
     h.write(&buf);
-    try testing.expectEqual(h, Head.parse(&buf));
+    try expect.equal(h, Head.parse(&buf));
     buf[5] |= 0x80;
-    try testing.expectEqual(@as(u31, 0x7fffffff), Head.parse(&buf).stream);
+    try expect.equal(@as(u31, 0x7fffffff), Head.parse(&buf).stream);
 }
 
 test "settings are applied and refused as RFC 9113 says" {
@@ -267,12 +268,12 @@ test "settings are applied and refused as RFC 9113 says" {
     try (Settings{ .enable_push = false, .initial_window_size = 1 << 20, .max_concurrent_streams = 100 }).write(&w);
     try s.apply(w.buffered(), false);
     try testing.expect(!s.enable_push);
-    try testing.expectEqual(@as(u31, 1 << 20), s.initial_window_size);
-    try testing.expectEqual(@as(?u32, 100), s.max_concurrent_streams);
-    try testing.expectError(error.FrameSizeError, s.apply(&.{ 0, 1, 0 }, false));
-    try testing.expectError(error.ProtocolError, s.apply(&.{ 0, 2, 0, 0, 0, 2 }, false));
-    try testing.expectError(error.FlowControlError, s.apply(&.{ 0, 4, 0x80, 0, 0, 0 }, false));
-    try testing.expectError(error.ProtocolError, s.apply(&.{ 0, 5, 0, 0, 0x3f, 0xff }, false));
+    try expect.equal(@as(u31, 1 << 20), s.initial_window_size);
+    try expect.equal(@as(?u32, 100), s.max_concurrent_streams);
+    try expect.failure(error.FrameSizeError, s.apply(&.{ 0, 1, 0 }, false));
+    try expect.failure(error.ProtocolError, s.apply(&.{ 0, 2, 0, 0, 0, 2 }, false));
+    try expect.failure(error.FlowControlError, s.apply(&.{ 0, 4, 0x80, 0, 0, 0 }, false));
+    try expect.failure(error.ProtocolError, s.apply(&.{ 0, 5, 0, 0, 0x3f, 0xff }, false));
     try s.apply(&.{ 0xff, 0xff, 0, 0, 0, 1 }, false);
 }
 
@@ -281,7 +282,7 @@ test "padding and priority are stripped, and bad padding refused" {
     const payload = [_]u8{ 2, 0x80, 0, 0, 3, 15, 'a', 'b', 0, 0 };
     const prio, const block = try headersPayload(h, &payload);
     try testing.expect(prio.?.exclusive);
-    try testing.expectEqual(@as(u31, 3), prio.?.dependency);
+    try expect.equal(@as(u31, 3), prio.?.dependency);
     try testing.expectEqualStrings("ab", block);
-    try testing.expectError(error.ProtocolError, unpad(.{ .len = 0, .type = .data, .flags = Flags.padded, .stream = 1 }, &.{ 3, 'a', 'b' }));
+    try expect.failure(error.ProtocolError, unpad(.{ .len = 0, .type = .data, .flags = Flags.padded, .stream = 1 }, &.{ 3, 'a', 'b' }));
 }

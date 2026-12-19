@@ -150,6 +150,7 @@ pub fn release(h: *Head, io: Io, pool: *BufferPool) void {
 }
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 const test_io = @import("../testing/io.zig");
 const repeat = @import("shakedown").corpus.repeat;
 
@@ -164,7 +165,7 @@ test "a head is taken exactly from what follows it, short or longer than the rea
     try testing.expectEqualStrings("GET / HTTP/1.1\r\nHost: a\r\n\r\n", head.bytes());
     try testing.expectEqualStrings("NEXT", short.buffered());
     try testing.expect(head.bodyBuffer().len >= min_body_buffer);
-    try testing.expectEqual(@as(usize, 100), head.fields().len);
+    try expect.equal(@as(usize, 100), head.fields().len);
     head.release(io, &pool);
 
     // Through a reader whose buffer holds 8 bytes at a time.
@@ -177,9 +178,9 @@ test "a head is taken exactly from what follows it, short or longer than the rea
     long.release(io, &pool);
 
     var cut: Io.Reader = .fixed("GET / HTTP/1.1\r\nHo");
-    try testing.expectError(error.EndOfStream, gather(io, &pool, &cut, .{}, &progress));
+    try expect.failure(error.EndOfStream, gather(io, &pool, &cut, .{}, &progress));
     var huge: Io.Reader = .fixed("GET / HTTP/1.1\r\nX: " ++ repeat("a", 100));
-    try testing.expectError(error.HeadTooLarge, gather(io, &pool, &huge, .{ .max_head = .fromRaw(64) }, &progress));
+    try expect.failure(error.HeadTooLarge, gather(io, &pool, &huge, .{ .max_head = .fromRaw(64) }, &progress));
 }
 
 test "a head longer than the reader's buffer has room for the most fields a head takes" {
@@ -193,6 +194,6 @@ test "a head longer than the reader's buffer has room for the most fields a head
     var limited = source.limited(.unlimited, &small);
     var long = try gather(io, &pool, &limited.interface, .{ .max_fields = field_limit }, &progress);
     defer long.release(io, &pool);
-    try testing.expectEqual(@as(usize, field_limit), long.fields().len);
+    try expect.equal(@as(usize, field_limit), long.fields().len);
     try testing.expect(long.bodyBuffer().len >= min_body_buffer);
 }

@@ -10,6 +10,7 @@
 //! winner owns it; there is no state beside it for a lock to guard.
 
 const std = @import("std");
+const expect = @import("shakedown").expect;
 const place = @import("../place.zig");
 const aegis = @import("aegis");
 const warp = @import("warp");
@@ -137,7 +138,7 @@ fn keepsOneBuffer(comptime B: type) !void {
     z.release(gpa, a);
     z.release(gpa, b);
     const c = try z.acquire(gpa);
-    try std.testing.expectEqual(a.ptr, c.ptr);
+    try expect.equal(a.ptr, c.ptr);
     const read, const state = z.split(c);
     try std.testing.expect(@intFromPtr(state) >= @intFromPtr(read.ptr) + read.len);
     try std.testing.expect(@intFromPtr(state) + @sizeOf(B.State) <= @intFromPtr(c.ptr) + c.len);

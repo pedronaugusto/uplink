@@ -10,6 +10,7 @@
 //! asked (`Options.resolver`).
 
 const std = @import("std");
+const expect = @import("shakedown").expect;
 const sync = @import("../sync.zig");
 const reactor = @import("reactor");
 const Allocator = std.mem.Allocator;
@@ -569,10 +570,10 @@ test "a stub asks a server over UDP, and over TCP when the answer is truncated" 
     const r = d.resolver();
     var out: [8]IpAddress = undefined;
     const got = try r.lookup(io, "small.test", 443, null, &out);
-    try testing.expectEqual(2, got.len);
+    try expect.equal(2, got.len);
     try testing.expect(got[0] == .ip6);
-    try testing.expectEqual(443, got[1].getPort());
-    try testing.expectEqualSlices(u8, &.{ 192, 0, 2, 1 }, &got[1].ip4.bytes);
+    try expect.equal(443, got[1].getPort());
+    try expect.equalSlices(u8, &.{ 192, 0, 2, 1 }, &got[1].ip4.bytes);
     // Truncated over UDP: the stub connects to the server over TCP, where a
     // cancel at the connect ends the query.
     var query_buf: [dns.max_name + 64]u8 = undefined;
@@ -580,18 +581,17 @@ test "a stub asks a server over UDP, and over TCP when the answer is truncated" 
     var answer: [dns.max_message]u8 = undefined;
     const fio = try shakedown.FaultIo.init(testing.allocator, io, .{ .plan = &.{.{ .at = .{ .nth = .{ .call = .netConnectIp, .n = 1 } }, .fault = .cancel }} });
     defer fio.deinit();
-    try testing.expectError(error.Canceled, stub.transport().exchange(fio.io(), query, &answer));
+    try expect.failure(error.Canceled, stub.transport().exchange(fio.io(), query, &answer));
     // Over TCP the answer is whole: the CNAME and many.test's three A records.
     var tcp: FakeTcpServer = undefined;
     try tcp.start(io);
     defer tcp.stop(io);
     const whole = try dns.Message.parse(try stub.overTcp(io, tcp.address, query, &answer));
     try testing.expect(!whole.flags.truncated);
-    try testing.expectEqual(4, whole.answers_count);
+    try expect.equal(4, whole.answers_count);
 }
 
 test "a lookup's failure is named by what the server said" {
-    const testing = std.testing;
     const io = @import("../testing/io.zig").io();
     var fake: FakeServer = undefined;
     try fake.start(io);
@@ -602,17 +602,16 @@ test "a lookup's failure is named by what the server said" {
     const r = d.resolver();
     var out: [8]IpAddress = undefined;
     // NXDOMAIN.
-    try testing.expectError(error.UnknownHostName, r.lookup(io, "missing.test", 80, null, &out));
+    try expect.failure(error.UnknownHostName, r.lookup(io, "missing.test", 80, null, &out));
     // NOERROR, and no record of the family asked for.
-    try testing.expectEqual(1, (try r.lookup(io, "four.test", 80, .ip4, &out)).len);
-    try testing.expectError(error.NoAddressReturned, r.lookup(io, "four.test", 80, .ip6, &out));
+    try expect.equal(1, (try r.lookup(io, "four.test", 80, .ip4, &out)).len);
+    try expect.failure(error.NoAddressReturned, r.lookup(io, "four.test", 80, .ip6, &out));
     // SERVFAIL and REFUSED.
-    try testing.expectError(error.NameServerFailure, r.lookup(io, "servfail.test", 80, null, &out));
-    try testing.expectError(error.NameServerFailure, r.lookup(io, "refused.test", 80, null, &out));
+    try expect.failure(error.NameServerFailure, r.lookup(io, "servfail.test", 80, null, &out));
+    try expect.failure(error.NameServerFailure, r.lookup(io, "refused.test", 80, null, &out));
 }
 
 test "a server that never answers fails the lookup at the stub's timeout" {
-    const testing = std.testing;
     const io = @import("../testing/io.zig").io();
     var fake: FakeServer = undefined;
     try fake.start(io);
@@ -621,14 +620,14 @@ test "a server that never answers fails the lookup at the stub's timeout" {
     var stub: Stub = .init(&servers, .{ .timeout = .literal("200ms"), .attempts = 1 });
     var d: Dns = .{ .transport = stub.transport() };
     var out: [8]IpAddress = undefined;
-    try testing.expectError(error.NameServerFailure, d.resolver().lookup(io, "silent.test", 80, .ip4, &out));
+    try expect.failure(error.NameServerFailure, d.resolver().lookup(io, "silent.test", 80, .ip4, &out));
     // The stub says why.
     var query_buf: [dns.max_name + 64]u8 = undefined;
     const query = try dns.writeQuery(&query_buf, 7, "silent.test", .a);
     var answer: [dns.max_message]u8 = undefined;
-    try testing.expectError(error.TimedOut, stub.transport().exchange(io, query, &answer));
+    try expect.failure(error.TimedOut, stub.transport().exchange(io, query, &answer));
     var none: Stub = .init(&.{}, .{});
-    try testing.expectError(error.NoServers, none.transport().exchange(io, query, &answer));
+    try expect.failure(error.NoServers, none.transport().exchange(io, query, &answer));
 }
 
 /// An `Io` with no task to spare and no bound of its own on an operation.
@@ -687,12 +686,11 @@ test "a stub canceled at its socket returns error.Canceled, not the next server'
     }) |entry| {
         const fio = try shakedown.FaultIo.init(testing.allocator, base, .{ .plan = &.{entry} });
         defer fio.deinit();
-        try testing.expectError(error.Canceled, stub.transport().exchange(fio.io(), query, &answer));
+        try expect.failure(error.Canceled, stub.transport().exchange(fio.io(), query, &answer));
     }
 }
 
 test "search domains are tried as resolv.conf orders them" {
-    const testing = std.testing;
     const io = @import("../testing/io.zig").io();
     var fake: FakeServer = undefined;
     try fake.start(io);
@@ -702,7 +700,7 @@ test "search domains are tried as resolv.conf orders them" {
     var d: Dns = .{ .transport = stub.transport(), .config = .parse("search nowhere.test test\n") };
     var out: [8]IpAddress = undefined;
     const got = try d.resolver().lookup(io, "small", 80, .ip4, &out);
-    try testing.expectEqual(1, got.len);
+    try expect.equal(1, got.len);
 }
 
 test "the system's configuration is read: its servers, at most three" {
@@ -714,7 +712,7 @@ test "the system's configuration is read: its servers, at most three" {
         error.Canceled => return err,
     };
     try std.testing.expect(sys.server_count <= dns.Config.max_servers);
-    for (sys.serverList()) |server| try std.testing.expectEqual(53, server.getPort());
+    for (sys.serverList()) |server| try expect.equal(53, server.getPort());
 }
 
 /// A name server on loopback for the tests, over UDP: `small.test` has an A
@@ -899,21 +897,21 @@ test "service answers are kept for their time, none included, and a static name 
         var b = (try r.service(io, gpa, "svc.example", 443)).?;
         defer b.deinit(gpa);
         // The most preferred first; "." is the record's own name.
-        try testing.expectEqual(2, b.records.len);
+        try expect.equal(2, b.records.len);
         try testing.expectEqualStrings("svc.example", b.records[0].target);
         try testing.expectEqualStrings("b.example", b.records[1].target);
-        try testing.expectEqual(null, try r.service(io, gpa, "none.example", 443));
+        try expect.equal(null, try r.service(io, gpa, "none.example", 443));
     }
     // One question each for the two names, the second round from the cache.
-    try testing.expectEqual(@as(u64, 2), z.asked.load(.monotonic).raw());
+    try expect.equal(@as(u64, 2), z.asked.load(.monotonic).raw());
     clock.advance(.fromSeconds(61));
     var again = (try r.service(io, gpa, "svc.example", 443)).?;
     again.deinit(gpa);
-    try testing.expectEqual(@as(u64, 3), z.asked.load(.monotonic).raw());
+    try expect.equal(@as(u64, 3), z.asked.load(.monotonic).raw());
     // A name a static entry answers is reached at its addresses alone.
     const pinned = [_]Static.Entry{.{ .host = "svc.example", .addresses = &.{.{ .ip4 = .loopback(0) }} }};
     var s: Static = .init(&pinned, d.resolver());
-    try testing.expectEqual(null, try s.resolver().service(io, gpa, "svc.example", 8443));
+    try expect.equal(null, try s.resolver().service(io, gpa, "svc.example", 8443));
     try testing.expect(s.resolver().readsServices());
-    try testing.expectEqual(null, try Resolver.system.service(io, gpa, "svc.example", 443));
+    try expect.equal(null, try Resolver.system.service(io, gpa, "svc.example", 443));
 }

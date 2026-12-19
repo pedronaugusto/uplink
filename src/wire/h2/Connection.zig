@@ -717,6 +717,7 @@ pub fn release(c: *Connection, id: u31) void {
 }
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 
 test "no bytes and no end write no frame, and an empty end still does" {
     var memory: TestMemory = .{};
@@ -728,31 +729,31 @@ test "no bytes and no end write no frame, and an empty end still does" {
     var scratch: [256]u8 = undefined;
     try client.writeHeaders(&w, id, &.{.{ .name = ":method", .value = "GET" }}, false, &scratch);
     const before = w.end;
-    try std.testing.expectEqual(@as(usize, 0), try client.writeData(&w, id, "", false));
-    try std.testing.expectEqual(before, w.end);
-    try std.testing.expectEqual(@as(usize, 0), try client.writeData(&w, id, "", true));
-    try std.testing.expectEqual(before + h2.head_len, w.end);
+    try expect.equal(@as(usize, 0), try client.writeData(&w, id, "", false));
+    try expect.equal(before, w.end);
+    try expect.equal(@as(usize, 0), try client.writeData(&w, id, "", true));
+    try expect.equal(before + h2.head_len, w.end);
 }
 
 test "an upgraded connection's stream 1 is the request, ended on the client's side" {
     var cm: TestMemory = .{};
     var client: Connection = .init(.client, .{}, .{}, cm.memory());
     client.upgradeClient();
-    try testing.expectEqual(StreamState.half_closed_local, client.stream(1).?.state);
-    try testing.expectEqual(@as(u31, 3), try client.open());
+    try expect.equal(StreamState.half_closed_local, client.stream(1).?.state);
+    try expect.equal(@as(u31, 3), try client.open());
 
     var sm: TestMemory = .{};
     var server: Connection = .init(.server, .{}, .{}, sm.memory());
     // INITIAL_WINDOW_SIZE of 1000, as the request's `HTTP2-Settings` said.
     try server.upgradeServer(&.{ 0, 4, 0, 0, 0x03, 0xe8 });
     const one = server.stream(1).?;
-    try testing.expectEqual(StreamState.half_closed_remote, one.state);
-    try testing.expectEqual(@as(i64, 1000), one.send_window);
-    try testing.expectEqual(@as(u31, 1), server.last_peer_stream);
+    try expect.equal(StreamState.half_closed_remote, one.state);
+    try expect.equal(@as(i64, 1000), one.send_window);
+    try expect.equal(@as(u31, 1), server.last_peer_stream);
 
     var bad: TestMemory = .{};
     var refused: Connection = .init(.server, .{}, .{}, bad.memory());
-    try testing.expectError(error.FrameSizeError, refused.upgradeServer(&.{ 0, 4, 0, 0, 0 }));
+    try expect.failure(error.FrameSizeError, refused.upgradeServer(&.{ 0, 4, 0, 0, 0 }));
 }
 
 const TestMemory = struct {
@@ -804,7 +805,7 @@ test "a request and its response pass between a client and a server, settings an
     try client.writeHeaders(&to_server, id, &.{ .{ .name = ":method", .value = "POST" }, .{ .name = ":path", .value = "/x" }, .{ .name = ":scheme", .value = "https" }, .{ .name = ":authority", .value = "a" } }, false, &scratch);
     _ = try client.writeData(&to_server, id, "body", true);
     var n = try feed(&server, &to_client, to_server.buffered(), &events);
-    try testing.expectEqual(@as(usize, 2), n);
+    try expect.equal(@as(usize, 2), n);
     try testing.expectEqualStrings("/x", events[0].?.headers.fields[1].value);
     try testing.expectEqualStrings("body", events[1].?.data.bytes);
     try testing.expect(events[1].?.data.end_stream);
@@ -820,7 +821,7 @@ test "a request and its response pass between a client and a server, settings an
         else => {},
     };
     try testing.expect(saw_response);
-    try testing.expectEqual(StreamState.closed, client.stream(id).?.state);
+    try expect.equal(StreamState.closed, client.stream(id).?.state);
 }
 
 test "a frame on stream 0 that belongs to a stream, a lone CONTINUATION, and a flood each end the connection" {
@@ -828,18 +829,18 @@ test "a frame on stream 0 that belongs to a stream, a lone CONTINUATION, and a f
     var server: Connection = .init(.server, .{}, .{ .max_pings = 2 }, sm.memory());
     var out_buf: [1024]u8 = undefined;
     var out: Io.Writer = .fixed(&out_buf);
-    try testing.expectError(error.ConnectionError, server.receive(&out, .{ .len = 0, .type = .data, .flags = 0, .stream = 0 }, ""));
-    try testing.expectEqual(ErrorCode.protocol_error, server.closed_with);
+    try expect.failure(error.ConnectionError, server.receive(&out, .{ .len = 0, .type = .data, .flags = 0, .stream = 0 }, ""));
+    try expect.equal(ErrorCode.protocol_error, server.closed_with);
     var sm2: TestMemory = .{};
     var s2: Connection = .init(.server, .{}, .{ .max_pings = 2 }, sm2.memory());
-    try testing.expectError(error.ConnectionError, s2.receive(&out, .{ .len = 0, .type = .continuation, .flags = Flags.end_headers, .stream = 1 }, ""));
+    try expect.failure(error.ConnectionError, s2.receive(&out, .{ .len = 0, .type = .continuation, .flags = Flags.end_headers, .stream = 1 }, ""));
     var sm3: TestMemory = .{};
     var s3: Connection = .init(.server, .{}, .{ .max_pings = 2 }, sm3.memory());
     const p: [8]u8 = @splat(0);
     _ = try s3.receive(&out, .{ .len = 8, .type = .ping, .flags = 0, .stream = 0 }, &p);
     _ = try s3.receive(&out, .{ .len = 8, .type = .ping, .flags = 0, .stream = 0 }, &p);
-    try testing.expectError(error.ConnectionError, s3.receive(&out, .{ .len = 8, .type = .ping, .flags = 0, .stream = 0 }, &p));
-    try testing.expectEqual(ErrorCode.enhance_your_calm, s3.closed_with);
+    try expect.failure(error.ConnectionError, s3.receive(&out, .{ .len = 8, .type = .ping, .flags = 0, .stream = 0 }, &p));
+    try expect.equal(ErrorCode.enhance_your_calm, s3.closed_with);
 }
 
 test "fuzz: any frames after the preface are taken or end the connection, and nothing more" {
@@ -886,11 +887,11 @@ test "a stream receives until its peer ends it, and sends until it ends it itsel
         .{ .state = .half_closed_remote, .receives = false, .sends = true },
         .{ .state = .closed, .receives = false, .sends = false },
     }) |case| {
-        try testing.expectEqual(case.receives, receives(case.state));
-        try testing.expectEqual(case.sends, sends(case.state));
+        try expect.equal(case.receives, receives(case.state));
+        try expect.equal(case.sends, sends(case.state));
     }
     // Both ends, in either order, close it; a reset closes it from any open state.
-    try testing.expectEqual(StreamState.closed, Lifecycle.next(Lifecycle.next(.open, .end_local).?, .end_remote).?);
-    try testing.expectEqual(StreamState.closed, Lifecycle.next(Lifecycle.next(.open, .end_remote).?, .end_local).?);
-    try testing.expectEqual(null, Lifecycle.next(.closed, .reset));
+    try expect.equal(StreamState.closed, Lifecycle.next(Lifecycle.next(.open, .end_local).?, .end_remote).?);
+    try expect.equal(StreamState.closed, Lifecycle.next(Lifecycle.next(.open, .end_remote).?, .end_local).?);
+    try expect.equal(null, Lifecycle.next(.closed, .reset));
 }

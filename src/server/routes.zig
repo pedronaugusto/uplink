@@ -173,6 +173,7 @@ fn before(comptime a: *const Pattern, comptime b: *const Pattern) bool {
 }
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 
 fn user(io: Io, _: *Request, response: *Response, captures: Captures("GET /users/{id}")) anyerror!void {
     var buf: [64]u8 = undefined;
@@ -191,11 +192,11 @@ test "comptime routes order their patterns by specificity and type their capture
     });
     var allowed: Router.Allowed = .{};
     const hit = R.find(.{}, .get, "h", "/users/7", &allowed).?;
-    try testing.expectEqual(@as(usize, 1), hit.index);
+    try expect.equal(@as(usize, 1), hit.index);
     try testing.expectEqualStrings("7", hit.values[0]);
     const deep = R.find(.{}, .get, "h", "/users/7/repos", &allowed).?;
-    try testing.expectEqual(@as(usize, 0), deep.index);
-    try testing.expectEqual(null, R.find(.{}, .get, "h", "/other", &allowed));
+    try expect.equal(@as(usize, 0), deep.index);
+    try expect.equal(null, R.find(.{}, .get, "h", "/other", &allowed));
     const C = Captures("GET /a/{x}/b/{y...}");
     try testing.expect(@hasField(C, "x") and @hasField(C, "y"));
 }

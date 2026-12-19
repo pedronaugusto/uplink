@@ -284,6 +284,7 @@ pub fn refreshNonce(oa: *OriginAuth, io: Io, e: *Entry, challenges: []const auth
 }
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 const test_io = @import("../testing/io.zig");
 const Unwiped = @import("shakedown").alloc.Unwiped;
 
@@ -329,18 +330,18 @@ test "an answer is kept per origin, sent only there, and told once" {
     const sent = (try oa.writeField(io, &w, url, "GET", "/repo")).?;
     try testing.expectEqualStrings("Authorization: Basic TXVmYXNhOkNpcmNsZSBvZiBMaWZl\r\n", w.buffered());
     w = .fixed(&buf);
-    try testing.expectEqual(null, try oa.writeField(io, &w, try url_mod.parse("http://git.test/repo"), "GET", "/"));
-    try testing.expectEqual(null, try oa.writeField(io, &w, try url_mod.parse("https://git.test:8443/"), "GET", "/"));
+    try expect.equal(null, try oa.writeField(io, &w, try url_mod.parse("http://git.test/repo"), "GET", "/"));
+    try expect.equal(null, try oa.writeField(io, &w, try url_mod.parse("https://git.test:8443/"), "GET", "/"));
     const again = (try oa.writeField(io, &w, url, "GET", "/other")).?;
     oa.settle(io, sent, store.credentials(), true);
     oa.settle(io, again, store.credentials(), true);
-    try testing.expectEqual(@as(u32, 1), store.taken);
+    try expect.equal(@as(u32, 1), store.taken);
     // A 401 to the answer refuses and forgets it.
     w = .fixed(&buf);
     const third = (try oa.writeField(io, &w, url, "GET", "/")).?;
     oa.settle(io, third, store.credentials(), false);
-    try testing.expectEqual(@as(u32, 0), store.refused);
-    try testing.expectEqual(null, try oa.writeField(io, &w, url, "GET", "/"));
+    try expect.equal(@as(u32, 0), store.refused);
+    try expect.equal(null, try oa.writeField(io, &w, url, "GET", "/"));
 }
 
 test "a password answers Digest when offered, and a stale nonce is answered again" {
@@ -364,7 +365,7 @@ test "a password answers Digest when offered, and a stale nonce is answered agai
     try testing.expect(std.mem.find(u8, w.buffered(), "nonce=\"n2\"") != null);
     oa.release(io, e);
     oa.settle(io, second, store.credentials(), false);
-    try testing.expectEqual(@as(u32, 1), store.refused);
+    try expect.equal(@as(u32, 1), store.refused);
 }
 
 test "a token answers Bearer, and nothing answers what no secret can" {
@@ -384,7 +385,7 @@ test "a token answers Bearer, and nothing answers what no secret can" {
     try testing.expect(!try oa.answer(io, store.credentials(), url, "https://api.test/", try challengesOf(arena.allocator(), "Negotiate")));
     // A token offered only Basic is refused at once.
     try testing.expect(!try oa.answer(io, store.credentials(), url, "https://api.test/", try challengesOf(arena.allocator(), "Basic realm=\"x\"")));
-    try testing.expectEqual(@as(u32, 1), store.refused);
+    try expect.equal(@as(u32, 1), store.refused);
 }
 
 test "a forgotten answer is wiped before it is freed" {

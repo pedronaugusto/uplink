@@ -108,6 +108,7 @@ const Tokens = struct {
 };
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 
 test "the entry for a machine, the default after none, and quoted values" {
     const text =
@@ -135,11 +136,11 @@ test "the entry for a machine, the default after none, and quoted values" {
     try testing.expectEqualStrings("anon", d.login.?);
     const late = (try find(text, "late.example", &buf)).?;
     try testing.expectEqualStrings("anon", late.login.?);
-    try testing.expectEqual(null, try find("machine a login b", "c", &buf));
-    try testing.expectError(error.InvalidNetrc, find("machine a login", "a", &buf));
-    try testing.expectError(error.InvalidNetrc, find("machine a password \"open", "a", &buf));
+    try expect.equal(null, try find("machine a login b", "c", &buf));
+    try expect.failure(error.InvalidNetrc, find("machine a login", "a", &buf));
+    try expect.failure(error.InvalidNetrc, find("machine a password \"open", "a", &buf));
     var tiny: [2]u8 = undefined;
-    try testing.expectError(error.ValueTooLong, find("machine a password \"long\"", "a", &tiny));
+    try expect.failure(error.ValueTooLong, find("machine a password \"long\"", "a", &tiny));
 }
 
 test "fuzz: any text is read or refused, and an entry found is the host's" {

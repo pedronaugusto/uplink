@@ -59,12 +59,13 @@ pub fn bodiless(m: Method) bool {
 }
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 
 test "methods are tokens, compared with case, and classed as RFC 9110 classes them" {
     try testing.expect((try parse("PROPFIND")).eql(.{ .name = "PROPFIND" }));
-    try testing.expectError(error.InvalidMethod, parse(""));
-    try testing.expectError(error.InvalidMethod, parse("GE T"));
-    try testing.expectError(error.InvalidMethod, parse("GET\r\n"));
+    try expect.failure(error.InvalidMethod, parse(""));
+    try expect.failure(error.InvalidMethod, parse("GE T"));
+    try expect.failure(error.InvalidMethod, parse("GET\r\n"));
     try testing.expect(!get.eql(try parse("get")));
     try testing.expect(get.safe() and head.safe() and options.safe() and trace.safe());
     try testing.expect(!post.safe() and !put.safe());

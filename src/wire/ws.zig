@@ -319,6 +319,7 @@ pub const Deflate = struct {
 };
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 
 test "heads are read and written in each length form, masked or not" {
     var buf: [Header.max_len]u8 = undefined;
@@ -327,15 +328,15 @@ test "heads are read and written in each length form, masked or not" {
             const h: Header = .{ .fin = len % 2 == 0, .rsv1 = true, .opcode = .binary, .mask = m, .len = len };
             const bytes = writeHeader(&buf, h);
             const got, const size = (try parseHeader(bytes)).?;
-            try testing.expectEqual(bytes.len, size);
-            try testing.expectEqual(h.len, got.len);
-            try testing.expectEqual(h.fin, got.fin);
+            try expect.equal(bytes.len, size);
+            try expect.equal(h.len, got.len);
+            try expect.equal(h.fin, got.fin);
             try testing.expect(got.rsv1);
-            try testing.expectEqual(h.mask, got.mask);
-            try testing.expectEqual(@as(?struct { Header, usize }, null), try parseHeader(bytes[0 .. bytes.len - 1]));
+            try expect.equal(h.mask, got.mask);
+            try expect.equal(@as(?struct { Header, usize }, null), try parseHeader(bytes[0 .. bytes.len - 1]));
         }
     }
-    try testing.expectError(error.InvalidLength, parseHeader(&.{ 0x82, 127, 0x80, 0, 0, 0, 0, 0, 0, 0 }));
+    try expect.failure(error.InvalidLength, parseHeader(&.{ 0x82, 127, 0x80, 0, 0, 0, 0, 0, 0, 0 }));
 }
 
 test "masking is its own inverse at any offset and length" {
@@ -343,11 +344,11 @@ test "masking is its own inverse at any offset and length" {
     for (&data, 0..) |*b, i| b.* = @truncate(i * 7);
     const original = data;
     mask(.{ 0xaa, 0xbb, 0xcc, 0xdd }, 3, &data);
-    try testing.expectEqual(original[0] ^ 0xdd, data[0]);
-    try testing.expectEqual(original[1] ^ 0xaa, data[1]);
+    try expect.equal(original[0] ^ 0xdd, data[0]);
+    try expect.equal(original[1] ^ 0xaa, data[1]);
     mask(.{ 0xaa, 0xbb, 0xcc, 0xdd }, 3, data[0..40]);
     mask(.{ 0xaa, 0xbb, 0xcc, 0xdd }, 43, data[40..]);
-    try testing.expectEqualSlices(u8, &original, &data);
+    try expect.equalSlices(u8, &original, &data);
 }
 
 test "the accept key is RFC 6455's example" {
@@ -378,11 +379,11 @@ test "text is checked in pieces, failing at the first byte that cannot be valid"
 test "permessage-deflate parameters are read and refused as RFC 7692 says" {
     const d = try Deflate.parse("client_max_window_bits; server_max_window_bits=10; server_no_context_takeover");
     try testing.expect(d.client_bits_offered);
-    try testing.expectEqual(@as(?u4, 10), d.server_max_window_bits);
+    try expect.equal(@as(?u4, 10), d.server_max_window_bits);
     try testing.expect(d.server_no_context_takeover);
-    try testing.expectError(error.InvalidParameters, Deflate.parse("server_max_window_bits=7"));
-    try testing.expectError(error.InvalidParameters, Deflate.parse("unknown"));
-    try testing.expectError(error.InvalidParameters, Deflate.parse("server_no_context_takeover; server_no_context_takeover"));
+    try expect.failure(error.InvalidParameters, Deflate.parse("server_max_window_bits=7"));
+    try expect.failure(error.InvalidParameters, Deflate.parse("unknown"));
+    try expect.failure(error.InvalidParameters, Deflate.parse("server_no_context_takeover; server_no_context_takeover"));
     var buf: [128]u8 = undefined;
     var w: Io.Writer = .fixed(&buf);
     try (Deflate{ .server_no_context_takeover = true, .client_max_window_bits = 12 }).write(&w);
@@ -401,9 +402,9 @@ test "fuzz: a head is read the same from any longer input, and from no shorter o
             const header, const size = whole orelse return;
             try testing.expect(size <= bytes.len and size <= 14);
             const again, const size2 = (try parseHeader(bytes[0..size])).?;
-            try testing.expectEqual(header, again);
-            try testing.expectEqual(size, size2);
-            for (0..size) |k| try testing.expectEqual(null, try parseHeader(bytes[0..k]));
+            try expect.equal(header, again);
+            try expect.equal(size, size2);
+            for (0..size) |k| try expect.equal(null, try parseHeader(bytes[0..k]));
         }
     }.one, .{});
 }

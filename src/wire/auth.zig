@@ -384,27 +384,28 @@ pub const Digest = struct {
 };
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 
 test "challenges are read as a server writes them, several to a header" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const list = try parse(a, "Digest realm=\"a \\\"b\\\"\", nonce=\"n1\", qop=\"auth,auth-int\", algorithm=SHA-256, stale=false, Basic realm=\"proxy\"");
-    try testing.expectEqual(@as(usize, 2), list.len);
-    try testing.expectEqual(Scheme.digest, list[0].scheme);
+    try expect.equal(@as(usize, 2), list.len);
+    try expect.equal(Scheme.digest, list[0].scheme);
     try testing.expectEqualStrings("a \"b\"", list[0].param("realm").?);
     try testing.expectEqualStrings("SHA-256", list[0].param("ALGORITHM").?);
-    try testing.expectEqual(Scheme.basic, list[1].scheme);
+    try expect.equal(Scheme.basic, list[1].scheme);
     try testing.expectEqualStrings("proxy", list[1].param("realm").?);
     const neg = try parse(a, "Negotiate, NTLM");
-    try testing.expectEqual(@as(usize, 2), neg.len);
+    try expect.equal(@as(usize, 2), neg.len);
     var offered_buf: [64]u8 = undefined;
     var offered: Writer = .fixed(&offered_buf);
     try testing.expect(pick(neg, .any, &offered) == .unsupported);
     try testing.expectEqualStrings("Negotiate, NTLM", offered.buffered());
     try testing.expect(pick(list, .any, &offered) == .digest);
     try testing.expect(pick(list, .basic, &offered) == .basic);
-    try testing.expectError(error.MalformedChallenge, parse(a, "Digest realm=\"open"));
+    try expect.failure(error.MalformedChallenge, parse(a, "Digest realm=\"open"));
     const token68 = try parse(a, "Negotiate abc==");
     try testing.expectEqualStrings("abc==", token68[0].param("").?);
 }
@@ -464,7 +465,7 @@ test "a Bearer challenge is named, and answered with the token as it is" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const list = try parse(arena.allocator(), "Bearer realm=\"api\", error=\"invalid_token\"");
-    try testing.expectEqual(Scheme.bearer, list[0].scheme);
+    try expect.equal(Scheme.bearer, list[0].scheme);
     try testing.expectEqualStrings("invalid_token", list[0].param("error").?);
     var buf: [64]u8 = undefined;
     var w: Writer = .fixed(&buf);

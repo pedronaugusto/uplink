@@ -278,6 +278,7 @@ pub fn pathOf(target: []const u8) []const u8 {
 }
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 
 test "a Set-Cookie value is read as a browser reads it" {
     const c = parse("SID=31d4d96e407aad42; Path=/; Secure; HttpOnly; Domain=.Example.com; Max-Age=60; SameSite=Lax").?;
@@ -286,24 +287,24 @@ test "a Set-Cookie value is read as a browser reads it" {
     try testing.expectEqualStrings("Example.com", c.domain.?);
     try testing.expectEqualStrings("/", c.path.?);
     try testing.expect(c.secure and c.http_only);
-    try testing.expectEqual(MaxAge.literal("1m"), c.max_age.?);
-    try testing.expectEqual(SameSite.lax, c.same_site);
+    try expect.equal(MaxAge.literal("1m"), c.max_age.?);
+    try expect.equal(SameSite.lax, c.same_site);
     const bare = parse(" lone value ; path=relative; max-age=x; domain=; expires=never").?;
     try testing.expectEqualStrings("", bare.name);
     try testing.expectEqualStrings("lone value", bare.value);
-    try testing.expectEqual(null, bare.path);
-    try testing.expectEqual(null, bare.max_age);
-    try testing.expectEqual(null, bare.domain);
-    try testing.expectEqual(null, bare.expires);
+    try expect.equal(null, bare.path);
+    try expect.equal(null, bare.max_age);
+    try expect.equal(null, bare.domain);
+    try expect.equal(null, bare.expires);
     const quoted = parse("q=\"a b\"; Max-Age=-5; Max-Age=99999999999999999999").?;
     try testing.expectEqualStrings("\"a b\"", quoted.value);
-    try testing.expectEqual(@as(u32, std.math.maxInt(i32)), quoted.max_age.?.raw());
-    try testing.expectEqual(MaxAge.literal("0"), parse("a=b; Max-Age=-5").?.max_age.?);
-    try testing.expectEqual(null, parse(""));
-    try testing.expectEqual(null, parse(" = ; Path=/"));
-    try testing.expectEqual(null, parse("a=b\x00c"));
+    try expect.equal(@as(u32, std.math.maxInt(i32)), quoted.max_age.?.raw());
+    try expect.equal(MaxAge.literal("0"), parse("a=b; Max-Age=-5").?.max_age.?);
+    try expect.equal(null, parse(""));
+    try expect.equal(null, parse(" = ; Path=/"));
+    try expect.equal(null, parse("a=b\x00c"));
     const long: [max_name_value]u8 = @splat('v');
-    try testing.expectEqual(null, parse("n=" ++ long));
+    try expect.equal(null, parse("n=" ++ long));
 }
 
 test "cookie dates are found among their tokens in any order" {
@@ -315,15 +316,15 @@ test "cookie dates are found among their tokens in any order" {
         "06 nOvember 1994 8:49:37",
         "8:49:37 1994-Nov-06",
     }) |text| {
-        testing.expectEqual(want, parseDate(text)) catch |err| {
+        expect.equal(want, parseDate(text)) catch |err| {
             std.debug.print("{s}\n", .{text});
             return err;
         };
     }
     for ([_][]const u8{ "", "Sun, 06 Nov 1600 08:49:37 GMT", "31 Feb 2020 00:00:00", "06 Nov 1994", "06 Nov 1994 25:00:00", "06 Xyz 1994 08:49:37" }) |bad| {
-        try testing.expectEqual(@as(?date.Second, null), parseDate(bad));
+        try expect.equal(@as(?date.Second, null), parseDate(bad));
     }
-    try testing.expectEqual(@as(?date.Second, .fromRaw(1767225600)), parseDate("Thu, 01 Jan 26 00:00:00 GMT"));
+    try expect.equal(@as(?date.Second, .fromRaw(1767225600)), parseDate("Thu, 01 Jan 26 00:00:00 GMT"));
 }
 
 test "domains match without case and only above a label, never for an address" {
@@ -373,5 +374,5 @@ test "a Cookie field's pairs are read as a server reads them" {
         try std.testing.expectEqualStrings(w.name, got.name);
         try std.testing.expectEqualStrings(w.value, got.value);
     }
-    try std.testing.expectEqual(null, it.next());
+    try expect.equal(null, it.next());
 }

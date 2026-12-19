@@ -5,6 +5,7 @@
 const std = @import("std");
 const Io = std.Io;
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 const test_io = @import("../testing/io.zig");
 const Cache = @import("Cache.zig");
 
@@ -52,15 +53,15 @@ test "a variant outlives its store: a second open finds it, its head, times and 
     defer disk.deinit(io);
     try testing.expect(disk.bytes(io).compare(.fromRaw("bonjour".len + head.len)) == .gt);
     var out: [Cache.max_variants]Cache.Entry = undefined;
-    try testing.expectEqual(@as(usize, 1), try disk.store().lookup(io, "GET https://a.test/x", &out));
+    try expect.equal(@as(usize, 1), try disk.store().lookup(io, "GET https://a.test/x", &out));
     defer disk.store().release(io, &out[0]);
     try testing.expectEqualStrings(head, out[0].head);
     try testing.expectEqualStrings("accept-language:fr\n", out[0].meta.vary);
-    try testing.expectEqual(@as(i64, 1_700_000_001), out[0].meta.received.raw());
+    try expect.equal(@as(i64, 1_700_000_001), out[0].meta.received.raw());
     const body = try bodyOf(io, out[0]);
     defer testing.allocator.free(body);
     try testing.expectEqualStrings("bonjour", body);
-    try testing.expectEqual(@as(usize, 0), try disk.store().lookup(io, "GET https://a.test/y", &out));
+    try expect.equal(@as(usize, 0), try disk.store().lookup(io, "GET https://a.test/y", &out));
 }
 
 test "a key's variants are told apart by their Vary values, and one with the same values replaced" {
@@ -76,13 +77,13 @@ test "a key's variants are told apart by their Vary values, and one with the sam
     var out: [Cache.max_variants]Cache.Entry = undefined;
     const n = try store.lookup(io, "k", &out);
     defer for (out[0..n]) |*e| store.release(io, e);
-    try testing.expectEqual(@as(usize, 2), n);
+    try expect.equal(@as(usize, 2), n);
     // Newest first.
     try testing.expectEqualStrings("lang:fr\n", out[0].meta.vary);
     const body = try bodyOf(io, out[0]);
     defer testing.allocator.free(body);
     try testing.expectEqualStrings("salut", body);
-    try testing.expectEqual(@as(usize, 2), try files(io, tmp.dir));
+    try expect.equal(@as(usize, 2), try files(io, tmp.dir));
 }
 
 test "a store keeps no more than its bound, the least recently used evicted and its file gone" {
@@ -110,15 +111,15 @@ test "a store keeps no more than its bound, the least recently used evicted and 
     // "a" used last: "b" is the one to go.
     store.release(io, &out[0..try store.lookup(io, "a", &out)][0]);
     try put(store, io, "c", "", &body);
-    try testing.expectEqual(@as(usize, 0), try store.lookup(io, "b", &out));
-    try testing.expectEqual(@as(usize, 2), try files(io, dir));
+    try expect.equal(@as(usize, 0), try store.lookup(io, "b", &out));
+    try expect.equal(@as(usize, 2), try files(io, dir));
     try testing.expect((try one.mul(2)).eql(disk.bytes(io)));
     // A variant larger than the store is declined as it grows.
     const big: [4096]u8 = @splat('y');
     const w = (try store.begin(io, "big", meta(""), head)).?;
     try testing.expect(!try store.append(io, w, &big));
     store.abort(io, w);
-    try testing.expectEqual(@as(usize, 2), try files(io, dir));
+    try expect.equal(@as(usize, 2), try files(io, dir));
 }
 
 test "a variant held while it is removed stays readable until released" {
@@ -130,14 +131,14 @@ test "a variant held while it is removed stays readable until released" {
     const store = disk.store();
     try put(store, io, "k", "", "kept");
     var out: [Cache.max_variants]Cache.Entry = undefined;
-    try testing.expectEqual(@as(usize, 1), try store.lookup(io, "k", &out));
+    try expect.equal(@as(usize, 1), try store.lookup(io, "k", &out));
     try store.remove(io, "k");
-    try testing.expectEqual(@as(usize, 0), try files(io, tmp.dir));
+    try expect.equal(@as(usize, 0), try files(io, tmp.dir));
     const body = try bodyOf(io, out[0]);
     defer testing.allocator.free(body);
     try testing.expectEqualStrings("kept", body);
     store.release(io, &out[0]);
-    try testing.expectEqual(@as(u64, 0), disk.bytes(io).raw());
+    try expect.equal(@as(u64, 0), disk.bytes(io).raw());
 }
 
 test "a 304's head replaces a held variant's, its body kept" {
@@ -149,18 +150,18 @@ test "a 304's head replaces a held variant's, its body kept" {
     const store = disk.store();
     try put(store, io, "k", "", "body");
     var out: [Cache.max_variants]Cache.Entry = undefined;
-    try testing.expectEqual(@as(usize, 1), try store.lookup(io, "k", &out));
+    try expect.equal(@as(usize, 1), try store.lookup(io, "k", &out));
     const newer = "HTTP/1.1 200 OK\r\nCache-Control: max-age=600\r\nX-Checked: yes\r\n";
     try store.update(io, &out[0], .{ .requested = .fromRaw(1_800_000_000), .received = .fromRaw(1_800_000_001), .vary = "" }, newer);
     store.release(io, &out[0]);
-    try testing.expectEqual(@as(usize, 1), try store.lookup(io, "k", &out));
+    try expect.equal(@as(usize, 1), try store.lookup(io, "k", &out));
     defer store.release(io, &out[0]);
     try testing.expectEqualStrings(newer, out[0].head);
-    try testing.expectEqual(@as(i64, 1_800_000_001), out[0].meta.received.raw());
+    try expect.equal(@as(i64, 1_800_000_001), out[0].meta.received.raw());
     const body = try bodyOf(io, out[0]);
     defer testing.allocator.free(body);
     try testing.expectEqualStrings("body", body);
-    try testing.expectEqual(@as(usize, 1), try files(io, tmp.dir));
+    try expect.equal(@as(usize, 1), try files(io, tmp.dir));
 }
 
 test "a file that is not a variant is never served: the lookup fails by name and the file goes" {
@@ -181,10 +182,10 @@ test "a file that is not a variant is never served: the lookup fails by name and
     var disk: Cache.Disk = try .open(testing.allocator, io, tmp.dir, .{ .max_bytes = .literal("1MiB") });
     defer disk.deinit(io);
     var out: [Cache.max_variants]Cache.Entry = undefined;
-    try testing.expectError(error.StoreFailed, disk.store().lookup(io, "k", &out));
-    try testing.expectEqual(@as(usize, 0), try disk.store().lookup(io, "k", &out));
-    try testing.expectEqual(@as(usize, 0), try files(io, tmp.dir));
-    try testing.expectEqual(@as(u64, 0), disk.bytes(io).raw());
+    try expect.failure(error.StoreFailed, disk.store().lookup(io, "k", &out));
+    try expect.equal(@as(usize, 0), try disk.store().lookup(io, "k", &out));
+    try expect.equal(@as(usize, 0), try files(io, tmp.dir));
+    try expect.equal(@as(u64, 0), disk.bytes(io).raw());
 }
 
 test "open removes a write a crash left and passes over names that are not a variant's" {
@@ -196,7 +197,7 @@ test "open removes a write a crash left and passes over names that are not a var
     try tmp.dir.writeFile(io, .{ .sub_path = "notes.txt", .data = "the caller's" });
     var disk: Cache.Disk = try .open(testing.allocator, io, tmp.dir, .{ .max_bytes = .literal("1MiB") });
     defer disk.deinit(io);
-    try testing.expectEqual(@as(u64, 0), disk.bytes(io).raw());
-    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, ".uplink-cache-abcdefghijklmnopqrstuvwxyz", .{}));
+    try expect.equal(@as(u64, 0), disk.bytes(io).raw());
+    try expect.failure(error.FileNotFound, tmp.dir.statFile(io, ".uplink-cache-abcdefghijklmnopqrstuvwxyz", .{}));
     _ = try tmp.dir.statFile(io, "notes.txt", .{});
 }

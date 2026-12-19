@@ -524,6 +524,7 @@ pub const Cache = struct {
 };
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 const test_io = @import("../testing/io.zig");
 const shakedown = @import("shakedown");
 
@@ -581,8 +582,8 @@ test "a lookup with no task for its limit is refused, and never runs unbounded" 
         defer fio.deinit();
         var out: [4]IpAddress = undefined;
         var slow: Slow = .{};
-        try testing.expectError(error.ConcurrencyUnavailable, slow.resolver().lookupWithin(fio.io(), "slow.example", 80, null, &out, .literal("5s")));
-        try testing.expectEqual(@as(u32, 0), slow.started);
+        try expect.failure(error.ConcurrencyUnavailable, slow.resolver().lookupWithin(fio.io(), "slow.example", 80, null, &out, .literal("5s")));
+        try expect.equal(@as(u32, 0), slow.started);
     }
 }
 
@@ -597,15 +598,15 @@ test "static entries answer their names on their ports, and pass the rest on" {
     var out: [4]IpAddress = undefined;
     const r = s.resolver();
     const git = try r.lookup(io, "GIT.example", 443, null, &out);
-    try testing.expectEqual(@as(usize, 1), git.len);
-    try testing.expectEqual(@as(u16, 443), git[0].getPort());
-    try testing.expectEqual(@as(u32, 0), counting.calls);
+    try expect.equal(@as(usize, 1), git.len);
+    try expect.equal(@as(u16, 443), git[0].getPort());
+    try expect.equal(@as(u32, 0), counting.calls);
     _ = try r.lookup(io, "git.example", 80, null, &out);
-    try testing.expectEqual(@as(u32, 1), counting.calls);
+    try expect.equal(@as(u32, 1), counting.calls);
     const four = try r.lookup(io, "any.example", 1, .ip4, &out);
-    try testing.expectEqual(@as(usize, 1), four.len);
-    try testing.expectEqual(@as(u16, 1), four[0].getPort());
-    try testing.expectEqual(@as(u16, 9), (try r.lookup(io, "[::1]", 9, null, &out))[0].getPort());
+    try expect.equal(@as(usize, 1), four.len);
+    try expect.equal(@as(u16, 1), four[0].getPort());
+    try expect.equal(@as(u16, 9), (try r.lookup(io, "[::1]", 9, null, &out))[0].getPort());
 }
 
 test "entries in host:port:address form are read, with bracketed IPv6 and any port" {
@@ -613,11 +614,11 @@ test "entries in host:port:address form are read, with bracketed IPv6 and any po
     defer arena.deinit();
     const e = try Static.parseEntry(arena.allocator(), "+example.com:443:127.0.0.1,[::1]");
     try testing.expectEqualStrings("example.com", e.host);
-    try testing.expectEqual(@as(?u16, 443), e.port);
-    try testing.expectEqual(@as(usize, 2), e.addresses.len);
-    try testing.expectEqual(@as(?u16, null), (try Static.parseEntry(arena.allocator(), "h:*:10.0.0.1")).port);
+    try expect.equal(@as(?u16, 443), e.port);
+    try expect.equal(@as(usize, 2), e.addresses.len);
+    try expect.equal(@as(?u16, null), (try Static.parseEntry(arena.allocator(), "h:*:10.0.0.1")).port);
     for ([_][]const u8{ "", "h:1", ":1:10.0.0.1", "h:x:10.0.0.1", "h:1:", "h:1:not-an-address" }) |bad| {
-        try testing.expectError(error.InvalidEntry, Static.parseEntry(arena.allocator(), bad));
+        try expect.failure(error.InvalidEntry, Static.parseEntry(arena.allocator(), bad));
     }
 }
 
@@ -643,25 +644,25 @@ test "a cached answer is kept for its time, for either family and any port" {
     defer cache.deinit(io);
     const r = cache.resolver();
     var out: [4]IpAddress = undefined;
-    try testing.expectEqual(@as(usize, 2), (try r.lookup(io, "a.example", 80, null, &out)).len);
+    try expect.equal(@as(usize, 2), (try r.lookup(io, "a.example", 80, null, &out)).len);
     const v6 = try r.lookup(io, "A.EXAMPLE", 443, .ip6, &out);
-    try testing.expectEqual(@as(usize, 1), v6.len);
-    try testing.expectEqual(@as(u16, 443), v6[0].getPort());
-    try testing.expectEqual(@as(u32, 1), counting.calls);
+    try expect.equal(@as(usize, 1), v6.len);
+    try expect.equal(@as(u16, 443), v6[0].getPort());
+    try expect.equal(@as(u32, 1), counting.calls);
     // Full: an expired answer goes first, else the one expiring soonest.
     clock.advance(.fromSeconds(10));
     _ = try r.lookup(io, "b.example", 80, null, &out);
     clock.advance(.fromSeconds(1));
     _ = try r.lookup(io, "c.example", 80, null, &out);
-    try testing.expectEqual(@as(u32, 3), counting.calls);
-    try testing.expectEqual(@as(u32, 2), keptNames(&cache, io));
+    try expect.equal(@as(u32, 3), counting.calls);
+    try expect.equal(@as(u32, 2), keptNames(&cache, io));
     try testing.expect(!kept(&cache, io, "a.example"));
     // Past its time an answer is asked for again.
     clock.advance(.fromSeconds(61));
     _ = try r.lookup(io, "b.example", 80, null, &out);
-    try testing.expectEqual(@as(u32, 4), counting.calls);
+    try expect.equal(@as(u32, 4), counting.calls);
     cache.clear(io);
-    try testing.expectEqual(@as(u32, 0), keptNames(&cache, io));
+    try expect.equal(@as(u32, 0), keptNames(&cache, io));
 }
 
 test "a cache that cannot allocate still answers" {
@@ -670,9 +671,9 @@ test "a cache that cannot allocate still answers" {
     var cache: Cache = .init(testing.failing_allocator, counting.resolver(), .{});
     defer cache.deinit(io);
     var out: [4]IpAddress = undefined;
-    try testing.expectEqual(@as(usize, 2), (try cache.resolver().lookup(test_io.io(), "a.example", 80, null, &out)).len);
-    try testing.expectEqual(@as(usize, 2), (try cache.resolver().lookup(test_io.io(), "a.example", 80, null, &out)).len);
-    try testing.expectEqual(@as(u32, 2), counting.calls);
+    try expect.equal(@as(usize, 2), (try cache.resolver().lookup(test_io.io(), "a.example", 80, null, &out)).len);
+    try expect.equal(@as(usize, 2), (try cache.resolver().lookup(test_io.io(), "a.example", 80, null, &out)).len);
+    try expect.equal(@as(u32, 2), counting.calls);
 }
 
 test "fuzz: any entry is read or refused, and one read has its host and addresses" {

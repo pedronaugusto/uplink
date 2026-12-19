@@ -7,6 +7,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 
 test "a timed read on a socket times out on POSIX and is refused on Windows" {
     const io = testing.io;
@@ -19,8 +20,8 @@ test "a timed read on a socket times out on POSIX and is refused on Windows" {
     const op: Io.Operation = .{ .net_read = .{ .socket_handle = stream.socket.handle, .data = &data } };
     const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } };
     const want: anyerror = if (builtin.target.os.tag == .windows) error.ConcurrencyUnavailable else error.Timeout;
-    try testing.expectError(want, io.operateTimeout(op, timeout));
+    try expect.failure(want, io.operateTimeout(op, timeout));
     // A wait of nothing at all, as the liveness check makes it.
     const zero: Io.Timeout = .{ .duration = .{ .raw = .fromNanoseconds(0), .clock = .awake } };
-    try testing.expectError(want, io.operateTimeout(op, zero));
+    try expect.failure(want, io.operateTimeout(op, zero));
 }

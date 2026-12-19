@@ -8,6 +8,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Io = std.Io;
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 const test_io = @import("../testing/io.zig");
 const shakedown = @import("shakedown");
 const Client = @import("Client.zig");
@@ -95,7 +96,7 @@ test "redirects are followed as RFC 9110 has them, the method and body changed o
                 defer gpa.free(body);
                 try testing.expectEqualStrings("landed", body);
                 try testing.expect(std.mem.endsWith(u8, response.url, "/b"));
-                try testing.expectEqual(@as(u8, 1), d.redirects);
+                try expect.equal(@as(u8, 1), d.redirects);
             }
             const typed: []const std.http.Header = &.{.{ .name = "Content-Type", .value = "text/plain" }};
             for ([_]struct { []const u8, Method, []const u8 }{
@@ -109,27 +110,27 @@ test "redirects are followed as RFC 9110 has them, the method and body changed o
             }
             {
                 var source: Io.Reader = .fixed("once");
-                try testing.expectError(error.BodyNotReplayable, client.send(io, .{ .method = .post, .url = server.url(&buf, "/keep"), .body = .{ .reader = .{ .reader = &source, .length = 4 } } }));
+                try expect.failure(error.BodyNotReplayable, client.send(io, .{ .method = .post, .url = server.url(&buf, "/keep"), .body = .{ .reader = .{ .reader = &source, .length = 4 } } }));
             }
-            try testing.expectError(error.TooManyRedirects, client.send(io, .{ .url = server.url(&buf, "/loop") }));
-            try testing.expectError(error.TooManyRedirects, client.send(io, .{ .url = server.url(&buf, "/loop"), .redirects = .{ .follow = .{ .max = 2 } } }));
-            try testing.expectError(error.InvalidRedirect, client.send(io, .{ .url = server.url(&buf, "/gopher") }));
+            try expect.failure(error.TooManyRedirects, client.send(io, .{ .url = server.url(&buf, "/loop") }));
+            try expect.failure(error.TooManyRedirects, client.send(io, .{ .url = server.url(&buf, "/loop"), .redirects = .{ .follow = .{ .max = 2 } } }));
+            try expect.failure(error.InvalidRedirect, client.send(io, .{ .url = server.url(&buf, "/gopher") }));
             {
                 var response = try client.send(io, .{ .url = server.url(&buf, "/loop"), .redirects = .none });
                 defer response.deinit(io);
-                try testing.expectEqual(std.http.Status.found, response.status);
+                try expect.equal(std.http.Status.found, response.status);
             }
             {
                 var response = try client.send(io, .{ .url = server.url(&buf, "/nowhere") });
                 defer response.deinit(io);
-                try testing.expectEqual(std.http.Status.found, response.status);
+                try expect.equal(std.http.Status.found, response.status);
             }
             {
                 var response = try client.send(io, .{ .url = server.url(&buf, "/dir/sub/rel") });
                 defer response.deinit(io);
                 try testing.expect(std.mem.endsWith(u8, response.url, "/dir/up/x?q=1"));
             }
-            try testing.expectEqual(@as(u32, 0), client.stats().in_use);
+            try expect.equal(@as(u32, 0), client.stats().in_use);
         }
     }.inSim, .{});
 }
@@ -160,10 +161,10 @@ test "a redirect to another origin drops the caller's credentials and cookies" {
             });
             defer gpa.free(body);
             try testing.expectEqualStrings("GET||-|-|-", body);
-            try testing.expectError(error.TooManyRedirects, client.send(io, .{ .url = first.url(&buf, "/"), .redirects = .{ .follow = .{ .max = 0 } } }));
+            try expect.failure(error.TooManyRedirects, client.send(io, .{ .url = first.url(&buf, "/"), .redirects = .{ .follow = .{ .max = 0 } } }));
             var response = try client.send(io, .{ .url = first.url(&buf, "/"), .redirects = .{ .follow = .{ .same_origin_only = true } } });
             defer response.deinit(io);
-            try testing.expectEqual(std.http.Status.found, response.status);
+            try expect.equal(std.http.Status.found, response.status);
         }
     }.inSim, .{});
 }
@@ -198,7 +199,7 @@ test "a redirect off the origin keeps the proxy's answer, and the jar's cookies 
             const log = try proxy.lines(gpa);
             defer gpa.free(log);
             // A challenge, the answer, and the redirected request answered at once.
-            try testing.expectEqual(@as(usize, 3), std.mem.count(u8, log, "\n"));
+            try expect.equal(@as(usize, 3), std.mem.count(u8, log, "\n"));
             try testing.expect(std.mem.endsWith(u8, log, "/echo HTTP/1.1 [Basic ]\n"));
         }
     }.inSim, .{});
@@ -227,8 +228,8 @@ test "statuses the retries cover are tried again after Retry-After or a backoff,
                 const body = try get(&client, io, .{ .method = .post, .url = server.url(&buf, "/"), .body = .{ .bytes = "b" }, .diagnostics = &d });
                 defer gpa.free(body);
                 try testing.expectEqualStrings("POST|b|-|-|-", body);
-                try testing.expectEqual(@as(u8, 1), d.retries);
-                try testing.expectEqual(@as(u64, 2), server.requests.load(.monotonic).raw());
+                try expect.equal(@as(u8, 1), d.retries);
+                try expect.equal(@as(u64, 2), server.requests.load(.monotonic).raw());
             }
             {
                 // Not covered by default, and not past what the caller waits for.
@@ -238,14 +239,14 @@ test "statuses the retries cover are tried again after Retry-After or a backoff,
                 var plain: Client = .init(gpa, .{});
                 defer plain.deinit(io);
                 var response = try plain.send(io, .{ .url = server.url(&buf, "/") });
-                try testing.expectEqual(std.http.Status.service_unavailable, response.status);
+                try expect.equal(std.http.Status.service_unavailable, response.status);
                 response.deinit(io);
                 var client: Client = .init(gpa, fast);
                 defer client.deinit(io);
                 var again = try client.send(io, .{ .url = server.url(&buf, "/") });
                 defer again.deinit(io);
-                try testing.expectEqual(std.http.Status.service_unavailable, again.status);
-                try testing.expectEqual(@as(u64, 2), server.requests.load(.monotonic).raw());
+                try expect.equal(std.http.Status.service_unavailable, again.status);
+                try expect.equal(@as(u64, 2), server.requests.load(.monotonic).raw());
             }
             {
                 // A backoff that would end past the request's deadline is not waited.
@@ -256,7 +257,7 @@ test "statuses the retries cover are tried again after Retry-After or a backoff,
                 defer client.deinit(io);
                 var response = try client.send(io, .{ .url = server.url(&buf, "/"), .timeout = .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } } });
                 defer response.deinit(io);
-                try testing.expectEqual(std.http.Status.service_unavailable, response.status);
+                try expect.equal(std.http.Status.service_unavailable, response.status);
             }
         }
     }.inSim, .{});
@@ -284,7 +285,7 @@ test "a connection that fails before any answer is tried again when the request 
                 const body = try get(&client, io, .{ .url = server.url(&buf, "/"), .diagnostics = &d });
                 defer gpa.free(body);
                 try testing.expectEqualStrings("GET||-|-|-", body);
-                try testing.expectEqual(@as(u8, 1), d.retries);
+                try expect.equal(@as(u8, 1), d.retries);
             }
             {
                 // A POST may have reached the server: never sent twice.
@@ -292,8 +293,8 @@ test "a connection that fails before any answer is tried again when the request 
                 defer server.stop();
                 var client: Client = .init(gpa, fast);
                 defer client.deinit(io);
-                try testing.expectError(error.ConnectionFailed, client.send(io, .{ .method = .post, .url = server.url(&buf, "/"), .body = .{ .bytes = "x" } }));
-                try testing.expectEqual(@as(u64, 1), server.requests.load(.monotonic).raw());
+                try expect.failure(error.ConnectionFailed, client.send(io, .{ .method = .post, .url = server.url(&buf, "/"), .body = .{ .bytes = "x" } }));
+                try expect.equal(@as(u64, 1), server.requests.load(.monotonic).raw());
             }
         }
     }.inSim, .{});
@@ -365,12 +366,12 @@ test "a 401 is answered from the caller's credentials once, and the answer sent 
                     defer gpa.free(body);
                     try testing.expect(std.mem.startsWith(u8, body, "PUT|x|-|"));
                 }
-                try testing.expectEqual(@as(u32, 1), store.filled);
-                try testing.expectEqual(@as(u32, 1), store.taken);
+                try expect.equal(@as(u32, 1), store.filled);
+                try expect.equal(@as(u32, 1), store.taken);
                 // 401, then the answer (Digest: twice, for the stale nonce), then
                 // the answer at once for each later request.
                 const extra: u32 = if (std.mem.eql(u8, case[0], "Digest")) 1 else 0;
-                try testing.expectEqual(@as(u64, 4 + extra), server.requests.load(.monotonic).raw());
+                try expect.equal(@as(u64, 4 + extra), server.requests.load(.monotonic).raw());
             }
         }
     }.inSim, .{});
@@ -389,13 +390,13 @@ test "a refused answer is reported and the 401 handed back, and a request's own 
             var client: Client = .init(gpa, .{ .credentials = store.credentials() });
             defer client.deinit(io);
             var response = try client.send(io, .{ .url = server.url(&buf, "/") });
-            try testing.expectEqual(std.http.Status.unauthorized, response.status);
+            try expect.equal(std.http.Status.unauthorized, response.status);
             response.deinit(io);
-            try testing.expectEqual(@as(u32, 1), store.refused);
+            try expect.equal(@as(u32, 1), store.refused);
             const body = try get(&client, io, .{ .url = server.url(&buf, "/"), .auth = .{ .basic = .{ .user = "Mufasa", .password = "Circle of Life" } } });
             defer gpa.free(body);
             try testing.expectEqualStrings("GET||-|Basic TXVmYXNhOkNpcmNsZSBvZiBMaWZl|-", body);
-            try testing.expectEqual(@as(u32, 1), store.filled);
+            try expect.equal(@as(u32, 1), store.filled);
         }
     }.inSim, .{});
 }
@@ -425,7 +426,7 @@ test "cookies set on a redirect go with the redirected request and every later o
             const own = try get(&client, io, .{ .url = server.url(&buf, "/x"), .headers = &.{.{ .name = "Cookie", .value = "mine=1" }} });
             defer gpa.free(own);
             try testing.expectEqualStrings("GET||-|-|mine=1", own);
-            try testing.expectEqual(@as(u32, 2), jar.count());
+            try expect.equal(@as(u32, 2), jar.count());
         }
     }.inSim, .{});
 }
@@ -464,14 +465,14 @@ test "a route at its limit makes requests wait their turn, or time out waiting" 
             for (&results) |*out| group.concurrent(io, Task.run, .{ &client, url, out }) catch return error.SkipZigTest;
             try group.await(io);
             for (results) |r| try r;
-            try testing.expectEqual(@as(u64, 1), client.stats().connections_opened);
+            try expect.equal(@as(u64, 1), client.stats().connections_opened);
             // One held: the next waits until its deadline.
             var held = try client.send(io, .{ .url = url });
             defer held.deinit(io);
             var d: Diagnostics = .{};
-            try testing.expectError(error.TimedOut, client.send(io, .{ .url = url, .timeout = .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } }, .diagnostics = &d }));
-            try testing.expectEqual(Diagnostics.Stage.wait, d.stage);
-            try testing.expectEqual(Diagnostics.Timeout.deadline, d.timeout.?);
+            try expect.failure(error.TimedOut, client.send(io, .{ .url = url, .timeout = .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } }, .diagnostics = &d }));
+            try expect.equal(Diagnostics.Stage.wait, d.stage);
+            try expect.equal(Diagnostics.Timeout.deadline, d.timeout.?);
         }
     }.inSim, .{});
 }
@@ -493,7 +494,7 @@ test "a client with a route limit closes its kept connections reading no connect
             const body = try response.reader(io).allocRemaining(testing.allocator, .unlimited);
             defer testing.allocator.free(body);
             response.deinit(io);
-            try testing.expectEqual(@as(u32, 1), client.stats().idle);
+            try expect.equal(@as(u32, 1), client.stats().idle);
             client.deinit(io);
         }
     }.inSim, .{});
@@ -519,7 +520,7 @@ test "a body left unread is drained when it is small, so the connection is kept"
                     var response = try client.send(io, .{ .url = server.url(&buf, "/") });
                     response.deinit(io);
                 }
-                try testing.expectEqual(case[1], client.stats().connections_opened);
+                try expect.equal(case[1], client.stats().connections_opened);
             }
         }
     }.inSim, .{});
@@ -553,7 +554,7 @@ test "a body that does not end within the drain's time closes its connection, an
             try testing.expect(start.durationTo(Io.Clock.awake.now(io)).toMilliseconds() < 2000);
             var again = try client.send(io, .{ .url = server.url(&buf, "/") });
             again.deinit(io);
-            try testing.expectEqual(@as(u64, 2), client.stats().connections_opened);
+            try expect.equal(@as(u64, 2), client.stats().connections_opened);
         }
     }.inSim, .{});
 }
@@ -580,7 +581,7 @@ test "a cancel that lands while a finished response drains its body is still ask
             var task = try io.concurrent(dropDraining, .{ &client, io, server.url(&buf, "/") });
             try io.sleep(.fromMilliseconds(300), .awake);
             const start = Io.Clock.awake.now(io);
-            try testing.expectError(error.Canceled, task.cancel(io));
+            try expect.failure(error.Canceled, task.cancel(io));
             try testing.expect(start.durationTo(Io.Clock.awake.now(io)).toMilliseconds() < 2000);
         }
     }.inSim, .{});
@@ -599,9 +600,9 @@ test "a request's deadline bounds its head and its body's reads" {
                 var client: Client = .init(gpa, .{});
                 defer client.deinit(io);
                 var d: Diagnostics = .{};
-                try testing.expectError(error.TimedOut, client.send(io, .{ .url = server.url(&buf, "/"), .timeout = ms100, .diagnostics = &d }));
-                try testing.expectEqual(Diagnostics.Timeout.deadline, d.timeout.?);
-                try testing.expectEqual(@as(u32, 0), client.stats().idle);
+                try expect.failure(error.TimedOut, client.send(io, .{ .url = server.url(&buf, "/"), .timeout = ms100, .diagnostics = &d }));
+                try expect.equal(Diagnostics.Timeout.deadline, d.timeout.?);
+                try expect.equal(@as(u32, 0), client.stats().idle);
             }
             {
                 const server = try Server.start(gpa, io, Server.fixedAnswer(.{ .bytes = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789", .piece = 41, .pause = .fromSeconds(5) }));
@@ -611,8 +612,8 @@ test "a request's deadline bounds its head and its body's reads" {
                 var d: Diagnostics = .{};
                 var response = try client.send(io, .{ .url = server.url(&buf, "/"), .timeout = ms100, .diagnostics = &d });
                 defer response.deinit(io);
-                try testing.expectError(error.TimedOut, response.collect(gpa, io, .unlimited));
-                try testing.expectEqual(Diagnostics.Timeout.deadline, d.timeout.?);
+                try expect.failure(error.TimedOut, response.collect(gpa, io, .unlimited));
+                try expect.equal(Diagnostics.Timeout.deadline, d.timeout.?);
             }
         }
     }.inSim, .{});
@@ -634,9 +635,9 @@ test "a connection slower than the low-speed limit is given up on" {
             if (result) |r| {
                 var response = r;
                 defer response.deinit(io);
-                try testing.expectError(error.TimedOut, response.collect(gpa, io, .unlimited));
-            } else |err| try testing.expectEqual(error.TimedOut, err);
-            try testing.expectEqual(Diagnostics.Timeout.low_speed, d.timeout.?);
+                try expect.failure(error.TimedOut, response.collect(gpa, io, .unlimited));
+            } else |err| try expect.equal(error.TimedOut, err);
+            try expect.equal(Diagnostics.Timeout.low_speed, d.timeout.?);
         }
     }.inSim, .{});
 }
@@ -647,11 +648,11 @@ test "Expect: 100-continue sends the body on the go-ahead, or never when refused
             const gpa = testing.allocator;
             const io = test_io.io();
             var buf: [64]u8 = undefined;
-            for ([_]Server.Expect{ .go_ahead, .ignore, .refuse }) |expect| {
+            for ([_]Server.Expect{ .go_ahead, .ignore, .refuse }) |expectation| {
                 // Windows' Io cannot wait a bounded time on a socket: the body goes
                 // at once, into a connection the server may have closed.
-                if (expect == .refuse and builtin.target.os.tag == .windows) continue;
-                const server = try Server.start(gpa, io, .{ .answer = redirecting, .expect = expect });
+                if (expectation == .refuse and builtin.target.os.tag == .windows) continue;
+                const server = try Server.start(gpa, io, .{ .answer = redirecting, .expect = expectation });
                 defer server.stop();
                 var client: Client = .init(gpa, .{ .expect_continue_timeout = .literal("50ms") });
                 defer client.deinit(io);
@@ -662,8 +663,8 @@ test "Expect: 100-continue sends the body on the go-ahead, or never when refused
                 const seen = try server.received(gpa);
                 defer gpa.free(seen);
                 try testing.expect(std.mem.find(u8, seen, "Expect: 100-continue\r\n") != null);
-                if (expect == .refuse) {
-                    try testing.expectEqual(std.http.Status.expectation_failed, response.status);
+                if (expectation == .refuse) {
+                    try expect.equal(std.http.Status.expectation_failed, response.status);
                     try testing.expect(std.mem.find(u8, seen, "payload") == null);
                 } else {
                     try testing.expectEqualStrings("PUT|payload|-|-|-", body);
@@ -680,8 +681,8 @@ test "a written body waits for the go-ahead too, and goes nowhere when the serve
             const io = test_io.io();
             if (builtin.target.os.tag == .windows) return error.SkipZigTest;
             var buf: [64]u8 = undefined;
-            for ([_]Server.Expect{ .go_ahead, .refuse }) |expect| {
-                const server = try Server.start(gpa, io, .{ .answer = redirecting, .expect = expect });
+            for ([_]Server.Expect{ .go_ahead, .refuse }) |expectation| {
+                const server = try Server.start(gpa, io, .{ .answer = redirecting, .expect = expectation });
                 defer server.stop();
                 var client: Client = .init(gpa, .{});
                 defer client.deinit(io);
@@ -692,8 +693,8 @@ test "a written body waits for the go-ahead too, and goes nowhere when the serve
                 defer response.deinit(io);
                 const body = try response.collect(gpa, io, .unlimited);
                 defer gpa.free(body);
-                if (expect == .refuse) {
-                    try testing.expectEqual(std.http.Status.expectation_failed, response.status);
+                if (expectation == .refuse) {
+                    try expect.equal(std.http.Status.expectation_failed, response.status);
                 } else try testing.expectEqualStrings("PUT|payload|-|-|-", body);
             }
         }
@@ -721,7 +722,7 @@ test "a 101 hands the connection over, and so does a CONNECT through a proxy" {
             try upgraded.flush(io);
             try testing.expectEqualStrings("ping", try upgraded.reader(io).takeArray(4));
             upgraded.close(io);
-            try testing.expectEqual(@as(u32, 0), client.stats().in_use);
+            try expect.equal(@as(u32, 0), client.stats().in_use);
 
             const echo_server = try Server.start(gpa, io, .{ .answer = switching });
             defer echo_server.stop();
@@ -733,7 +734,7 @@ test "a 101 hands the connection over, and so does a CONNECT through a proxy" {
             var through: Client = .init(gpa, .{ .proxy = .{ .fixed = try Proxy.parse(arena.allocator(), try std.mem.print(&proxy_url, "127.0.0.1:{d}", .{proxy.port}), .lowercase) } });
             defer through.deinit(io);
             var tunnel = try through.send(io, .{ .method = .connect, .url = echo_server.url(&buf, "/") });
-            try testing.expectEqual(std.http.Status.ok, tunnel.status);
+            try expect.equal(std.http.Status.ok, tunnel.status);
             var raw = try tunnel.upgrade(io);
             tunnel.deinit(io);
             // The tunnel reaches the server itself: it answers HTTP, then echoes.
@@ -762,14 +763,14 @@ test "a chunked body's trailer fields are read once the body is" {
             for (0..2) |_| {
                 var response = try client.send(io, .{ .url = server.url(&buf, "/") });
                 defer response.deinit(io);
-                try testing.expectEqual(null, response.trailers());
+                try expect.equal(null, response.trailers());
                 const body = try response.collect(gpa, io, .unlimited);
                 defer gpa.free(body);
                 const t = response.trailers().?;
                 try testing.expectEqualStrings("abc", t.get("checksum").?);
                 try testing.expectEqualStrings("a   b", t.get("x-folded").?);
             }
-            try testing.expectEqual(@as(u64, 1), client.stats().connections_opened);
+            try expect.equal(@as(u64, 1), client.stats().connections_opened);
         }
     }.inSim, .{});
 }
@@ -855,9 +856,9 @@ test "a proxy is chosen from the environment per request, and no_proxy goes arou
             defer gpa.free(direct);
             const log = try proxy.lines(gpa);
             defer gpa.free(log);
-            try testing.expectEqual(@as(usize, 1), std.mem.count(u8, log, "\n"));
+            try expect.equal(@as(usize, 1), std.mem.count(u8, log, "\n"));
             try testing.expect(std.mem.startsWith(u8, log, "GET http://127.0.0.1:"));
-            try testing.expectEqual(@as(u64, 2), client.stats().connections_opened);
+            try expect.equal(@as(u64, 2), client.stats().connections_opened);
         }
     }.inSim, .{});
 }
@@ -882,7 +883,7 @@ test "a Unix socket carries requests for any host, which the Host field still na
             const seen = try server.received(gpa);
             defer gpa.free(seen);
             try testing.expect(std.mem.find(u8, seen, "Host: docker.local\r\n") != null);
-            try testing.expectEqual(@as(u64, 1), client.stats().connections_opened);
+            try expect.equal(@as(u64, 1), client.stats().connections_opened);
         }
     }.inSim, .{});
 }
@@ -907,7 +908,7 @@ test "Server-Sent Events are read from a body as it streams" {
             const two = (try events.next()).?;
             try testing.expectEqualStrings("two", two.data);
             try testing.expectEqualStrings("7", two.id);
-            try testing.expectEqual(null, try events.next());
+            try expect.equal(null, try events.next());
         }
     }.inSim, .{});
 }
@@ -941,8 +942,8 @@ test "a warm client with cookies and a kept answer still allocates nothing per r
                 const n = try response.reader(io).readSliceShort(&body);
                 try testing.expectEqualStrings("ok", body[0..n]);
             }
-            try testing.expectEqual(@as(u64, 0), counting.allocations);
-            try testing.expectEqual(@as(u64, 0), counting.frees);
+            try expect.equal(@as(u64, 0), counting.allocations);
+            try expect.equal(@as(u64, 0), counting.frees);
             const seen = try server.received(testing.allocator);
             defer testing.allocator.free(seen);
             try testing.expect(std.mem.endsWith(u8, seen, "Authorization: Basic YTpi\r\nCookie: sid=1\r\n\r\n"));
@@ -974,9 +975,9 @@ test "a host in Unicode goes as IDNA's ASCII form, to the resolver and in Host; 
             var want: [64]u8 = undefined;
             try testing.expectEqualStrings(try std.mem.print(&want, "xn--bcher-kva.test:{d}", .{server.port}), body);
             // A ZERO WIDTH JOINER between letters: CheckJoiners refuses it.
-            try testing.expectError(error.InvalidUrl, client.send(io, .{ .url = "http://a\u{200d}b.test/" }));
+            try expect.failure(error.InvalidUrl, client.send(io, .{ .url = "http://a\u{200d}b.test/" }));
             // Punycode that does not decode.
-            try testing.expectError(error.InvalidUrl, client.send(io, .{ .url = "http://xn--a-.test/" }));
+            try expect.failure(error.InvalidUrl, client.send(io, .{ .url = "http://xn--a-.test/" }));
         }
     }.inSim, .{});
 }

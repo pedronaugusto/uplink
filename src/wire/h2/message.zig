@@ -183,6 +183,7 @@ pub fn copy(strings: []u8, out: []Field, fields: []const hpack.Field) error{NoSp
 }
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 
 test "a request block is checked as RFC 9113 asks" {
     const ok = [_]Field{
@@ -195,7 +196,7 @@ test "a request block is checked as RFC 9113 asks" {
     };
     const r = checkRequest(&ok).?;
     try testing.expectEqualStrings("/a", r.path);
-    try testing.expectEqual(2, r.fields.len);
+    try expect.equal(2, r.fields.len);
     const bad = [_][]const Field{
         &.{ .{ .name = ":method", .value = "GET" }, .{ .name = ":scheme", .value = "https" } },
         &.{ .{ .name = ":method", .value = "GET" }, .{ .name = ":scheme", .value = "https" }, .{ .name = ":path", .value = "/" }, .{ .name = "Accept", .value = "x" } },
@@ -206,14 +207,14 @@ test "a request block is checked as RFC 9113 asks" {
         &.{ .{ .name = ":method", .value = "CONNECT" }, .{ .name = ":authority", .value = "a:1" }, .{ .name = ":path", .value = "/" } },
         &.{ .{ .name = ":method", .value = "GET" }, .{ .name = ":scheme", .value = "https" }, .{ .name = ":path", .value = "/" }, .{ .name = "content-length", .value = "1" }, .{ .name = "content-length", .value = "2" } },
     };
-    for (bad) |b| try testing.expectEqual(null, checkRequest(b));
+    for (bad) |b| try expect.equal(null, checkRequest(b));
 }
 
 test "a response block has its status alone among the pseudo-fields" {
     const ok = [_]Field{ .{ .name = ":status", .value = "204" }, .{ .name = "content-length", .value = "0" } };
     const r = checkResponse(&ok).?;
-    try testing.expectEqual(204, r.status);
-    try testing.expectEqual(0, r.content_length.?);
+    try expect.equal(204, r.status);
+    try expect.equal(0, r.content_length.?);
     const bad = [_][]const Field{
         &.{.{ .name = "a", .value = "b" }},
         &.{.{ .name = ":status", .value = "20" }},
@@ -221,7 +222,7 @@ test "a response block has its status alone among the pseudo-fields" {
         &.{ .{ .name = ":status", .value = "200" }, .{ .name = ":path", .value = "/" } },
         &.{ .{ .name = ":status", .value = "200" }, .{ .name = "upgrade", .value = "h2c" } },
     };
-    for (bad) |b| try testing.expectEqual(null, checkResponse(b));
+    for (bad) |b| try expect.equal(null, checkResponse(b));
     try testing.expect(!checkTrailers(&.{.{ .name = ":status", .value = "200" }}));
     try testing.expect(checkTrailers(&.{.{ .name = "grpc-status", .value = "0" }}));
 }
@@ -230,12 +231,12 @@ test "lines become fields, lower case, a connection's own left out" {
     var text = "Accept: */*\r\nConnection: keep-alive\r\nX-Two: a b\r\nTE: trailers\r\n".*;
     var out: [8]hpack.Field = undefined;
     const n = try appendLines(&out, 0, &text);
-    try testing.expectEqual(3, n);
+    try expect.equal(3, n);
     try testing.expectEqualStrings("accept", out[0].name);
     try testing.expectEqualStrings("x-two", out[1].name);
     try testing.expectEqualStrings("a b", out[1].value);
     try testing.expectEqualStrings("te", out[2].name);
-    try testing.expectError(error.TooManyFields, appendLines(out[0..1], 0, &text));
+    try expect.failure(error.TooManyFields, appendLines(out[0..1], 0, &text));
 }
 
 test "a block is copied into room of its own" {
@@ -245,11 +246,11 @@ test "a block is copied into room of its own" {
     const kept = try copy(&strings, &out, block);
     try testing.expectEqualStrings(":status", kept[0].name);
     try testing.expectEqualStrings("b", kept[1].value);
-    try testing.expectEqual(@as(usize, 12), Layout.of(block).strings);
-    try testing.expectEqual(Layout.of(block).fields_at + 2 * @sizeOf(Field), Layout.of(block).len(2));
+    try expect.equal(@as(usize, 12), Layout.of(block).strings);
+    try expect.equal(Layout.of(block).fields_at + 2 * @sizeOf(Field), Layout.of(block).len(2));
     var small: [4]u8 = undefined;
-    try testing.expectError(error.NoSpaceLeft, copy(&small, &out, &.{.{ .name = "abc", .value = "def" }}));
-    try testing.expectError(error.NoSpaceLeft, copy(&strings, out[0..1], block));
+    try expect.failure(error.NoSpaceLeft, copy(&small, &out, &.{.{ .name = "abc", .value = "def" }}));
+    try expect.failure(error.NoSpaceLeft, copy(&strings, out[0..1], block));
 }
 
 test "a field value HTTP/2 reads is one h1's writer sends, at either end and inside" {
@@ -258,7 +259,7 @@ test "a field value HTTP/2 reads is one h1's writer sends, at either end and ins
         for ([_][3]u8{ .{ c, 'a', 'a' }, .{ 'a', c, 'a' }, .{ 'a', 'a', c } }) |value| {
             const written = if (h1.checkHeader(.{ .name = "x-a", .value = &value })) |_| true else |_| false;
             var content_length: ?u64 = null;
-            try testing.expectEqual(written, checkRegular(&.{.{ .name = "x-a", .value = &value }}, &content_length));
+            try expect.equal(written, checkRegular(&.{.{ .name = "x-a", .value = &value }}, &content_length));
         }
     }
 }
@@ -267,6 +268,6 @@ test "a :path HTTP/2 reads is a target h1's request line holds" {
     for (0..256) |i| {
         const piece = [_]u8{ '/', @intCast(i) };
         const block = [_]Field{ .{ .name = ":method", .value = "GET" }, .{ .name = ":scheme", .value = "https" }, .{ .name = ":path", .value = &piece } };
-        try testing.expectEqual(h1.isTarget(&piece), checkRequest(&block) != null);
+        try expect.equal(h1.isTarget(&piece), checkRequest(&block) != null);
     }
 }

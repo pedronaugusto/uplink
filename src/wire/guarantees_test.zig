@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 const shakedown = @import("shakedown");
 const url = @import("url.zig");
 const h1 = @import("h1.zig");
@@ -89,7 +90,7 @@ fn anyUrl(_: void, case: *shakedown.Case) !void {
         var field_buffer: [4]fields.Field = undefined;
         const parsed = (try h1.parseRequest(w.buffered(), &field_buffer, .{})).?;
         try testing.expectEqualStrings(target, parsed.head.target);
-        try testing.expectEqual(1, parsed.head.headers.count());
+        try expect.equal(1, parsed.head.headers.count());
         try testing.expectEqualStrings(host, parsed.head.headers.get("host").?);
     }
     // `originTarget` is the target `writeTarget` writes.
@@ -190,7 +191,7 @@ fn prefixesWait(text: []const u8, len: usize, which: h1.Lenience) !void {
             .request => if (try h1.parseRequest(copy, &field_buffer, limits)) |p| p.len else null,
             .response => if (try h1.parseResponse(copy, &field_buffer, limits)) |p| p.len else null,
         };
-        try testing.expectEqual(null, result);
+        try expect.equal(null, result);
     }
     const longer = copy_buffer[0 .. len + 7];
     @memcpy(longer[0..len], text[0..len]);
@@ -199,7 +200,7 @@ fn prefixesWait(text: []const u8, len: usize, which: h1.Lenience) !void {
         .request => (try h1.parseRequest(longer, &field_buffer, limits)).?.len,
         .response => (try h1.parseResponse(longer, &field_buffer, limits)).?.len,
     };
-    try testing.expectEqual(len, again);
+    try expect.equal(len, again);
 }
 
 test "property: an accepted request head holds only what RFC 9112 allows a request" {
@@ -257,19 +258,19 @@ fn anyHeadOut(_: void, case: *shakedown.Case) !void {
     h1.writeRequestHead(&w, head) catch |err| {
         // Refused before a byte was written.
         try testing.expect(err != error.WriteFailed);
-        try testing.expectEqual(0, w.buffered().len);
+        try expect.equal(0, w.buffered().len);
         return;
     };
     // What was written is read back as exactly the fields passed, in order.
     var field_buffer: [16]fields.Field = undefined;
     const parsed = (try h1.parseRequest(w.buffered(), &field_buffer, .{})).?;
-    try testing.expectEqual(w.buffered().len, parsed.len);
+    try expect.equal(w.buffered().len, parsed.len);
     const p = parsed.head;
     try testing.expectEqualStrings(head.method.name, p.method.name);
     var joined: [64]u8 = undefined;
     try testing.expectEqualStrings(try std.mem.print(&joined, "{s}{s}", .{ target[0], target[1] }), p.target);
     const extra: usize = if (head.framing == .length) 1 else 0;
-    try testing.expectEqual(1 + own.len + headers.len + extra, p.headers.count());
+    try expect.equal(1 + own.len + headers.len + extra, p.headers.count());
     try testing.expectEqualStrings(head.host, p.headers.fields[0].value);
     try testing.expectEqualStrings(own[0].name, p.headers.fields[1].name);
     try testing.expectEqualStrings(own[0].value, p.headers.fields[1].value);
@@ -337,8 +338,8 @@ fn anyChunked(_: void, case: *shakedown.Case) !void {
     for ([_]h1.Lenience{ .request, .response }) |lenience| {
         const got = try decode(encoded, step, lenience, &decoded);
         try testing.expect(got.done);
-        try testing.expectEqual(encoded.len, got.consumed);
-        try testing.expectEqualSlices(u8, data, got.data);
+        try expect.equal(encoded.len, got.consumed);
+        try expect.equalSlices(u8, data, got.data);
     }
 }
 
@@ -364,15 +365,15 @@ fn anyChunkedBytes(_: void, case: *shakedown.Case) !void {
                 std.debug.print("{any}: whole {any}, in steps of {d} {t}\n", .{ text, w.data, step, err });
                 return error.TestUnexpectedResult;
             };
-            try testing.expectEqualSlices(u8, w.data, p.data);
-            try testing.expectEqual(w.done, p.done);
-            try testing.expectEqual(w.consumed, p.consumed);
+            try expect.equalSlices(u8, w.data, p.data);
+            try expect.equal(w.done, p.done);
+            try expect.equal(w.consumed, p.consumed);
             try testing.expect(w.data.len <= text.len);
         } else |err| {
             if (split) |_| {
                 std.debug.print("{any}: whole {t}, in steps of {d} accepted\n", .{ text, err, step });
                 return error.TestUnexpectedResult;
-            } else |e| try testing.expectEqual(err, e);
+            } else |e| try expect.equal(err, e);
         }
     }
 }
@@ -393,13 +394,13 @@ fn anyFieldText(_: void, case: *shakedown.Case) !void {
     // hasControl, sixteen bytes at a time, is the byte rule.
     var any_control = false;
     for (text) |c| any_control = any_control or control(c);
-    try testing.expectEqual(any_control, fields.hasControl(text));
+    try expect.equal(any_control, fields.hasControl(text));
     // isToken and isFieldValue are §5.6.2 and §5.5.
     var token = text.len > 0;
     for (text) |c| token = token and tchar(c);
-    try testing.expectEqual(token, fields.isToken(text));
+    try expect.equal(token, fields.isToken(text));
     const ends_bare = text.len == 0 or (text[0] != ' ' and text[0] != '\t' and text[text.len - 1] != ' ' and text[text.len - 1] != '\t');
-    try testing.expectEqual(!any_control and ends_bare, fields.isFieldValue(text));
+    try expect.equal(!any_control and ends_bare, fields.isFieldValue(text));
     // findHeadEnd, thirty-two bytes at a time, is the first LF followed by
     // LF or CRLF.
     var naive: ?usize = null;
@@ -413,7 +414,7 @@ fn anyFieldText(_: void, case: *shakedown.Case) !void {
             break;
         }
     };
-    try testing.expectEqual(naive, h1.findHeadEnd(text, 0));
+    try expect.equal(naive, h1.findHeadEnd(text, 0));
 }
 
 test "property: the vectored field checks are RFC 9110's byte rules" {
@@ -434,7 +435,7 @@ fn anyName(_: void, case: *shakedown.Case) !void {
     for (std.enums.values(fields.Known)) |k| if (std.ascii.eqlIgnoreCase(@tagName(k), name)) {
         want = k;
     };
-    try testing.expectEqual(want, fields.Known.of(name));
+    try expect.equal(want, fields.Known.of(name));
 }
 
 test "property: a known field name is found exactly when it matches, any case" {
@@ -497,12 +498,12 @@ fn anyComponents(_: void, case: *shakedown.Case) !void {
     // fragment is always the reference's.
     try testing.expectEqualStrings(ref.scheme orelse base.scheme.?, t.scheme.?);
     const authority_source: ?uri.Authority = if (ref.scheme != null or ref.authority != null) ref.authority else base.authority;
-    try testing.expectEqual(authority_source != null, t.authority != null);
+    try expect.equal(authority_source != null, t.authority != null);
     if (authority_source) |a| try testing.expectEqualStrings(a.host_text, t.authority.?.host_text);
-    try testing.expectEqualDeep(ref.fragment, t.fragment);
+    try expect.equalDeep(ref.fragment, t.fragment);
     // The query is the reference's, or the base's for an empty path and no query.
     const query_source = if (ref.scheme == null and ref.authority == null and ref.path.len == 0 and ref.query == null) base.query else ref.query;
-    try testing.expectEqualDeep(query_source, t.query);
+    try expect.equalDeep(query_source, t.query);
     // A target resolves to itself: it has a scheme and no dot segments.
     var again: [256]u8 = undefined;
     try testing.expectEqualStrings(target_text, try uri.resolve(base, t, &again));

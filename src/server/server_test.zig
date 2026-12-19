@@ -4,6 +4,7 @@
 const std = @import("std");
 const Io = std.Io;
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 const test_io = @import("../testing/io.zig");
 const Client = @import("../client/Client.zig");
 const Server = @import("Server.zig");
@@ -97,15 +98,15 @@ test "a client's requests are answered over one kept connection" {
             for (0..10) |_| {
                 var response = try client.send(io, .{ .url = running.url(&buf, "/") });
                 defer response.deinit(io);
-                try testing.expectEqual(std.http.Status.ok, response.status);
+                try expect.equal(std.http.Status.ok, response.status);
                 try testing.expectEqualStrings("text/plain", response.headers.get("content-type").?);
                 try testing.expect(response.headers.get("date") != null);
                 const body = try response.collect(gpa, io, .limited(1 << 20));
                 defer gpa.free(body);
                 try testing.expectEqualStrings("hello", body);
             }
-            try testing.expectEqual(@as(u64, 1), client.stats().connections_opened);
-            try testing.expectEqual(@as(u64, 10), running.server.stats(io).requests);
+            try expect.equal(@as(u64, 1), client.stats().connections_opened);
+            try expect.equal(@as(u64, 10), running.server.stats(io).requests);
         }
     }.inSim, .{});
 }
@@ -213,7 +214,7 @@ test "a flushed response reaches its client as it is written, without a coding" 
             const r = response.reader(io);
             const first = try r.takeDelimiterInclusive('\n');
             try testing.expectEqualStrings("data: one\n", first);
-            try testing.expectEqual(@as(u8, '\n'), try r.takeByte());
+            try expect.equal(@as(u8, '\n'), try r.takeByte());
             first_read.set(io);
             const rest = try r.allocRemaining(gpa, .limited(1 << 10));
             defer gpa.free(rest);
@@ -242,7 +243,7 @@ test "pipelined requests are answered in order, each body read as framed" {
             const second = std.mem.find(u8, got, "\r\n\r\ntwo").?;
             const third = std.mem.find(u8, got, "\r\n\r\nthree").?;
             try testing.expect(first < second and second < third);
-            try testing.expectEqual(@as(usize, 3), std.mem.count(u8, got, "HTTP/1.1 200 OK\r\n"));
+            try expect.equal(@as(usize, 3), std.mem.count(u8, got, "HTTP/1.1 200 OK\r\n"));
         }
     }.inSim, .{});
 }
@@ -318,8 +319,8 @@ test "a HEAD is answered with the head a GET would have, and no body" {
             defer running.stop();
             const got = try running.raw(gpa, "HEAD / HTTP/1.1\r\nHost: x\r\n\r\nGET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
             defer gpa.free(got);
-            try testing.expectEqual(@as(usize, 2), std.mem.count(u8, got, "Content-Length: 5\r\n"));
-            try testing.expectEqual(@as(usize, 1), std.mem.count(u8, got, "hello"));
+            try expect.equal(@as(usize, 2), std.mem.count(u8, got, "Content-Length: 5\r\n"));
+            try expect.equal(@as(usize, 1), std.mem.count(u8, got, "hello"));
             try testing.expect(std.mem.endsWith(u8, got, "hello"));
         }
     }.inSim, .{});
@@ -343,7 +344,7 @@ test "a head with no body after it says its declared length, and keeps its conne
             defer gpa.free(got);
             try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 200 OK\r\n"));
             try testing.expect(std.mem.find(u8, got, "HTTP/1.1 304 Not Modified\r\n") != null);
-            try testing.expectEqual(@as(usize, 2), std.mem.count(u8, got, "Content-Length: 5\r\n"));
+            try expect.equal(@as(usize, 2), std.mem.count(u8, got, "Content-Length: 5\r\n"));
             try testing.expect(std.mem.endsWith(u8, got, "\r\n\r\n"));
         }
     }.inSim, .{});
@@ -375,7 +376,7 @@ test "a handler that fails before its head gets a 500, and after it a cut connec
             var buf: [64]u8 = undefined;
             var response = try client.send(io, .{ .url = running.url(&buf, "/late") });
             defer response.deinit(io);
-            try testing.expectError(error.BodyIncomplete, response.collect(gpa, io, .limited(1 << 20)));
+            try expect.failure(error.BodyIncomplete, response.collect(gpa, io, .limited(1 << 20)));
         }
     }.inSim, .{});
 }
@@ -435,7 +436,7 @@ test "shutdown ends idle connections at once and lets an answer under way finish
             // The client keeps its connection; the server ends it at shutdown.
             running.halt();
             defer running.free();
-            try testing.expectEqual(@as(u32, 0), running.server.stats(io).open);
+            try expect.equal(@as(u32, 0), running.server.stats(io).open);
         }
     }.inSim, .{});
 }
@@ -513,11 +514,11 @@ test "responses go compressed when the client accepts a coding, and as they are 
             }) |case| {
                 var response = try client.send(io, .{ .url = running.url(&buf, case.path) });
                 defer response.deinit(io);
-                try testing.expectEqual(case.chunked, response.headers.get("transfer-encoding") != null);
+                try expect.equal(case.chunked, response.headers.get("transfer-encoding") != null);
                 if (case.coding) |want| {
                     try testing.expectEqualStrings(want, response.headers.get("content-encoding").?);
                     try testing.expectEqualStrings("Accept-Encoding", response.headers.get("vary").?);
-                } else try testing.expectEqual(null, response.headers.get("content-encoding"));
+                } else try expect.equal(null, response.headers.get("content-encoding"));
                 const body = try response.collect(gpa, io, .limited(1 << 20));
                 defer gpa.free(body);
                 try testing.expect(std.mem.startsWith(u8, body, "<p>paragraph 0 of a page"));
@@ -641,13 +642,13 @@ test "TLS is terminated with cloak, a client certificate asked for and checked" 
                     defer gpa.free(body);
                     try testing.expectEqualStrings("secure", body);
                 }
-                try testing.expectEqual(@as(u64, 1), client.stats().connections_opened);
+                try expect.equal(@as(u64, 1), client.stats().connections_opened);
             }
             {
                 // No certificate: refused.
                 var client: Client = .init(gpa, .{ .tls = .{ .trust = servers }, .retries = .none });
                 defer client.deinit(io);
-                try testing.expectError(error.ClientCertificateRejected, client.send(io, .{ .url = url }));
+                try expect.failure(error.ClientCertificateRejected, client.send(io, .{ .url = url }));
             }
         }
     }.inSim, .{});
@@ -1062,7 +1063,7 @@ test "a handler takes the connection over after a 101, and speaks its own protoc
             var buf: [64]u8 = undefined;
             var response = try client.send(io, .{ .url = running.url(&buf, "/"), .headers = &.{ .{ .name = "Connection", .value = "Upgrade" }, .{ .name = "Upgrade", .value = "echo" } } });
             defer response.deinit(io);
-            try testing.expectEqual(std.http.Status.switching_protocols, response.status);
+            try expect.equal(std.http.Status.switching_protocols, response.status);
             var upgraded = try response.upgrade(io);
             defer upgraded.close(io);
             try upgraded.writer(io).writeAll("ping\n");
@@ -1126,8 +1127,8 @@ test "the observer is told each answer and each refusal" {
             defer gpa.free(ok);
             const bad = try running.raw(gpa, "GET / HTTP/1.1\r\n\r\n");
             defer gpa.free(bad);
-            try testing.expectEqual(@as(u32, 2), seen.answered.load(.monotonic));
-            try testing.expectEqual(@as(u32, 1), seen.refused.load(.monotonic));
+            try expect.equal(@as(u32, 2), seen.answered.load(.monotonic));
+            try expect.equal(@as(u32, 1), seen.refused.load(.monotonic));
         }
     }.inSim, .{});
 }
@@ -1148,7 +1149,7 @@ test "past max_connections a connection waits for one to end" {
             var r = first.reader(io, &rbuf);
             _ = try r.interface.peekDelimiterInclusive('o');
             // The first is open and kept: a second is accepted by the system only.
-            try testing.expectEqual(@as(u32, 1), running.server.stats(io).open);
+            try expect.equal(@as(u32, 1), running.server.stats(io).open);
             const Second = struct {
                 fn run(rn: *Running, out: *[]u8) Io.Cancelable!void {
                     out.* = rn.raw(testing.allocator, "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n") catch &.{};
@@ -1157,12 +1158,12 @@ test "past max_connections a connection waits for one to end" {
             var second_out: []u8 = &.{};
             var second = io.concurrent(Second.run, .{ running, &second_out }) catch return error.SkipZigTest;
             try io.sleep(.fromMilliseconds(100), .awake);
-            try testing.expectEqual(@as(u64, 1), running.server.stats(io).accepted);
+            try expect.equal(@as(u64, 1), running.server.stats(io).accepted);
             first.close(io);
             try second.await(io);
             defer gpa.free(second_out);
             try testing.expect(std.mem.endsWith(u8, second_out, "hello"));
-            try testing.expectEqual(@as(u64, 2), running.server.stats(io).accepted);
+            try expect.equal(@as(u64, 2), running.server.stats(io).accepted);
         }
     }.inSim, .{});
 }
@@ -1247,8 +1248,8 @@ test "the client speaks HTTP/2 by prior knowledge, its requests over one connect
             for (0..5) |_| {
                 var response = try client.send(io, .{ .url = running.url(&buf, "/x?q=1") });
                 defer response.deinit(io);
-                try testing.expectEqual(std.http.Status.ok, response.status);
-                try testing.expectEqual(.h2, response.version);
+                try expect.equal(std.http.Status.ok, response.status);
+                try expect.equal(.h2, response.version);
                 const body = try response.collect(gpa, io, .limited(1 << 20));
                 defer gpa.free(body);
                 try testing.expectEqualStrings("h2 GET /x 0", body);
@@ -1263,13 +1264,13 @@ test "the client speaks HTTP/2 by prior knowledge, its requests over one connect
             {
                 var response = try client.send(io, .{ .url = running.url(&buf, "/head"), .method = .head });
                 defer response.deinit(io);
-                try testing.expectEqual(std.http.Status.ok, response.status);
+                try expect.equal(std.http.Status.ok, response.status);
                 const body = try response.collect(gpa, io, .limited(1 << 20));
                 defer gpa.free(body);
-                try testing.expectEqual(0, body.len);
+                try expect.equal(0, body.len);
             }
-            try testing.expectEqual(@as(u64, 1), client.stats().connections_opened);
-            try testing.expectEqual(@as(u64, 7), running.server.stats(io).requests);
+            try expect.equal(@as(u64, 1), client.stats().connections_opened);
+            try expect.equal(@as(u64, 7), running.server.stats(io).requests);
         }
     }.inSim, .{});
 }
@@ -1289,7 +1290,7 @@ test "a request in HTTP/1.1 asks to upgrade, and the connection goes on in HTTP/
             {
                 var response = try client.send(io, .{ .url = running.url(&buf, "/post"), .method = .post, .body = .{ .bytes = "twelve bytes" } });
                 defer response.deinit(io);
-                try testing.expectEqual(.http1_1, response.version);
+                try expect.equal(.http1_1, response.version);
                 const body = try response.collect(gpa, io, .limited(1 << 20));
                 defer gpa.free(body);
                 try testing.expectEqualStrings("http1_1 POST /post 12", body);
@@ -1299,8 +1300,8 @@ test "a request in HTTP/1.1 asks to upgrade, and the connection goes on in HTTP/
             for ([_][]const u8{ "/x?q=1", "/y" }, [_][]const u8{ "h2 GET /x 0", "h2 GET /y 0" }) |path, want| {
                 var response = try client.send(io, .{ .url = running.url(&buf, path) });
                 defer response.deinit(io);
-                try testing.expectEqual(std.http.Status.ok, response.status);
-                try testing.expectEqual(.h2, response.version);
+                try expect.equal(std.http.Status.ok, response.status);
+                try expect.equal(.h2, response.version);
                 const body = try response.collect(gpa, io, .limited(1 << 20));
                 defer gpa.free(body);
                 try testing.expectEqualStrings(want, body);
@@ -1308,23 +1309,23 @@ test "a request in HTTP/1.1 asks to upgrade, and the connection goes on in HTTP/
             {
                 var response = try client.send(io, .{ .url = running.url(&buf, "/echo"), .method = .post, .body = .{ .bytes = "over h2" } });
                 defer response.deinit(io);
-                try testing.expectEqual(.h2, response.version);
+                try expect.equal(.h2, response.version);
                 const body = try response.collect(gpa, io, .limited(1 << 20));
                 defer gpa.free(body);
                 try testing.expectEqualStrings("over h2", body);
             }
-            try testing.expectEqual(@as(u64, 1), client.stats().connections_opened);
-            try testing.expectEqual(@as(u64, 4), running.server.stats(io).requests);
+            try expect.equal(@as(u64, 1), client.stats().connections_opened);
+            try expect.equal(@as(u64, 4), running.server.stats(io).requests);
 
             // A `HEAD` that switches a connection has no body on stream 1.
             var other: Client = .init(gpa, .{ .http2 = .upgrade });
             defer other.deinit(io);
             var head = try other.send(io, .{ .url = running.url(&buf, "/head"), .method = .head });
             defer head.deinit(io);
-            try testing.expectEqual(.h2, head.version);
+            try expect.equal(.h2, head.version);
             const none = try head.collect(gpa, io, .limited(1 << 20));
             defer gpa.free(none);
-            try testing.expectEqual(0, none.len);
+            try expect.equal(0, none.len);
         }
     }.inSim, .{});
 }
@@ -1342,12 +1343,12 @@ test "a server that does not switch is spoken to in HTTP/1.1, asked again on eve
             for (0..2) |_| {
                 var response = try client.send(io, .{ .url = running.url(&buf, "/x") });
                 defer response.deinit(io);
-                try testing.expectEqual(.http1_1, response.version);
+                try expect.equal(.http1_1, response.version);
                 const body = try response.collect(gpa, io, .limited(1 << 20));
                 defer gpa.free(body);
                 try testing.expectEqualStrings("http1_1 GET /x 0", body);
             }
-            try testing.expectEqual(@as(u64, 1), client.stats().connections_opened);
+            try expect.equal(@as(u64, 1), client.stats().connections_opened);
         }
     }.inSim, .{});
 }
@@ -1388,7 +1389,7 @@ test "bodies past every window go both ways over HTTP/2, and trailers come after
                 defer response.deinit(io);
                 const body = try response.collect(gpa, io, .limited(16 << 20));
                 defer gpa.free(body);
-                try testing.expectEqualSlices(u8, big, body);
+                try expect.equalSlices(u8, big, body);
             }
             {
                 var source: Io.Reader = .fixed(big[0 .. 1 << 20]);
@@ -1396,7 +1397,7 @@ test "bodies past every window go both ways over HTTP/2, and trailers come after
                 defer response.deinit(io);
                 const body = try response.collect(gpa, io, .limited(16 << 20));
                 defer gpa.free(body);
-                try testing.expectEqualSlices(u8, big[0 .. 1 << 20], body);
+                try expect.equalSlices(u8, big[0 .. 1 << 20], body);
                 try testing.expectEqualStrings("yes", response.trailers().?.get("x-seen").?);
             }
             {
@@ -1407,9 +1408,9 @@ test "bodies past every window go both ways over HTTP/2, and trailers come after
                 defer response.deinit(io);
                 const body = try response.collect(gpa, io, .limited(1 << 20));
                 defer gpa.free(body);
-                try testing.expectEqual(5000, body.len);
+                try expect.equal(5000, body.len);
             }
-            try testing.expectEqual(@as(u64, 1), client.stats().connections_opened);
+            try expect.equal(@as(u64, 1), client.stats().connections_opened);
         }
     }.inSim, .{});
 }
@@ -1446,8 +1447,8 @@ test "requests at once share one HTTP/2 connection" {
             var group: Io.Group = .init;
             for (0..16) |i| group.concurrent(io, One.run, .{ &client, url, i, &ok }) catch return error.SkipZigTest;
             try group.await(io);
-            try testing.expectEqual(@as(u32, 16), ok.load(.monotonic));
-            try testing.expectEqual(@as(u64, 1), client.stats().connections_opened);
+            try expect.equal(@as(u32, 16), ok.load(.monotonic));
+            try expect.equal(@as(u64, 1), client.stats().connections_opened);
         }
     }.inSim, .{});
 }
@@ -1467,7 +1468,7 @@ test "an HTTP/2 connection idle past the pool's idle timeout is closed, and the 
                 response.deinit(io);
                 if (round == 0) try io.sleep(.fromMilliseconds(120), .awake);
             }
-            try testing.expectEqual(@as(u64, 2), client.stats().connections_opened);
+            try expect.equal(@as(u64, 2), client.stats().connections_opened);
         }
     }.inSim, .{});
 }
@@ -1521,8 +1522,8 @@ test "a query goes as an HTTP POST and its answer comes back with the query's id
             var d: Dns = .{ .transport = doh.transport() };
             var out: [4]Io.net.IpAddress = undefined;
             const got = try d.resolver().lookup(io, "doh.test", 443, .ip4, &out);
-            try testing.expectEqual(1, got.len);
-            try testing.expectEqualSlices(u8, &.{ 198, 51, 100, 7 }, &got[0].ip4.bytes);
+            try expect.equal(1, got.len);
+            try expect.equalSlices(u8, &.{ 198, 51, 100, 7 }, &got[0].ip4.bytes);
         }
     }.inSim, .{});
 }
@@ -1557,7 +1558,7 @@ test "over TLS both ends agree HTTP/2 by ALPN, and requests at once share its co
             {
                 var response = try client.send(io, .{ .url = url });
                 defer response.deinit(io);
-                try testing.expectEqual(.h2, response.version);
+                try expect.equal(.h2, response.version);
             }
             // Streams read and write the one session at once, with bodies past
             // every window both ways.
@@ -1578,8 +1579,8 @@ test "over TLS both ends agree HTTP/2 by ALPN, and requests at once share its co
             var group: Io.Group = .init;
             for (0..8) |i| group.concurrent(io, One.run, .{ &client, url, i, &ok }) catch return error.SkipZigTest;
             try group.await(io);
-            try testing.expectEqual(@as(u32, 8), ok.load(.monotonic));
-            try testing.expectEqual(@as(u64, 1), client.stats().connections_opened);
+            try expect.equal(@as(u32, 8), ok.load(.monotonic));
+            try expect.equal(@as(u64, 1), client.stats().connections_opened);
         }
     }.inSim, .{});
 }
@@ -1763,12 +1764,12 @@ test "a client resumes its sessions from the server's tickets, unless either end
                 });
                 defer client.deinit(io);
                 try fetchEach(gpa, &client, url, 3);
-                try testing.expectEqual(@as(u64, 3), client.stats().connections_opened);
+                try expect.equal(@as(u64, 3), client.stats().connections_opened);
                 // The first is a full handshake; each after it resumes from a
                 // ticket the one before was given.
                 const resumed: u32 = if (case.tickets and case.resumption) 2 else 0;
-                try testing.expectEqual(resumed, seen.resumed.load(.monotonic));
-                try testing.expectEqual(3 - resumed, seen.full.load(.monotonic));
+                try expect.equal(resumed, seen.resumed.load(.monotonic));
+                try expect.equal(3 - resumed, seen.full.load(.monotonic));
             }
         }
     }.inSim, .{});
@@ -1845,8 +1846,8 @@ test "an origin is reached as its HTTPS record says, its name hidden by ECH, and
                 var client: Client = .init(gpa, .{ .tls = .{ .certificate_compression = .none, .resumption = null, .trust = t.servers }, .resolver = d.resolver(), .observer = seen.observer() });
                 defer client.deinit(io);
                 try fetchEach(gpa, &client, "https://localhost/", 1);
-                try testing.expectEqual(case.connections, client.stats().connections_opened);
-                try testing.expectEqual(case.ech, seen.ech.load(.monotonic));
+                try expect.equal(case.connections, client.stats().connections_opened);
+                try expect.equal(case.ech, seen.ech.load(.monotonic));
             }
         }
     }.inSim, .{});
@@ -1925,7 +1926,7 @@ const Leaving = struct {
             1 => "learned the client left",
             else => if (ended) |err| @errorName(err) else "found the client still there",
         } });
-        try testing.expectEqual(want, flag.load(.acquire));
+        try expect.equal(want, flag.load(.acquire));
     }
 };
 
@@ -1970,7 +1971,7 @@ fn asking(io: Io, request: *Request, response: *Response) anyerror!void {
     const now: Io.Timeout = .{ .duration = .{ .raw = .zero, .clock = .awake } };
     if (std.mem.eql(u8, request.path, "/early")) {
         // The body comes first.
-        try testing.expectError(error.BodyUnread, request.gone(io, now));
+        try expect.failure(error.BodyUnread, request.gone(io, now));
         return response.send(io, "unread");
     }
     return response.send(io, if (try request.gone(io, now)) "left" else "here");
@@ -1985,9 +1986,9 @@ test "a client that stays is there, its pipelined requests kept for their turn, 
             const got = try running.raw(gpa, "POST /early HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello" ++
                 "GET /a HTTP/1.1\r\nHost: x\r\n\r\nGET /b HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
             defer gpa.free(got);
-            try testing.expectEqual(@as(usize, 3), std.mem.count(u8, got, "HTTP/1.1 200 "));
+            try expect.equal(@as(usize, 3), std.mem.count(u8, got, "HTTP/1.1 200 "));
             try testing.expect(std.mem.find(u8, got, "unread") != null);
-            try testing.expectEqual(@as(usize, 2), std.mem.count(u8, got, "here"));
+            try expect.equal(@as(usize, 2), std.mem.count(u8, got, "here"));
         }
     }.inSim, .{});
 }

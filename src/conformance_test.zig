@@ -10,6 +10,7 @@
 const std = @import("std");
 const Io = std.Io;
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 const test_io = @import("testing/io.zig");
 const Pki = @import("testing/Pki.zig");
 const TestProxy = @import("testing/Proxy.zig");
@@ -65,8 +66,8 @@ fn echo(io: Io, request: *Request, response: *Response) anyerror!void {
 fn post(client: *Client, io: Io, url: []const u8, sent: []const u8, version: Version) !void {
     var response = try client.send(io, .{ .method = .post, .url = url, .body = .{ .bytes = sent } });
     defer response.deinit(io);
-    try testing.expectEqual(std.http.Status.ok, response.status);
-    try testing.expectEqual(version, response.version);
+    try expect.equal(std.http.Status.ok, response.status);
+    try expect.equal(version, response.version);
     const body = try response.collect(testing.allocator, io, .limited(1 << 20));
     defer testing.allocator.free(body);
     try testing.expectEqualStrings(sent, body);
@@ -83,7 +84,7 @@ test "HTTP/1.1: two requests on one kept connection, a body each way" {
     const url = running.url(&buf, "http", "/");
     try post(&client, io, url, "one", .http1_1);
     try post(&client, io, url, "two", .http1_1);
-    try testing.expectEqual(@as(u64, 1), client.stats().connections_opened);
+    try expect.equal(@as(u64, 1), client.stats().connections_opened);
 }
 
 test "HTTP/1.1 over a Unix socket" {
@@ -123,7 +124,7 @@ test "HTTP/2 by prior knowledge and by an h2c upgrade: two requests on one conne
         defer first.deinit(io);
         testing.allocator.free(try first.collect(testing.allocator, io, .limited(1 << 10)));
         try post(&client, io, url, "on the same connection", .h2);
-        try testing.expectEqual(@as(u64, 1), client.stats().connections_opened);
+        try expect.equal(@as(u64, 1), client.stats().connections_opened);
     }
 }
 
@@ -146,7 +147,7 @@ test "TLS from cloak on both ends: HTTP/1.1 and HTTP/2 agreed by ALPN, a client 
         defer client.deinit(io);
         var response = try client.send(io, .{ .url = url });
         defer response.deinit(io);
-        try testing.expectEqual(version, response.version);
+        try expect.equal(version, response.version);
         const body = try response.collect(testing.allocator, io, .limited(1 << 10));
         defer testing.allocator.free(body);
         try testing.expectEqualStrings("a client certificate", body);
@@ -271,7 +272,7 @@ test "a file is served from the system's disk, whole and by range" {
     }
     var response = try client.send(io, .{ .url = url, .headers = &.{.{ .name = "Range", .value = "bytes=2-5" }} });
     defer response.deinit(io);
-    try testing.expectEqual(std.http.Status.partial_content, response.status);
+    try expect.equal(std.http.Status.partial_content, response.status);
     const body = try response.collect(gpa, io, .limited(1 << 10));
     defer gpa.free(body);
     try testing.expectEqualStrings(page_text[2..6], body);
@@ -308,7 +309,7 @@ test "an activity timeout ends a request its server leaves unanswered, as TimedO
     var client: Client = .init(testing.allocator, .{ .timeouts = .{ .activity = .literal("100ms") } });
     defer client.deinit(io);
     var buf: [64]u8 = undefined;
-    try testing.expectError(error.TimedOut, client.send(io, .{ .url = server.url(&buf, "/") }));
+    try expect.failure(error.TimedOut, client.send(io, .{ .url = server.url(&buf, "/") }));
 }
 
 fn sendOnce(client: *Client, io: Io, url: []const u8) Client.SendError!void {
@@ -327,7 +328,7 @@ test "a request canceled while it waits on its server ends Canceled" {
     // The request is out, and its response waited for.
     while (server.requests.load(.acquire).raw() == 0 and server.accepted.load(.acquire).raw() == 0) try io.sleep(.fromMilliseconds(5), .awake);
     try io.sleep(.fromMilliseconds(20), .awake);
-    try testing.expectError(error.Canceled, sending.cancel(io));
+    try expect.failure(error.Canceled, sending.cancel(io));
 }
 
 /// A handler that waits, as one computing would, for its client to leave.

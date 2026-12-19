@@ -407,6 +407,7 @@ pub const SystemTrust = struct {
 };
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 const test_io = @import("../testing/io.zig");
 const Unwiped = @import("shakedown").alloc.Unwiped;
 
@@ -416,9 +417,9 @@ test "routes are equal without case in the host, and a low-speed window's need i
     try testing.expect(!a.eql(&try .init(false, "example.com", 443, null)));
     try testing.expect(!a.eql(&try .init(true, "example.com", 8443, null)));
     const long: [Io.net.HostName.max_len + 1]u8 = @splat('a');
-    try testing.expectError(error.InvalidHostName, Route.init(true, &long, 443, null));
+    try expect.failure(error.InvalidHostName, Route.init(true, &long, 443, null));
     const slow: Timeouts = .{ .low_speed = .{ .bytes_per_second = 1000, .window = .literal("2s") } };
-    try testing.expectEqual(@as(u64, 2000), Timeouts.lowSpeedNeed(slow.low_speed.?).raw());
+    try expect.equal(@as(u64, 2000), Timeouts.lowSpeedNeed(slow.low_speed.?).raw());
 }
 
 test "the environment's proxies are read once per scheme, and no_proxy applies per request" {
@@ -432,13 +433,13 @@ test "the environment's proxies are read once per scheme, and no_proxy applies p
     const slot = (try p.forUrl(io, try url_mod.parse("http://git.test/x"))).?;
     try testing.expectEqualStrings("proxy.test", slot.proxy.host);
     try testing.expectEqualStrings("pw", slot.proxy.credential.?.password);
-    try testing.expectEqual(slot, (try p.forUrl(io, try url_mod.parse("http://other.test/"))).?);
-    try testing.expectEqual(null, try p.forUrl(io, try url_mod.parse("http://a.internal.test/")));
-    try testing.expectEqual(null, try p.forUrl(io, try url_mod.parse("https://git.test/")));
+    try expect.equal(slot, (try p.forUrl(io, try url_mod.parse("http://other.test/"))).?);
+    try expect.equal(null, try p.forUrl(io, try url_mod.parse("http://a.internal.test/")));
+    try expect.equal(null, try p.forUrl(io, try url_mod.parse("https://git.test/")));
     try env.put("https_proxy", "unsupported://x");
     var bad: Proxies = .init(testing.allocator, .{ .environment = .{ .env = &env, .rules = .lowercase } });
     defer bad.deinit(io);
-    try testing.expectError(error.InvalidProxy, bad.forUrl(io, try url_mod.parse("https://git.test/")));
+    try expect.failure(error.InvalidProxy, bad.forUrl(io, try url_mod.parse("https://git.test/")));
 }
 
 test "an environment proxy's password is in no freed memory unwiped" {

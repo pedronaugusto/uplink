@@ -6,6 +6,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 const test_io = @import("../testing/io.zig");
 const shakedown = @import("shakedown");
 const Client = @import("Client.zig");
@@ -63,10 +64,10 @@ test "a server is checked against the authorities given" {
     var refusing: Client = .init(gpa, .{ .tls = .{ .trust = stranger } });
     defer refusing.deinit(io);
     var diagnostics: Diagnostics = .{};
-    try testing.expectError(error.TlsFailed, fetch(gpa, io, &refusing, server.port, &diagnostics));
-    try testing.expectEqual(Diagnostics.Stage.tls, diagnostics.stage);
-    try testing.expectEqual(error.VerificationRejected, diagnostics.tls_error.?);
-    try testing.expectEqual(cloak.tls.Alert.unknown_ca, diagnostics.tls_alert.?);
+    try expect.failure(error.TlsFailed, fetch(gpa, io, &refusing, server.port, &diagnostics));
+    try expect.equal(Diagnostics.Stage.tls, diagnostics.stage);
+    try expect.equal(error.VerificationRejected, diagnostics.tls_error.?);
+    try expect.equal(cloak.tls.Alert.unknown_ca, diagnostics.tls_alert.?);
 
     // Checking nothing, anything is taken.
     var trusting_all: Client = .init(gpa, .{ .tls = .{ .verify = .none } });
@@ -103,7 +104,7 @@ test "a server is held to the lowest version and to a pinned key, as curl holds 
     var tls13_only: Client = .init(gpa, .{ .tls = .{ .trust = trust, .min_version = .tls13 } });
     defer tls13_only.deinit(io);
     var diagnostics: Diagnostics = .{};
-    try testing.expectError(error.TlsFailed, fetch(gpa, io, &tls13_only, old.port, &diagnostics));
+    try expect.failure(error.TlsFailed, fetch(gpa, io, &tls13_only, old.port, &diagnostics));
 
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -121,9 +122,9 @@ test "a server is held to the lowest version and to a pinned key, as curl holds 
 
     var other: Client = .init(gpa, .{ .tls = .{ .trust = trust, .pins = &.{@splat(0)} } });
     defer other.deinit(io);
-    try testing.expectError(error.TlsFailed, fetch(gpa, io, &other, server.port, &diagnostics));
-    try testing.expectEqual(error.VerificationRejected, diagnostics.tls_error.?);
-    try testing.expectEqual(error.PinMismatch, diagnostics.tls_verification.?);
+    try expect.failure(error.TlsFailed, fetch(gpa, io, &other, server.port, &diagnostics));
+    try expect.equal(error.VerificationRejected, diagnostics.tls_error.?);
+    try expect.equal(error.PinMismatch, diagnostics.tls_verification.?);
 
     // With nothing else checked the leaf's key is checked against the pins
     // alone (git's `http.pinnedPubkey` under `http.sslVerify=false`).
@@ -133,8 +134,8 @@ test "a server is held to the lowest version and to a pinned key, as curl holds 
     gpa.free(unverified);
     var mismatched: Client = .init(gpa, .{ .tls = .{ .verify = .none, .pins = &.{@splat(0)} } });
     defer mismatched.deinit(io);
-    try testing.expectError(error.TlsFailed, fetch(gpa, io, &mismatched, server.port, &diagnostics));
-    try testing.expectEqual(error.PinMismatch, diagnostics.tls_error.?);
+    try expect.failure(error.TlsFailed, fetch(gpa, io, &mismatched, server.port, &diagnostics));
+    try expect.equal(error.PinMismatch, diagnostics.tls_error.?);
 }
 
 /// How `openssl s_server -www` says the client signed: the scheme's name
@@ -207,13 +208,13 @@ test "a server's demand for a client certificate is answered with ECDSA and Ed25
     // trust, are refused, and named for what they are.
     var bare: Client = .init(gpa, .{ .tls = .{ .trust = trust } });
     defer bare.deinit(io);
-    try testing.expectError(error.ClientCertificateRejected, fetch(gpa, io, &bare, server.port, null));
+    try expect.failure(error.ClientCertificateRejected, fetch(gpa, io, &bare, server.port, null));
     const stranger = try loadAuth(gpa, io, pki, "p256.stranger.pem", "p256.key", null);
     defer stranger.deinit();
     var refused: Client = .init(gpa, .{ .tls = .{ .trust = trust, .client_auth = stranger } });
     defer refused.deinit(io);
     var diagnostics: Diagnostics = .{};
-    try testing.expectError(error.ClientCertificateRejected, fetch(gpa, io, &refused, server.port, &diagnostics));
+    try expect.failure(error.ClientCertificateRejected, fetch(gpa, io, &refused, server.port, &diagnostics));
     try testing.expect(diagnostics.tls_error != null);
 }
 
@@ -240,13 +241,13 @@ test "each handshake checks the server's certificate at the time it is made" {
     // TLS says `certificate_expired` for a certificate that has expired and
     // for one that is not yet valid.
     clock.stepReal(.fromNanoseconds(@as(i96, validity.not_after + 1) * std.time.ns_per_s));
-    try testing.expectError(error.TlsFailed, fetch(gpa, io, &client, server.port, &diagnostics));
-    try testing.expectEqual(error.VerificationRejected, diagnostics.tls_error.?);
-    try testing.expectEqual(cloak.tls.Alert.certificate_expired, diagnostics.tls_alert.?);
+    try expect.failure(error.TlsFailed, fetch(gpa, io, &client, server.port, &diagnostics));
+    try expect.equal(error.VerificationRejected, diagnostics.tls_error.?);
+    try expect.equal(cloak.tls.Alert.certificate_expired, diagnostics.tls_alert.?);
     diagnostics = .{};
     clock.stepReal(.fromNanoseconds(@as(i96, validity.not_before - 1) * std.time.ns_per_s));
-    try testing.expectError(error.TlsFailed, fetch(gpa, io, &client, server.port, &diagnostics));
-    try testing.expectEqual(cloak.tls.Alert.certificate_expired, diagnostics.tls_alert.?);
+    try expect.failure(error.TlsFailed, fetch(gpa, io, &client, server.port, &diagnostics));
+    try expect.equal(cloak.tls.Alert.certificate_expired, diagnostics.tls_alert.?);
     clock.stepReal(.fromNanoseconds(@as(i96, validity.not_before + 1) * std.time.ns_per_s));
     const page = try fetch(gpa, io, &client, server.port, null);
     gpa.free(page);
@@ -402,7 +403,7 @@ test "TLS to the server runs inside a CONNECT stream of an HTTP/2 proxy" {
     const page = try throughH2Proxy(gpa, io, url, trust, target.port, null);
     defer gpa.free(page);
     try testing.expect(std.mem.find(u8, page, "Protocol") != null);
-    try testing.expectEqual(@as(u32, 1), h2_proxy.connects.load(.monotonic));
+    try expect.equal(@as(u32, 1), h2_proxy.connects.load(.monotonic));
 }
 
 test "an HTTP/2 proxy that asks is answered on a new connection, and one that refuses says so" {
@@ -423,13 +424,13 @@ test "an HTTP/2 proxy that asks is answered on a new connection, and one that re
     const answered = try std.mem.print(&url_buf, "http://user:secret@127.0.0.1:{d}", .{running.port});
     const page = try throughH2Proxy(gpa, io, answered, trust, target.port, null);
     defer gpa.free(page);
-    try testing.expectEqual(@as(u32, 1), h2_proxy.authorized.load(.monotonic));
+    try expect.equal(@as(u32, 1), h2_proxy.authorized.load(.monotonic));
     // No credential to answer with: the proxy's 407 is the failure.
     var bare_buf: [64]u8 = undefined;
     const bare = try std.mem.print(&bare_buf, "http://127.0.0.1:{d}", .{running.port});
     var diagnostics: Diagnostics = .{};
-    try testing.expectError(error.ProxyAuthenticationRequired, throughH2Proxy(gpa, io, bare, trust, target.port, &diagnostics));
-    try testing.expectEqual(@as(?u16, 407), diagnostics.proxy_status);
+    try expect.failure(error.ProxyAuthenticationRequired, throughH2Proxy(gpa, io, bare, trust, target.port, &diagnostics));
+    try expect.equal(@as(?u16, 407), diagnostics.proxy_status);
 }
 
 test "a proxy named http2 that does not speak it fails, and is not asked again over HTTP/1.1" {
@@ -465,7 +466,7 @@ test "a proxy named http2 that does not speak it fails, and is not asked again o
             } else |_| {}
             const log = try http1.lines(gpa);
             defer gpa.free(log);
-            try testing.expectEqual(@as(?usize, null), std.mem.find(u8, log, "CONNECT"));
+            try expect.equal(@as(?usize, null), std.mem.find(u8, log, "CONNECT"));
         }
     }.inSim, .{});
 }
@@ -527,9 +528,9 @@ test "an https HTTP/2 proxy carries a body past the flow-control windows, both w
                 defer response.deinit(io);
                 const back = try response.collect(gpa, io, .limited(2 << 20));
                 defer gpa.free(back);
-                try testing.expectEqualSlices(u8, sent, back);
+                try expect.equalSlices(u8, sent, back);
             }
-            try testing.expectEqual(@as(u32, 1), h2_proxy.connects.load(.monotonic));
+            try expect.equal(@as(u32, 1), h2_proxy.connects.load(.monotonic));
         }
     }.inSim, .{});
 }
@@ -547,7 +548,7 @@ test "an https proxy named http2 that does not agree h2 by ALPN is refused by na
     defer trust.deinit();
     var url_buf: [64]u8 = undefined;
     const url = try std.mem.print(&url_buf, "https://127.0.0.1:{d}", .{no_alpn.port});
-    try testing.expectError(error.ProxyProtocolError, throughH2Proxy(gpa, io, url, trust, no_alpn.port, null));
+    try expect.failure(error.ProxyProtocolError, throughH2Proxy(gpa, io, url, trust, no_alpn.port, null));
 }
 
 test "a handshake that does not come is given up on at the handshake timeout" {
@@ -560,10 +561,10 @@ test "a handshake that does not come is given up on at the handshake timeout" {
             var client: Client = .init(gpa, .{ .tls = .{ .verify = .none }, .timeouts = .{ .handshake = .literal("100ms") } });
             defer client.deinit(io);
             var diagnostics: Diagnostics = .{};
-            try testing.expectError(error.TimedOut, fetch(gpa, io, &client, server.port, &diagnostics));
-            try testing.expectEqual(Diagnostics.Timeout.handshake, diagnostics.timeout.?);
-            try testing.expectEqual(Diagnostics.Stage.tls, diagnostics.stage);
-            try testing.expectEqual(@as(u32, 0), client.stats().idle);
+            try expect.failure(error.TimedOut, fetch(gpa, io, &client, server.port, &diagnostics));
+            try expect.equal(Diagnostics.Timeout.handshake, diagnostics.timeout.?);
+            try expect.equal(Diagnostics.Stage.tls, diagnostics.stage);
+            try expect.equal(@as(u32, 0), client.stats().idle);
         }
     }.inSim, .{});
 }
@@ -661,7 +662,7 @@ test "a body to the connection's end over TLS is whole only when close_notify en
                     try testing.expectEqualStrings("all of it", body);
                 } else {
                     // A bare close may be anyone's: the body may have been cut.
-                    try testing.expectError(error.BodyIncomplete, response.collect(gpa, io, .limited(1 << 10)));
+                    try expect.failure(error.BodyIncomplete, response.collect(gpa, io, .limited(1 << 10)));
                 }
             }
         }
@@ -735,7 +736,7 @@ test "a cancel that lands while the key log writes is the handshake's cancel, no
             log.entered.waitUncancelable(io);
             var releaser = io.concurrent(WaitingLog.releaseLater, .{ &log, io }) catch return error.SkipZigTest;
             defer releaser.await(io);
-            try testing.expectError(error.Canceled, sending.cancel(io));
+            try expect.failure(error.Canceled, sending.cancel(io));
         }
     }.inSim, .{});
 }

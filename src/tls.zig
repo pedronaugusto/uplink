@@ -5,6 +5,7 @@
 //! a client offers, and the shape of a connection's buffers.
 
 const std = @import("std");
+const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
 const warp = @import("warp");
 const Allocator = std.mem.Allocator;
@@ -272,8 +273,8 @@ test "an alert is a refusal of a client certificate when it says so" {
 }
 
 test "a host is named as the address it is or the name it is" {
-    try std.testing.expectEqualSlices(u8, &.{ 127, 0, 0, 1 }, &reference("127.0.0.1").ipv4);
-    try std.testing.expectEqual(@as(u8, 1), reference("::1").ipv6[15]);
+    try expect.equalSlices(u8, &.{ 127, 0, 0, 1 }, &reference("127.0.0.1").ipv4);
+    try expect.equal(@as(u8, 1), reference("::1").ipv6[15]);
     try std.testing.expectEqualStrings("example.com", reference("example.com").dns);
 }
 
@@ -316,17 +317,17 @@ test "warp's decoders give back a compressed certificate exactly, and refuse any
         defer gpa.free(packed_bytes);
         var out: [certificate.len]u8 = undefined;
         try codec.decompress.?(codec, packed_bytes, &out);
-        try std.testing.expectEqualSlices(u8, &certificate, &out);
+        try expect.equalSlices(u8, &certificate, &out);
         // A declared length the stream does not fill, or overruns.
         var short: [certificate.len - 1]u8 = undefined;
-        try std.testing.expectError(error.Failed, codec.decompress.?(codec, packed_bytes, &short));
+        try expect.failure(error.Failed, codec.decompress.?(codec, packed_bytes, &short));
         var long: [certificate.len + 1]u8 = undefined;
-        try std.testing.expectError(error.Failed, codec.decompress.?(codec, packed_bytes, &long));
+        try expect.failure(error.Failed, codec.decompress.?(codec, packed_bytes, &long));
         // Bytes after the stream, and a stream cut short.
         const trailing = try std.mem.concat(gpa, u8, &.{ packed_bytes, "x" });
         defer gpa.free(trailing);
-        try std.testing.expectError(error.Failed, codec.decompress.?(codec, trailing, &out));
-        try std.testing.expectError(error.Failed, codec.decompress.?(codec, packed_bytes[0 .. packed_bytes.len - 1], &out));
+        try expect.failure(error.Failed, codec.decompress.?(codec, trailing, &out));
+        try expect.failure(error.Failed, codec.decompress.?(codec, packed_bytes[0 .. packed_bytes.len - 1], &out));
     }
 }
 
@@ -334,5 +335,5 @@ test "a decoder that cannot allocate its state fails the certificate" {
     var decoder: Decoder = .init(.zstd, std.testing.failing_allocator);
     const codec = &decoder.codec;
     var out: [4]u8 = undefined;
-    try std.testing.expectError(error.Failed, codec.decompress.?(codec, "abcd", &out));
+    try expect.failure(error.Failed, codec.decompress.?(codec, "abcd", &out));
 }

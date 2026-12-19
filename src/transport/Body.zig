@@ -259,6 +259,7 @@ fn failed(b: *Body, how: Ending) error{ReadFailed} {
 }
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 const test_io = @import("../testing/io.zig");
 
 fn readAll(b: *Body) ![]u8 {
@@ -276,8 +277,8 @@ test "a body of known length stops at its length, and one cut short says so" {
     try testing.expectEqualStrings("NEXT", in.buffered());
     var short: Io.Reader = .fixed("hel");
     var cut: Body = .init(&short, .{ .length = 5 }, &buf);
-    try testing.expectError(error.ReadFailed, readAll(&cut));
-    try testing.expectEqual(State.incomplete, cut.state.current());
+    try expect.failure(error.ReadFailed, readAll(&cut));
+    try expect.equal(State.incomplete, cut.state.current());
     try testing.expect(!cut.complete());
 }
 
@@ -292,8 +293,8 @@ test "a chunked body is decoded where it lies, and what follows it is left" {
     try testing.expectEqualStrings("NEXT", in.buffered());
     var bad: Io.Reader = .fixed("4\r\nWikiXX");
     var malformed: Body = .init(&bad, .chunked, &buf);
-    try testing.expectError(error.ReadFailed, readAll(&malformed));
-    try testing.expectEqual(State.malformed, malformed.state.current());
+    try expect.failure(error.ReadFailed, readAll(&malformed));
+    try expect.equal(State.malformed, malformed.state.current());
 }
 
 test "a chunked body's trailer fields are gathered, and an empty section takes nothing" {
@@ -315,7 +316,7 @@ test "a chunked body's trailer fields are gathered, and an empty section takes n
     none.trailer_io = test_io.io();
     const body = try readAll(&none);
     defer testing.allocator.free(body);
-    try testing.expectEqual(null, none.trailerBytes());
+    try expect.equal(null, none.trailerBytes());
 }
 
 test "a body to the connection's end, and one with none, end as framed" {
@@ -330,7 +331,7 @@ test "a body to the connection's end, and one with none, end as framed" {
     try testing.expect(none.complete());
     const nothing = try readAll(&none);
     defer testing.allocator.free(nothing);
-    try testing.expectEqual(@as(usize, 0), nothing.len);
+    try expect.equal(@as(usize, 0), nothing.len);
 }
 
 test "a capped body reads to its cap and then is too large" {
@@ -338,8 +339,8 @@ test "a capped body reads to its cap and then is too large" {
     var buf: [16]u8 = undefined;
     var b: Body = .init(&in, .chunked, &buf);
     b.cap(6);
-    try testing.expectError(error.ReadFailed, readAll(&b));
-    try testing.expectEqual(State.too_large, b.state.current());
+    try expect.failure(error.ReadFailed, readAll(&b));
+    try expect.equal(State.too_large, b.state.current());
     var fits: Io.Reader = .fixed("4\r\nWiki\r\n0\r\n\r\n");
     var ok: Body = .init(&fits, .chunked, &buf);
     ok.cap(4);

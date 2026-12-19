@@ -363,12 +363,13 @@ pub const Target = struct {
 };
 
 const testing = std.testing;
+const expect = @import("shakedown").expect;
 
 test "a target is split into its path and query, in every form a server takes" {
     const origin = try Target.parse(.get, "/a/b?x=1&y");
     try testing.expectEqualStrings("/a/b", origin.path);
     try testing.expectEqualStrings("x=1&y", origin.query.?);
-    try testing.expectEqual(null, origin.authority);
+    try expect.equal(null, origin.authority);
     const absolute = try Target.parse(.get, "http://example.com:8080?q");
     try testing.expectEqualStrings("/", absolute.path);
     try testing.expectEqualStrings("q", absolute.query.?);
@@ -376,10 +377,10 @@ test "a target is split into its path and query, in every form a server takes" {
     const connect = try Target.parse(.connect, "example.com:443");
     try testing.expectEqualStrings("example.com:443", connect.authority.?);
     try testing.expectEqualStrings("", (try Target.parse(.options, "*")).path);
-    try testing.expectError(error.InvalidTarget, Target.parse(.get, "*"));
-    try testing.expectError(error.InvalidTarget, Target.parse(.get, "ftp://x/"));
-    try testing.expectError(error.InvalidTarget, Target.parse(.connect, "/x"));
-    try testing.expectError(error.InvalidTarget, Target.parse(.get, "http:///x"));
+    try expect.failure(error.InvalidTarget, Target.parse(.get, "*"));
+    try expect.failure(error.InvalidTarget, Target.parse(.get, "ftp://x/"));
+    try expect.failure(error.InvalidTarget, Target.parse(.connect, "/x"));
+    try expect.failure(error.InvalidTarget, Target.parse(.get, "http:///x"));
 }
 
 test "params are found by name" {
@@ -388,7 +389,7 @@ test "params are found by name" {
     p.put("rest", "a/b");
     try testing.expectEqualStrings("42", p.get("id").?);
     try testing.expectEqualStrings("a/b", p.get("rest").?);
-    try testing.expectEqual(null, p.get("none"));
+    try expect.equal(null, p.get("none"));
 }
 
 test "fuzz: any target is read or refused, and one read names a path, a query or an authority" {
