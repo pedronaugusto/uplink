@@ -1,4 +1,5 @@
 {
+  "site": {"description": "HTTP for Zig: client and server, HTTP/1.1 and HTTP/2, WebSocket, caching and proxies", "category": "networking", "license": "MIT"},
   "policy": "family",
   "sources": [
     "src"
