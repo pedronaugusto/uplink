@@ -1,6 +1,6 @@
 .{
     .name = .uplink,
-    .version = "0.11.1",
+    .version = "0.11.2",
     .minimum_zig_version = "0.17.1",
     .fingerprint = 0x4179bf32652e5d1,
     // What a consumer fetches: the module and its documents. The tests,
@@ -21,8 +21,8 @@
         },
 
         .reactor = .{
-            .url = "git+https://github.com/pedronaugusto/reactor?ref=v0.10.1#baeac6edf3c3e1e4087bd85ef67cd7192b1b469b",
-            .hash = "reactor-0.10.1-MjQ-WCspGQCwergLzvodiLeO_Kftz8ZW-6AgzfYiywB3",
+            .url = "git+https://github.com/pedronaugusto/reactor?ref=v0.10.2#a48127efb78146b47f470d88c4e702be2a69e153",
+            .hash = "reactor-0.10.2-MjQ-WPZGGQByfTOvZDGtfGMReL9ewlXMkyCnMS8q8AlS",
             .lazy = true,
         },
 
