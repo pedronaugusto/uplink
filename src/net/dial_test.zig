@@ -255,6 +255,9 @@ test "a black-holed first address costs one attempt delay, and a refused one non
             Eyeballs.listener_port = listener.socket.address.getPort();
             var clock: shakedown.Clock = .init(io, .{});
             Eyeballs.clock = &clock;
+            // `clock` is this call's frame: the layer's clock must not point into it once
+            // the call returns.
+            defer Eyeballs.clock = undefined;
             var layer: Eyeballs.L = .init(clock.io(), 0);
             const wait: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } };
             for ([_]bool{ false, true }) |refuse| {
