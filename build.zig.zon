@@ -27,8 +27,8 @@
         },
 
         .cloak = .{
-            .url = "git+https://github.com/pedronaugusto/cloak#82524cbd5c739a356d0da360e4e9f36d2b8accc6",
-            .hash = "cloak-0.24.0-9onwcePafwBMUYL3suIBjsiKutzB3krp6A_BkkH88EYZ",
+            .url = "git+https://github.com/pedronaugusto/cloak?ref=v0.25.0#d04ef420ff0208ab64782a0f86ed0c9fbcccb5f9",
+            .hash = "cloak-0.25.0-9onwcQjbfwBQzP2LoWy8zrSQhtvU2hwYlW-GxZ-nyFiY",
             .lazy = true,
         },
 
