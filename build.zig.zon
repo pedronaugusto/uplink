@@ -21,8 +21,8 @@
         },
 
         .reactor = .{
-            .url = "git+https://github.com/pedronaugusto/reactor?ref=v0.10.0#79e93d035a9936b6f571050277e3c2fb5b5f1d28",
-            .hash = "reactor-0.10.0-MjQ-WCkNGQANuT-TuwA7vk-hwwWI-deuFYTxVVUkYbX9",
+            .url = "git+https://github.com/pedronaugusto/reactor?ref=v0.10.1#baeac6edf3c3e1e4087bd85ef67cd7192b1b469b",
+            .hash = "reactor-0.10.1-MjQ-WCspGQCwergLzvodiLeO_Kftz8ZW-6AgzfYiywB3",
             .lazy = true,
         },
 
@@ -51,8 +51,8 @@
     },
     .dev_dependencies = .{
         .preflight = .{
-            .url = "git+https://github.com/pedronaugusto/preflight?ref=v0.20.1#08311e4807f475150ccae20bfb3a843fdec4ad52",
-            .hash = "preflight-0.20.1-LX1Zwuf2NQAaqZEgXov7w-1QPMK8heO00_hWIYrfiqnl",
+            .url = "git+https://github.com/pedronaugusto/preflight?ref=v0.21.1#9fa85f2103e2c0b1c93c55dd5b777087f81f586a",
+            .hash = "preflight-0.21.1-LX1ZwiKnNgC1MKg8ZPLQHXlIT85HX-Z9S0Z4Qg67sQtt",
         },
 
         .shakedown = .{
