@@ -6,8 +6,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.11.3] - 2026-12-20
+
 ### Changed
 
+- Pins reactor 0.10.3 and cloak 0.25.1 and warp 0.5.2 and xenoglyph 0.6.3 and airlock 0.8.2 and aegis 0.5.1.
 - Development on preflight 0.23.1, the workflow generated for it; `site` in ci/preflight.json says what the package
   is in a release's `site.json`.
 
