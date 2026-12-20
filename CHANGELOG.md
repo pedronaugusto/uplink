@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-20
+
 ### Changed
 
 - Pins reactor 0.10.1: on a libc target, a lookup of an absolute name such as `localhost.` finds the hosts file's entry for its relative name, where FreeBSD's libc matched only the name as written. Development on preflight 0.21.1, with the release tier's Linux legs laid out by their measured seconds (`legs_seconds` in ci/workflow.json).
