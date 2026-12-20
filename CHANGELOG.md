@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-20
+
 ### Added
 
 - `wire.uri.split`: a reference's scheme, authority, path, query and fragment by RFC 3986 Appendix B's expression, none of them checked, each a slice of the text. `wire.url.parts`: a URL's scheme, userinfo, host and port, read leniently, as written.
