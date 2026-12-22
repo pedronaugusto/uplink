@@ -1007,6 +1007,60 @@ test "files are served with their validators, conditions and ranges" {
     }.inSim, .{});
 }
 
+/// Counts the reads of files through it.
+const Reads = struct {
+    const L = @import("shakedown").Layer(std.atomic.Value(u32), .{ .fileReadPositional = readPositional });
+
+    fn readPositional(userdata: ?*anyopaque, from: Io.File, data: []const []u8, offset: u64) Io.File.ReadPositionalError!usize {
+        const l = L.of(userdata);
+        _ = l.state.fetchAdd(1, .monotonic);
+        return l.base.vtable.fileReadPositional(l.base.userdata, from, data, offset);
+    }
+};
+
+test "a HEAD for a file is answered with its length, the file not read" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const base = test_io.io();
+            // On the node's disk, which goes with the simulation.
+            const dir = try Io.Dir.cwd().createDirPathOpen(base, "served", .{});
+            defer dir.close(base);
+            try dir.writeFile(base, .{ .sub_path = "big.txt", .data = repeat("x", 100_000) });
+            var reads: Reads.L = .init(base, .init(0));
+            var files: server_ns.Files = .init(dir, .{});
+            const r = try gpa.create(Running);
+            defer gpa.destroy(r);
+            r.listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(base, .{ .reuse_address = true });
+            defer r.listener.deinit(base);
+            r.port = r.listener.socket.address.getPort();
+            r.server = .init(gpa, .{}, files.handler());
+            defer r.server.deinit(base);
+            var seamed: test_io.Seamed = .{};
+            r.task = base.concurrent(Server.serve, .{ &r.server, seamed.over(reads.io()), &r.listener }) catch return error.SkipZigTest;
+            defer r.halt();
+            const whole = try r.raw(gpa, "HEAD /big.txt HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+            defer gpa.free(whole);
+            try testing.expect(std.mem.startsWith(u8, whole, "HTTP/1.1 200 "));
+            try testing.expect(std.mem.find(u8, whole, "Content-Length: 100000\r\n") != null);
+            try testing.expect(std.mem.endsWith(u8, whole, "\r\n\r\n"));
+            const part = try r.raw(gpa, "HEAD /big.txt HTTP/1.1\r\nHost: x\r\nRange: bytes=10-90009\r\nConnection: close\r\n\r\n");
+            defer gpa.free(part);
+            try testing.expect(std.mem.find(u8, part, "Content-Length: 90000\r\n") != null);
+            const parts = try r.raw(gpa, "HEAD /big.txt HTTP/1.1\r\nHost: x\r\nRange: bytes=0-50000, 60000-\r\nConnection: close\r\n\r\n");
+            defer gpa.free(parts);
+            try testing.expect(std.mem.find(u8, parts, "multipart/byteranges; boundary=") != null);
+            try testing.expect(std.mem.endsWith(u8, parts, "\r\n\r\n"));
+            try expect.equal(@as(u32, 0), reads.state.load(.monotonic));
+            // A GET reads it.
+            const got = try r.raw(gpa, "GET /big.txt HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+            defer gpa.free(got);
+            try testing.expect(std.mem.endsWith(u8, got, repeat("x", 100_000)));
+            try testing.expect(reads.state.load(.monotonic) != 0);
+        }
+    }.inSim, .{});
+}
+
 test "a file sent under a coding has a weak tag, so a range asked for with it gets the whole file" {
     try test_io.simulated(struct {
         fn inSim() !void {

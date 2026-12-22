@@ -201,6 +201,7 @@ fn multipart(io: Io, response: *Response, file: Io.File, list: []const range.Spa
     }
     total += 2 + boundary.len + 4;
     try response.setLength(total);
+    if (response.head_only) return response.end(io);
     const w = try response.writer(io);
     for (list) |span| {
         var buf: [256]u8 = undefined;
@@ -217,7 +218,10 @@ fn partHead(buf: *[256]u8, boundary: []const u8, content_type: []const u8, span:
     return std.mem.print(buf, "--{s}\r\nContent-Type: {s}\r\nContent-Range: bytes {d}-{d}/{d}\r\n\r\n", .{ boundary, content_type, span.first, span.last, size });
 }
 
+/// Send `len` bytes of `file` from `offset`, their length declared; a `HEAD`
+/// is answered with that alone, the file not read.
 fn copy(io: Io, response: *Response, file: Io.File, offset: u64, len: u64) anyerror!void {
+    if (response.head_only) return response.end(io);
     try copyTo(io, try response.writer(io), file, offset, len);
     return response.end(io);
 }

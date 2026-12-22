@@ -13,6 +13,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A handler may answer on an `Io` of its own (a layer over the one it was given): the connection goes back to the server's as soon as the handler returns.
 - A body sent to an HTTP/1.0 client without its length, and cut short, ends its TLS connection without a close_notify, and is reset on Windows, so the client can tell it from a whole one.
 - A body the server compresses goes out with its `ETag` made weak (`W/"..."`): a range asked for with `If-Range` and that tag gets the whole file, never bytes of the uncompressed one.
+- `Files` answers a `HEAD` from the file's size, without reading the file.
 
 ## [0.11.3] - 2026-12-20
 
