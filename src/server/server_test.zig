@@ -1290,6 +1290,55 @@ test "trailers are read from a chunked request and written after a chunked respo
     }.inSim, .{});
 }
 
+/// Answer `body` with a trailer, set before anything goes out, or after the
+/// head for `/late`; `/declared` says the length first.
+fn briefly(io: Io, request: *Request, response: *Response) anyerror!void {
+    if (std.mem.eql(u8, request.path, "/late")) {
+        try response.setLength(4);
+        try response.flush(io);
+        try expect.failure(error.HeadSent, response.trailer("X-Checksum", "42"));
+        try (try response.writer(io)).writeAll("body");
+        return response.end(io);
+    }
+    if (std.mem.eql(u8, request.path, "/declared")) try response.setLength(4);
+    try response.trailer("X-Checksum", "42");
+    if (std.mem.eql(u8, request.path, "/sent")) return response.send(io, "body");
+    const w = try response.writer(io);
+    if (!std.mem.eql(u8, request.path, "/empty")) try w.writeAll("body");
+    try response.end(io);
+}
+
+test "a trailer follows a body that fits the buffer, an empty one too, and is refused where none can go" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const running = try Running.start(gpa, .{}, .of(briefly));
+            defer running.stop();
+            for ([_]struct { []const u8, []const u8 }{
+                .{ "/", "\r\n\r\n4\r\nbody\r\n0\r\nX-Checksum: 42\r\n\r\n" },
+                .{ "/sent", "\r\n\r\n4\r\nbody\r\n0\r\nX-Checksum: 42\r\n\r\n" },
+                .{ "/declared", "\r\n\r\n4\r\nbody\r\n0\r\nX-Checksum: 42\r\n\r\n" },
+                .{ "/empty", "\r\n\r\n0\r\nX-Checksum: 42\r\n\r\n" },
+            }) |case| {
+                var request_buf: [128]u8 = undefined;
+                const got = try running.raw(gpa, try std.mem.print(&request_buf, "GET {s} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", .{case[0]}));
+                defer gpa.free(got);
+                try testing.expect(std.mem.find(u8, got, "Transfer-Encoding: chunked\r\n") != null);
+                try testing.expect(std.mem.endsWith(u8, got, case[1]));
+            }
+            // An HTTP/1.0 client's protocol has no trailer; a head that gave
+            // the length leaves no place for one.
+            const old = try running.raw(gpa, "GET / HTTP/1.0\r\n\r\n");
+            defer gpa.free(old);
+            try testing.expect(std.mem.find(u8, old, "Content-Length: 4\r\n") != null);
+            try testing.expect(std.mem.endsWith(u8, old, "\r\n\r\nbody"));
+            const late = try running.raw(gpa, "GET /late HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+            defer gpa.free(late);
+            try testing.expect(std.mem.endsWith(u8, late, "Content-Length: 4\r\nConnection: close\r\n\r\nbody"));
+        }
+    }.inSim, .{});
+}
+
 const Seen = struct {
     answered: std.atomic.Value(u32) = .init(0),
     refused: std.atomic.Value(u32) = .init(0),
@@ -1590,6 +1639,15 @@ test "bodies past every window go both ways over HTTP/2, and trailers come after
                 defer gpa.free(body);
                 try expect.equalSlices(u8, big[0 .. 1 << 20], body);
                 try testing.expectEqualStrings("yes", response.trailers().?.get("x-seen").?);
+            }
+            // One that fits the response's buffer, and one with nothing in it.
+            for ([_][]const u8{ "brief", "" }) |brief| {
+                var response = try client.send(io, .{ .url = running.url(&buf, "/trailers"), .method = .put, .body = .{ .bytes = brief } });
+                defer response.deinit(io);
+                const body = try response.collect(gpa, io, .limited(1 << 10));
+                defer gpa.free(body);
+                try testing.expectEqualStrings(brief, body);
+                try testing.expectEqualStrings("none", response.trailers().?.get("x-seen").?);
             }
             {
                 var out = try client.begin(io, .{ .url = running.url(&buf, "/echo"), .method = .post, .body = .{ .streamed = .{ .length = 5000 } }, .expect_continue = true });

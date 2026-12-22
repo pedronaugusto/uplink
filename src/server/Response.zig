@@ -7,8 +7,9 @@
 //! `Content-Length`, counted for it; a longer one is chunked, or, to an
 //! HTTP/1.0 client, ends with the connection. A length declared with
 //! `setLength` is held to: a body that passes it fails, and one that falls
-//! short closes the connection. A `HEAD` is answered with the head a `GET`
-//! would have, its body not sent.
+//! short closes the connection. A body with a trailer is chunked, or HTTP/2's
+//! DATA with the trailer after it, however short. A `HEAD` is answered with
+//! the head a `GET` would have, its body not sent.
 //!
 //! With compression on, a body of a type worth compressing, long enough,
 //! to a client that accepts a coding the server offers, goes out under that
@@ -202,9 +203,10 @@ fn reserve(r: *Response, buffer: *BufferPool.Buffer, len: usize, need: usize) Er
 }
 
 /// Declare the body's length, sent as `Content-Length`: the body written
-/// must be exactly this long. A body sent compressed is chunked instead,
-/// and still held to the length declared. The head of a `HEAD`'s answer or
-/// a 304 says it with no body written, ended by `end`.
+/// must be exactly this long. A body sent compressed, or on HTTP/1.1 with a
+/// trailer, is chunked instead, and still held to the length declared. The
+/// head of a `HEAD`'s answer or a 304 says it with no body written, ended by
+/// `end`.
 pub fn setLength(r: *Response, length: u64) Error!void {
     if (r.state.current() != .open) return error.HeadSent;
     r.declared = length;
@@ -255,9 +257,16 @@ pub fn flush(r: *Response, io: Io) Error!void {
     r.flushOut() catch return r.fail();
 }
 
-/// Add a field to the trailer of a chunked body, sent at `end`.
+/// Add a field to the trailer, sent after the body at `end`. `HeadSent` once
+/// the head has gone out in a form that leaves no place for one: on HTTP/1.1
+/// with a declared length, on either version with no body. A `HEAD`'s answer
+/// carries none, nor does an HTTP/1.0 client's, whose protocol has none.
 pub fn trailer(r: *Response, name: []const u8, value: []const u8) Error!void {
     if (r.state.current() == .ended or r.state.current() == .hijacked) return error.HeadSent;
+    if (r.state.current() == .streaming and !r.head_only and !r.http1_0) {
+        const open = if (r.stream) |st| !st.ended else r.framing == .chunked;
+        if (!open) return error.HeadSent;
+    }
     h1.checkHeader(.{ .name = name, .value = value }) catch return error.InvalidHeader;
     try r.appendField(&r.trailer_buffer, &r.trailer_len, name, value);
 }
@@ -297,6 +306,12 @@ pub fn end(r: *Response, io: Io) Error!void {
             r.interface.flush() catch return r.fail();
         },
     }
+    return r.endBody(io);
+}
+
+/// End a body written through its framing: what its encoder still holds, the
+/// trailer, and the end.
+fn endBody(r: *Response, io: Io) Error!void {
     if (r.encoder) |e| {
         e.finish() catch return r.fail();
         r.framed.flush() catch return r.fail();
@@ -359,8 +374,15 @@ fn compressWhole(r: *Response, io: Io, c: Encoder.Coding, body: []const u8, out_
 }
 
 /// A body known whole: its own length, or compressed and the length of
-/// that, when compressing makes it smaller.
+/// that, when compressing makes it smaller; one with a trailer goes as a
+/// streamed body does, which leaves the trailer its place.
 fn sendWhole(r: *Response, body: []const u8) Error!void {
+    if (r.trailer_len != 0 and !r.head_only and !r.http1_0 and !bodiless(r.status)) {
+        r.declared = body.len;
+        try r.sendHead(.chunked, null);
+        try r.bodyBytes(&.{body}, 1);
+        return r.endBody(r.socket.io);
+    }
     if (r.coding(body.len)) |c| compressed: {
         const pool = &r.socket.context.buffers;
         const io = r.socket.io;
@@ -570,12 +592,14 @@ fn coding(r: *const Response, length: ?u64) ?Encoder.Coding {
 }
 
 /// How the body goes, for the framing the caller has: none for a status
-/// that has none or a head alone, its length where it is known and no
-/// coding streams it, else HTTP/2's frames, HTTP/1.0's close or chunks.
+/// that has none or a head alone, its length where it is known and neither
+/// a coding streams it nor, on HTTP/1.1, a trailer follows it, else HTTP/2's
+/// frames, HTTP/1.0's close or chunks.
 fn framingFor(r: *const Response, want: Framing, streamed: ?Encoder.Coding) Framing {
     if (bodiless(r.status) or want == .none) return .none;
     if (want == .length) return .length;
-    if (r.declared != null and streamed == null) return .length;
+    const trailed = r.trailer_len != 0 and r.stream == null and !r.http1_0;
+    if (r.declared != null and streamed == null and !trailed) return .length;
     if (r.stream != null) return .frames;
     return if (r.http1_0) .close else .chunked;
 }
@@ -644,7 +668,7 @@ fn weakenTag(r: *Response) Error!void {
 
 /// The head as HTTP/2 HEADERS: the status and the fields with lower-case
 /// names, those of a connection's own left out; the stream ends with them
-/// when no body follows.
+/// when neither a body nor a trailer follows.
 fn sendHeadH2(r: *Response, st: *Session.Stream, streamed: ?Encoder.Coding, coded: ?Encoder.Coding) Error!void {
     const code = @backingInt(r.status);
     if (streamed) |c| try r.startEncoder(c);
@@ -674,7 +698,7 @@ fn sendHeadH2(r: *Response, st: *Session.Stream, streamed: ?Encoder.Coding, code
         n += 1;
     }
     n = wire.h2.message.appendLines(&list, n, r.fields_buffer[0..r.fields_len]) catch return error.HeadTooLarge;
-    const end_stream = r.framing == .none or r.head_only or (r.framing == .length and r.declared.? == 0);
+    const end_stream = r.framing == .none or r.head_only or (r.framing == .length and r.declared.? == 0 and r.trailer_len == 0);
     st.writeHeaders(r.socket.io, list[0..n], end_stream) catch |err| return r.failStream(err);
     st.responded = true;
     r.advance(.head);

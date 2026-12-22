@@ -16,6 +16,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Files` answers a `HEAD` from the file's size, without reading the file.
 - `100 Continue` goes out before a response's head or not at all: a handler that starts its answer before it reads the body sends none.
 - A `HEAD` whose handler streams its body is answered with the head alone: no last chunk follows it on a kept connection.
+- `Response.trailer` is sent after a body of any length, over HTTP/1.1 (chunked) and HTTP/2; it was dropped when the body fitted the response's buffer. Where the head has already gone out in a form with no place for a trailer it is `error.HeadSent`.
 
 ## [0.11.3] - 2026-12-20
 
