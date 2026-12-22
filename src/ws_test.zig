@@ -661,6 +661,76 @@ const Frames = struct {
     }
 };
 
+/// Fail every allocation from here on, or none.
+fn starve(failing: *testing.FailingAllocator, starved: bool) void {
+    failing.fail_index = if (starved) failing.alloc_index else std.math.maxInt(usize);
+    failing.resize_fail_index = if (starved) failing.resize_index else std.math.maxInt(usize);
+}
+
+test "a message that runs out of memory sends nothing, and the next is read whole" {
+    const io = test_io.io();
+    const gpa = testing.allocator;
+    // Enough that will not compress to outgrow every buffer a small one leaves.
+    var content: [20_000]u8 = undefined;
+    var prng: std.Random.DefaultPrng = .init(0x3c5);
+    prng.random().bytes(&content);
+    for ([_]?wire.ws.Deflate{ null, .{} }) |deflate| {
+        var failing: testing.FailingAllocator = .init(gpa, .{});
+        var sent: [4096]u8 = undefined;
+        var sending: Frames = .{ .reader = undefined };
+        const from = sending.open("");
+        defer from.deinit();
+        from.gpa = failing.allocator();
+        from.deflate = deflate;
+        sending.writer = .fixed(&sent);
+        try from.send(io, .binary, "before");
+        const before = sending.writer.end;
+        starve(&failing, true);
+        try expect.failure(error.OutOfMemory, from.send(io, .binary, &content));
+        try expect.equal(before, sending.writer.end);
+        // A ping takes no memory.
+        try from.ping(io, "between");
+        starve(&failing, false);
+        // What the message that did not go held, which the peer never saw.
+        try from.send(io, .binary, content[0..200]);
+
+        var receiving: Frames = .{ .reader = undefined };
+        const to = receiving.open(sending.writer.buffered());
+        defer to.deinit();
+        to.role = .server;
+        to.deflate = deflate;
+        for ([_][]const u8{ "before", content[0..200] }) |want| {
+            _, const got = (try to.readMessage(io, gpa, .limited(1 << 10))).?;
+            defer gpa.free(got);
+            try expect.equalSlices(u8, want, got);
+        }
+    }
+}
+
+test "after a message cut between its frames nothing goes but control frames" {
+    const io = test_io.io();
+    const content: [1000]u8 = @splat('x');
+    for ([_]?wire.ws.Deflate{ null, .{} }) |deflate| {
+        var failing: testing.FailingAllocator = .init(testing.allocator, .{});
+        var frames: Frames = .{ .reader = undefined };
+        const conn = frames.open("");
+        defer conn.deinit();
+        conn.gpa = failing.allocator();
+        conn.deflate = deflate;
+        var piece: [4]u8 = undefined;
+        var mw = conn.writer(io, .binary, &piece);
+        try mw.interface.writeAll("begun");
+        starve(&failing, true);
+        try expect.failure(error.WriteFailed, mw.interface.writeAll(&content));
+        try expect.failure(error.OutOfMemory, mw.end());
+        starve(&failing, false);
+        try expect.failure(error.ConnectionFailed, conn.send(io, .binary, "another"));
+        var next = conn.writer(io, .binary, &piece);
+        try expect.failure(error.ConnectionFailed, next.end());
+        try conn.ping(io, "still there");
+    }
+}
+
 test "a message left part read is skipped without its buffer, which its caller may have freed" {
     const io = test_io.io();
     var bytes: [2 + 100 + 4]u8 = undefined;

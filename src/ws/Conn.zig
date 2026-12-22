@@ -48,6 +48,9 @@ reading: Reading = .{},
 writing: aegis.BlockingGuarded(Writing),
 /// Private: a close frame was sent.
 close_sent: sync.Latch = .init(.clear),
+/// Private: a message's first frames went and its rest cannot: only
+/// control frames may follow them (RFC 6455 §5.4).
+cut: sync.Latch = .init(.clear),
 /// The close the peer sent, once it has: its code (1005 when it gave
 /// none) and reason.
 peer_close: ?PeerClose = null,
@@ -637,6 +640,8 @@ pub fn send(c: *Conn, io: Io, kind: Kind, payload: []const u8) WriteError!void {
     defer held.deinit(io);
     const w = held.value();
     if (c.close_sent.load(.acquire) == .set) return error.Closed;
+    if (c.cut.load(.acquire) == .set) return error.ConnectionFailed;
+    errdefer unsent(w);
     const opcode: ws.Opcode = if (kind == .text) .text else .binary;
     if (c.deflate != null) {
         const coded = try c.compress(w, payload, true);
@@ -645,6 +650,12 @@ pub fn send(c: *Conn, io: Io, kind: Kind, payload: []const u8) WriteError!void {
         try c.frame(io, w, .{ .opcode = opcode, .len = payload.len }, payload);
     }
     c.transport.flushFn(&c.transport, io) catch return c.streamFailed();
+}
+
+/// What the compressor took did not go: the next message does not reach
+/// into a history the peer lacks.
+fn unsent(w: *Writing) void {
+    if (w.deflate) |*d| d.reset(.nothing);
 }
 
 /// `input` compressed onto the message's stream into `w.compressed`; at
@@ -686,7 +697,9 @@ fn compress(c: *Conn, w: *Writing, input: []const u8, end: bool) WriteError![]co
 }
 
 /// A message written in pieces: each drain of its buffer is a frame, and
-/// `end` sends the last. Control frames may go between its frames.
+/// `end` sends the last. Control frames may go between its frames. A
+/// message that fails after its first frame went ends the sending: the
+/// connection is only to be closed.
 pub const MessageWriter = struct {
     conn: *Conn,
     io: Io,
@@ -731,11 +744,14 @@ pub fn writer(c: *Conn, io: Io, kind: Kind, buffer: []u8) MessageWriter {
 /// One frame of a message written in pieces: `parts`, the last repeated
 /// `splat` times.
 fn fragment(c: *Conn, io: Io, mw: *MessageWriter, parts: []const []const u8, splat: usize, last: bool) WriteError!void {
+    const first = mw.opcode != .continuation;
+    errdefer if (!first) c.cut.store(.set, .release);
     var held = c.writing.acquire(io) catch return error.Canceled;
     defer held.deinit(io);
     const w = held.value();
     if (c.close_sent.load(.acquire) == .set) return error.Closed;
-    const first = mw.opcode != .continuation;
+    if (c.cut.load(.acquire) == .set) return error.ConnectionFailed;
+    errdefer unsent(w);
     // The frame's payload in one piece: compressed, or gathered.
     w.gathered.clearRetainingCapacity();
     for (parts, 0..) |part, i| {
@@ -809,24 +825,28 @@ fn sendClose(c: *Conn, io: Io, code: u16, reason: []const u8) WriteError!void {
     c.transport.flushFn(&c.transport, io) catch return c.streamFailed();
 }
 
-/// Write one frame, masked when this end is a client.
+/// Write one frame, masked when this end is a client. Out of memory, none
+/// of it goes; a control frame takes none.
 fn frame(c: *Conn, io: Io, w: *Writing, head: ws.Header, payload: []const u8) WriteError!void {
     var h = head;
     const out = c.transport.writer;
+    var small: [125]u8 = undefined;
+    var body = payload;
     if (c.role == .client) {
         var key: [4]u8 = undefined;
         io.random(&key);
         h.mask = key;
+        // The caller's bytes stay as they were: a masked copy goes.
+        const copy = if (payload.len <= small.len) small[0..payload.len] else copy: {
+            w.scratch.clearRetainingCapacity();
+            try w.scratch.resize(c.gpa, payload.len);
+            break :copy w.scratch.items;
+        };
+        @memcpy(copy, payload);
+        ws.mask(key, 0, copy);
+        body = copy;
     }
     var head_buf: [ws.Header.max_len]u8 = undefined;
     out.writeAll(ws.writeHeader(&head_buf, h)) catch return c.streamFailed();
-    if (h.mask) |key| {
-        // The caller's bytes stay as they were: a masked copy goes.
-        w.scratch.clearRetainingCapacity();
-        try w.scratch.appendSlice(c.gpa, payload);
-        ws.mask(key, 0, w.scratch.items);
-        out.writeAll(w.scratch.items) catch return c.streamFailed();
-    } else {
-        out.writeAll(payload) catch return c.streamFailed();
-    }
+    out.writeAll(body) catch return c.streamFailed();
 }
