@@ -1339,6 +1339,40 @@ test "a trailer follows a body that fits the buffer, an empty one too, and is re
     }.inSim, .{});
 }
 
+/// Asks for more scratch at each step, a byte left in each buffer.
+fn growing(io: Io, request: *Request, response: *Response) anyerror!void {
+    var buffers: [3][]u8 = undefined;
+    for (&buffers, [_]usize{ 100, 5_000, 20_000 }, "abc") |*buffer, len, byte| {
+        buffer.* = try request.scratchBuffer(io, len);
+        try testing.expect(buffer.*.len >= len);
+        buffer.*[0] = byte;
+    }
+    // What was handed out before a larger one stays the handler's.
+    try response.send(io, &.{ buffers[0][0], buffers[1][0], buffers[2][0] });
+}
+
+test "scratch buffers grown twice are all kept for the request, and all given back after it" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            const running = try Running.start(gpa, .{}, .of(growing));
+            defer running.stop();
+            var client: Client = .init(gpa, .{});
+            defer client.deinit(io);
+            var buf: [64]u8 = undefined;
+            // A buffer not given back would be the test allocator's to report.
+            for (0..2) |_| {
+                var response = try client.send(io, .{ .url = running.url(&buf, "/") });
+                defer response.deinit(io);
+                const body = try response.collect(gpa, io, .limited(64));
+                defer gpa.free(body);
+                try testing.expectEqualStrings("abc", body);
+            }
+        }
+    }.inSim, .{});
+}
+
 const Seen = struct {
     answered: std.atomic.Value(u32) = .init(0),
     refused: std.atomic.Value(u32) = .init(0),

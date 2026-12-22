@@ -17,6 +17,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `100 Continue` goes out before a response's head or not at all: a handler that starts its answer before it reads the body sends none.
 - A `HEAD` whose handler streams its body is answered with the head alone: no last chunk follows it on a kept connection.
 - `Response.trailer` is sent after a body of any length, over HTTP/1.1 (chunked) and HTTP/2; it was dropped when the body fitted the response's buffer. Where the head has already gone out in a form with no place for a trailer it is `error.HeadSent`.
+- `Request.scratchBuffer` gives back every buffer it handed out, however often one request asks for a larger one.
 
 ## [0.11.3] - 2026-12-20
 

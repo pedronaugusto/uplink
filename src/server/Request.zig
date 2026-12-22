@@ -71,11 +71,9 @@ expects_continue: bool,
 continued: bool = false,
 /// Private: the trailer's fields, once parsed.
 trailer_fields: ?fields.Headers = null,
-/// Private: a buffer of the server's for what is made from the request
-/// (captures with their escapes undone), given back when it is done.
-scratch: BufferPool.Buffer = &.{},
-/// Private: a scratch buffer replaced by a larger one.
-retired: BufferPool.Buffer = &.{},
+/// Private: what `scratchBuffer` handed out, given back when the request is
+/// done.
+scratch: Borrowed = .{},
 
 /// Captures by name, at most `max` of them; a value is the path's segment
 /// with its escapes undone, or for a `{name...}` capture the rest of the
@@ -99,6 +97,33 @@ pub const Params = struct {
         p.names[p.len] = name;
         p.values[p.len] = value;
         p.len += 1;
+    }
+};
+
+/// Buffers of the server's pool, each larger than the one before it and so
+/// one of a size at most, all kept until `release`.
+const Borrowed = struct {
+    buffers: [std.enums.values(BufferPool.Class).len]BufferPool.Buffer = @splat(&.{}),
+    count: usize = 0,
+
+    fn last(b: *const Borrowed) BufferPool.Buffer {
+        return if (b.count == 0) &.{} else b.buffers[b.count - 1];
+    }
+
+    /// The last buffer when it holds `len` bytes, else a larger one.
+    fn holding(b: *Borrowed, pool: *BufferPool, io: Io, len: usize) error{OutOfMemory}!BufferPool.Buffer {
+        const current = b.last();
+        if (current.len >= len) return current;
+        const class = BufferPool.Class.fitting(len) orelse return error.OutOfMemory;
+        const larger = try pool.acquire(io, class);
+        b.buffers[b.count] = larger;
+        b.count += 1;
+        return larger;
+    }
+
+    fn release(b: *Borrowed, pool: *BufferPool, io: Io) void {
+        for (b.buffers[0..b.count]) |buffer| pool.release(io, buffer);
+        b.* = .{};
     }
 };
 
@@ -126,25 +151,16 @@ pub const ReadError = error{
 pub const CollectError = ReadError || error{ OutOfMemory, StreamTooLong };
 
 /// A buffer of at least `len` bytes, valid until the handler returns:
-/// the request keeps one, taken from the server's pool, replaced by a
-/// larger one when asked for more (the old one's bytes then stay valid
-/// too, until the request is done).
+/// the request keeps one, taken from the server's pool, and hands the same
+/// one out at each call, replaced by a larger one when asked for more (the
+/// old one's bytes then stay valid too, until the request is done).
 pub fn scratchBuffer(r: *Request, io: Io, len: usize) error{OutOfMemory}![]u8 {
-    if (r.scratch.len >= len) return r.scratch;
-    const pool = &r.socket.context.buffers;
-    const class = BufferPool.Class.fitting(len) orelse return error.OutOfMemory;
-    const buffer = try pool.acquire(io, class);
-    if (r.scratch.len != 0) r.retired = r.scratch;
-    r.scratch = buffer;
-    return buffer;
+    return try r.scratch.holding(&r.socket.context.buffers, io, len);
 }
 
 /// Give back the request's buffers.
 pub fn release(r: *Request, io: Io) void {
-    const pool = &r.socket.context.buffers;
-    for ([_]BufferPool.Buffer{ r.scratch, r.retired }) |b| if (b.len != 0) pool.release(io, b);
-    r.scratch = &.{};
-    r.retired = &.{};
+    r.scratch.release(&r.socket.context.buffers, io);
 }
 
 /// The value captured as `name` by the router.
