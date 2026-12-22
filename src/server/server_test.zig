@@ -350,6 +350,22 @@ test "a HEAD is answered with the head a GET would have, and no body" {
     }.inSim, .{});
 }
 
+test "a HEAD whose handler streams its body is answered with the head alone, and keeps its connection" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const running = try Running.start(gpa, .{}, .of(hello));
+            defer running.stop();
+            const got = try running.raw(gpa, "HEAD /stream HTTP/1.1\r\nHost: x\r\n\r\nGET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+            defer gpa.free(got);
+            try testing.expect(std.mem.find(u8, got, "Transfer-Encoding: chunked\r\n") != null);
+            const head_end = std.mem.find(u8, got, "\r\n\r\n").? + 4;
+            try testing.expect(std.mem.startsWith(u8, got[head_end..], "HTTP/1.1 200 "));
+            try testing.expect(std.mem.endsWith(u8, got, "\r\n\r\nhello"));
+        }
+    }.inSim, .{});
+}
+
 /// Declare a length and write nothing: the head alone, as a `HEAD`'s or
 /// a 304's answer is.
 fn lengthAlone(io: Io, request: *Request, response: *Response) anyerror!void {

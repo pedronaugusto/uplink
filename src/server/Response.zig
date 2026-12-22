@@ -307,7 +307,8 @@ pub fn end(r: *Response, io: Io) Error!void {
         r.advance(.finish);
         return;
     }
-    if (r.framing == .chunked) {
+    // A `HEAD`'s answer has no body, so no end of one either.
+    if (r.framing == .chunked and !r.head_only) {
         const w = r.out();
         w.writeAll("0\r\n") catch return r.fail();
         w.writeAll(r.trailer_buffer[0..r.trailer_len]) catch return r.fail();

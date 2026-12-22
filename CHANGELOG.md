@@ -15,6 +15,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A body the server compresses goes out with its `ETag` made weak (`W/"..."`): a range asked for with `If-Range` and that tag gets the whole file, never bytes of the uncompressed one.
 - `Files` answers a `HEAD` from the file's size, without reading the file.
 - `100 Continue` goes out before a response's head or not at all: a handler that starts its answer before it reads the body sends none.
+- A `HEAD` whose handler streams its body is answered with the head alone: no last chunk follows it on a kept connection.
 
 ## [0.11.3] - 2026-12-20
 
