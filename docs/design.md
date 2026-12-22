@@ -392,6 +392,7 @@ the lock, and say so where they are declared.
   shorter than `min_size`, of a type not listed, already coded, partial or
   for a `HEAD` goes as it is; a whole body is compressed into a buffer and
   sent with its own length when that is shorter, a streamed one is chunked.
+  A coded body's strong `ETag` goes out weak, since it names other bytes.
   Encoders live in pooled blocks of their own.
 - **No `sendfile`.** `Io.Writer.sendFile` goes through `netWriteFile`, which
   no deadline bounds; a file is read and written through the response's

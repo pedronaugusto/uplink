@@ -14,7 +14,8 @@
 //! to a client that accepts a coding the server offers, goes out under that
 //! coding, through warp: whole with its compressed length when it fits the
 //! buffer (and only if compressing made it smaller), chunked as it is
-//! written otherwise, with `Vary: Accept-Encoding` either way.
+//! written otherwise, with `Vary: Accept-Encoding` either way. A strong
+//! `ETag` names the bytes as they are, so a coded body's goes out weak.
 //!
 //! A response must not move once `writer` has been called.
 
@@ -586,6 +587,7 @@ fn sendHead(r: *Response, want: Framing, coded: ?Encoder.Coding) Error!void {
     // A body streamed under a coding is chunked, whatever its length.
     const streamed = if (want == .chunked) r.coding(r.declared) else null;
     r.framing = r.framingFor(want, streamed);
+    if (coded != null or streamed != null) try r.weakenTag();
     if (r.stream) |st| return r.sendHeadH2(st, streamed, coded);
     const code = @backingInt(r.status);
     if (r.framing == .close) r.closing = true;
@@ -614,6 +616,28 @@ fn sendHead(r: *Response, want: Framing, coded: ?Encoder.Coding) Error!void {
     w.writeAll(r.fields_buffer[0..r.fields_len]) catch return r.fail();
     w.writeAll("\r\n") catch return r.fail();
     r.advance(.head);
+}
+
+/// Make a strong `ETag` weak: it names other bytes than a coded body's
+/// (RFC 9110 §8.8.3), so a range asked for with it is not to be joined to
+/// them.
+fn weakenTag(r: *Response) Error!void {
+    const name = "etag: ";
+    var at: usize = 0;
+    while (at < r.fields_len) {
+        const line = r.fields_buffer[at..r.fields_len];
+        if (std.ascii.startsWithIgnoreCase(line, name ++ "\"")) {
+            const value = at + name.len;
+            const weak = "W/";
+            try r.reserve(&r.fields_buffer, r.fields_len, weak.len);
+            const b = r.fields_buffer;
+            @memmove(b[value + weak.len .. r.fields_len + weak.len], b[value..r.fields_len]);
+            @memcpy(b[value..][0..weak.len], weak);
+            r.fields_len += weak.len;
+        }
+        // Each line is whole, and no value holds its end.
+        at = std.mem.findScalarPos(u8, r.fields_buffer[0..r.fields_len], at, '\n').? + 1;
+    }
 }
 
 /// The head as HTTP/2 HEADERS: the status and the fields with lower-case

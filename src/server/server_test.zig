@@ -1007,6 +1007,50 @@ test "files are served with their validators, conditions and ranges" {
     }.inSim, .{});
 }
 
+test "a file sent under a coding has a weak tag, so a range asked for with it gets the whole file" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            // On the node's disk, which goes with the simulation.
+            const dir = try Io.Dir.cwd().createDirPathOpen(io, "served", .{});
+            defer dir.close(io);
+            const text = repeat("a line of text\n", 7000);
+            try dir.writeFile(io, .{ .sub_path = "big.txt", .data = text });
+            var files: server_ns.Files = .init(dir, .{});
+            const running = try Running.start(gpa, .{ .compression = .{ .codecs = Server.offer(&.{.gzip}) } }, files.handler());
+            defer running.stop();
+            const Tag = struct {
+                fn of(answer: []const u8) []const u8 {
+                    const at = std.mem.find(u8, answer, "ETag: ").? + "ETag: ".len;
+                    return answer[at..std.mem.findScalarPos(u8, answer, at, '\r').?];
+                }
+            };
+
+            const coded = try running.raw(gpa, "GET /big.txt HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n");
+            defer gpa.free(coded);
+            try testing.expect(std.mem.find(u8, coded, "Content-Encoding: gzip\r\n") != null);
+            const weak = Tag.of(coded);
+            try testing.expect(std.mem.startsWith(u8, weak, "W/\""));
+            var request_buf: [512]u8 = undefined;
+            const resumed = try running.raw(gpa, try std.mem.print(&request_buf, "GET /big.txt HTTP/1.1\r\nHost: x\r\nRange: bytes=10-\r\nIf-Range: {s}\r\nConnection: close\r\n\r\n", .{weak}));
+            defer gpa.free(resumed);
+            try testing.expect(std.mem.startsWith(u8, resumed, "HTTP/1.1 200 "));
+            try testing.expect(std.mem.endsWith(u8, resumed, "\r\n\r\n" ++ text));
+            const unchanged = try running.raw(gpa, try std.mem.print(&request_buf, "GET /big.txt HTTP/1.1\r\nHost: x\r\nIf-None-Match: {s}\r\nConnection: close\r\n\r\n", .{weak}));
+            defer gpa.free(unchanged);
+            try testing.expect(std.mem.startsWith(u8, unchanged, "HTTP/1.1 304 "));
+
+            // As it is, the file keeps its strong tag, and ranges go by it.
+            const strong = Tag.of(resumed);
+            try testing.expectEqualStrings(weak[2..], strong);
+            const rest = try running.raw(gpa, try std.mem.print(&request_buf, "GET /big.txt HTTP/1.1\r\nHost: x\r\nRange: bytes=10-\r\nIf-Range: {s}\r\nConnection: close\r\n\r\n", .{strong}));
+            defer gpa.free(rest);
+            try testing.expect(std.mem.startsWith(u8, rest, "HTTP/1.1 206 "));
+        }
+    }.inSim, .{});
+}
+
 fn upgrading(io: Io, _: *Request, response: *Response) anyerror!void {
     response.status = .switching_protocols;
     try response.header("Connection", "Upgrade");
