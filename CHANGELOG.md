@@ -79,6 +79,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `ws.Conn.readMessage` and `next` name why a message's read failed: `TimedOut` where the peer fell silent between its frames for twice `ping_interval`, no longer `ProtocolError`.
 - `ws.Conn`: `ping_interval` and `close_timeout` bound every wait for the peer, one within a frame too, over HTTP/1.1, TLS and HTTP/2. `ws.Conn.Transport.readByFn`, `client.Upgraded.readBy` and `server.Response.Hijacked.readBy`, new, set when a stream's reads end.
 - A WebSocket message that runs out of memory sends none of itself, and the next is whole; a control frame takes no memory. One written in pieces that fails after its first frame went ends the sending (`ConnectionFailed`), control frames and the close aside.
+- An HTTP/2 request whose `:authority`, `:scheme` or `:protocol` holds a control character, or a space at either end, is malformed, as its path and fields are.
 
 ## [0.11.3] - 2026-12-20
 

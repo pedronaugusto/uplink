@@ -76,9 +76,11 @@ pub fn checkRequest(fields: []const Field) ?Request {
     const end = pseudoEnd(fields);
     for (fields[0..end]) |f| {
         const slot: *?[]const u8 = if (std.mem.eql(u8, f.name, ":method")) &method else if (std.mem.eql(u8, f.name, ":path")) &path else if (std.mem.eql(u8, f.name, ":authority")) &h.authority else if (std.mem.eql(u8, f.name, ":scheme")) &h.scheme else if (std.mem.eql(u8, f.name, ":protocol")) &h.protocol else return null;
-        if (slot.* != null) return null;
+        // A pseudo-field's value is a field's (§8.2.1).
+        if (slot.* != null or !fields_mod.isFieldValue(f.value)) return null;
         slot.* = f.value;
     }
+    for ([_]?[]const u8{ h.scheme, h.protocol }) |name| if (name) |n| if (!fields_mod.isToken(n)) return null;
     h.fields = fields[end..];
     if (!checkRegular(h.fields, &h.content_length)) return null;
     const m = method orelse return null;
@@ -273,6 +275,30 @@ test "a request block is checked as RFC 9113 asks" {
         &.{ .{ .name = ":method", .value = "GET" }, .{ .name = ":scheme", .value = "https" }, .{ .name = ":path", .value = "/" }, .{ .name = "content-length", .value = "1" }, .{ .name = "content-length", .value = "2" } },
     };
     for (bad) |b| try expect.equal(null, checkRequest(b));
+}
+
+test "a request's pseudo-fields hold what a field may, and its scheme and protocol are tokens" {
+    const names = [_][]const u8{ ":method", ":scheme", ":authority", ":path", ":protocol" };
+    const values = [_][]const u8{ "CONNECT", "https", "example.com", "/", "websocket" };
+    var block: [names.len]Field = undefined;
+    for (&block, names, values) |*f, name, value| f.* = .{ .name = name, .value = value };
+    try testing.expect(checkRequest(&block) != null);
+    for (&block) |*f| {
+        const was = f.value;
+        defer f.value = was;
+        for ([_][]const u8{ "a\r\nb", "a\nb", "a\x00b", "a\x7fb", " a", "a\t" }) |value| {
+            f.value = value;
+            try expect.equal(null, checkRequest(&block));
+        }
+    }
+    for ([_]usize{ 1, 4 }) |i| {
+        const was = block[i].value;
+        defer block[i].value = was;
+        for ([_][]const u8{ "", "a b", "a/b" }) |value| {
+            block[i].value = value;
+            try expect.equal(null, checkRequest(&block));
+        }
+    }
 }
 
 test "a response block has its status alone among the pseudo-fields" {
