@@ -577,8 +577,10 @@ the lock, and say so where they are declared.
   an error.
 - **The cache keeps records beside addresses**, none included, for its TTL,
   so a client asks once per name per minute rather than once per
-  connection. A `Static` name is reached at its addresses alone: it has no
-  binding to send it elsewhere.
+  connection. An answer serves every port, as DNS's do, unless the resolver
+  under the cache answers by port and says so (`Interface.byPortFn`). A
+  `Static` name is reached at its addresses alone on the ports its entry is
+  for: it has no binding to send it elsewhere.
 - **Through a proxy no record is asked for**: the proxy finds the target, and
   a local lookup would show the name a SOCKS5h proxy is chosen to hide. An
   `http` URL is not upgraded by a record (§9.5): that would change the

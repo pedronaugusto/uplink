@@ -34,7 +34,18 @@ pub const Interface = struct {
     /// included), owned by `gpa`; null when it has none or they could not be
     /// had. Null for a resolver that reads none.
     serviceFn: ?*const fn (io: Io, interface: *Interface, gpa: Allocator, name: []const u8) ServiceError!?Binding = null,
+    /// Whether `host` has other addresses on one port than on another. Null
+    /// for a resolver whose answers never differ by port, as DNS's do not:
+    /// a `Cache` over it then keeps one answer for every port.
+    byPortFn: ?*const fn (interface: *Interface, host: []const u8) bool = null,
 };
+
+/// Whether `host`'s addresses differ from port to port.
+fn answersByPort(r: Resolver, host: []const u8) bool {
+    const i = r.interface orelse return false;
+    const by_port = i.byPortFn orelse return false;
+    return by_port(i, host);
+}
 
 /// Whether the resolver reads service bindings.
 pub fn readsServices(r: Resolver) bool {
@@ -204,7 +215,7 @@ pub const Static = struct {
     /// `entries` answered as listed, any other name by `fallback`
     /// (`.system` when nothing else is wanted).
     pub fn init(entries: []const Entry, fallback: Resolver) Static {
-        return .{ .entries = entries, .fallback = fallback, .resolving = .{ .lookupFn = staticLookup, .serviceFn = if (fallback.readsServices()) staticService else null } };
+        return .{ .entries = entries, .fallback = fallback, .resolving = .{ .lookupFn = staticLookup, .serviceFn = if (fallback.readsServices()) staticService else null, .byPortFn = staticByPort } };
     }
 
     pub fn resolver(s: *Static) Resolver {
@@ -215,9 +226,17 @@ pub const Static = struct {
     /// binding to send it elsewhere; the rest are the fallback's.
     fn staticService(io: Io, interface: *Interface, gpa: Allocator, name: []const u8) ServiceError!?Binding {
         const s: *Static = @alignCast(@fieldParentPtr("resolving", interface));
-        for (s.entries) |e| if (std.ascii.eqlIgnoreCase(e.host, originOf(name))) return null;
+        for (s.entries) |e| if (std.ascii.eqlIgnoreCase(e.host, originOf(name)) and (e.port orelse portOf(name)) == portOf(name)) return null;
         const fallback = s.fallback.interface.?;
         return fallback.serviceFn.?(io, fallback, gpa, name);
+    }
+
+    /// A name with an entry for one port has another answer on the rest, up
+    /// to an entry for any; one not listed is the fallback's.
+    fn staticByPort(interface: *Interface, host: []const u8) bool {
+        const s: *Static = @alignCast(@fieldParentPtr("resolving", interface));
+        for (s.entries) |e| if (std.ascii.eqlIgnoreCase(e.host, host)) return e.port != null;
+        return s.fallback.answersByPort(host);
     }
 
     fn staticLookup(io: Io, interface: *Interface, host: []const u8, port: u16, family: ?IpAddress.Family, out: []IpAddress) LookupError![]IpAddress {
@@ -273,15 +292,23 @@ fn originOf(name: []const u8) []const u8 {
     return name[https + "._https.".len ..];
 }
 
-/// Answers kept for `ttl`, per name, the system's lookup having no time to
-/// live to give. Shared by every task of a client; a name is looked up by
+/// The port of the origin a service name is for: its prefix's, or 443.
+fn portOf(name: []const u8) u16 {
+    if (name.len == 0 or name[0] != '_') return 443;
+    const https = std.mem.find(u8, name, "._https.") orelse return 443;
+    return std.fmt.parseUnsigned(u16, name[1..https], 10) catch 443;
+}
+
+/// Answers kept for `ttl`, per name, and per port where the resolver under
+/// it answers by port, the system's lookup having no time to live to give. Shared by every task of a client; a name is looked up by
 /// whichever task first misses it.
 pub const Cache = struct {
     gpa: Allocator,
     inner: Resolver,
     options: Options,
-    /// Private: names, lower-cased and owned, to their answers, reached
-    /// only through the lock beside them.
+    /// Private: names, lower-cased and owned, each with its port where its
+    /// answer is that port's alone, to their answers, reached only through
+    /// the lock beside them.
     entries: aegis.BlockingGuarded(std.StringHashMapUnmanaged(Entry)),
     /// Private: service names, lower-cased and owned, to their bindings,
     /// none included, reached only through the lock beside them.
@@ -317,7 +344,12 @@ pub const Cache = struct {
     };
 
     pub fn init(gpa: Allocator, inner: Resolver, options: Options) Cache {
-        return .{ .gpa = gpa, .inner = inner, .options = options, .entries = .init(.empty), .services = .init(.empty), .resolving = .{ .lookupFn = cacheLookup, .serviceFn = if (inner.readsServices()) cacheService else null } };
+        return .{ .gpa = gpa, .inner = inner, .options = options, .entries = .init(.empty), .services = .init(.empty), .resolving = .{ .lookupFn = cacheLookup, .serviceFn = if (inner.readsServices()) cacheService else null, .byPortFn = cacheByPort } };
+    }
+
+    fn cacheByPort(interface: *Interface, host: []const u8) bool {
+        const c: *Cache = @alignCast(@fieldParentPtr("resolving", interface));
+        return c.inner.answersByPort(host);
     }
 
     /// Free every answer. No task may be looking a name up.
@@ -442,9 +474,13 @@ pub const Cache = struct {
 
     fn cacheLookup(io: Io, interface: *Interface, host: []const u8, port: u16, family: ?IpAddress.Family, out: []IpAddress) LookupError![]IpAddress {
         const c: *Cache = @alignCast(@fieldParentPtr("resolving", interface));
-        var key_buf: [Io.net.HostName.max_len]u8 = undefined;
-        if (host.len > key_buf.len) return error.InvalidHostName;
-        const key = std.ascii.lowerString(&key_buf, host);
+        var key_buf: [Io.net.HostName.max_len + ":65535".len]u8 = undefined;
+        if (host.len > Io.net.HostName.max_len) return error.InvalidHostName;
+        var key = std.ascii.lowerString(&key_buf, host);
+        if (c.inner.answersByPort(host)) {
+            const suffix = std.mem.print(key_buf[host.len..], ":{d}", .{port}) catch aegis.assert.never("a port is five digits at most");
+            key = key_buf[0 .. host.len + suffix.len];
+        }
         const now = Io.Clock.awake.now(io);
         if (c.cached(io, key, now, port, family, out)) |found| return found;
         // Every family is asked for, so a later lookup of either finds it.
@@ -665,6 +701,65 @@ test "a cached answer is kept for its time, for either family and any port" {
     try expect.equal(@as(u32, 0), keptNames(&cache, io));
 }
 
+test "a cache over static entries keeps an answer for the port it is for" {
+    const io = test_io.io();
+    const entries = [_]Static.Entry{
+        .{ .host = "git.example", .port = 443, .addresses = &.{.{ .ip4 = .loopback(0) }} },
+        .{ .host = "any.example", .addresses = &.{.{ .ip4 = .loopback(0) }} },
+    };
+    const listed = [_]u8{ 127, 0, 0, 1 };
+    const passed_on = [_]u8{ 10, 0, 0, 1 };
+    for ([_][2]u16{ .{ 80, 443 }, .{ 443, 80 } }) |ports| {
+        var counting: Counting = .{};
+        var static: Static = .init(&entries, counting.resolver());
+        // A cache over the cache: what answers by port says so through both.
+        var inner: Cache = .init(testing.allocator, static.resolver(), .{});
+        defer inner.deinit(io);
+        var cache: Cache = .init(testing.allocator, inner.resolver(), .{});
+        defer cache.deinit(io);
+        const r = cache.resolver();
+        var out: [4]IpAddress = undefined;
+        for (0..2) |_| for (ports) |port| {
+            const got = try r.lookup(io, "GIT.example", port, .ip4, &out);
+            try expect.equal(1, got.len);
+            try expect.equalSlices(u8, if (port == 443) &listed else &passed_on, &got[0].ip4.bytes);
+            try expect.equal(port, got[0].getPort());
+        };
+        try expect.equal(@as(u32, 1), counting.calls);
+        // A name whose answer is the same on every port has one for them all.
+        for (ports) |port| _ = try r.lookup(io, "any.example", port, .ip4, &out);
+        for (ports) |port| _ = try r.lookup(io, "other.example", port, .ip4, &out);
+        try expect.equal(@as(u32, 2), counting.calls);
+        try expect.equal(@as(u32, 4), keptNames(&cache, io));
+    }
+}
+
+test "a static entry for one port leaves the other ports' service bindings" {
+    const Bound = struct {
+        asked: u32 = 0,
+        resolving: Interface = .{ .lookupFn = lookupNone, .serviceFn = answer },
+
+        fn lookupNone(_: Io, _: *Interface, _: []const u8, _: u16, _: ?IpAddress.Family, _: []IpAddress) LookupError![]IpAddress {
+            return error.NoAddressReturned;
+        }
+
+        fn answer(_: Io, interface: *Interface, _: Allocator, _: []const u8) ServiceError!?Binding {
+            const self: *@This() = @alignCast(@fieldParentPtr("resolving", interface));
+            self.asked += 1;
+            return null;
+        }
+    };
+    const io = test_io.io();
+    var bound: Bound = .{};
+    const entries = [_]Static.Entry{.{ .host = "git.example", .port = 443, .addresses = &.{.{ .ip4 = .loopback(0) }} }};
+    var static: Static = .init(&entries, .{ .interface = &bound.resolving });
+    const r = static.resolver();
+    try expect.equal(null, try r.service(io, testing.allocator, "git.example", 443));
+    try expect.equal(@as(u32, 0), bound.asked);
+    try expect.equal(null, try r.service(io, testing.allocator, "git.example", 8443));
+    try expect.equal(@as(u32, 1), bound.asked);
+}
+
 test "a cache that cannot allocate still answers" {
     const io = test_io.io();
     var counting: Counting = .{};
@@ -710,4 +805,6 @@ test "an origin's records are under its name on 443, and under its port's prefix
     try testing.expectEqualStrings("_8443._https.example.com", try serviceName("example.com", 8443, &buf));
     try testing.expectEqualStrings("example.com", originOf("_8443._https.example.com"));
     try testing.expectEqualStrings("example.com", originOf("example.com"));
+    try expect.equal(@as(u16, 8443), portOf("_8443._https.example.com"));
+    try expect.equal(@as(u16, 443), portOf("example.com"));
 }
