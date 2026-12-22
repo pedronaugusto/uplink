@@ -1,6 +1,7 @@
 //! What a response is read with: its head from an HTTP/1 connection, parsed
-//! in a pooled buffer, and the decoder its body is read through. The client's
-//! own machinery, which `Run` drives; not part of uplink's API.
+//! in a pooled buffer, the decoder its body is read through, and its
+//! connection given back at the end. The client's own machinery, which
+//! `Run` and `Response` drive; not part of uplink's API.
 
 const std = @import("std");
 const aegis = @import("aegis");
@@ -17,6 +18,8 @@ const Context = @import("../transport/Context.zig");
 const Diagnostics = @import("../transport/Diagnostics.zig");
 const Head = @import("../transport/Head.zig");
 const Decoder = @import("../coding/Decoder.zig");
+const Pool = @import("../pool/Pool.zig");
+const H2 = @import("../transport/H2.zig");
 
 /// Errors from reading a response.
 pub const ReceiveError = error{
@@ -76,4 +79,22 @@ pub fn receiveHead(io: Io, ctx: *Context, conn: *Connection, options: ReceiveOpt
         return error.HttpProtocolError;
     aegis.assert.invariant(parsed.len == head.len, "parsed.len == head.len");
     return .{ .buffer = head.buffer, .head = parsed.head, .body_buffer = head.bodyBuffer() };
+}
+
+/// Give a connection back after its exchange: kept when `reusable`, closed
+/// otherwise; the connection the pool puts out to make room is closed too,
+/// and one idle past its time.
+pub fn release(io: Io, ctx: *Context, pool: *Pool, conn: *Connection, reusable: bool) void {
+    _ = ctx.counters.in_use.fetchSubWrapping(.fromRaw(1), .monotonic);
+    if (!reusable) return pool.close(io, .{ .h1 = conn });
+    conn.park(io);
+    const kept = pool.keep(io, .{ .h1 = conn });
+    for ([_]?Pool.Kind{ kept.evicted, kept.expired }) |out| if (out) |k| pool.close(io, k);
+}
+
+/// Give back an exchange's share of an HTTP/2 connection, its stream
+/// finished.
+pub fn releaseShared(io: Io, ctx: *Context, pool: *Pool, h: *H2) void {
+    _ = ctx.counters.in_use.fetchSubWrapping(.fromRaw(1), .monotonic);
+    pool.unshare(io, h);
 }

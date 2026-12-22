@@ -155,7 +155,7 @@ pub const Error = error{
     OutOfMemory,
 };
 
-/// A response to a request on `socket`.
+/// Private: a response to a request on `socket`.
 pub fn init(socket: *Socket, head_only: bool, http1_0: bool, accept_encoding: ?[]const u8) Response {
     return .{
         .socket = socket,
@@ -514,13 +514,14 @@ pub fn keepsConnection(r: *const Response) bool {
     return r.state.current() == .ended and !r.closing and !r.broken and r.framing != .close;
 }
 
-/// Whether a body that ends with the connection was cut short: nothing the
-/// client has read says so, so the connection's end must (`Socket.cut`).
+/// Private: whether a body that ends with the connection was cut short:
+/// nothing the client has read says so, so the connection's end must
+/// (`Socket.cut`).
 pub fn cutShort(r: *const Response) bool {
     return r.framing == .close and !r.head_only and (r.broken or r.state.current() == .streaming);
 }
 
-/// Give back the response's buffers and its encoder.
+/// Private: give back the response's buffers and its encoder.
 pub fn release(r: *Response, io: Io) void {
     const pool = &r.socket.context.buffers;
     for ([_]BufferPool.Buffer{ r.fields_buffer, r.body_buffer, r.trailer_buffer, r.framed_buffer, r.tunnel_in }) |b| if (b.len != 0) pool.release(io, b);
@@ -533,8 +534,8 @@ pub fn release(r: *Response, io: Io) void {
     r.encoder = null;
 }
 
-/// Forget everything set, for an answer the server writes in its place
-/// (a 500 after a handler failed before its head went out).
+/// Private: forget everything set, for an answer the server writes in its
+/// place (a 500 after a handler failed before its head went out).
 pub fn reset(r: *Response, io: Io) void {
     aegis.assert.invariant(r.state.current() == .open, "r.state.current() == .open");
     r.release(io);

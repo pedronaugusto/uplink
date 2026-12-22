@@ -32,6 +32,7 @@ const ProxyAuth = @import("../transport/ProxyAuth.zig");
 const Pool = @import("../pool/Pool.zig");
 const Context = @import("../transport/Context.zig");
 const Diagnostics = @import("../transport/Diagnostics.zig");
+const Head = @import("../transport/Head.zig");
 const BufferPool = @import("../transport/BufferPool.zig");
 const Shared = @import("Shared.zig");
 const Request = @import("Request.zig");
@@ -261,8 +262,8 @@ pub const Lease = struct { kind: Pool.Kind, reused: bool };
 pub fn releaseFailed(run: *Run, io: Io, lease: Lease) void {
     const c = run.shared;
     switch (lease.kind) {
-        .h1 => |conn| Response.release(io, &c.context, &c.pool, conn, false),
-        .h2 => |h| Response.releaseShared(io, &c.context, &c.pool, h),
+        .h1 => |conn| receiving.release(io, &c.context, &c.pool, conn, false),
+        .h2 => |h| receiving.releaseShared(io, &c.context, &c.pool, h),
     }
 }
 
@@ -373,7 +374,7 @@ fn attempt(run: *Run, io: Io) Error!Response {
         var lease = try run.acquire(io, r);
         if (run.request.protocol != null and lease.kind == .h1) {
             // Nothing went on it: it is kept for what comes next.
-            Response.release(io, &c.context, &c.pool, lease.kind.h1, true);
+            receiving.release(io, &c.context, &c.pool, lease.kind.h1, true);
             return error.ExtendedConnectUnsupported;
         }
         const result = switch (lease.kind) {
@@ -645,13 +646,43 @@ pub fn receiveH2(run: *Run, io: Io, h: *H2, st: *H2.Stream) H2Error!Response {
     if (run.diagnostics()) |d| d.stage = .head;
     h.awaitHead(io, st, run.deadline) catch |err| return run.h2Failure(io, err);
     run.progress = true;
-    const response = try Response.fromStream(io, &c.context, &c.pool, h, st, .{
-        .method = run.method,
-        .decompress = run.decodes(),
-        .deadline = run.deadline,
-    });
+    const response = try run.fromStream(io, h, st);
     if (run.diagnostics()) |d| d.stage = .body;
     if (c.context.observer) |o| o.emit(.{ .head = .{ .status = @backingInt(response.status), .wait = span.since(io, run.sent_at.?) } });
+    return response;
+}
+
+/// The response whose head came on `st`, which it then holds; its body is
+/// the stream's data, its reads kept to the run's deadline.
+fn fromStream(run: *const Run, io: Io, h: *H2, st: *H2.Stream) error{OutOfMemory}!Response {
+    const ctx = &run.shared.context;
+    const buffer = try ctx.buffers.acquire(io, .small);
+    errdefer ctx.buffers.release(io, buffer);
+    const code = st.status.?;
+    const status: std.http.Status = @fromBackingInt(code);
+    // A 2xx to an extended `CONNECT`: the stream's data is the tunnel's,
+    // no body, and never decoded.
+    const tunnel = run.method.eql(.connect) and code / 100 == 2;
+    const bodiless = tunnel or run.method.bodiless() or code == 204 or code == 304;
+    st.read_deadline = run.deadline;
+    var response: Response = .{
+        .status = status,
+        .version = .h2,
+        .reason = "",
+        .headers = .init(st.fields),
+        .ctx = ctx,
+        .pool = &run.shared.pool,
+        .conn = null,
+        .h2 = h,
+        .stream = st,
+        .head_buffer = buffer,
+        .body_buffer = buffer,
+        // The stream ends the exchange; the connection goes on regardless.
+        .keep_alive = true,
+        .body = .init(Io.Reader.ending, if (bodiless) .none else .until_close, buffer),
+        .tunnel = tunnel,
+    };
+    if (run.decodes() and !tunnel) response.decoder = try receiving.decoderFor(io, ctx, &response.headers, response.body.state.current() == .done);
     return response;
 }
 
@@ -663,7 +694,10 @@ pub fn awaitContinue(run: *Run, io: Io, conn: *Connection) Error!?Response {
     if (!try conn.readable(io, run.shared.options.expect_continue_timeout)) return null;
     var interim = try run.receive(io, conn, true);
     if (interim.status == .@"continue") {
-        interim.releaseHead(io);
+        // The head is given back and nothing else: the connection stays with
+        // the request that waits on it.
+        aegis.assert.invariant(interim.decoder == null, "interim.decoder == null");
+        run.shared.context.buffers.release(io, interim.head_buffer);
         return null;
     }
     interim.keep_alive = false;
@@ -1466,7 +1500,7 @@ fn serve(run: *Run, io: Io, cache: *Cache, entry: Cache.Entry, age: u32, status:
         return error.OutOfMemory;
     };
     defer c.context.gpa.free(head);
-    const response = Response.fromStored(io, &c.context, &c.pool, cache, entry, head, status, .{ .method = run.method, .limits = c.options.limits, .decompress = run.decodes() }) catch |err| switch (err) {
+    const response = run.fromStored(io, cache, entry, head, status) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.HttpProtocolError => {
             run.cacheFailed(error.StoreFailed);
@@ -1477,11 +1511,48 @@ fn serve(run: *Run, io: Io, cache: *Cache, entry: Cache.Entry, age: u32, status:
     return response;
 }
 
+/// A response from a stored variant, its head `head` (the status line,
+/// the fields, `Age` and the body's length, as HTTP/1.1 writes them), its
+/// body the variant's, which it holds until `deinit`; with no variant, a
+/// response the cache made, with no body. A head that does not parse
+/// releases the variant and is `HttpProtocolError`.
+fn fromStored(run: *const Run, io: Io, cache: *Cache, entry: ?Cache.Entry, head: []const u8, status: Response.CacheStatus) error{ OutOfMemory, HttpProtocolError }!Response {
+    errdefer if (entry) |e| cache.store.release(io, &e);
+    const ctx = &run.shared.context;
+    const limits = run.shared.options.limits;
+    var text: Io.Reader = .fixed(head);
+    var progress = false;
+    var gathered = Head.gather(io, &ctx.buffers, &text, limits, &progress) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.HttpProtocolError,
+    };
+    errdefer gathered.release(io, &ctx.buffers);
+    const parsed = (h1.parseResponse(gathered.bytes(), gathered.fields(), limits) catch return error.HttpProtocolError) orelse
+        return error.HttpProtocolError;
+    const length = if (entry) |e| e.body.len() else 0;
+    var response: Response = .{
+        .status = parsed.head.status,
+        .version = parsed.head.version,
+        .reason = parsed.head.reason,
+        .headers = parsed.head.headers,
+        .ctx = ctx,
+        .pool = &run.shared.pool,
+        .conn = null,
+        .head_buffer = gathered.buffer,
+        .body_buffer = gathered.bodyBuffer(),
+        .keep_alive = false,
+        .body = .init(Io.Reader.ending, if (run.method.bodiless()) .none else .{ .length = length }, gathered.bodyBuffer()),
+        .cache = status,
+        .stored = if (entry) |e| .{ .cache = cache, .entry = e } else null,
+    };
+    if (entry != null and run.decodes()) response.decoder = try receiving.decoderFor(io, ctx, &response.headers, response.body.state.current() == .done);
+    return response;
+}
+
 /// The 504 `only-if-cached` gets when nothing stored may answer
 /// (§5.2.1.7).
 fn synthesized(run: *Run, io: Io, cache: *Cache) Error!Response {
-    const c = run.shared;
-    const response = Response.fromStored(io, &c.context, &c.pool, cache, null, "HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\n\r\n", .synthesized, .{ .method = run.method, .limits = c.options.limits, .decompress = false }) catch |err| switch (err) {
+    const response = run.fromStored(io, cache, null, "HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\n\r\n", .synthesized) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.HttpProtocolError => unreachable, // unreachable: the head is this file's own, and parses
     };
@@ -1582,7 +1653,14 @@ fn throughCache(run: *Run, io: Io, response: Response) Error!Response {
         run.cacheFailed(err);
         return r;
     };
-    if (writing) |w| r.storeInto(cache, w, run.shared.context.observer);
+    if (writing) |w| {
+        // The body goes to the store as it is read, and is kept at `deinit`
+        // when it ended whole.
+        aegis.assert.invariant(!r.started, "!r.started");
+        aegis.assert.invariant(r.tee == null, "r.tee == null");
+        aegis.assert.invariant(r.stored == null, "r.stored == null");
+        r.tee = .{ .cache = cache, .writing = w, .observer = c.context.observer };
+    }
     run.cacheSaid(.miss);
     return r;
 }

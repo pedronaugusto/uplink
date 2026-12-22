@@ -13,6 +13,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `net.Resolver.lookup` takes an `Io.Timeout` as its last argument, in place of `net.Resolver.lookupWithin`: write `.none` for no limit, which runs the lookup on the caller's task. `net.Resolver.LookupError` holds `TimedOut` and `ConcurrencyUnavailable`, in place of `net.Resolver.LookupWithinError`.
 - `gpa` stands before `io` in `net.Resolver.service`, `net.Resolver.Interface.serviceFn`, `net.Dns.https` (`Dns.https`) and `net.dial.dialHttps`. What `net.Dns.https` fails with is `net.Dns.HttpsError`.
 - `server.Routes` takes the type of its handlers' context before the table, and each handler takes a context first: `Routes(*App, table)`, or `Routes(void, table)` for handlers that need none, which keep their parameters. It is a value, made with `init(context)`, whose `handler` the server is given; `server.Routes.handler` takes that value and `server.Routes.serve` does not exist.
+- `Response.fromStored`, `Response.storeInto`, `Response.releaseHead`, `Response.release`, `Response.releaseShared`, `Response.fromStream`, `Response.StoredOptions` and `Response.StreamOptions` are not declared: they were the client's own. `Response.deinit` releases a response.
 
 ### Added
 

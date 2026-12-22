@@ -22,6 +22,7 @@ const Resolver = @import("../net/Resolver.zig");
 const H2 = @import("../transport/H2.zig");
 const Response = @import("Response.zig");
 const Run = @import("Run.zig");
+const receiving = @import("receiving.zig");
 
 const Outgoing = @This();
 
@@ -146,7 +147,7 @@ pub const FinishError = Resolver.LookupError || error{
     ExchangeOver,
 };
 
-/// Set up the body writer for a head already written on `conn`.
+/// Private: set up the body writer for a head already written on `conn`.
 pub fn init(run: Run, conn: *Connection, buffer: BufferPool.Buffer, length: ?u64) Outgoing {
     const out = conn.writer();
     return .{
@@ -157,7 +158,8 @@ pub fn init(run: Run, conn: *Connection, buffer: BufferPool.Buffer, length: ?u64
     };
 }
 
-/// Set up the body writer for a request whose head opened `st` on `h`.
+/// Private: set up the body writer for a request whose head opened `st`
+/// on `h`.
 pub fn initStream(run: Run, io: Io, h: *H2, st: *H2.Stream, buffer: BufferPool.Buffer, length: ?u64) Outgoing {
     const deadline = run.deadline;
     return .{
@@ -177,8 +179,8 @@ pub fn initStream(run: Run, io: Io, h: *H2, st: *H2.Stream, buffer: BufferPool.B
     };
 }
 
-/// A request the server answered before its body: what is written is
-/// dropped, and `finish` returns `response`.
+/// Private: a request the server answered before its body: what is written
+/// is dropped, and `finish` returns `response`.
 pub fn refused(run: Run, response: Response, buffer: BufferPool.Buffer) Outgoing {
     return .{ .run = run, .conn = null, .buffer = buffer, .body = .{ .dropped = .init(buffer) }, .early = response };
 }
@@ -263,11 +265,11 @@ fn writeFailed(o: *Outgoing, conn: *Connection) FinishError {
 /// the request borrowed.
 pub fn deinit(o: *Outgoing, io: Io) void {
     const c = o.run.shared;
-    if (o.conn) |conn| Response.release(io, &c.context, &c.pool, conn, false);
+    if (o.conn) |conn| receiving.release(io, &c.context, &c.pool, conn, false);
     if (o.stream) |st| {
         const h = o.h2.?;
         h.finish(io, st);
-        Response.releaseShared(io, &c.context, &c.pool, h);
+        receiving.releaseShared(io, &c.context, &c.pool, h);
     }
     if (o.early) |*answer| answer.deinit(io);
     c.context.buffers.release(io, o.buffer);

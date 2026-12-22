@@ -18,7 +18,6 @@ const Io = std.Io;
 const wire = @import("uplink.wire");
 const h1 = wire.h1;
 const fields = wire.fields;
-const Method = wire.Method;
 const Version = wire.Version;
 const BufferPool = @import("../transport/BufferPool.zig");
 const Connection = @import("../transport/Connection.zig");
@@ -28,7 +27,6 @@ const Observer = @import("../transport/Observer.zig");
 const Pool = @import("../pool/Pool.zig");
 const Body = @import("../transport/Body.zig");
 const span = @import("../span.zig");
-const Head = @import("../transport/Head.zig");
 const Decoder = @import("../coding/Decoder.zig");
 const Upgraded = @import("Upgraded.zig");
 const Cache = @import("Cache.zig");
@@ -388,77 +386,17 @@ pub fn deinit(r: *Response, io: Io) void {
         c.io = io;
         if (r.keep_alive and !r.body.complete() and c.reusable()) r.drain(io);
         const reusable = r.keep_alive and r.body.complete() and c.reusable() and c.reader().bufferedLen() == 0;
-        release(io, r.ctx, r.pool, c, reusable);
+        receiving.release(io, r.ctx, r.pool, c, reusable);
     }
     if (r.stream) |st| {
         const h = r.h2.?;
         h.finish(io, st);
-        releaseShared(io, r.ctx, r.pool, h);
+        receiving.releaseShared(io, r.ctx, r.pool, h);
     }
     if (r.decoder) |*d| d.deinit(io, r.ctx.gpa, &r.ctx.buffers, &r.ctx.windows);
     if (r.stored) |*st| st.cache.store.release(io, &st.entry);
     if (r.body.trailer.len != 0) r.ctx.buffers.release(io, r.body.trailer);
     if (r.url_buffer.len != 0) r.ctx.buffers.release(io, r.url_buffer);
-    r.ctx.buffers.release(io, r.head_buffer);
-    r.* = undefined;
-}
-
-/// A response from a stored variant, its head `head` (the status line,
-/// the fields, `Age` and the body's length, as HTTP/1.1 writes them), its
-/// body the variant's, which it holds until `deinit`; with no variant, a
-/// response the cache made, with no body. A head that does not parse
-/// releases the variant and is `HttpProtocolError`.
-pub fn fromStored(io: Io, ctx: *Context, pool: *Pool, cache: *Cache, entry: ?Cache.Entry, head: []const u8, status: CacheStatus, options: StoredOptions) (Allocator.Error || error{HttpProtocolError})!Response {
-    errdefer if (entry) |e| cache.store.release(io, &e);
-    var text: Io.Reader = .fixed(head);
-    var progress = false;
-    var gathered = Head.gather(io, &ctx.buffers, &text, options.limits, &progress) catch |err| return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        else => error.HttpProtocolError,
-    };
-    errdefer gathered.release(io, &ctx.buffers);
-    const parsed = (h1.parseResponse(gathered.bytes(), gathered.fields(), options.limits) catch return error.HttpProtocolError) orelse
-        return error.HttpProtocolError;
-    const length = if (entry) |e| e.body.len() else 0;
-    var response: Response = .{
-        .status = parsed.head.status,
-        .version = parsed.head.version,
-        .reason = parsed.head.reason,
-        .headers = parsed.head.headers,
-        .ctx = ctx,
-        .pool = pool,
-        .conn = null,
-        .head_buffer = gathered.buffer,
-        .body_buffer = gathered.bodyBuffer(),
-        .keep_alive = false,
-        .body = .init(Io.Reader.ending, if (options.method.bodiless()) .none else .{ .length = length }, gathered.bodyBuffer()),
-        .cache = status,
-        .stored = if (entry) |e| .{ .cache = cache, .entry = e } else null,
-    };
-    if (options.decompress) try response.planDecoding(io);
-    return response;
-}
-
-pub const StoredOptions = struct {
-    method: Method,
-    limits: h1.Limits,
-    decompress: bool,
-};
-
-/// Write the body, as it is read, to `cache`'s store as `writing`: kept
-/// at `deinit` when it ended whole, and a store that fails then told to
-/// `observer` (`cache_failed`). Before the first `reader`.
-pub fn storeInto(r: *Response, cache: *Cache, writing: Cache.Writing, observer: ?*Observer) void {
-    aegis.assert.invariant(!r.started, "!r.started");
-    aegis.assert.invariant(r.tee == null, "r.tee == null");
-    aegis.assert.invariant(r.stored == null, "r.stored == null");
-    r.tee = .{ .cache = cache, .writing = writing, .observer = observer };
-}
-
-/// Release an interim response's head and nothing else: the connection
-/// stays with the request that waits on it.
-pub fn releaseHead(r: *Response, io: Io) void {
-    aegis.assert.invariant(r.decoder == null, "r.decoder == null");
     r.ctx.buffers.release(io, r.head_buffer);
     r.* = undefined;
 }
@@ -510,69 +448,4 @@ fn drain(r: *Response, io: Io) void {
     // A cancel the drain met stays asked for at the task's next cancelation
     // point: `deinit` has no error to return it by.
     if (before != .canceled and r.conn.?.failed() == .canceled) io.recancel();
-}
-
-/// Give a connection back after its exchange: kept when `reusable`, closed
-/// otherwise; the connection the pool puts out to make room is closed too,
-/// and one idle past its time.
-pub fn release(io: Io, ctx: *Context, pool: *Pool, conn: *Connection, reusable: bool) void {
-    _ = ctx.counters.in_use.fetchSubWrapping(.fromRaw(1), .monotonic);
-    if (!reusable) return pool.close(io, .{ .h1 = conn });
-    conn.park(io);
-    const kept = pool.keep(io, .{ .h1 = conn });
-    for ([_]?Pool.Kind{ kept.evicted, kept.expired }) |out| if (out) |k| pool.close(io, k);
-}
-
-/// Give back an exchange's share of an HTTP/2 connection, its stream
-/// finished.
-pub fn releaseShared(io: Io, ctx: *Context, pool: *Pool, h: *H2) void {
-    _ = ctx.counters.in_use.fetchSubWrapping(.fromRaw(1), .monotonic);
-    pool.unshare(io, h);
-}
-
-/// What `fromStream` needs besides the stream.
-pub const StreamOptions = struct {
-    method: Method,
-    decompress: bool,
-    /// The exchange's deadline, which the body's reads keep.
-    deadline: ?Io.Timestamp,
-};
-
-/// The response whose head came on `st`, which it then holds; its body is
-/// the stream's data.
-pub fn fromStream(io: Io, ctx: *Context, pool: *Pool, h: *H2, st: *H2.Stream, options: StreamOptions) Allocator.Error!Response {
-    const buffer = try ctx.buffers.acquire(io, .small);
-    errdefer ctx.buffers.release(io, buffer);
-    const status: std.http.Status = @fromBackingInt(st.status.?);
-    const code = st.status.?;
-    // A 2xx to an extended `CONNECT`: the stream's data is the tunnel's,
-    // no body, and never decoded.
-    const tunnel = options.method.eql(.connect) and code / 100 == 2;
-    const bodiless = tunnel or options.method.bodiless() or code == 204 or code == 304;
-    st.read_deadline = options.deadline;
-    var response: Response = .{
-        .status = status,
-        .version = .h2,
-        .reason = "",
-        .headers = .init(st.fields),
-        .ctx = ctx,
-        .pool = pool,
-        .conn = null,
-        .h2 = h,
-        .stream = st,
-        .head_buffer = buffer,
-        .body_buffer = buffer,
-        // The stream ends the exchange; the connection goes on regardless.
-        .keep_alive = true,
-        .body = .init(Io.Reader.ending, if (bodiless) .none else .until_close, buffer),
-        .tunnel = tunnel,
-    };
-    if (options.decompress and !tunnel) try response.planDecoding(io);
-    return response;
-}
-
-/// Read the body through a decoder when its codings are all ones uplink
-/// decodes; otherwise it is handed over as it came, `Content-Encoding` and all.
-fn planDecoding(r: *Response, io: Io) Allocator.Error!void {
-    r.decoder = try receiving.decoderFor(io, r.ctx, &r.headers, r.body.state.current() == .done);
 }

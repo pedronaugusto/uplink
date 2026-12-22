@@ -164,9 +164,9 @@ pub fn scratchBuffer(r: *Request, io: Io, len: usize) error{OutOfMemory}![]u8 {
     return try r.scratch.holding(&r.socket.context.buffers, io, len);
 }
 
-/// Room for `len` bytes of captures, for a router: its own, whatever the
-/// handler does with `scratchBuffer` and whatever a router within this one
-/// captures.
+/// Private: room for `len` bytes of captures, for a router: its own,
+/// whatever the handler does with `scratchBuffer` and whatever a router
+/// within this one captures.
 pub fn captureBuffer(r: *Request, io: Io, len: usize) error{OutOfMemory}![]u8 {
     const at = r.captured_len;
     const buffer = try r.captured.holding(&r.socket.context.buffers, io, at + len);
@@ -174,7 +174,7 @@ pub fn captureBuffer(r: *Request, io: Io, len: usize) error{OutOfMemory}![]u8 {
     return buffer[at..][0..len];
 }
 
-/// Give back the request's buffers.
+/// Private: give back the request's buffers.
 pub fn release(r: *Request, io: Io) void {
     r.scratch.release(&r.socket.context.buffers, io);
     r.captured.release(&r.socket.context.buffers, io);
