@@ -687,7 +687,8 @@ point. The shape is in the README; what the design depends on is:
   goes into the store as the caller reads it, content-coded as it came (one
   decoder for the network and the store), and is kept only when its body ended
   whole. A store that fails costs the cache, never the request
-  (`cache_failed`). No ranges: a 206 is not stored.
+  (`cache_failed`). No ranges: a 206 is not stored, nor a 304, 412 or 416,
+  which answer the condition or range of one request.
 - **A store on disk is one file per variant** (`client/CacheDisk.zig`): named by
   the key's hash and the `Vary` values' hash, a header with the times and
   lengths, the key, the values, the head, the body as it came and a trailer

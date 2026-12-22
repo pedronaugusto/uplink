@@ -221,6 +221,30 @@ fn revalidated(kind: Kind) !void {
     try expect.equal(@as(u64, 2), server.requests.load(.monotonic).raw());
 }
 
+/// An origin whose 304 to any condition is as cacheable as its 200.
+fn conditional(_: ?*anyopaque, request: Server.Request) Server.Answer {
+    if (Server.headerValue(request.head, "if-none-match") != null) return .{ .bytes = "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nCache-Control: max-age=60\r\n\r\n" };
+    return .{ .bytes = "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nCache-Control: max-age=60\r\nContent-Length: 3\r\n\r\none" };
+}
+
+test "a 304 to the caller's own condition is the caller's, and answers no later request" {
+    for (kinds) |kind| try conditionAnswered(kind);
+}
+
+fn conditionAnswered(kind: Kind) !void {
+    const io = test_io.io();
+    const server = try Server.start(testing.allocator, io, .{ .answer = conditional });
+    defer server.stop();
+    var f: Fixture = undefined;
+    try f.init(io, kind);
+    defer f.deinit(io);
+    var buf: [64]u8 = undefined;
+    const url = server.url(&buf, "/");
+    try expectGot(try get(&f, io, url, &.{.{ .name = "If-None-Match", .value = "\"v1\"" }}), 304, .miss, "");
+    try expectGot(try get(&f, io, url, &.{}), 200, .miss, "one");
+    try expectGot(try get(&f, io, url, &.{}), 200, .hit, "one");
+}
+
 /// An origin whose answer varies by language.
 const Varying = struct {
     fn answer(_: ?*anyopaque, request: Server.Request) Server.Answer {

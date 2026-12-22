@@ -241,14 +241,20 @@ pub fn heuristicallyCacheable(status: u16) bool {
 }
 
 /// Whether a response to a request may be stored (§3): a method this cache
-/// keeps (GET), a final status it understands, no `no-store` either way, a
-/// shared cache not storing `private` or an authorized request without a
-/// directive allowing it (§3.5), and something to go on: an explicit
-/// lifetime, a validator-free heuristic (`public` or a heuristically
-/// cacheable status), or `no-cache`'s keep-and-revalidate.
+/// keeps (GET), a final status it understands and that answers for the
+/// resource, not for a condition or a range of the request (304, 412, 206
+/// and 416), no `no-store` either way, a shared cache not storing `private`
+/// or an authorized request without a directive allowing it (§3.5), and
+/// something to go on: an explicit lifetime, a validator-free heuristic
+/// (`public` or a heuristically cacheable status), or `no-cache`'s
+/// keep-and-revalidate.
 pub fn storable(kind: Kind, method_is_get: bool, status: u16, request: *const fields.Headers, response: *const fields.Headers) bool {
     if (!method_is_get) return false;
-    if (status < 200 or status == 206) return false;
+    if (status < 200) return false;
+    switch (status) {
+        206, 304, 412, 416 => return false,
+        else => {},
+    }
     const req = readRequest(request);
     const res = readResponse(response);
     if (req.no_store) return false;
@@ -430,7 +436,8 @@ test "what may be stored: GET, a final understood status, no no-store, a shared 
     const plain = headersOf(&.{.{ .name = "Cache-Control", .value = "max-age=60" }});
     try testing.expect(storable(.private, true, 200, &none, &plain));
     try testing.expect(!storable(.private, false, 200, &none, &plain));
-    try testing.expect(!storable(.private, true, 206, &none, &plain));
+    // What answers a condition or a range answers only the request that made it.
+    for ([_]u16{ 206, 304, 412, 416 }) |status| try testing.expect(!storable(.private, true, status, &none, &plain));
     const no_store = headersOf(&.{.{ .name = "Cache-Control", .value = "no-store" }});
     try testing.expect(!storable(.private, true, 200, &no_store, &plain));
     try testing.expect(!storable(.private, true, 200, &none, &no_store));
