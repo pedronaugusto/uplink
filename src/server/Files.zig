@@ -305,6 +305,38 @@ pub fn typeOf(name: []const u8) []const u8 {
 
 const testing = std.testing;
 
+test "on Windows every name std opens anywhere but from the root's handle is refused" {
+    const kindOf = std.fs.path.getWin32PathType;
+    // Drives, shares and devices, written with either separator.
+    for ([_][]const u8{
+        "C:/Windows/win.ini",     "C:\\Windows\\win.ini", "c:win.ini",    "C:",
+        "//server/share/a.txt",   "\\\\server\\share",    "/Windows",     "\\Windows",
+        "//./COM1",               "\\\\.\\C:\\a.txt",     "//?/C:/a.txt", "\\\\?\\C:\\a.txt",
+        "//?/UNC/server/share/a", "\\??\\C:\\a.txt",      "//.",          "//?",
+    }) |name| {
+        try testing.expect(kindOf(u8, name) != .relative);
+        try testing.expect(!safe(name, .windows));
+    }
+    // A file's other stream, which std opens from the handle.
+    try testing.expect(!safe("a.txt::$DATA", .windows));
+    // A device's name alone is a file's under the handle, as std opens it.
+    for ([_][]const u8{ "NUL", "com1", "con.txt", "a/aux", "a.txt" }) |name| {
+        try testing.expect(kindOf(u8, name) == .relative);
+        try testing.expect(safe(name, .windows));
+    }
+    // Any name of these bytes that is let through is relative.
+    const bytes = "aC:/\\.? ";
+    var name: [5]u8 = undefined;
+    for (0..std.math.pow(usize, bytes.len, name.len)) |n| {
+        var rest = n;
+        for (&name) |*c| {
+            c.* = bytes[rest % bytes.len];
+            rest /= bytes.len;
+        }
+        for (0..name.len + 1) |len| if (safe(name[0..len], .windows)) try testing.expect(kindOf(u8, name[0..len]) == .relative);
+    }
+}
+
 test "names that leave the root are refused, and types are found by extension" {
     for ([_]std.Target.Os.Tag{ .linux, .macos, .windows }) |os| {
         try testing.expect(safe("a/b.txt", os));
