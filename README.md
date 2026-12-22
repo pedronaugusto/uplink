@@ -291,7 +291,9 @@ sends nothing until it must: a body that fits its buffer goes out with its
 length counted, a longer one is chunked, a `HEAD` gets the head a `GET` would,
 and a handler that fails before its head gets a 500 while one that fails after
 it has its connection cut, so its client sees a truncation and never a short
-success. `100 Continue` goes out when the handler first reads the body.
+success. One client cannot tell: over plain TCP on a POSIX system, an HTTP/1.0
+one sent a body of no declared length reads a cut one as whole, since the
+connection's end is all that marks either. `100 Continue` goes out when the handler first reads the body.
 Request bodies under gzip, deflate or zstd are decoded, their checksums
 verified, and responses of a compressible type are compressed when the client
 accepts one the server offers (`Options.compression`, its codecs named at compile time by `Server.offer`, so a server that compresses nothing compiles no encoder). Every wait is bounded: the whole
