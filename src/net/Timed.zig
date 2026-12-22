@@ -104,7 +104,7 @@ pub const Readiness = enum {
     ready,
     /// Nothing came within the time.
     timed_out,
-    /// This `Io` cannot wait a bounded time on a socket.
+    /// This `Io` cannot wait a bounded time on the stream.
     unbounded,
 };
 
@@ -116,6 +116,12 @@ pub fn awaitReadable(io: Io, endpoint: Endpoint, r: *Io.Reader, timeout: Io.Time
     if (r.seek != r.end) return .ready;
     r.seek = 0;
     r.end = 0;
+    var data: [1][]u8 = .{r.buffer};
+    if (timeout == .none) {
+        // An error or the end is for the reader to find and name.
+        r.end = Endpoint.readCount(try io.operate(endpoint.readOp(&data))) catch return .ready;
+        return .ready;
+    }
     const bound = aegis.units.clampTimeout(timeout);
     const handle = switch (endpoint) {
         .socket => |s| s.get().socket.handle,
@@ -135,7 +141,6 @@ pub fn awaitReadable(io: Io, endpoint: Endpoint, r: *Io.Reader, timeout: Io.Time
             };
         },
     };
-    var data: [1][]u8 = .{r.buffer};
     const result = io.operateTimeout(.{ .net_read = .{ .socket_handle = handle, .data = &data } }, bound) catch |err| return switch (err) {
         error.Timeout => .timed_out,
         error.ConcurrencyUnavailable => .unbounded,
@@ -349,6 +354,31 @@ test "with no task to spare and no bound of the Io's own, a write is sent and a 
     const soon = Io.Clock.awake.now(base).addDuration(.fromMilliseconds(50));
     try expect.failure(error.TimedOut, peer.perform(io, read, soon));
     try testing.expect(peer.fired());
+}
+
+test "a wait with no end reads a pipe on an Io that cannot bound its read" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            // Outside a runtime nothing bounds a pipe's read: any file stands
+            // for a pipe's end.
+            const cwd = Io.Dir.cwd();
+            try cwd.writeFile(io, .{ .sub_path = "end", .data = "came" });
+            const file = try cwd.openFile(io, "end", .{});
+            defer file.close(io);
+            const endpoint: Endpoint = .ofPipe(file);
+            var buf: [8]u8 = undefined;
+            var r: Io.Reader = .fixed(&buf);
+            r.end = 0;
+            try expect.equal(Readiness.unbounded, try awaitReadable(io, endpoint, &r, span.within(.fromSeconds(1))));
+            try expect.equal(Readiness.ready, try awaitReadable(io, endpoint, &r, .none));
+            try testing.expectEqualStrings("came", r.buffered());
+            r.tossBuffered();
+            // The end is ready too, with nothing read.
+            try expect.equal(Readiness.ready, try awaitReadable(io, endpoint, &r, .none));
+            try expect.equal(@as(usize, 0), r.bufferedLen());
+        }
+    }.inSim, .{});
 }
 
 test "a look finds what came, and the end, on an Io that cannot bound a read" {
