@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-22
+
+### Fixed
+
+- On cloak 0.25.2, for the client and the server alike. A TLS write that fails or is canceled ends the connection's writing, and no byte is sealed or sent twice. A TLS session is resumed only under the signature schemes and the authentication it was made with. Host names with `--` in a label's third and fourth places, wildcard certificates over internationalised subdomains and certificates with an empty subject verify as they should.
+
 ## [0.12.0] - 2026-12-22
 
 ### Breaking

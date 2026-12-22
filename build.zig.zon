@@ -1,6 +1,6 @@
 .{
     .name = .uplink,
-    .version = "0.12.0",
+    .version = "0.12.1",
     .minimum_zig_version = "0.17.1",
     .fingerprint = 0x4179bf32652e5d1,
     // What a consumer fetches: the module and its documents. The tests,
@@ -27,8 +27,8 @@
         },
 
         .cloak = .{
-            .url = "git+https://github.com/pedronaugusto/cloak?ref=v0.25.1#6e7dccb8adaa63d68fc2f5f001fd341be44e5d97",
-            .hash = "cloak-0.25.1-9onwcbfdfwAOvP6XANZk-RFVNopIwKBHkGL9jQX4-X3d",
+            .url = "git+https://github.com/pedronaugusto/cloak?ref=v0.25.2#96fdefa8022865af231b880dd5a7917002f515dd",
+            .hash = "cloak-0.25.2-9onwcWmagQCz6XGU3fbkYG5ixnrp_MyQ8L5TxQQxwpll",
             .lazy = true,
         },
 
