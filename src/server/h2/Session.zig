@@ -47,6 +47,8 @@ memory: []align(64) u8,
 /// Private: a task of its own writes the outbox (`startSending`); else
 /// whoever adds frames writes them at once.
 sender: bool = false,
+/// Private: a header block has begun and not ended, for the reading task.
+in_block: bool = false,
 /// Private: the bytes the sending task is writing, outside the lock.
 sending: std.ArrayList(u8) = .empty,
 
@@ -244,6 +246,170 @@ fn awaitRoom(s: *Session, st: *Stream, io: Io, held: anytype) WriteError!void {
     }
 }
 
+/// With no stream open the connection is idle, under the lock: its idle
+/// timeout runs from now, whatever the reading task waits for.
+pub fn rest(s: *Session, shared: *Shared) void {
+    if (shared.streams.items.len == 0) s.socket.startQuiet();
+}
+
+/// What reading a frame came to.
+pub const Read = struct {
+    /// The stream of a request the frame began, to be answered.
+    began: ?*Stream = null,
+    /// The connection ended, or is to end.
+    ended: bool = false,
+};
+
+/// Read a frame and hand it to the protocol state: the reading task's work.
+///
+/// Between frames, and through a DATA frame, the wait is as long as the
+/// streams take, each of which bounds its own (`Stream.take`), and the idle
+/// timeout once none is open. Any other frame that has begun, and a header
+/// block to the end of its last CONTINUATION, comes within the head timeout,
+/// as a request's head does.
+pub fn readFrame(s: *Session) Read {
+    const socket = s.socket;
+    const io = socket.io;
+    const in = socket.reader();
+    if (!s.in_block) socket.startH2() else if (socket.phase.current() != .head) socket.startHead(io);
+    const head_bytes = in.peek(h2.head_len) catch |err| return s.unread(err, false);
+    const head = h2.Head.parse(head_bytes[0..h2.head_len]);
+    // A frame past the read buffer is past any size this end allows; the
+    // protocol state answers it from its head.
+    const whole = h2.head_len + @as(usize, head.len);
+    if (head.type != .data and in.bufferedLen() < whole and socket.phase.current() != .head) socket.startHead(io);
+    const payload: []const u8 = if (whole <= in.buffer.len) (in.peek(whole) catch |err| return s.unread(err, true))[h2.head_len..] else &.{};
+    var began: ?*Stream = null;
+    const handled = blk: {
+        var held = s.shared.acquireUncancelable(io);
+        defer held.deinit(io);
+        const shared = held.value();
+        defer s.in_block = shared.conn.continuing != null;
+        const event = shared.conn.receive(out(shared), head, payload) catch {
+            shared.closed = true;
+            s.post(shared);
+            break :blk false;
+        };
+        if (event) |e| began = s.handle(shared, e) catch {
+            shared.closed = true;
+            s.post(shared);
+            break :blk false;
+        };
+        // A client that does not read what it asks for gets no more:
+        // nothing the server could still say would reach it.
+        if (shared.outbox.over()) {
+            shared.closed = true;
+            socket.cut();
+            break :blk false;
+        }
+        s.post(shared);
+        break :blk !shared.closed;
+    };
+    const consumed = handled and if (whole <= in.buffer.len) consumed: {
+        in.toss(whole);
+        break :consumed true;
+    } else if (in.discardAll(whole)) |_| true else |_| false;
+    s.changed.broadcast(io);
+    return .{ .began = began, .ended = !consumed };
+}
+
+/// A read that brought no whole frame, `within` one or between two: the
+/// connection ended or failed, or ran out of time. A connection that ends
+/// between frames ended as it should; any other end marks the socket broken,
+/// unless it said why.
+fn unread(s: *Session, err: Io.Reader.Error, within: bool) Read {
+    const socket = s.socket;
+    if (err == error.ReadFailed and socket.failed() == .timed_out and !socket.timed.fired())
+        socket.noteTimeout(if (socket.phase.current() == .head) .head else .idle);
+    if (within or err == error.ReadFailed) socket.noteBroken();
+    return .{ .ended = true };
+}
+
+/// What the reading task does with an event, under the lock; a new
+/// request's stream to answer.
+fn handle(s: *Session, shared: *Shared, event: h2.Connection.Event) error{OutOfMemory}!?*Stream {
+    const gpa = s.context.gpa;
+    switch (event) {
+        .headers => |hd| {
+            if (find(shared, hd.stream)) |st| {
+                // Trailers: kept for the request, which ends with them.
+                st.trailer_buffer = s.context.buffers.acquire(s.socket.io, BufferPool.Class.fitting(h2.message.copySize(hd.fields)) orelse .large) catch return null;
+                const kept = place.fields(st.trailer_buffer, hd.fields);
+                if (kept == null or !h2.message.checkTrailers(kept.?)) {
+                    // A malformed trailer section is the stream's error (RFC 9113 §8.1.1):
+                    // the reset is the answer, and one the outbox cannot take ends the connection.
+                    shared.conn.reset(out(shared), st.id, .protocol_error) catch {
+                        shared.closed = true;
+                    };
+                    st.reset_code = .protocol_error;
+                    return null;
+                }
+                st.trailers = kept;
+                st.recv_end = true;
+                return null;
+            }
+            return s.startStream(shared, hd.stream, hd.fields, hd.end_stream);
+        },
+        .data => |d| {
+            const st = find(shared, d.stream) orelse {
+                // A stream already answered: its data is given back.
+                shared.conn.giveBack(out(shared), d.stream, d.bytes.len) catch {
+                    shared.closed = true;
+                };
+                return null;
+            };
+            try st.deliver(gpa, d.bytes, d.end_stream);
+        },
+        .reset => |rs| if (find(shared, rs.stream)) |st| {
+            st.reset_code = rs.code;
+        },
+        .reset_sent => |rs| if (find(shared, rs.stream)) |st| {
+            st.reset_code = rs.code;
+        },
+        .goaway => {},
+        .window, .settings, .settings_ack, .ping_ack => {},
+    }
+    return null;
+}
+
+/// A new request's stream: its fields kept, its state made.
+pub fn startStream(s: *Session, shared: *Shared, id: u31, fields: []const hpack.Field, end_stream: bool) error{OutOfMemory}!?*Stream {
+    const gpa = s.context.gpa;
+    const pool = &s.context.buffers;
+    const io = s.socket.io;
+    // A stream past those answered at once is refused, and so is a head too
+    // large to keep; the connection goes on.
+    const class = (if (s.hasRoom(shared)) BufferPool.Class.fitting(h2.message.copySize(fields) + 1024) else null) orelse {
+        // A refusal the outbox cannot take ends the connection.
+        shared.conn.reset(out(shared), id, .refused_stream) catch {
+            shared.closed = true;
+        };
+        return null;
+    };
+    const buffer = try pool.acquire(io, class);
+    errdefer pool.release(io, buffer);
+    const kept = place.fields(buffer, fields) orelse aegis.assert.never("the class fits the fields");
+    // A malformed request is a stream error at once (RFC 9113 §8.1.1), one
+    // that declares data and ends without any among them; a declared length
+    // is checked against the data as it comes.
+    const checked = h2.message.checkRequest(kept);
+    const head = if (checked != null and !(end_stream and (checked.?.content_length orelse 0) != 0)) checked.? else {
+        pool.release(io, buffer);
+        // The reset is the answer; one the outbox cannot take ends the connection.
+        shared.conn.reset(out(shared), id, .protocol_error) catch {
+            shared.closed = true;
+        };
+        return null;
+    };
+    if (shared.conn.stream(id)) |slot| slot.content_length = head.content_length;
+    const st = try gpa.create(Stream);
+    errdefer gpa.destroy(st);
+    st.* = .{ .session = s, .id = id, .head_buffer = buffer, .fields = kept, .recv_end = end_stream, .content_length = head.content_length, .interface = undefined };
+    st.initReader();
+    try shared.streams.append(gpa, st);
+    s.socket.endQuiet();
+    return st;
+}
 /// The socket, as the outbox writes to it.
 pub const SocketSink = struct {
     socket: *Socket,

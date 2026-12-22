@@ -526,6 +526,12 @@ the lock, and say so where they are declared.
   high-water mark; the reading task never waits. A stream waiting for its
   window, its data or room waits on one condition the reading and sending
   tasks broadcast.
+- **The server's reading task gives up a wait, never the socket.** Its reads
+  end at a deadline that leaves the socket as it was, looked at again as
+  streams open and end while it waits: none of its own while one is open,
+  since each stream bounds its waits by the activity timeout, and the idle
+  timeout from the last one's end. The preface and a header block, its
+  CONTINUATIONs included, have the head timeout.
 - **The client has no reading task.** A connection shared by requests that
   each run on their caller's task is read by whichever of them waits: it
   takes a token, reads one frame with the lock let go, hands the frame to the

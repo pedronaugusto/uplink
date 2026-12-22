@@ -147,9 +147,94 @@ pub fn awaitReadable(io: Io, endpoint: Endpoint, r: *Io.Reader, timeout: Io.Dura
     return .ready;
 }
 
+/// What a read within a time came to.
+pub const Found = union(enum) {
+    /// How many bytes it brought: 0 at the stream's end.
+    read: usize,
+    /// The stream failed.
+    failed,
+    /// Nothing came within the time.
+    timed_out,
+    /// This `Io` cannot wait a bounded time on the stream; nothing was read.
+    unbounded,
+};
+
+/// Read from `endpoint` into `data`, waiting until `until` on the awake
+/// clock, or as long as it takes with none. As `awaitReadable`, a read that
+/// times out leaves the socket as it was: the next one goes on from there.
+pub fn readWithin(io: Io, endpoint: Endpoint, data: [][]u8, until: ?Io.Timestamp) Io.Cancelable!Found {
+    const op = endpoint.readOp(data);
+    const at = until orelse return counted(try io.operate(op));
+    const bound: Io.Timeout = .{ .deadline = .{ .raw = at, .clock = .awake } };
+    const handle = switch (endpoint) {
+        .socket => |s| s.get().socket.handle,
+        .pipe => |f| {
+            const left = Io.Clock.awake.now(io).durationTo(at);
+            if (span.spent(left)) return .timed_out;
+            const got = reactor.net.pipe.readPipeWithin(io, f.get(), data[0], left) catch |err| return switch (err) {
+                error.Canceled => error.Canceled,
+                else => .failed,
+            };
+            return switch (got) {
+                .ready => |n| .{ .read = n },
+                .timed_out => .timed_out,
+                .unbounded => .unbounded,
+            };
+        },
+    };
+    const result = io.operateTimeout(op, bound) catch |err| switch (err) {
+        error.Timeout => return .timed_out,
+        error.Canceled => return error.Canceled,
+        // This `Io` cannot bound a read of a socket (std's `Io.Threaded` on
+        // Windows): reactor waits, within the time, for the socket to have
+        // something to read, and the read then finds it.
+        error.ConcurrencyUnavailable => blk: {
+            reactor.wait(io, .{ .readable = handle }, bound) catch |waited| switch (waited) {
+                error.Timeout => return .timed_out,
+                error.Canceled => return error.Canceled,
+                error.Unsupported, error.Unexpected => return .unbounded,
+            };
+            break :blk try io.operate(op);
+        },
+    };
+    return counted(result);
+}
+
+fn counted(result: Io.Operation.Result) Found {
+    return .{ .read = Endpoint.readCount(result) catch return .failed };
+}
+
 const testing = std.testing;
 const expect = @import("shakedown").expect;
 const test_io = @import("../testing/io.zig");
+
+test "a read that times out leaves the socket as it was" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
+            defer listener.deinit(io);
+            const client = try listener.socket.address.connect(io, .{ .mode = .stream });
+            defer client.close(io);
+            const server = try listener.accept(io);
+            var open = true;
+            defer if (open) server.close(io);
+            const endpoint: Endpoint = .ofSocket(client);
+            var buf: [8]u8 = undefined;
+            var data: [1][]u8 = .{&buf};
+            const soon = Io.Clock.awake.now(io).addDuration(.fromMilliseconds(50));
+            try testing.expect(try readWithin(io, endpoint, &data, soon) == .timed_out);
+            const wrote = try io.operate(Endpoint.ofSocket(server).writeOp("", &.{"later"}, 1));
+            try expect.equal(@as(usize, 5), try Endpoint.writeCount(wrote));
+            const later = Io.Clock.awake.now(io).addDuration(.fromSeconds(5));
+            try expect.equal(@as(usize, 5), (try readWithin(io, endpoint, &data, later)).read);
+            try testing.expectEqualStrings("later", buf[0..5]);
+            server.close(io);
+            open = false;
+            try expect.equal(@as(usize, 0), (try readWithin(io, endpoint, &data, null)).read);
+        }
+    }.inSim, .{});
+}
 
 /// Whether a test's read under way has ended.
 const Ended = enum(u32) { no, yes };

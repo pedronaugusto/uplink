@@ -2874,3 +2874,65 @@ test "no more handlers run for a connection than the streams it may have, whatev
         }
     }.inSim, .{});
 }
+
+test "an HTTP/2 connection says its preface and ends what frame it begins in time, or is closed" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            const Case = struct { timeouts: Server.Timeouts, begin: ?[]const u8 };
+            const cases = [_]Case{
+                // Nothing at all.
+                .{ .timeouts = .{ .head = .literal("150ms") }, .begin = null },
+                // A header block, begun and left; one that goes on, no
+                // frame of it cut short.
+                .{ .timeouts = .{ .head = .literal("150ms") }, .begin = "\x00\x40\x00\x01\x04\x00\x00\x00\x01" },
+                .{ .timeouts = .{ .head = .literal("150ms") }, .begin = "\x00\x00\x01\x01\x00\x00\x00\x00\x01\x82" },
+                // Data for no stream, begun and left.
+                .{ .timeouts = .{ .idle = .literal("150ms") }, .begin = "\x00\x40\x00\x00\x00\x00\x00\x00\x01" },
+            };
+            for (cases) |case| {
+                const running = try Running.start(gpa, .{ .h2c = .only, .timeouts = case.timeouts }, .of(h2Echo));
+                defer running.stop();
+                const stream = try dialRaw(running);
+                const started = Io.Clock.awake.now(io);
+                if (case.begin) |bytes| {
+                    var client: RawClient = undefined;
+                    try client.over(stream, .{});
+                    defer client.close();
+                    try client.writer.interface.writeAll(bytes);
+                    try client.writer.interface.flush();
+                    try expect.equal(null, try client.ended());
+                } else {
+                    defer stream.close(io);
+                    const got, _ = try readToEnd(stream, gpa);
+                    gpa.free(got);
+                }
+                const took = started.durationTo(Io.Clock.awake.now(io));
+                try testing.expect(took.nanoseconds >= 100 * std.time.ns_per_ms);
+                try testing.expect(took.nanoseconds < 5 * std.time.ns_per_s);
+            }
+        }
+    }.inSim, .{});
+}
+
+test "an HTTP/2 connection is idle from its last stream's end, and as long as one is open it is not" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            const running = try Running.start(testing.allocator, .{ .h2c = .only, .timeouts = .{ .idle = .literal("50ms") } }, .of(slow));
+            defer running.stop();
+            var client: RawClient = undefined;
+            try client.connect(running, .{});
+            defer client.close();
+            // The answer takes four times the idle timeout.
+            const id = try client.request("GET", "/", &.{}, true);
+            try expect.equal(@as(u10, 200), (try client.answer(id)).status);
+            const answered = Io.Clock.awake.now(io);
+            try expect.equal(null, try client.ended());
+            const took = answered.durationTo(Io.Clock.awake.now(io));
+            try testing.expect(took.nanoseconds >= 30 * std.time.ns_per_ms);
+            try testing.expect(took.nanoseconds < 5 * std.time.ns_per_s);
+        }
+    }.inSim, .{});
+}

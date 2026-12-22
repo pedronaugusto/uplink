@@ -8,16 +8,13 @@
 //! goes, and the server says so by allowing one stream at once.
 
 const std = @import("std");
-const aegis = @import("aegis");
 const sync = @import("../../sync.zig");
-const place = @import("../../place.zig");
 const Io = std.Io;
 const wire = @import("uplink.wire");
 const h2 = wire.h2;
 const hpack = wire.hpack;
 const Field = wire.fields.Field;
 const span = @import("../../span.zig");
-const BufferPool = @import("../../transport/BufferPool.zig");
 const Decoder = @import("../../coding/Decoder.zig");
 const Context = @import("../Context.zig");
 const Socket = @import("../Socket.zig");
@@ -90,7 +87,12 @@ fn start(session: *Session, upgrade: ?Upgrade) bool {
     const socket = session.socket;
     const io = socket.io;
     const in = socket.reader();
-    const preface = in.peek(h2.preface.len) catch return false;
+    // The preface comes within the head timeout, as a first request does.
+    socket.startHead(io);
+    const preface = in.peek(h2.preface.len) catch {
+        if (socket.failed() == .timed_out) socket.noteTimeout(.head);
+        return false;
+    };
     var held = session.shared.acquireUncancelable(io);
     defer held.deinit(io);
     const shared = held.value();
@@ -118,7 +120,7 @@ fn upgraded(session: *Session, fields: []const hpack.Field) ?*Stream {
     defer held.deinit(session.socket.io);
     const shared = held.value();
     defer session.post(shared);
-    return startStream(session, shared, 1, fields, true) catch null;
+    return session.startStream(shared, 1, fields, true) catch null;
 }
 
 /// Whether this `Io` can run a stream's handler beside the reading task.
@@ -143,174 +145,39 @@ fn grow(context: *Context, socket: *Socket) bool {
     return true;
 }
 
+/// Read the connection's frames until it ends, each request's stream
+/// answered on a task of its own while there is one to be had.
 fn readFrames(session: *Session, handler: *Handler, tasks: *Io.Group, concurrent: bool) void {
-    const socket = session.socket;
     const context = session.context;
-    const io = socket.io;
-    const in = socket.reader();
+    const io = session.socket.io;
     while (true) {
-        // Between streams the wait is the idle timeout's; while any is
-        // open, a read waits as long as the streams take.
-        const busy = blk: {
-            var held = session.shared.acquireUncancelable(io);
-            defer held.deinit(io);
-            break :blk held.value().streams.items.len != 0;
-        };
-        if (busy) socket.startH2() else socket.startIdle(io);
-        if (context.isStopping()) {
+        {
             var held = session.shared.acquireUncancelable(io);
             defer held.deinit(io);
             const shared = held.value();
-            if (shared.conn.goaway_sent == null) {
-                // The connection drains its streams and ends; a GOAWAY the
-                // outbox cannot take for want of memory ends it at once.
-                shared.conn.goaway(Session.out(shared), .no_error) catch {
-                    shared.closed = true;
-                };
-                session.post(shared);
-            }
-            if (shared.streams.items.len == 0) return;
+            if (context.isStopping()) {
+                if (shared.conn.goaway_sent == null) {
+                    // The connection drains its streams and ends; a GOAWAY the
+                    // outbox cannot take for want of memory ends it at once.
+                    shared.conn.goaway(Session.out(shared), .no_error) catch {
+                        shared.closed = true;
+                    };
+                    session.post(shared);
+                }
+                if (shared.streams.items.len == 0) return;
+            } else session.rest(shared);
         }
-        // A connection that ends or fails between frames ends the session;
-        // a read that failed marks the socket broken, unless it said why.
-        const head_bytes = in.peek(h2.head_len) catch |err| switch (err) {
-            error.EndOfStream => return,
-            error.ReadFailed => return socket.noteBroken(),
-        };
-        const head = h2.Head.parse(head_bytes[0..h2.head_len]);
-        socket.startH2();
-        // A frame past the read buffer is past any size this end allows;
-        // the protocol state answers it from its head.
-        const whole = h2.head_len + @as(usize, head.len);
-        // A connection that ends or fails within a frame ends the session,
-        // the socket marked broken unless it said why.
-        const payload: []const u8 = if (whole <= in.buffer.len) (in.peek(whole) catch return socket.noteBroken())[h2.head_len..] else &.{};
-        var spawn: ?*Stream = null;
-        const handled = blk: {
-            var held = session.shared.acquireUncancelable(io);
-            defer held.deinit(io);
-            const shared = held.value();
-            const event = shared.conn.receive(Session.out(shared), head, payload) catch {
-                shared.closed = true;
-                session.post(shared);
-                break :blk false;
-            };
-            if (event) |e| spawn = handle(session, shared, e) catch {
-                shared.closed = true;
-                session.post(shared);
-                break :blk false;
-            };
-            // A client that does not read what it asks for gets no more:
-            // nothing the server could still say would reach it.
-            if (shared.outbox.over()) {
-                shared.closed = true;
-                socket.cut();
-                break :blk false;
-            }
-            session.post(shared);
-            break :blk !shared.closed;
-        };
-        const consumed = handled and if (whole <= in.buffer.len) consumed: {
-            in.toss(whole);
-            break :consumed true;
-        } else if (in.discardAll(whole)) |_| true else |_| false;
-        session.changed.broadcast(io);
-        if (spawn) |st| {
+        const read = session.readFrame();
+        if (read.began) |st| {
             // A request the connection ends under is not answered.
-            if (!consumed) {
+            if (read.ended) {
                 finish(session, st);
             } else if (concurrent) {
                 tasks.concurrent(io, answer, .{ session, handler, st }) catch answer(session, handler, st);
             } else answer(session, handler, st);
         }
-        if (!consumed) return;
+        if (read.ended) return;
     }
-}
-
-/// What the reading task does with an event, under the lock; a new
-/// request's stream to answer.
-fn handle(session: *Session, shared: *Session.Shared, event: h2.Connection.Event) error{OutOfMemory}!?*Stream {
-    const gpa = session.context.gpa;
-    switch (event) {
-        .headers => |hd| {
-            if (Session.find(shared, hd.stream)) |st| {
-                // Trailers: kept for the request, which ends with them.
-                st.trailer_buffer = session.context.buffers.acquire(session.socket.io, BufferPool.Class.fitting(h2.message.copySize(hd.fields)) orelse .large) catch return null;
-                const kept = place.fields(st.trailer_buffer, hd.fields);
-                if (kept == null or !h2.message.checkTrailers(kept.?)) {
-                    // A malformed trailer section is the stream's error (RFC 9113 §8.1.1):
-                    // the reset is the answer, and one the outbox cannot take ends the connection.
-                    shared.conn.reset(Session.out(shared), st.id, .protocol_error) catch {
-                        shared.closed = true;
-                    };
-                    st.reset_code = .protocol_error;
-                    return null;
-                }
-                st.trailers = kept;
-                st.recv_end = true;
-                return null;
-            }
-            const st = try startStream(session, shared, hd.stream, hd.fields, hd.end_stream);
-            return st;
-        },
-        .data => |d| {
-            const st = Session.find(shared, d.stream) orelse {
-                // A stream already answered: its data is given back.
-                shared.conn.giveBack(Session.out(shared), d.stream, d.bytes.len) catch {
-                    shared.closed = true;
-                };
-                return null;
-            };
-            try st.deliver(gpa, d.bytes, d.end_stream);
-        },
-        .reset => |rs| if (Session.find(shared, rs.stream)) |st| {
-            st.reset_code = rs.code;
-        },
-        .reset_sent => |rs| if (Session.find(shared, rs.stream)) |st| {
-            st.reset_code = rs.code;
-        },
-        .goaway => {},
-        .window, .settings, .settings_ack, .ping_ack => {},
-    }
-    return null;
-}
-
-/// A new request's stream: its fields kept, its state made.
-fn startStream(session: *Session, shared: *Session.Shared, id: u31, fields: []const hpack.Field, end_stream: bool) error{OutOfMemory}!?*Stream {
-    const gpa = session.context.gpa;
-    const pool = &session.context.buffers;
-    const io = session.socket.io;
-    // A stream past those answered at once is refused, and so is a head too
-    // large to keep; the connection goes on.
-    const class = (if (session.hasRoom(shared)) BufferPool.Class.fitting(h2.message.copySize(fields) + 1024) else null) orelse {
-        // A refusal the outbox cannot take ends the connection.
-        shared.conn.reset(Session.out(shared), id, .refused_stream) catch {
-            shared.closed = true;
-        };
-        return null;
-    };
-    const buffer = try pool.acquire(io, class);
-    errdefer pool.release(io, buffer);
-    const kept = place.fields(buffer, fields) orelse aegis.assert.never("the class fits the fields");
-    // A malformed request is a stream error at once (RFC 9113 §8.1.1), one
-    // that declares data and ends without any among them; a declared length
-    // is checked against the data as it comes.
-    const checked = h2.message.checkRequest(kept);
-    const head = if (checked != null and !(end_stream and (checked.?.content_length orelse 0) != 0)) checked.? else {
-        pool.release(io, buffer);
-        // The reset is the answer; one the outbox cannot take ends the connection.
-        shared.conn.reset(Session.out(shared), id, .protocol_error) catch {
-            shared.closed = true;
-        };
-        return null;
-    };
-    if (shared.conn.stream(id)) |s| s.content_length = head.content_length;
-    const st = try gpa.create(Stream);
-    errdefer gpa.destroy(st);
-    st.* = .{ .session = session, .id = id, .head_buffer = buffer, .fields = kept, .recv_end = end_stream, .content_length = head.content_length, .interface = undefined };
-    st.initReader();
-    try shared.streams.append(gpa, st);
-    return st;
 }
 
 /// Answer the request on `st` with the handler, then forget the stream.
@@ -427,6 +294,7 @@ fn finish(session: *Session, st: *Stream) void {
             };
             session.post(shared);
         }
+        session.rest(shared);
     }
     pool.release(io, st.head_buffer);
     if (st.trailer_buffer.len != 0) pool.release(io, st.trailer_buffer);

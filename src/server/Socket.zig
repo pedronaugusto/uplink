@@ -49,6 +49,13 @@ failure: aegis.Atomic(Failure) = .init(.none),
 /// HTTP/2: one task reads while the streams' tasks write, each write
 /// within the activity timeout whatever the reading task waits for.
 multiplexed: bool = false,
+/// HTTP/2: since when no stream has been open, for the reading task's wait.
+quiet: aegis.Atomic(Quiet) = .init(.busy),
+/// HTTP/2: when the reading task gives up the read at hand though the
+/// connection may wait on (`readMultiplexed`); null for no such time.
+patience: ?Io.Timestamp = null,
+/// HTTP/2: the last read failed for `patience` alone (`gaveUp`).
+impatient: bool = false,
 /// The handler took the connection over.
 hijacked: bool = false,
 /// The final head of the request being answered went out, on HTTP/1.1.
@@ -63,8 +70,24 @@ pub const Phase = enum {
     drain,
     /// The handler took the connection over: it keeps its own time.
     hijacked,
-    /// HTTP/2 with streams open: a read waits as long as they take.
+    /// HTTP/2 between frames: a read waits as long as the streams take, and
+    /// for the idle timeout from when none is open.
     h2,
+};
+
+/// Since when an HTTP/2 connection has had no stream open, in the awake
+/// clock's nanoseconds; `busy` while it has one.
+const Quiet = enum(u64) {
+    busy = std.math.maxInt(u64),
+    _,
+
+    fn at(t: Io.Timestamp) Quiet {
+        return @fromBackingInt(std.math.lossyCast(u64, t.nanoseconds));
+    }
+
+    fn since(q: Quiet) ?Io.Timestamp {
+        return if (q == .busy) null else Io.Timestamp.fromNanoseconds(@backingInt(q));
+    }
 };
 
 /// What starts a phase: the next wait the connection does, or the handler
@@ -164,10 +187,31 @@ pub fn adopt(c: *Socket, io: Io) void {
     if (!c.multiplexed) c.io = io;
 }
 
-/// Serve HTTP/2 streams: reads wait as long as the streams take.
+/// Wait for the next HTTP/2 frame: as long as the streams take, and for the
+/// idle timeout once none is open (`startQuiet`).
 pub fn startH2(c: *Socket) void {
     c.enter(.h2);
     c.until = null;
+}
+
+/// No HTTP/2 stream is open from now on: the idle timeout runs. From any
+/// task, under the lock the streams are kept behind.
+pub fn startQuiet(c: *Socket) void {
+    c.quiet.store(.at(Io.Clock.awake.now(c.io)), .release);
+}
+
+/// An HTTP/2 stream is open: reads wait as long as it takes. As
+/// `startQuiet`.
+pub fn endQuiet(c: *Socket) void {
+    c.quiet.store(.busy, .release);
+}
+
+/// Whether the read that just failed only ran past `patience`: the
+/// connection is as it was, and what came of a frame waits for the next
+/// read. Asked once for a read.
+pub fn gaveUp(c: *Socket) bool {
+    defer c.impatient = false;
+    return c.impatient;
 }
 
 /// The protocol ALPN agreed, empty without TLS or without one.
@@ -516,8 +560,13 @@ fn activityDeadline(c: *Socket) ?Io.Timestamp {
 /// after a cancelation: the task was asked to stop, and a second
 /// cancelation point would not say so again.
 fn perform(c: *Socket, op: Io.Operation) error{Failed}!Io.Operation.Result {
+    return c.performBy(op, c.deadline(op));
+}
+
+/// `perform`, ended at `limit`.
+fn performBy(c: *Socket, op: Io.Operation, limit: ?Io.Timestamp) error{Failed}!Io.Operation.Result {
     if (c.failed() == .canceled) return error.Failed;
-    return c.timed.perform(c.io, op, c.deadline(op)) catch |err| {
+    return c.timed.perform(c.io, op, limit) catch |err| {
         c.note(switch (err) {
             error.TimedOut => .timed_out,
             error.Canceled => .canceled,
@@ -525,6 +574,87 @@ fn perform(c: *Socket, op: Io.Operation) error{Failed}!Io.Operation.Result {
         });
         return error.Failed;
     };
+}
+
+/// Read into `data` once: how many bytes came, 0 at the stream's end.
+fn readSome(c: *Socket, data: [][]u8) error{Failed}!usize {
+    if (c.multiplexed) return c.readMultiplexed(data);
+    return c.readOnce(data, c.deadline(c.stream.borrow().readOp(data)));
+}
+
+/// One read of the socket, which `limit` ends with the socket.
+fn readOnce(c: *Socket, data: [][]u8, limit: ?Io.Timestamp) error{Failed}!usize {
+    const result = try c.performBy(c.stream.borrow().readOp(data), limit);
+    return stream_owner.Endpoint.readCount(result) catch {
+        c.note(.broken);
+        return error.Failed;
+    };
+}
+
+/// A read on a multiplexed connection, by the one task that reads it: until
+/// the deadline of the wait at hand, which between frames moves as streams
+/// open and end while it waits, or until `patience`. Neither ends the
+/// socket: what the streams have written may still go.
+fn readMultiplexed(c: *Socket, data: [][]u8) error{Failed}!usize {
+    const io = c.io;
+    const fixed = c.deadline(c.stream.borrow().readOp(data));
+    while (true) {
+        if (c.failed() == .canceled) return error.Failed;
+        const limit = fixed orelse c.quietEnd();
+        // The last stream may end while this waits: it looks again after an
+        // idle timeout, the soonest that one begun meanwhile runs out.
+        const idle = c.context.options.timeouts.idle;
+        const look = if (limit == null and idle != null) Io.Clock.awake.now(io).addDuration(span.toIo(idle.?)) else null;
+        const got = Timed.readWithin(io, c.stream.borrow().*, data, earliest(.{ limit, look, c.patience })) catch |err| switch (err) {
+            error.Canceled => {
+                c.note(.canceled);
+                return error.Failed;
+            },
+        };
+        switch (got) {
+            .read => |n| return n,
+            .failed => {
+                c.note(.broken);
+                return error.Failed;
+            },
+            .timed_out => {},
+            // Bounded by a deadline that ends the socket, or by none.
+            .unbounded => return c.readOnce(data, limit),
+        }
+        const now = Io.Clock.awake.now(io);
+        if (c.patience) |t| if (!span.before(now, t)) {
+            c.impatient = true;
+            return error.Failed;
+        };
+        if (fixed orelse c.quietEnd()) |t| if (!span.before(now, t)) {
+            c.note(.timed_out);
+            return error.Failed;
+        };
+    }
+}
+
+/// When a connection with no stream open has been idle too long; null while
+/// one is open, or with no idle timeout.
+fn quietEnd(c: *const Socket) ?Io.Timestamp {
+    const idle = c.context.options.timeouts.idle orelse return null;
+    const since = c.quiet.load(.acquire).since() orelse return null;
+    return since.addDuration(span.toIo(idle));
+}
+
+fn earliest(times: [3]?Io.Timestamp) ?Io.Timestamp {
+    var first: ?Io.Timestamp = null;
+    for (times) |time| if (time) |t| {
+        if (first == null or span.before(t, first.?)) first = t;
+    };
+    return first;
+}
+
+fn earliest(times: [3]?Io.Timestamp) ?Io.Timestamp {
+    var first: ?Io.Timestamp = null;
+    for (times) |time| if (time) |t| {
+        if (first == null or span.before(t, first.?)) first = t;
+    };
+    return first;
 }
 
 fn note(c: *Socket, failure: Failure) void {
@@ -581,11 +711,7 @@ const SocketReader = struct {
         const c = socket(r);
         var iovecs: [8][]u8 = undefined;
         const dest_n, const data_size = try r.writableVector(&iovecs, data);
-        const result = c.perform(c.stream.borrow().readOp(iovecs[0..dest_n])) catch return error.ReadFailed;
-        const n = stream_owner.Endpoint.readCount(result) catch {
-            c.note(.broken);
-            return error.ReadFailed;
-        };
+        const n = c.readSome(iovecs[0..dest_n]) catch return error.ReadFailed;
         if (n == 0) return error.EndOfStream;
         if (n > data_size) {
             r.end += n - data_size;
