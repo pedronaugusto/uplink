@@ -518,6 +518,8 @@ fn exchangeH2(run: *Run, io: Io, h: *H2) H2Error!Response {
     // A tunnel's stream stays open for what it carries.
     const st = try run.openStream(io, h, length, !has_body and run.request.protocol == null, expect);
     errdefer h.finish(io, st);
+    // As over HTTP/1.1, an answer that began is progress, a malformed one too.
+    errdefer run.progress = run.progress or h.heard(io, st);
     if (expect) if (try run.awaitContinueH2(io, h, st)) |refused| return refused;
     switch (run.body) {
         .none, .streamed => {},

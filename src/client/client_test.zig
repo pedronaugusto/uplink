@@ -1407,6 +1407,50 @@ test "a request an HTTP/2 server refuses goes again while its reader's body is w
     }.inSim, .{});
 }
 
+/// Answers `/` whole, and any other path with a head that declares a body
+/// and ends without it; counts those.
+const Malformed = struct {
+    var asked: u32 = 0;
+
+    fn on(c: *H2Server.Conn, event: RawH2.h2.Connection.Event) anyerror!bool {
+        if (event != .headers) return true;
+        const hd = event.headers;
+        for (hd.fields) |f| if (std.mem.eql(u8, f.name, ":path") and std.mem.eql(u8, f.value, "/")) {
+            try c.answer(hd.stream, "200", true);
+            return true;
+        };
+        asked += 1;
+        var scratch: [256]u8 = undefined;
+        const head = [_]RawH2.hpack.Field{ .{ .name = ":status", .value = "200" }, .{ .name = "content-length", .value = "5" } };
+        try c.proto.writeHeaders(c.w, hd.stream, &head, true, &scratch);
+        return true;
+    }
+};
+
+test "a request whose HTTP/2 response came malformed is not sent again" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            const Request = @import("Request.zig");
+            const Case = struct { method: @FieldType(Request, "method"), body: Request.Body = .none };
+            for ([_]Case{ .{ .method = .get }, .{ .method = .put, .body = .{ .bytes = "whole" } } }) |case| for ([_]bool{ false, true }) |kept| {
+                const server = try H2Server.start(testing.allocator, io, .{ .on = Malformed.on });
+                defer server.stop();
+                Malformed.asked = 0;
+                var client: Client = .init(testing.allocator, .{ .http2 = .prior_knowledge });
+                defer client.deinit(io);
+                var url_buf: [64]u8 = undefined;
+                if (kept) {
+                    var response = try client.send(io, .{ .url = server.url(&url_buf, "/") });
+                    response.deinit(io);
+                }
+                try expect.failure(error.ConnectionFailed, client.send(io, .{ .method = case.method, .url = server.url(&url_buf, "/x"), .body = case.body }));
+                try expect.equal(@as(u32, 1), Malformed.asked);
+            };
+        }
+    }.inSim, .{});
+}
+
 /// Answers a request with a 413 at its head and takes no more of its body
 /// than the window the stream began with.
 const TooLarge = struct {

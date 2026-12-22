@@ -361,6 +361,8 @@ pub const Stream = struct {
     fields: []const Field = &.{},
     /// Interim heads seen and dropped.
     interim: u8 = 0,
+    /// A frame of the response came, taken or refused.
+    heard: bool = false,
     /// Received data, a ring no larger than the window.
     recv: []u8 = &.{},
     recv_start: usize = 0,
@@ -612,6 +614,14 @@ pub fn awaitHead(h: *H2, io: Io, st: *Stream, deadline: ?Io.Timestamp) Error!voi
     }
 }
 
+/// Whether any of the response to `st` came, one the client refused
+/// included: the server has then acted on the request.
+pub fn heard(h: *H2, io: Io, st: *const Stream) bool {
+    var held = h.shared.acquireUncancelable(io);
+    defer held.deinit(io);
+    return st.heard;
+}
+
 /// Wait until `deadline` for a word on a request that asked
 /// `Expect: 100-continue`: an interim head, or the final one, which then
 /// is the answer. Nothing coming in time is no error.
@@ -685,6 +695,12 @@ fn pump(h: *H2, io: Io, held: anytype, wait: Wait) Error!void {
 fn handleFrame(h: *H2, io: Io, shared: *Shared, read: Error!struct { h2.Head, []const u8 }) Error!void {
     const head, const payload = try read;
     defer h.conn.reader().toss(h2.head_len + payload.len);
+    switch (head.type) {
+        .headers, .continuation, .data => if (find(shared, head.stream)) |st| {
+            st.heard = true;
+        },
+        else => {},
+    }
     const event = shared.proto.receive(shared.outbox.writer(), head, payload) catch {
         shared.failure = .protocol;
         return error.ConnectionFailed;
