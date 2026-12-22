@@ -150,7 +150,7 @@ fn stalled(io: Io, request: *Request, response: *Response) anyerror!void {
     defer accepted.deinit();
     try accepted.stream.writer.writeByte(0x88);
     try accepted.stream.flush();
-    // however the client's side ends, the wait for it is over
+    // However the client's side ends, the wait for it is over.
     _ = accepted.stream.reader.discardRemaining() catch return;
 }
 
