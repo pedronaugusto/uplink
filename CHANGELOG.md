@@ -8,7 +8,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Breaking
 
-- A chunked request's trailer section is read as strictly as its head: each line a field ended by CRLF, with no fold, bare LF or control character, or the body is malformed (a 400). `wire.h1.ChunkedDecoder.State` gains `trailer_name` and `trailer_lf`.
+- A chunked request's trailer section is read as strictly as its head: each line a field ended by CRLF, with no fold, bare LF or control character, or the body is malformed (a 400). `uplink.wire.h1.ChunkedDecoder.State` gains `trailer_name` and `trailer_lf`.
 - A chunk's size line is bounded: at most sixteen hex digits, leading zeros included, and 4 KiB of whitespace after them, on a client's responses and a server's requests alike (`wire.h1.ChunkedDecoder.max_size_digits`).
 - `Response.trailer` is sent after a body of any length, over HTTP/1.1 (chunked) and HTTP/2. Where the head has already gone out in a form with no place for a trailer it is `error.HeadSent`.
 - A request whose method is not idempotent is sent once on a kept connection that fails without an answer, with a body or without one.
@@ -20,6 +20,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - An HTTP/2 request that names its host in a `host` field alone has it as `request.host`, and is routed by it. One whose `:authority` or `host` is no valid host, or whose two differ, is a 400, as over HTTP/1.1.
 - A body the server compresses goes out with its `ETag` made weak (`W/"..."`): a range asked for with `If-Range` and that tag gets the whole file, never bytes of the uncompressed one.
 - A secret from `Credentials` goes into a field only where the field can carry it: an empty token, a token with a control character, or such a user name in a Digest answer that does not hash it, is refused to the store and the request fails with `CredentialsUnavailable`. An HTTP proxy whose user has a control character is `InvalidProxy`. `wire.auth.isBearer` and `wire.auth.Digest.names` say what may go, and `wire.auth.writeBearer` and `wire.auth.Digest.writeAnswer` assert it of a direct caller.
+- The private field `server.Request.scratch` holds every buffer `scratchBuffer` handed out, and `server.Request.retired`, which held the one before the last, is gone.
 
 ### Fixed
 
