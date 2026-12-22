@@ -134,6 +134,28 @@ fn partNeverStored(kind: Kind) !void {
     try expect.equal(@as(u64, 2), never.requests.load(.monotonic).raw());
 }
 
+test "a body past max_entry is not stored, its length declared or not, and one at it is" {
+    for (kinds) |kind| {
+        try boundedEntry(kind, "Content-Length: 17\r\n\r\n" ++ "seventeen bytes..", .miss);
+        try boundedEntry(kind, "Transfer-Encoding: chunked\r\n\r\n" ++ "8\r\nseventee\r\n9\r\nn bytes..\r\n0\r\n\r\n", .miss);
+        try boundedEntry(kind, "Transfer-Encoding: chunked\r\n\r\n" ++ "8\r\nseventee\r\n8\r\nn bytes.\r\n0\r\n\r\n", .hit);
+    }
+}
+
+fn boundedEntry(kind: Kind, comptime framed: []const u8, second: Response.CacheStatus) !void {
+    const io = test_io.io();
+    const server = try Server.start(testing.allocator, io, Server.fixed("HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\n" ++ framed));
+    defer server.stop();
+    var f: Fixture = undefined;
+    try f.init(io, kind);
+    defer f.deinit(io);
+    f.cache.options.max_entry = .fromRaw(16);
+    var buf: [64]u8 = undefined;
+    const body: []const u8 = if (second == .hit) "seventeen bytes." else "seventeen bytes..";
+    try expectGot(try get(&f, io, server.url(&buf, "/"), &.{}), 200, .miss, body);
+    try expectGot(try get(&f, io, server.url(&buf, "/"), &.{}), 200, second, body);
+}
+
 test "a coded body read to its end is stored, though its chunks end after the coding does" {
     const io = test_io.io();
     // `one` as zlib, whose decoder stops at the checksum, before the last chunk.

@@ -41,6 +41,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - An HTTP/2 message is as long as its `content-length` however it ends, with a trailer section or with its head alone, or its stream is reset.
 - A cached variant answers only a request whose values of the fields its `Vary` names are the ones it was stored for, whatever bytes a value ends in. A response whose `Vary` has a member that is no field's name is not stored.
 - A body on its way into the cache is read as it arrives, each read returning what has come: an event stream's events are not held until its buffer fills.
+- A response whose body is larger than `Cache.Options.max_entry` is not stored.
 - `Cache.Memory` frees the heads a revalidation replaced once nobody reads the variant, and counts them against its bound until then.
 - A `Prepare` hook is shown the fields its attempt sends: after a redirect, not the ones the redirect dropped (the caller's credentials off the origin, the fields of a body turned into a GET).
 

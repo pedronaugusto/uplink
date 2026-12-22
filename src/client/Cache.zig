@@ -34,7 +34,8 @@ pub const Options = struct {
     /// The longest lifetime the heuristic of §4.2.2 gives a response with
     /// none of its own.
     heuristic_cap: aegis.units.Duration(.second, u32) = .literal("1d"),
-    /// A response whose body is larger is not stored.
+    /// A response whose body is larger, as it came, is not stored: not begun
+    /// when its length says so, and given up where it passes this.
     max_entry: aegis.units.Bytes(u64) = .literal("8MiB"),
 };
 

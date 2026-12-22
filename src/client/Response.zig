@@ -117,9 +117,21 @@ pub const Tee = struct {
     observer: ?*Observer,
     source: *Io.Reader = undefined,
     io: Io = undefined,
-    /// The store took no more, or failed: aborted at `deinit`.
+    /// The body's bytes so far.
+    size: u64 = 0,
+    /// The body passed the cache's `max_entry`, or the store took no more or
+    /// failed: the write was aborted there.
     dropped: bool = false,
     interface: Io.Reader = .{ .vtable = &.{ .stream = teeStream }, .buffer = &.{}, .seek = 0, .end = 0 },
+
+    fn keep(t: *Tee, bytes: []const u8) void {
+        t.size += bytes.len;
+        if (t.size <= t.cache.options.max_entry.raw()) {
+            if (t.cache.store.append(t.io, t.writing, bytes) catch false) return;
+        }
+        t.dropped = true;
+        t.cache.store.abort(t.io, t.writing);
+    }
 };
 
 fn teeStream(r: *Io.Reader, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
@@ -129,10 +141,7 @@ fn teeStream(r: *Io.Reader, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamErro
     // body that streams has not sent yet.
     var into = [_][]u8{dest};
     const n = try t.source.readVec(&into);
-    if (!t.dropped) {
-        const kept = t.cache.store.append(t.io, t.writing, dest[0..n]) catch false;
-        if (!kept) t.dropped = true;
-    }
+    if (!t.dropped) t.keep(dest[0..n]);
     w.advance(n);
     return n;
 }
@@ -357,7 +366,9 @@ pub fn deinit(r: *Response, io: Io) void {
         // Kept only when the body ended whole, every byte of it through the
         // tee, and the store took all of it; before a drain reads the rest
         // past it.
-        if (r.body.state.current() == .done and !t.dropped) {
+        if (t.dropped) {
+            // Aborted where it was dropped.
+        } else if (r.body.state.current() == .done) {
             // A store that fails costs the cache, never the response: the observer hears of it.
             t.cache.store.commit(io, t.writing) catch |err| {
                 if (t.observer) |o| o.emit(.{ .cache_failed = .{ .error_name = @errorName(err) } });

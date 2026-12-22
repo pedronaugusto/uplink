@@ -1361,6 +1361,10 @@ fn throughCache(run: *Run, io: Io, response: Response) Error!Response {
         run.cacheSaid(.miss);
         return r;
     }
+    if (r.headers.get("content-length")) |text| if (h1.parseLength(text)) |n| if (n > cache.options.max_entry.raw()) {
+        run.cacheSaid(.miss);
+        return r;
+    };
     const vary = (Cache.varyOf(c.context.gpa, r.headers.get("vary"), run, fieldValue) catch {
         run.cacheFailed(error.OutOfMemory);
         return r;
