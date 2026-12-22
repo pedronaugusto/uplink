@@ -44,6 +44,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A request whose method is not idempotent is sent once on a kept connection that fails without an answer, with a body or without one.
 - The success of an unsafe method whose body went through `Client.begin` removes what the cache stores for its URL, as one from `Client.send` does.
 - The cookies of a response the cache gives are not stored in the jar again: they were when it came from the server, and a later one stands.
+- A `CookieJar` forgets a domain with its last cookie, however the cookie went: past a cap, expired or with the session.
 - The cache judges a request by all it sends: `Vary` and a shared cache's rule for `Authorization` count the credentials, cookies and `Prepare` fields the client adds, a field's repeated lines count together, and so do fields past the sixty-fourth. A store is given a digest of an `Authorization` or `Cookie` value, never the value.
 - A caller's `If-None-Match` or `If-Modified-Since` goes alone, without the stored variant's beside it, and its 304 is returned as it came; it brings the stored variant up to date only when it names that variant's `ETag`.
 - A body on its way into the cache is read as it arrives, each read returning what has come: an event stream's events are not held until its buffer fills.
