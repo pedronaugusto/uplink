@@ -216,7 +216,7 @@ fn open(r: *Request, io: Io, decode: bool) *Io.Reader {
                 // canceled task's read fails at once.
                 st.writeHeaders(io, &.{.{ .name = ":status", .value = "100" }}, false) catch |err| switch (err) {
                     error.Canceled => st.read_failure = error.Canceled,
-                    error.StreamClosed, error.WriteFailed => {},
+                    error.StreamClosed, error.WriteFailed, error.TimedOut => {},
                 };
             } else r.socket.sendContinue();
         }
@@ -242,6 +242,7 @@ pub fn failure(r: *const Request) ReadError {
     if (r.stream) |st| return if (st.read_failure) |e| switch (e) {
         error.StreamClosed => error.ConnectionFailed,
         error.BodyTooLarge => error.BodyTooLarge,
+        error.TimedOut => error.TimedOut,
         error.Canceled => error.Canceled,
     } else error.BadContentEncoding;
     return switch (r.body.state.current()) {

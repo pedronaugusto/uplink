@@ -2776,3 +2776,55 @@ test "a body past max_body is a 413 over HTTP/2 too, declared or not" {
         }
     }.inSim, .{});
 }
+
+/// Echo a request's body, or a taken-over stream's first byte.
+fn echoOrTunnel(io: Io, request: *Request, response: *Response) anyerror!void {
+    if (request.protocol == null) return h2Echo(io, request, response);
+    const taken = try response.hijack(io);
+    const byte = try taken.reader.takeByte();
+    try taken.writer.writeByte(byte);
+    try taken.flush();
+}
+
+test "a stream that moves nothing for the activity timeout is reset, and one taken over keeps its own time" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            const running = try Running.start(testing.allocator, .{ .h2c = .only, .timeouts = .{ .activity = .literal("150ms") } }, .of(echoOrTunnel));
+            defer running.stop();
+            // The body never ends.
+            var client: RawClient = undefined;
+            try client.connect(running, .{});
+            defer client.close();
+            const started = Io.Clock.awake.now(io);
+            const unsent = try client.request("POST", "/echo", &.{}, false);
+            try client.data(unsent, "some", false);
+            try expect.equal(.cancel, (try client.answer(unsent)).reset.?);
+            const took = started.durationTo(Io.Clock.awake.now(io));
+            try testing.expect(took.nanoseconds >= 100 * std.time.ns_per_ms);
+            try testing.expect(took.nanoseconds < 3 * std.time.ns_per_s);
+            // A stream another protocol took over is quiet as long as that likes.
+            const tunnel = try client.requestAs(&.{
+                .{ .name = ":method", .value = "CONNECT" },
+                .{ .name = ":protocol", .value = "echo" },
+                .{ .name = ":scheme", .value = "http" },
+                .{ .name = ":authority", .value = "127.0.0.1" },
+                .{ .name = ":path", .value = "/" },
+            }, false);
+            try io.sleep(.fromMilliseconds(600), .awake);
+            try client.data(tunnel, "x", true);
+            const echoed = try client.answer(tunnel);
+            try expect.equal(@as(u10, 200), echoed.status);
+            try expect.equal(@as(usize, 1), echoed.len);
+            try expect.equal(null, echoed.reset);
+            // The answer has no window to go into.
+            var shut: RawClient = undefined;
+            try shut.connect(running, .{ .initial_window_size = 0 });
+            defer shut.close();
+            const unread = try shut.request("GET", "/x", &.{}, true);
+            const answer = try shut.answer(unread);
+            try expect.equal(@as(u10, 200), answer.status);
+            try expect.equal(.cancel, answer.reset.?);
+        }
+    }.inSim, .{});
+}

@@ -282,6 +282,9 @@ pub fn end(r: *Response, io: Io) Error!void {
             // A taken-over stream ends with the handler, as a connection
             // taken over closes.
             if (r.stream) |st| if (!st.ended) {
+                // The handler is done: what is left to say keeps the
+                // server's time again.
+                st.unbound = false;
                 r.tunnel.flush() catch return r.fail();
                 st.writeData(io, "", true) catch |err| return r.failStream(err);
             };
@@ -478,8 +481,10 @@ pub fn hijack(r: *Response, io: Io) Error!Hijacked {
         r.tunnel_in = try r.socket.context.buffers.acquire(io, .record);
         const in = st.reader(io);
         in.buffer = r.tunnel_in;
-        // It is no body any more, to be held to a body's limit.
+        // It is no body any more, to be held to a body's limit and an
+        // answer's time.
         st.allowance = null;
+        st.unbound = true;
         r.advance(.hijack);
         return .{ .reader = in, .writer = &r.tunnel, .socket = r.socket, .stream = st, .response = r };
     }

@@ -28,6 +28,7 @@ const hpack = wire.hpack;
 const Field = wire.fields.Field;
 const Context = @import("../Context.zig");
 const Socket = @import("../Socket.zig");
+const span = @import("../../span.zig");
 const Timed = @import("../../net/Timed.zig");
 const Outbox = @import("../../transport/Outbox.zig");
 
@@ -205,14 +206,26 @@ pub fn startSending(s: *Session, group: *Io.Group) void {
     };
 }
 
+/// Wait, under the lock, until something a stream waits for may have
+/// changed, no longer than `until`.
+fn awaitChange(s: *Session, io: Io, held: anytype, until: Io.Timeout) (Io.Cancelable || error{ TimedOut, WaiterLimit })!void {
+    held.wait(&s.changed, io, until) catch |err| return switch (err) {
+        error.Timeout => error.TimedOut,
+        error.Canceled => error.Canceled,
+        error.WaiterLimit => error.WaiterLimit,
+    };
+}
+
 /// Wait, under the lock, until the outbox has room for a stream's frames,
-/// the stream is reset or the connection ends.
+/// the stream is reset or the connection ends. The wait has no limit of its
+/// own: the outbox is every stream's, and the write that holds it up keeps
+/// the activity timeout, which ends the connection.
 fn awaitRoom(s: *Session, st: *Stream, io: Io, held: anytype) WriteError!void {
     while (held.value().outbox.backlog() >= Outbox.high_water and st.reset_code == null and !held.value().closed) {
-        held.wait(&s.changed, io, .none) catch |err| return switch (err) {
+        s.awaitChange(io, held, .none) catch |err| return switch (err) {
             error.Canceled => error.Canceled,
             error.WaiterLimit => error.WriteFailed,
-            error.Timeout => unreachable, // unreachable: the wait has no deadline
+            error.TimedOut => unreachable, // unreachable: the wait has no deadline
         };
     }
 }
@@ -233,6 +246,9 @@ pub const WriteError = error{
     /// The peer reset the stream, or the connection ended.
     StreamClosed,
     WriteFailed,
+    /// The client opened no window within the activity timeout: the stream
+    /// is reset.
+    TimedOut,
     Canceled,
 };
 
@@ -242,6 +258,8 @@ pub const ReadError = error{
     StreamClosed,
     /// The data passed the most the stream may bring.
     BodyTooLarge,
+    /// No data came within the activity timeout: the stream is reset.
+    TimedOut,
     Canceled,
 };
 
@@ -273,6 +291,9 @@ pub const Stream = struct {
     responded: bool = false,
     /// The response ended.
     ended: bool = false,
+    /// No activity timeout bounds the stream's waits: a handler took it
+    /// over, and its protocol keeps its own time.
+    unbound: bool = false,
     /// The reader of the request's data.
     interface: Io.Reader,
     read_io: Io = undefined,
@@ -289,7 +310,7 @@ pub const Stream = struct {
         return st.take(w, limit) catch |err| switch (err) {
             error.EndOfStream => error.EndOfStream,
             error.WriteFailed => error.WriteFailed,
-            error.StreamClosed, error.BodyTooLarge, error.Canceled => |e| {
+            error.StreamClosed, error.BodyTooLarge, error.TimedOut, error.Canceled => |e| {
                 st.read_failure = e;
                 return error.ReadFailed;
             },
@@ -303,10 +324,17 @@ pub const Stream = struct {
         const io = st.read_io;
         var held = s.shared.acquire(io) catch return error.Canceled;
         defer held.deinit(io);
+        const until = st.activity(io);
         while (st.recv_len == 0) {
             if (st.recv_end) return error.EndOfStream;
             if (st.reset_code != null or held.value().closed) return error.StreamClosed;
-            held.wait(&s.changed, io, .none) catch return error.Canceled;
+            s.awaitChange(io, &held, until) catch |err| return switch (err) {
+                error.TimedOut => {
+                    st.resetHeld(held.value(), .cancel);
+                    return error.TimedOut;
+                },
+                error.Canceled, error.WaiterLimit => error.Canceled,
+            };
         }
         if (st.allowance == 0) return error.BodyTooLarge;
         const allowed = if (st.allowance) |left| std.math.lossyCast(usize, left) else std.math.maxInt(usize);
@@ -359,12 +387,21 @@ pub const Stream = struct {
         s.post(shared);
     }
 
+    /// When a wait of the stream's starting now ends for want of anything
+    /// from the client: after the activity timeout.
+    fn activity(st: *const Stream, io: Io) Io.Timeout {
+        if (st.unbound) return .none;
+        const limit = st.session.context.options.timeouts.activity orelse return .none;
+        return .{ .deadline = .{ .raw = Io.Clock.awake.now(io).addDuration(span.toIo(limit)), .clock = .awake } };
+    }
+
     /// Write `bytes` as DATA, waiting for the windows as they allow, and
     /// end the stream after them when `end_stream`.
     pub fn writeData(st: *Stream, io: Io, bytes: []const u8, end_stream: bool) WriteError!void {
         const s = st.session;
         var held = s.shared.acquire(io) catch return error.Canceled;
         defer held.deinit(io);
+        var until: ?Io.Timeout = null;
         var rest = bytes;
         while (true) {
             try s.awaitRoom(st, io, &held);
@@ -387,10 +424,18 @@ pub const Stream = struct {
                 // The window is shut: what went goes out, and the reading
                 // task wakes this when a WINDOW_UPDATE opens it.
                 s.post(shared);
-                held.wait(&s.changed, io, .none) catch return error.Canceled;
+                if (until == null) until = st.activity(io);
+                s.awaitChange(io, &held, until.?) catch |err| return switch (err) {
+                    error.TimedOut => {
+                        st.resetHeld(held.value(), .cancel);
+                        return error.TimedOut;
+                    },
+                    error.Canceled, error.WaiterLimit => error.Canceled,
+                };
             } else {
                 // The frame goes before the next is encoded.
                 s.post(shared);
+                until = null;
             }
         }
     }
@@ -472,12 +517,17 @@ pub const Stream = struct {
         const shared = held.value();
         if (shared.closed or st.reset_code != null) return;
         if (only_unended and st.recv_end) return;
+        st.resetHeld(shared, code);
+    }
+
+    /// Reset the stream with `code`, under the lock.
+    fn resetHeld(st: *Stream, shared: *Shared, code: h2.ErrorCode) void {
         // A reset that cannot be written: the connection has failed, which ends the stream too.
         shared.conn.reset(out(shared), st.id, code) catch {
             shared.closed = true;
         };
         st.reset_code = code;
-        s.post(shared);
+        st.session.post(shared);
     }
 
     pub fn initReader(st: *Stream) void {
