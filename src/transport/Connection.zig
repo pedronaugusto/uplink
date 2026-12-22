@@ -39,6 +39,7 @@ const BufferPool = @import("BufferPool.zig");
 const span = @import("../span.zig");
 const Diagnostics = @import("Diagnostics.zig");
 const Proxy = @import("Proxy.zig");
+const ProxyAuth = @import("ProxyAuth.zig");
 const Timed = @import("../net/Timed.zig");
 
 const Connection = @This();
@@ -1177,11 +1178,13 @@ fn tunnel(conn: *Connection, proxy: Proxy, again: *bool) OpenError!void {
     const lines = proxy.connect_headers orelse &default_lines;
     for (lines) |h| h1.checkHeader(h) catch return error.ProxyProtocolError;
     const w = conn.writer();
+    // The answer this CONNECT carries; null when its lines have no place for one.
+    var given: ?ProxyAuth.Given = null;
     (write: {
         w.print("CONNECT {s} HTTP/1.1\r\nHost: {s}\r\n", .{ authority, authority }) catch |e| break :write e;
         for (lines) |h| {
             if (std.ascii.eqlIgnoreCase(h.name, "proxy-authorization") and h.value.len == 0) {
-                _ = conn.route.proxy.?.auth.writeField(io, w, proxy.credential, "CONNECT", authority) catch |e| break :write e;
+                given = conn.route.proxy.?.auth.writeField(io, w, proxy.credential, "CONNECT", authority) catch |e| break :write e;
             } else h1.writeField(w, h) catch |e| break :write e;
         }
         w.writeAll("\r\n") catch |e| break :write e;
@@ -1202,13 +1205,14 @@ fn tunnel(conn: *Connection, proxy: Proxy, again: *bool) OpenError!void {
     if (status != 407) return error.ProxyRefused;
     var offered_buf: [256]u8 = undefined;
     var offered: Io.Writer = .fixed(&offered_buf);
-    if (conn.route.proxy.?.auth.challenged(ctx.gpa, io, proxy.credential, &parsed.head.headers, &offered) catch |err| switch (err) {
+    const answered = conn.route.proxy.?.auth.challenged(ctx.gpa, io, proxy.credential, given orelse .none, &parsed.head.headers, &offered) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ProxyAuthMethodUnsupported => {
             if (conn.diagnostics) |d| d.proxy_offered.set(offered.buffered(), offered.end == offered_buf.len);
             return error.ProxyAuthMethodUnsupported;
         },
-    }) again.* = true;
+    };
+    if (answered and given != null) again.* = true;
     return error.ProxyAuthenticationRequired;
 }
 

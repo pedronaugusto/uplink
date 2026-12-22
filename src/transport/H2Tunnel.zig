@@ -20,6 +20,7 @@ const span = @import("../span.zig");
 const Connection = @import("Connection.zig");
 const Context = @import("Context.zig");
 const H2 = @import("H2.zig");
+const ProxyAuth = @import("ProxyAuth.zig");
 const Timed = @import("../net/Timed.zig");
 
 const H2Tunnel = @This();
@@ -109,10 +110,12 @@ fn connect(ctx: *Context, io: Io, h: *H2, route: Context.Route, slot: *Context.P
     var lw: Io.Writer = .fixed(&lines_buf);
     const default_lines = [_]std.http.Header{.{ .name = "Proxy-Authorization", .value = "" }};
     const lines = proxy.connect_headers orelse &default_lines;
+    // The answer this CONNECT carries; null when its lines have no place for one.
+    var given: ?ProxyAuth.Given = null;
     for (lines) |line| {
         h1.checkHeader(line) catch return error.ProxyProtocolError;
         if (std.ascii.eqlIgnoreCase(line.name, "proxy-authorization") and line.value.len == 0) {
-            _ = slot.auth.writeField(io, &lw, proxy.credential, "CONNECT", authority) catch return error.ProxyProtocolError;
+            given = slot.auth.writeField(io, &lw, proxy.credential, "CONNECT", authority) catch return error.ProxyProtocolError;
         } else h1.writeField(&lw, line) catch return error.ProxyProtocolError;
     }
     var list: [32]hpack.Field = undefined;
@@ -142,13 +145,14 @@ fn connect(ctx: *Context, io: Io, h: *H2, route: Context.Route, slot: *Context.P
     const headers: fields.Headers = .init(st.fields);
     var offered_buf: [256]u8 = undefined;
     var offered: Io.Writer = .fixed(&offered_buf);
-    if (slot.auth.challenged(ctx.gpa, io, proxy.credential, &headers, &offered) catch |err| switch (err) {
+    const answered = slot.auth.challenged(ctx.gpa, io, proxy.credential, given orelse .none, &headers, &offered) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ProxyAuthMethodUnsupported => {
             if (options.diagnostics) |d| d.proxy_offered.set(offered.buffered(), offered.end == offered_buf.len);
             return error.ProxyAuthMethodUnsupported;
         },
-    }) again.* = true;
+    };
+    if (answered and given != null) again.* = true;
     return error.ProxyAuthenticationRequired;
 }
 

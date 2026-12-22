@@ -29,6 +29,7 @@ const h2_message = wire.h2.message;
 const Connection = @import("../transport/Connection.zig");
 const H2 = @import("../transport/H2.zig");
 const H2Tunnel = @import("../transport/H2Tunnel.zig");
+const ProxyAuth = @import("../transport/ProxyAuth.zig");
 const Pool = @import("../pool/Pool.zig");
 const Context = @import("../transport/Context.zig");
 const Diagnostics = @import("../transport/Diagnostics.zig");
@@ -84,6 +85,8 @@ filled: bool = false,
 refreshed: bool = false,
 /// 407s answered for requests sent whole to an HTTP proxy.
 proxy_answers: u8 = 0,
+/// The answer the current attempt gave such a proxy.
+proxy_given: ProxyAuth.Given = .none,
 /// When the current attempt's request was written, for the observer.
 sent_at: ?Io.Timestamp = null,
 /// The prepare hook's view of the current attempt; its added fields are
@@ -738,7 +741,7 @@ fn writeFields(run: *Run, io: Io, w: *Io.Writer, r: Context.Route, absolute_form
         var target_buf: [2048]u8 = undefined;
         const path = url.originTarget(&target_buf) catch "/";
         const slot = r.proxy.?;
-        _ = try slot.auth.writeField(io, w, slot.proxy.credential, run.method.name, path);
+        run.proxy_given = try slot.auth.writeField(io, w, slot.proxy.credential, run.method.name, path);
     }
     if (c.options.user_agent) |ua| if (!named(run.request.headers, "user-agent")) try h1.writeField(w, .{ .name = "User-Agent", .value = ua });
     if (run.decodes()) try w.writeAll("Accept-Encoding: " ++ accepted_codings ++ "\r\n");
@@ -884,7 +887,7 @@ fn answerProxy(run: *Run, io: Io, response: *Response) Error!bool {
     var offered_buf: [256]u8 = undefined;
     var offered: Io.Writer = .fixed(&offered_buf);
     const slot = r.proxy.?;
-    const again = slot.auth.challenged(run.shared.context.gpa, io, slot.proxy.credential, &response.headers, &offered) catch |err| switch (err) {
+    const again = slot.auth.challenged(run.shared.context.gpa, io, slot.proxy.credential, run.proxy_given, &response.headers, &offered) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ProxyAuthMethodUnsupported => {
             if (run.diagnostics()) |d| d.proxy_offered.set(offered.buffered(), offered.end == offered_buf.len);

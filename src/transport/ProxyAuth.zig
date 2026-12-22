@@ -14,20 +14,45 @@ const Proxy = @import("Proxy.zig");
 
 const ProxyAuth = @This();
 
-/// Private: the scheme chosen, once the proxy asked or Basic was asked for
-/// from the start, reached only through the lock beside it.
-answer: aegis.BlockingGuarded(?Answer),
+/// Private: what the proxy is answered, reached only through the lock
+/// beside it.
+state: aegis.BlockingGuarded(State),
+
+const State = struct {
+    /// The scheme chosen, once the proxy asked or Basic was asked for from
+    /// the start.
+    answer: ?Answer = null,
+    /// Which answer that is.
+    current: Given = .none,
+
+    /// Answer with `next` from here on, in place of what was.
+    fn put(state: *State, next: Answer) void {
+        if (state.answer) |*previous| switch (previous.*) {
+            .basic => {},
+            .digest => |*d| d.deinit(),
+        };
+        state.answer = next;
+        state.current = @fromBackingInt(@backingInt(state.current) + 1);
+    }
+};
 
 const Answer = union(enum) {
     basic,
     digest: auth.Digest,
 };
 
-pub const init: ProxyAuth = .{ .answer = .init(null) };
+/// Which of the proxy's answers a request carried, in the order they were
+/// made: `writeField` says, and `challenged` takes it back.
+pub const Given = enum(u64) {
+    none,
+    _,
+};
+
+pub const init: ProxyAuth = .{ .state = .init(.{}) };
 
 pub fn deinit(pa: *ProxyAuth, io: Io) void {
-    var held = pa.answer.acquireUncancelable(io);
-    if (held.value().*) |*a| switch (a.*) {
+    var held = pa.state.acquireUncancelable(io);
+    if (held.value().answer) |*a| switch (a.*) {
         .basic => {},
         .digest => |*d| d.deinit(),
     };
@@ -37,21 +62,21 @@ pub fn deinit(pa: *ProxyAuth, io: Io) void {
 
 /// Write `Proxy-Authorization: …` and its line end for a request `method`
 /// to `uri` — the request target, `host:port` for a `CONNECT` — when the
-/// proxy is answered. Returns whether a field was written.
-pub fn writeField(pa: *ProxyAuth, io: Io, w: *Io.Writer, credential: ?Proxy.Credential, method: []const u8, uri: []const u8) Io.Writer.Error!bool {
-    const c = credential orelse return false;
-    var held = pa.answer.acquireUncancelable(io);
+/// proxy is answered. Returns the answer written, `.none` when no field was.
+pub fn writeField(pa: *ProxyAuth, io: Io, w: *Io.Writer, credential: ?Proxy.Credential, method: []const u8, uri: []const u8) Io.Writer.Error!Given {
+    const c = credential orelse return .none;
+    var held = pa.state.acquireUncancelable(io);
     defer held.deinit(io);
-    const current = held.value();
-    if (current.* == null and c.method == .basic) current.* = .basic;
-    const answer = &(current.* orelse return false);
+    const state = held.value();
+    if (state.answer == null and c.method == .basic) state.put(.basic);
+    const answer = if (state.answer) |*a| a else return .none;
     try w.writeAll("Proxy-Authorization: ");
     switch (answer.*) {
         .basic => try auth.writeBasic(w, c.user, c.password),
         .digest => |*d| try d.writeAnswer(w, c.user, c.password, method, uri),
     }
     try w.writeAll("\r\n");
-    return true;
+    return state.current;
 }
 
 /// Errors from `challenged`.
@@ -62,11 +87,12 @@ pub const ChallengeError = error{
     OutOfMemory,
 };
 
-/// Take a 407's challenges: whether the request is to be made again with
-/// an answer. False when there is no credential to answer with, or when the
-/// answer given was refused — a Digest nonce gone stale is answered again.
-/// When nothing can answer, the offered schemes go to `offered`.
-pub fn challenged(pa: *ProxyAuth, gpa: Allocator, io: Io, credential: ?Proxy.Credential, headers: *const fields.Headers, offered: *Io.Writer) ChallengeError!bool {
+/// Take the challenges of a 407 to a request that carried `given`: whether
+/// it is to be made again with an answer. False when there is no credential
+/// to answer with, or when the answer the proxy has now is the one it
+/// refused — a Digest nonce gone stale is answered again. When nothing can
+/// answer, the offered schemes go to `offered`.
+pub fn challenged(pa: *ProxyAuth, gpa: Allocator, io: Io, credential: ?Proxy.Credential, given: Given, headers: *const fields.Headers, offered: *Io.Writer) ChallengeError!bool {
     const c = credential orelse return false;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -81,30 +107,25 @@ pub fn challenged(pa: *ProxyAuth, gpa: Allocator, io: Io, credential: ?Proxy.Cre
         };
         try challenges.appendSlice(arena, list);
     }
-    var held = pa.answer.acquireUncancelable(io);
+    var held = pa.state.acquireUncancelable(io);
     defer held.deinit(io);
-    const current = held.value();
-    if (current.*) |*previous| {
+    const state = held.value();
+    if (state.answer) |previous| {
+        // Another request's challenge was answered while this one was under way.
+        if (given != state.current) return true;
         // Answered and refused, unless the nonce only went stale.
-        if (previous.* != .digest) return false;
+        if (previous != .digest) return false;
         const fresh = for (challenges.items) |ch| {
             if (ch.scheme != .digest) continue;
             const stale = ch.param("stale") orelse continue;
             if (std.ascii.eqlIgnoreCase(stale, "true") and auth.Digest.speaks(ch)) break ch;
         } else return false;
-        const next: auth.Digest = try .init(gpa, fresh, &cnonce(io));
-        previous.digest.deinit();
-        current.* = .{ .digest = next };
+        state.put(.{ .digest = try .init(gpa, fresh, &cnonce(io)) });
         return true;
     }
     switch (auth.pick(challenges.items, c.method, offered)) {
-        .digest => |ch| {
-            // Made apart and then stored: `answer` keeps its old value when
-            // the copies cannot be made.
-            const digest: auth.Digest = try .init(gpa, ch, &cnonce(io));
-            current.* = .{ .digest = digest };
-        },
-        .basic => current.* = .basic,
+        .digest => |ch| state.put(.{ .digest = try .init(gpa, ch, &cnonce(io)) }),
+        .basic => state.put(.basic),
         .unsupported => return error.ProxyAuthMethodUnsupported,
     }
     return true;
@@ -135,8 +156,8 @@ test "Basic is sent from the start when asked for, else only once the proxy asks
     var w: Io.Writer = .fixed(&buf);
     var pa: ProxyAuth = .init;
     defer pa.deinit(io);
-    try testing.expect(!try pa.writeField(io, &w, .{ .user = "a", .password = "b" }, "GET", "/"));
-    try testing.expect(try pa.writeField(io, &w, .{ .user = "a", .password = "b", .method = .basic }, "GET", "/"));
+    try testing.expect(try pa.writeField(io, &w, .{ .user = "a", .password = "b" }, "GET", "/") == .none);
+    try testing.expect(try pa.writeField(io, &w, .{ .user = "a", .password = "b", .method = .basic }, "GET", "/") != .none);
     try testing.expectEqualStrings("Proxy-Authorization: Basic YTpi\r\n", w.buffered());
 }
 
@@ -147,21 +168,51 @@ test "a Digest challenge is answered, a stale nonce answered again, and a refusa
     var offered_buf: [64]u8 = undefined;
     var offered: Io.Writer = .fixed(&offered_buf);
     const credential: Proxy.Credential = .{ .user = "a", .password = "b" };
-    try testing.expect(try pa.challenged(testing.allocator, io, credential, &headersOf("Digest realm=\"p\", nonce=\"n1\", qop=\"auth\""), &offered));
+    try testing.expect(try pa.challenged(testing.allocator, io, credential, .none, &headersOf("Digest realm=\"p\", nonce=\"n1\", qop=\"auth\""), &offered));
     var buf: [512]u8 = undefined;
     var w: Io.Writer = .fixed(&buf);
-    try testing.expect(try pa.writeField(io, &w, credential, "CONNECT", "h:443"));
+    const first = try pa.writeField(io, &w, credential, "CONNECT", "h:443");
+    try testing.expect(first != .none);
     try testing.expect(std.mem.find(u8, w.buffered(), "nonce=\"n1\"") != null);
-    try testing.expect(try pa.challenged(testing.allocator, io, credential, &headersOf("Digest realm=\"p\", nonce=\"n2\", stale=true"), &offered));
+    try testing.expect(try pa.challenged(testing.allocator, io, credential, first, &headersOf("Digest realm=\"p\", nonce=\"n2\", stale=true"), &offered));
+    w = .fixed(&buf);
+    const second = try pa.writeField(io, &w, credential, "CONNECT", "h:443");
+    try testing.expect(std.mem.find(u8, w.buffered(), "nonce=\"n2\"") != null);
+    try testing.expect(!try pa.challenged(testing.allocator, io, credential, second, &headersOf("Digest realm=\"p\", nonce=\"n3\""), &offered));
+    var unanswered: ProxyAuth = .init;
+    defer unanswered.deinit(io);
+    try expect.failure(error.ProxyAuthMethodUnsupported, unanswered.challenged(testing.allocator, io, credential, .none, &headersOf("Negotiate"), &offered));
+    try testing.expectEqualStrings("Negotiate", offered.buffered());
+    try testing.expect(!try unanswered.challenged(testing.allocator, io, null, .none, &headersOf("Basic"), &offered));
+}
+
+test "a request challenged for an answer it did not carry goes again with the one there is" {
+    const io = test_io.io();
+    const credential: Proxy.Credential = .{ .user = "a", .password = "b" };
+    var offered_buf: [64]u8 = undefined;
+    var offered: Io.Writer = .fixed(&offered_buf);
+    var buf: [512]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    {
+        // Two requests at once, before the proxy asked for anything.
+        var pa: ProxyAuth = .init;
+        defer pa.deinit(io);
+        const asked = headersOf("Basic realm=\"p\"");
+        try testing.expect(try pa.challenged(testing.allocator, io, credential, .none, &asked, &offered));
+        try testing.expect(try pa.challenged(testing.allocator, io, credential, .none, &asked, &offered));
+        const given = try pa.writeField(io, &w, credential, "CONNECT", "h:443");
+        try testing.expect(!try pa.challenged(testing.allocator, io, credential, given, &asked, &offered));
+    }
+    // Two with one nonce, gone stale for both: one fresh nonce serves them.
+    var pa: ProxyAuth = .init;
+    defer pa.deinit(io);
+    try testing.expect(try pa.challenged(testing.allocator, io, credential, .none, &headersOf("Digest realm=\"p\", nonce=\"n1\", qop=\"auth\""), &offered));
+    const given = try pa.writeField(io, &w, credential, "CONNECT", "h:443");
+    try testing.expect(try pa.challenged(testing.allocator, io, credential, given, &headersOf("Digest realm=\"p\", nonce=\"n2\", stale=true"), &offered));
+    try testing.expect(try pa.challenged(testing.allocator, io, credential, given, &headersOf("Digest realm=\"p\", nonce=\"n3\", stale=true"), &offered));
     w = .fixed(&buf);
     _ = try pa.writeField(io, &w, credential, "CONNECT", "h:443");
     try testing.expect(std.mem.find(u8, w.buffered(), "nonce=\"n2\"") != null);
-    try testing.expect(!try pa.challenged(testing.allocator, io, credential, &headersOf("Digest realm=\"p\", nonce=\"n3\""), &offered));
-    var unanswered: ProxyAuth = .init;
-    defer unanswered.deinit(io);
-    try expect.failure(error.ProxyAuthMethodUnsupported, unanswered.challenged(testing.allocator, io, credential, &headersOf("Negotiate"), &offered));
-    try testing.expectEqualStrings("Negotiate", offered.buffered());
-    try testing.expect(!try unanswered.challenged(testing.allocator, io, null, &headersOf("Basic"), &offered));
 }
 
 test "a challenge leaves nothing allocated when allocation stops" {
@@ -172,7 +223,7 @@ test "a challenge leaves nothing allocated when allocation stops" {
             defer pa.deinit(test_io.io());
             var offered_buf: [64]u8 = undefined;
             var offered: Io.Writer = .fixed(&offered_buf);
-            _ = try pa.challenged(gpa, test_io.io(), .{ .user = "a", .password = "b" }, &headersOf("Negotiate, Digest realm=\"r\", nonce=\"n\", opaque=\"o\""), &offered);
+            _ = try pa.challenged(gpa, test_io.io(), .{ .user = "a", .password = "b" }, .none, &headersOf("Negotiate, Digest realm=\"r\", nonce=\"n\", opaque=\"o\""), &offered);
         }
     };
     var no_resize: shakedown.alloc.NoResize = .init(testing.allocator);
