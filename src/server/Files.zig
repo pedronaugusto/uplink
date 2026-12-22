@@ -306,7 +306,7 @@ pub fn typeOf(name: []const u8) []const u8 {
 const testing = std.testing;
 
 test "on Windows every name std opens anywhere but from the root's handle is refused" {
-    const kindOf = std.fs.path.getWin32PathType;
+    const kindOf = std.Io.Dir.path.getWin32PathType;
     // Drives, shares and devices, written with either separator.
     for ([_][]const u8{
         "C:/Windows/win.ini",     "C:\\Windows\\win.ini", "c:win.ini",    "C:",

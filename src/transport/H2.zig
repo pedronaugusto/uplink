@@ -287,6 +287,7 @@ pub fn alive(h: *H2, io: Io) Io.Cancelable!bool {
             held = h.shared.acquireUncancelable(io);
             switch (try found) {
                 .none => break,
+                // glint-ignore: Z026 -- `handleFrame` keeps why in `failure`, where every stream reads it
                 .frame => |frame| h.handleFrame(io, held.value(), frame) catch break,
                 .ended => {
                     const shared = held.value();

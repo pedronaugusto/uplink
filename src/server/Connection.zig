@@ -212,24 +212,7 @@ fn serveOne(c: *Connection) bool {
     c.socket.adopt(io);
     handled catch |err| {
         if (options.observer) |o| o.emit(.{ .failed = .{ .method = rh.method.name, .path = target.path, .error_name = @errorName(err), .head_sent = response.headSent() } });
-        // A canceled task answers nothing more.
-        if (err == error.Canceled) {
-            c.socket.noteCanceled();
-            return false;
-        }
-        if (response.headSent()) {
-            // What went out stays out, cut where the handler stopped: the
-            // client sees a truncation, never a short success.
-            // The connection closes next; a flush that fails marks it broken.
-            c.socket.flush() catch c.socket.noteBroken();
-            return false;
-        }
-        response.reset(io);
-        response.status = request.bodyFault() orelse .internal_server_error;
-        response.closeAfter();
-        // The connection closes either way; a 500 that cannot be written
-        // marks it broken.
-        response.send(io, "") catch c.socket.noteBroken();
+        c.handlerFailed(&request, &response, err);
         return false;
     };
     if (c.socket.hijacked) return false;
@@ -238,6 +221,29 @@ fn serveOne(c: *Connection) bool {
     if (options.observer) |o| o.emit(.{ .answered = .{ .method = rh.method.name, .path = target.path, .status = @backingInt(response.status), .took = span.of(arrived.durationTo(Io.Clock.awake.now(io))) } });
     if (!response.keepsConnection() or c.socket.failed() != .none or c.socket.timed.fired()) return false;
     return c.finishBody(&request);
+}
+
+/// The handler failed with `err`: a 500 when nothing of its answer went out,
+/// or what the body's own fault asks for. The connection closes next.
+fn handlerFailed(c: *Connection, request: *Request, response: *Response, err: anyerror) void {
+    // A canceled task answers nothing more.
+    if (err == error.Canceled) {
+        c.socket.noteCanceled();
+        return;
+    }
+    if (response.headSent()) {
+        // What went out stays out, cut where the handler stopped: the
+        // client sees a truncation, never a short success.
+        // A flush that fails marks the connection broken.
+        c.socket.flush() catch c.socket.noteBroken();
+        return;
+    }
+    response.reset(c.socket.io);
+    response.status = request.bodyFault() orelse .internal_server_error;
+    response.closeAfter();
+    // The connection closes either way; a 500 that cannot be written
+    // marks it broken.
+    response.send(c.socket.io, "") catch c.socket.noteBroken();
 }
 
 /// The request's body, read to its end so the connection can carry the

@@ -1562,7 +1562,7 @@ fn throughCache(run: *Run, io: Io, response: Response) Error!Response {
         run.cacheSaid(.miss);
         return r;
     }
-    if (r.headers.get("content-length")) |text| if (h1.parseLength(text)) |n| if (n > cache.options.max_entry.raw()) {
+    if (r.headers.get("content-length")) |text| if (h1.parseLength(text)) |n| if (aegis.units.Bytes(u64).fromRaw(n).compare(cache.options.max_entry) == .gt) {
         run.cacheSaid(.miss);
         return r;
     };

@@ -28,6 +28,7 @@
 
 const std = @import("std");
 const aegis = @import("aegis");
+const span = @import("../span.zig");
 const sync = @import("../sync.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -183,19 +184,20 @@ fn acceptingStopped(s: *Server, io: Io) void {
 
 /// The first and the longest wait after the system had nothing to accept a
 /// connection with.
-const shortest_retry: Io.Duration = .fromMilliseconds(5);
-const longest_retry: Io.Duration = .fromSeconds(1);
+const shortest_retry: span.Duration = .literal("5ms");
+const longest_retry: span.Duration = .literal("1s");
 
 /// The system has no descriptor or memory for a connection, and says so at
 /// once while one is queued: wait `delay` before asking again, or until a
 /// connection ends and gives some back, and double it for the next time.
 /// False when the loop is to stop, `result` said.
-fn waitToRetry(s: *Server, io: Io, delay: *Io.Duration, result: *ServeError!void) bool {
-    s.context.waitForEnd(io, delay.*) catch |err| {
+fn waitToRetry(s: *Server, io: Io, delay: *span.Duration, result: *ServeError!void) bool {
+    s.context.waitForEnd(io, span.toIo(delay.*)) catch |err| {
         if (!s.context.isStopping()) result.* = err;
         return false;
     };
-    delay.* = .fromNanoseconds(@min(delay.nanoseconds * 2, longest_retry.nanoseconds));
+    const doubled = delay.saturatingMul(2);
+    delay.* = if (doubled.compare(longest_retry) == .gt) longest_retry else doubled;
     return true;
 }
 

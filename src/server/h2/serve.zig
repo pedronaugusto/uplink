@@ -15,6 +15,7 @@ const wire = @import("uplink.wire");
 const h2 = wire.h2;
 const hpack = wire.hpack;
 const Field = wire.fields.Field;
+const aegis = @import("aegis");
 const span = @import("../../span.zig");
 const Decoder = @import("../../coding/Decoder.zig");
 const Context = @import("../Context.zig");
@@ -232,7 +233,7 @@ fn answer(session: *Session, handler: *Handler, st: *Stream) void {
     // A body declared longer than the server takes is refused before it is read,
     // and so is one coded in a way the server cannot read (RFC 9110, section
     // 8.4.1), never handed on as if it were decoded.
-    const too_large = if (context.options.max_body) |max| (head.content_length orelse 0) > max.raw() else false;
+    const too_large = if (context.options.max_body) |max| aegis.units.Bytes(u64).fromRaw(head.content_length orelse 0).compare(max) == .gt else false;
     const unreadable: ?wire.coding.Codings.Error = if (context.options.decompress and body_coming and !too_large) codings: {
         const headers: wire.fields.Headers = .init(head.fields);
         const codings = wire.coding.Codings.of(&headers) catch |err| break :codings err;

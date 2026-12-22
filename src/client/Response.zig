@@ -126,7 +126,7 @@ pub const Tee = struct {
 
     fn keep(t: *Tee, bytes: []const u8) void {
         t.size += bytes.len;
-        if (t.size <= t.cache.options.max_entry.raw()) {
+        if (aegis.units.Bytes(u64).fromRaw(t.size).compare(t.cache.options.max_entry) != .gt) {
             if (t.cache.store.append(t.io, t.writing, bytes) catch false) return;
         }
         t.dropped = true;

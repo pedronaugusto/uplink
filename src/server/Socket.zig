@@ -81,12 +81,16 @@ const Quiet = enum(u64) {
     busy = std.math.maxInt(u64),
     _,
 
+    const Moment = aegis.units.Instant(.awake, .nanosecond, u64);
+
     fn at(t: Io.Timestamp) Quiet {
-        return @fromBackingInt(std.math.lossyCast(u64, t.nanoseconds));
+        // The awake clock counts up from its zero, and 584 years on from it.
+        const moment = Moment.fromTimestamp(t, .exact) catch Moment.epoch;
+        return @fromBackingInt(moment.raw());
     }
 
     fn since(q: Quiet) ?Io.Timestamp {
-        return if (q == .busy) null else Io.Timestamp.fromNanoseconds(@backingInt(q));
+        return if (q == .busy) null else Moment.fromRaw(@backingInt(q)).toTimestamp();
     }
 };
 
