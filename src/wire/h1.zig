@@ -224,13 +224,16 @@ pub fn isTarget(text: []const u8) bool {
 fn parseFields(bytes: []u8, from: usize, out: []Field, lenience: Lenience) ParseError!usize {
     var n: usize = 0;
     var at = from;
+    // Up to here, what follows the last field's value is spaces already.
+    var spaced = from;
     while (true) {
         const line, const next = try lineAt(bytes, at, lenience);
         if (line.len == 0) return n;
         if (line[0] == ' ' or line[0] == '\t') {
             if (lenience == .request) return error.ObsoleteLineFolding;
             if (n == 0) return error.InvalidFieldName;
-            try unfold(bytes, &out[n - 1], at, line);
+            try unfold(bytes, &out[n - 1], spaced, at, line);
+            spaced = at;
         } else {
             if (n == out.len) return error.TooManyFields;
             out[n] = try parseField(line, lenience);
@@ -255,16 +258,20 @@ fn parseField(line: []const u8, lenience: Lenience) ParseError!Field {
 
 /// Join a continuation line to `field`: the line end and the whitespace
 /// between become spaces, in place, and the value runs on to the line's
-/// end (RFC 9112 §5.2).
-fn unfold(bytes: []u8, field: *Field, line_start: usize, line: []const u8) ParseError!void {
+/// end (RFC 9112 §5.2). What lies between the value and `spaced` is spaces
+/// already, so a line costs its own length, however many blank ones it
+/// follows.
+fn unfold(bytes: []u8, field: *Field, spaced: usize, line_start: usize, line: []const u8) ParseError!void {
     const value_start = @intFromPtr(field.value.ptr) - @intFromPtr(bytes.ptr); // safe: the value was sliced from `bytes`, so its address lies within them
     const value_end = value_start + field.value.len;
-    const line_end = line_start + line.len;
-    @memset(bytes[value_end..line_start], ' ');
-    const joined = std.mem.trim(u8, bytes[value_start..line_end], " \t");
-    if (!fields_mod.isFieldValue(joined)) return error.InvalidFieldValue;
+    @memset(bytes[@max(value_end, spaced)..line_start], ' ');
+    const text = std.mem.trimStart(u8, line, " \t");
     // An empty first line leaves the value starting at the continuation.
-    field.value = joined;
+    const start = if (field.value.len == 0) line_start + (line.len - text.len) else value_start;
+    const joined = std.mem.trimEnd(u8, text, " \t");
+    if (joined.len == 0) return;
+    if (!fields_mod.isFieldValue(joined)) return error.InvalidFieldValue;
+    field.value = bytes[start .. line_start + (line.len - text.len) + joined.len];
 }
 
 /// The fields of a chunked body's trailer section (RFC 9112 §7.1.2):
@@ -874,6 +881,31 @@ test "a response is read leniently: bare LF, a folded value, a missing reason" {
     try testing.expect(std.mem.endsWith(u8, folded, "third"));
     try testing.expect(!fields_mod.hasControl(folded));
     try testing.expectEqualStrings("spaced", parsed.head.headers.get("B").?);
+}
+
+test "a folded value runs over blank lines to its last text, each line read once" {
+    var fields: [4]Field = undefined;
+    var bytes = "HTTP/1.1 200 OK\r\nA: v\t \n \n\t\n  w\t\r\n \nEmpty:\n \n\tlate \n \nNone:\n \n\n".*;
+    const parsed = (try parseResponse(&bytes, &fields, .{})).?;
+    try testing.expectEqualStrings("v" ++ repeat(" ", 9) ++ "w", parsed.head.headers.get("a").?);
+    try testing.expectEqualStrings("late", parsed.head.headers.get("empty").?);
+    try testing.expectEqualStrings("", parsed.head.headers.get("none").?);
+    inline for (.{ "HTTP/1.1 200 OK\nA: v\n \n x\x00\n\n", "HTTP/1.1 200 OK\nA: v\n \x7f\n\n", "HTTP/1.1 200 OK\nA:\n \r\r\n\n" }) |text| {
+        var bad = text.*;
+        try expect.failure(error.InvalidFieldValue, parseResponse(&bad, &fields, .{}));
+    }
+    // A blank line is joined without going back over the ones before it: a
+    // mark left among them stays.
+    var folded = "v\n \n \n \n w".*;
+    var field: Field = .{ .name = "A", .value = folded[0..1] };
+    try unfold(&folded, &field, 0, 2, folded[2..3]);
+    folded[1] = '!';
+    try unfold(&folded, &field, 2, 4, folded[4..5]);
+    try unfold(&folded, &field, 4, 6, folded[6..7]);
+    try expect.equalSlices(u8, "v!     \n w", &folded);
+    try testing.expectEqualStrings("v", field.value);
+    try unfold(&folded, &field, 6, 8, folded[8..10]);
+    try testing.expectEqualStrings("v!       w", field.value);
 }
 
 test "a URL's target with bytes past ASCII is written as the request parser takes it" {
