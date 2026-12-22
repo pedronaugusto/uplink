@@ -482,6 +482,8 @@ pub fn switchToH2(run: *Run, io: Io, switched: *Response, lease: *Lease) H2Error
         return error.OutOfMemory;
     };
     lease.kind = .{ .h2 = up.h2 };
+    // Until the response holds it, the stream is the run's to finish.
+    errdefer up.h2.finish(io, up.stream);
     return run.receiveH2(io, up.h2, up.stream);
 }
 

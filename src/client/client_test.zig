@@ -1546,3 +1546,39 @@ test "an HTTP/2 connection with nothing but pings and settings waiting carries t
         }
     }.inSim, .{});
 }
+
+test "an upgraded request whose response never comes ends at its timeout, its stream finished" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            const Silent = struct {
+                /// Switches to HTTP/2, then says nothing in it.
+                fn answer(_: ?*anyopaque, request: Server.Request) Server.Answer {
+                    if (request.index != 0) return .{ .silent = true };
+                    return .{ .bytes = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n" };
+                }
+            };
+            const server = try Server.start(testing.allocator, io, .{ .answer = Silent.answer });
+            defer server.stop();
+            var url_buf: [64]u8 = undefined;
+            const url = server.url(&url_buf, "/");
+            const timeout: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(200), .clock = .awake } };
+            {
+                var client: Client = .init(testing.allocator, .{ .http2 = .upgrade });
+                defer client.deinit(io);
+                try expect.failure(error.TimedOut, client.send(io, .{ .url = url, .timeout = timeout }));
+                try expect.equal(0, client.stats().in_use);
+            }
+            {
+                // A client of its own: its first request is the one that asks.
+                var client: Client = .init(testing.allocator, .{ .http2 = .upgrade });
+                defer client.deinit(io);
+                var outgoing = try client.begin(io, .{ .method = .post, .url = url, .body = .{ .streamed = .{ .length = 4 } }, .timeout = timeout });
+                defer outgoing.deinit(io);
+                try outgoing.writer().writeAll("body");
+                try expect.failure(error.TimedOut, outgoing.finish(io));
+                try expect.equal(0, client.stats().in_use);
+            }
+        }
+    }.inSim, .{});
+}
