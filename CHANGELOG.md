@@ -63,6 +63,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - An HTTP/2 connection the server closed between requests is not used again, nor over plain TCP one it sent a GOAWAY on: the next request goes on a new connection, one whose body is streamed among them.
 - `Resolver.Cache` keeps an answer for its port alone where the resolver under it answers by port, as `Resolver.Static` does for an entry with one; a resolver of one's own says so with `Resolver.Interface.byPortFn`. A `Static` entry for one port leaves the HTTPS records of the name's other ports to the fallback.
 - `Dns` answers with the addresses of the family that has some when the other's question fails, A's as AAAA's; when neither has one, a question that failed is `NameServerFailure`, no longer `NoAddressReturned`.
+- `Dns` goes on to the next search domain where the name has no address in one, or its server fails, as the C library does, and says so only when none has an address.
 
 ## [0.11.3] - 2026-12-20
 

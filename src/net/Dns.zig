@@ -103,20 +103,33 @@ fn lookupFn(io: Io, interface: *Resolver.Interface, host: []const u8, port: u16,
     const d: *Dns = @alignCast(@fieldParentPtr("resolving", interface));
     var candidates = d.config.candidates(host);
     var name_buf: [dns.max_name]u8 = undefined;
+    // What a candidate that gave no address was, for when no other gives
+    // one: a name with no record of the family asked for, or a server's
+    // failure.
+    var no_address = false;
+    var server_failure = false;
     while (candidates.next(&name_buf)) |name| {
         const n = d.lookupName(io, name, port, family, out) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             error.InvalidName => return error.InvalidHostName,
             error.NoName => continue,
-            // SERVFAIL, REFUSED, an unreadable answer, or none, and why:
-            // reactor's one name for them, as `Resolver.lookup` gives it.
-            error.NoAnswer, error.NoServers, error.InvalidQuery, error.SendFailed, error.ReceiveFailed, error.TimedOut, error.StrayReplies, error.BadAnswer, error.Refused => return error.NameServerFailure,
+            // SERVFAIL, REFUSED or an unreadable answer is this name's own.
+            error.NoAnswer => {
+                server_failure = true;
+                continue;
+            },
+            // No answer, and why: reactor's one name for them, as
+            // `Resolver.lookup` gives it. The next name would wait as long
+            // for the same servers.
+            error.NoServers, error.InvalidQuery, error.SendFailed, error.ReceiveFailed, error.TimedOut, error.StrayReplies, error.BadAnswer, error.Refused => return error.NameServerFailure,
             error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
         };
+        if (n != 0) return out[0..n];
         // NOERROR with no record of the family asked for.
-        if (n == 0) return error.NoAddressReturned;
-        return out[0..n];
+        no_address = true;
     }
+    if (no_address) return error.NoAddressReturned;
+    if (server_failure) return error.NameServerFailure;
     // NXDOMAIN for every name the search list made.
     return error.UnknownHostName;
 }
@@ -749,6 +762,33 @@ test "search domains are tried as resolv.conf orders them" {
     try expect.equal(1, got.len);
 }
 
+test "a search domain where the name has no address, or whose server fails, leaves the next to be tried" {
+    const io = @import("../testing/io.zig").io();
+    var fake: FakeServer = undefined;
+    try fake.start(io);
+    defer fake.stop(io);
+    const servers = [_]IpAddress{fake.address};
+    var stub: Stub = .init(&servers, .{ .timeout = .literal("2s"), .attempts = 1 });
+    var out: [8]IpAddress = undefined;
+    for ([_][]const u8{ "search empty.test test\n", "search broken.test test\n" }) |config| {
+        var d: Dns = .{ .transport = stub.transport(), .config = .parse(config) };
+        const got = try d.resolver().lookup(io, "small", 80, .ip4, &out);
+        try expect.equal(1, got.len);
+        try expect.equalSlices(u8, &.{ 192, 0, 2, 1 }, &got[0].ip4.bytes);
+    }
+    // No candidate has an address: what one of them was is the answer, a
+    // name that exists before a server that failed.
+    for ([_]struct { []const u8, Resolver.LookupError }{
+        .{ "search empty.test\n", error.NoAddressReturned },
+        .{ "search broken.test\n", error.NameServerFailure },
+        .{ "search broken.test empty.test\n", error.NoAddressReturned },
+        .{ "search nowhere.test\n", error.UnknownHostName },
+    }) |case| {
+        var d: Dns = .{ .transport = stub.transport(), .config = .parse(case[0]) };
+        try expect.failure(case[1], d.resolver().lookup(io, "small", 80, .ip4, &out));
+    }
+}
+
 test "the system's configuration is read: its servers, at most three" {
     const io = @import("../testing/io.zig").io();
     var sys: System = undefined;
@@ -850,7 +890,9 @@ const FakeServer = struct {
         } else if (std.mem.eql(u8, name, "halffail.test")) {
             // NOERROR and no A record, and a failure for any other kind.
             if (kind != 1) flags |= 2;
-        } else if (std.mem.eql(u8, name, "servfail.test")) {
+        } else if (std.mem.eql(u8, name, "small.empty.test")) {
+            // NOERROR, and no record of any kind.
+        } else if (std.mem.eql(u8, name, "servfail.test") or std.mem.eql(u8, name, "small.broken.test")) {
             flags |= 2;
         } else if (std.mem.eql(u8, name, "refused.test")) {
             flags |= 5;
