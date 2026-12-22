@@ -290,6 +290,64 @@ fn conditionAlone(kind: Kind) !void {
     try expect.equal(@as(usize, 2), std.mem.count(u8, seen, "If-None-Match: \"B\"\r\n"));
 }
 
+/// An origin that answers only a request with an `Authorization`.
+const Guarded = struct {
+    fn answer(_: ?*anyopaque, request: Server.Request) Server.Answer {
+        if (Server.headerValue(request.head, "authorization") == null)
+            return .{ .bytes = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"r\"\r\nContent-Length: 0\r\n\r\n" };
+        return .{ .bytes = "HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\nContent-Length: 3\r\n\r\none" };
+    }
+};
+
+fn fillPassword(_: Io, _: *Credentials, _: Credentials.Query) Credentials.FillError!?Credentials.Secret {
+    return .{ .password = .{ .user = "a", .password = "b" } };
+}
+
+fn addAuthorization(_: Io, _: *Prepare, attempt: *Prepare.Attempt) Prepare.Error!void {
+    attempt.add(.{ .name = "Authorization", .value = "Bearer t" }) catch return error.PrepareFailed;
+}
+
+test "a shared cache stores no answer to a request sent with an Authorization, whoever added it" {
+    for (kinds) |kind| try authorizedNeverShared(kind);
+}
+
+fn authorizedNeverShared(kind: Kind) !void {
+    const io = test_io.io();
+    const gpa = testing.allocator;
+    const server = try Server.start(gpa, io, .{ .answer = Guarded.answer });
+    defer server.stop();
+    var f: Fixture = undefined;
+    try f.init(io, kind);
+    defer f.deinit(io);
+    f.cache.options.kind = .shared;
+    var buf: [64]u8 = undefined;
+    const url = server.url(&buf, "/guarded");
+    // The caller's own field, past any number of others.
+    var many: [81]std.http.Header = @splat(.{ .name = "X-Other", .value = "1" });
+    many[80] = .{ .name = "Authorization", .value = "Bearer t" };
+    var filling: Credentials = .{ .fillFn = fillPassword };
+    var preparing: Prepare = .{ .prepareFn = addAuthorization };
+    const Case = struct { options: Client.Options = .{}, headers: []const std.http.Header = &.{}, auth: ?Request.Auth = null };
+    for ([_]Case{
+        .{ .headers = &many },
+        .{ .auth = .{ .bearer = "t" } },
+        .{ .auth = .{ .basic = .{ .user = "a", .password = "b" } } },
+        .{ .options = .{ .credentials = &filling } },
+        .{ .options = .{ .prepare = &preparing } },
+    }) |case| {
+        var options = case.options;
+        options.cache = &f.cache;
+        var client: Client = .init(gpa, options);
+        defer client.deinit(io);
+        var response = try client.send(io, .{ .url = url, .headers = case.headers, .auth = case.auth });
+        defer response.deinit(io);
+        const body = try response.collect(gpa, io, .limited(64));
+        try expectGot(.{ .status = @backingInt(response.status), .cache = response.cache, .body = body }, 200, .miss, "one");
+        // Another program's client over the same cache asks without one.
+        try expectGot(try get(&f, io, url, &.{}), 401, .miss, "");
+    }
+}
+
 /// An origin whose answer varies by language.
 const Varying = struct {
     fn answer(_: ?*anyopaque, request: Server.Request) Server.Answer {
