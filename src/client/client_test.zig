@@ -1177,3 +1177,45 @@ test "an HTTP/2 response that declares a body and ends without it fails its requ
         }
     }.inSim, .{});
 }
+
+/// Ask for `url` and read one byte of each answer.
+fn tasteEach(client: *Client, url: []const u8, count: usize) !void {
+    const io = test_io.io();
+    for (0..count) |_| {
+        var response = try client.send(io, .{ .url = url });
+        defer response.deinit(io);
+        try expect.equal(@as(u8, 'x'), try response.reader(io).takeByte());
+    }
+}
+
+test "responses dropped half read leave an HTTP/2 connection its whole window" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
+            defer listener.deinit(io);
+            var client: Client = .init(testing.allocator, .{ .http2 = .prior_knowledge });
+            defer client.deinit(io);
+            var buf: [64]u8 = undefined;
+            const url = try std.mem.print(&buf, "http://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
+            const frame: [16 << 10]u8 = @splat('x');
+            // Twice what the client's window for the connection holds, all
+            // but a buffer of each frame left.
+            const limits: RawServer.h2.Connection.Limits = .{};
+            const count = 2 * limits.connection_window.raw() / frame.len;
+            var tasting = io.concurrent(tasteEach, .{ &client, url, count }) catch return error.SkipZigTest;
+            defer tasting.cancel(io) catch {};
+            var server: RawServer = undefined;
+            try server.accept(&listener, .{});
+            defer server.close();
+            for (0..count) |_| {
+                const id = try server.request();
+                try server.respond(id, &.{.{ .name = ":status", .value = "200" }}, false);
+                try expect.equal(frame.len, try server.proto.writeData(&server.writer.interface, id, &frame, true));
+                try server.writer.interface.flush();
+                server.proto.release(id);
+            }
+            try tasting.await(io);
+        }
+    }.inSim, .{});
+}

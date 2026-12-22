@@ -24,7 +24,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A request canceled just as a full route gives it a connection is canceled at its next wait, where it ran on to its end.
 - Over a named pipe, an HTTP/2 connection waits for its streams' answers however long they take, as over a socket, and a client's low-speed limit counts its reads.
 - An HTTP/2 header block past the field or size limit is read to its end before its stream is refused, so the connection's HPACK table stays the peer's and the blocks after it decode as they were written. `wire.hpack.Decoder.decode` does so for any caller.
-- Data no HTTP/2 stream takes goes back to the connection's window once, its padding with it.
+- Data no HTTP/2 stream takes, and what a handler or a response's reader left unread, goes back to the connection's window once, its padding with it: a connection's uploads and downloads go on however many were left before their end.
 - HTTP/2 streams an end resets for its peer's errors count against `wire.h2.Connection.Limits.max_resets` with those the peer resets itself, and a peer that leaves more than 1 MiB of answers unread has its connection ended.
 - Frames under way to an HTTP/2 stream this end reset are dropped, their data given back: they drew a reset each, and a trailer section the end of the connection.
 - A client's HTTP/2 connection that has used its last stream identifier is retired as one its server is leaving, and the next request opens another. `wire.h2.Connection.opens` says whether a connection may still open streams.

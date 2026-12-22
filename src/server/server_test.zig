@@ -2710,3 +2710,43 @@ test "a client that reads no answer to what it sends has its connection ended, h
         }
     }.inSim, .{});
 }
+
+/// Answer `/echo` with the body, and anything else with a 404 that leaves
+/// its body unread, once some of it has come.
+fn echoOrNotFound(io: Io, request: *Request, response: *Response) anyerror!void {
+    if (std.mem.eql(u8, request.path, "/echo")) return h2Echo(io, request, response);
+    _ = try request.stream.?.awaitReadable(io, .fromSeconds(1));
+    try io.sleep(.fromMilliseconds(5), .awake);
+    response.status = .not_found;
+    try response.send(io, "");
+}
+
+test "bodies no handler reads leave an HTTP/2 connection its whole window" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const running = try Running.start(testing.allocator, .{ .h2c = .only }, .of(echoOrNotFound));
+            defer running.stop();
+            var client: RawClient = undefined;
+            try client.connect(running, .{});
+            defer client.close();
+            // The server's settings and the connection's window first.
+            while (client.proto.send_window == 65535 or !client.proto.remote_known) _ = try client.next();
+            const body = try testing.allocator.alloc(u8, 200 << 10);
+            defer testing.allocator.free(body);
+            @memset(body, 'x');
+            // Twice the window in all, none of it read.
+            const window: usize = @intCast(client.proto.send_window);
+            for (0..2 * window / body.len) |_| {
+                const id = try client.request("POST", "/none", &.{}, false);
+                try client.data(id, body, true);
+                try expect.equal(@as(u10, 404), (try client.answer(id)).status);
+                client.proto.release(id);
+            }
+            const id = try client.request("POST", "/echo", &.{}, false);
+            try client.data(id, body, true);
+            const answer = try client.answer(id);
+            try expect.equal(@as(u10, 200), answer.status);
+            try expect.equal(body.len, answer.len);
+        }
+    }.inSim, .{});
+}

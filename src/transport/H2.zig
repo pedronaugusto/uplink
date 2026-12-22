@@ -752,6 +752,11 @@ pub fn finish(h: *H2, io: Io, st: *Stream) void {
             };
         }
         shared.proto.release(st.id);
+        // Data the exchange left unread: no one will take it, and the
+        // connection's window is the other streams' too.
+        if (st.recv_len != 0 and shared.failure == null) shared.proto.giveBack(shared.outbox.writer(), null, st.recv_len) catch {
+            shared.failure = .{ .io = h.conn.writeError() };
+        };
         for (shared.streams.items, 0..) |s, i| if (s == st) {
             _ = shared.streams.swapRemove(i);
             break;

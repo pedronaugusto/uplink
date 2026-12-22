@@ -410,6 +410,14 @@ fn finish(session: *Session, st: *Stream) void {
         if (shared.conn.stream(st.id)) |s| {
             if (s.state == .closed) shared.conn.release(st.id) else if (st.recv_end or st.reset_code != null) shared.conn.release(st.id);
         }
+        // Data the handler left unread: no one will take it, and the
+        // connection's window is the other streams' too.
+        if (st.recv_len != 0 and !shared.closed) {
+            shared.conn.giveBack(Session.out(shared), null, st.recv_len) catch {
+                shared.closed = true;
+            };
+            session.post(shared);
+        }
     }
     pool.release(io, st.head_buffer);
     if (st.trailer_buffer.len != 0) pool.release(io, st.trailer_buffer);
