@@ -181,7 +181,8 @@ fn lookupName(d: *const Dns, io: Io, name: []const u8, port: u16, family: ?IpAdd
         // A name that does not exist has no record of either family: where
         // A's question failed, AAAA's answer says so for both.
         if (a_found == .no_name or (a_failure != null and aaaa_found == .no_name)) return error.NoName;
-        if (a_failure orelse aaaa_failure) |failure| return failure;
+        if (a_failure) |failure| return failure;
+        if (aaaa_failure) |failure| return failure;
     }
     // IPv6 first, the IPv4 after them, as many as fit.
     const keep_four = @min(four, out.len -| six);
