@@ -134,6 +134,29 @@ fn partNeverStored(kind: Kind) !void {
     try expect.equal(@as(u64, 2), never.requests.load(.monotonic).raw());
 }
 
+test "a coded body read to its end is stored, though its chunks end after the coding does" {
+    const io = test_io.io();
+    // `one` as zlib, whose decoder stops at the checksum, before the last chunk.
+    const server = try Server.start(testing.allocator, io, Server.fixed("HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\nContent-Encoding: deflate\r\nTransfer-Encoding: chunked\r\n\r\n" ++
+        "b\r\n" ++ "\x78\xda\xcb\xcf\x4b\x05\x00\x02\x91\x01\x43" ++ "\r\n0\r\n\r\n"));
+    defer server.stop();
+    var f: Fixture = undefined;
+    try f.init(io, .memory);
+    defer f.deinit(io);
+    var client: Client = .init(testing.allocator, .{ .cache = &f.cache });
+    defer client.deinit(io);
+    var buf: [64]u8 = undefined;
+    for ([_]Response.CacheStatus{ .miss, .hit }) |said| {
+        var response = try client.send(io, .{ .url = server.url(&buf, "/coded") });
+        defer response.deinit(io);
+        const body = try response.collect(testing.allocator, io, .limited(64));
+        defer testing.allocator.free(body);
+        try testing.expectEqualStrings("one", body);
+        try expect.equal(said, response.cache);
+    }
+    try expect.equal(@as(u64, 1), server.requests.load(.monotonic).raw());
+}
+
 /// An origin with an entity tag: a 200 stale at once, then 304s to a
 /// request that names its tag, each with a new field and a lifetime.
 const Validating = struct {

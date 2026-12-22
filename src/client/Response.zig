@@ -125,8 +125,10 @@ pub const Tee = struct {
 fn teeStream(r: *Io.Reader, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
     const t: *Tee = @fieldParentPtr("interface", r);
     const dest = limit.slice(try w.writableSliceGreedy(1));
-    const n = t.source.readSliceShort(dest) catch return error.ReadFailed;
-    if (n == 0) return error.EndOfStream;
+    // One read, passed on as it comes: filling `dest` would wait for what a
+    // body that streams has not sent yet.
+    var into = [_][]u8{dest};
+    const n = try t.source.readVec(&into);
     if (!t.dropped) {
         const kept = t.cache.store.append(t.io, t.writing, dest[0..n]) catch false;
         if (!kept) t.dropped = true;
@@ -351,6 +353,7 @@ fn streamError(st: *const H2.Stream) ReadError {
 /// pool's `drain` (its bytes, by its time), and nothing said to close it.
 pub fn deinit(r: *Response, io: Io) void {
     if (r.tee) |*t| {
+        if (!t.dropped) r.readFramingEnd(io, t);
         // Kept only when the body ended whole, every byte of it through the
         // tee, and the store took all of it; before a drain reads the rest
         // past it.
@@ -444,6 +447,37 @@ pub fn releaseHead(r: *Response, io: Io) void {
     aegis.assert.invariant(r.decoder == null, "r.decoder == null");
     r.ctx.buffers.release(io, r.head_buffer);
     r.* = undefined;
+}
+
+/// A coding may end before the framing that carries it does, and its
+/// decoder then reads no further: read on through the tee to the body's
+/// end, within the drain's time, once the decoder is at its own.
+fn readFramingEnd(r: *Response, io: Io, t: *Tee) void {
+    const decoded = r.decoded orelse return;
+    if (r.body.state.current() != .reading) return;
+    // A known length ends with its last byte: there is more of this one.
+    if (r.body.framing == .length) return;
+    const until = Io.Clock.awake.now(io).addDuration(span.toIo(r.pool.options.drain.time));
+    if (r.conn) |c| c.drainBy(until);
+    if (r.stream) |st| if (st.read_deadline == null or span.before(until, st.read_deadline.?)) {
+        st.read_deadline = until;
+    };
+    const before = r.canceled();
+    // A byte from the decoder, or one after its stream, and the body was
+    // read in part; a read that fails leaves it unended too. Either way the
+    // body is not done, and its variant not kept.
+    var byte: [1]u8 = undefined;
+    const more = decoded.readSliceShort(&byte) catch 1;
+    if (more == 0) _ = t.interface.readSliceShort(&byte) catch 0;
+    // As in `drain`: a cancel met here stays asked for.
+    if (!before and r.canceled()) io.recancel();
+}
+
+/// Whether a read of the body met a cancel.
+fn canceled(r: *const Response) bool {
+    if (r.conn) |c| return c.failed() == .canceled;
+    if (r.stream) |st| if (st.read_failure) |e| return e == error.Canceled;
+    return false;
 }
 
 /// Read what is left of the body, as it came, within the pool's `drain`,

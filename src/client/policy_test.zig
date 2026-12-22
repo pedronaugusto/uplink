@@ -11,6 +11,7 @@ const testing = std.testing;
 const expect = @import("shakedown").expect;
 const test_io = @import("../testing/io.zig");
 const shakedown = @import("shakedown");
+const Cache = @import("Cache.zig");
 const Client = @import("Client.zig");
 const CookieJar = @import("CookieJar.zig");
 const Credentials = @import("Credentials.zig");
@@ -936,6 +937,32 @@ test "a Unix socket carries requests for any host, which the Host field still na
             defer gpa.free(seen);
             try testing.expect(std.mem.find(u8, seen, "Host: docker.local\r\n") != null);
             try expect.equal(@as(u64, 1), client.stats().connections_opened);
+        }
+    }.inSim, .{});
+}
+
+test "an event of a response on its way into the cache is read as it comes" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            // One event, then nothing: the connection stays open.
+            const server = try Server.start(gpa, io, Server.fixedAnswer(.{
+                .bytes = "HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\nb\r\ndata: one\n\n\r\n",
+                .echo = true,
+            }));
+            defer server.stop();
+            var memory: Cache.Memory = .init(gpa, .literal("1MiB"));
+            defer memory.deinit(io);
+            var cache: Cache = .init(memory.store(), .{});
+            var client: Client = .init(gpa, .{ .cache = &cache, .timeouts = .{ .activity = .literal("1s") } });
+            defer client.deinit(io);
+            var buf: [64]u8 = undefined;
+            var response = try client.send(io, .{ .url = server.url(&buf, "/events") });
+            defer response.deinit(io);
+            var data: [64]u8 = undefined;
+            var events: sse.Reader = .init(response.readEnd(io), &data);
+            try testing.expectEqualStrings("one", (try events.next()).?.data);
         }
     }.inSim, .{});
 }
