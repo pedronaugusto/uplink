@@ -12,7 +12,8 @@ pub const Response = @import("server/Response.zig");
 /// Routes requests to handlers by pattern, as Go 1.22's `ServeMux`.
 pub const Router = @import("server/Router.zig");
 /// A router whose patterns are known at compile time: a conflict is a
-/// compile error, and captures are typed.
+/// compile error, captures are typed, and so is the state its handlers
+/// share.
 pub const Routes = @import("server/routes.zig").Routes;
 /// The typed captures of a comptime route's pattern.
 pub const Captures = @import("server/routes.zig").Captures;
@@ -29,6 +30,7 @@ test {
     _ = Pattern;
     _ = Files;
     _ = @import("server/routes.zig");
+    _ = @import("server/routes_test.zig");
     _ = Handler;
     _ = @import("server/Connection.zig");
     _ = @import("server/Context.zig");

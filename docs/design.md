@@ -432,6 +432,10 @@ the lock, and say so where they are declared.
   time, the more specific first, and matched in that order with every
   literal comparison unrolled; a handler's captures are a struct made from
   its pattern.
+- **A handler's state is of its own type.** `Router.addFor` binds a function
+  to the context it takes first, in the router's arena, and `Routes` is a type
+  made for a context whose values each hold one, so one table serves two
+  states and no handler reaches for a global.
 - **Both routers answer alike.** `Router.dispatch` does the cleaning
   redirects, the subtree redirect, the 405 with `Allow` and the 404 for any
   table with `find`, `run` and `notFound`.

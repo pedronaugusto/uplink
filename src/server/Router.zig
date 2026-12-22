@@ -133,6 +133,27 @@ pub fn add(r: *Router, pattern: []const u8, target: *Handler) AddError!void {
     try node.here.append(a, route);
 }
 
+/// Route requests `pattern` matches to `function`, called with `context`
+/// first: a pointer to the program's own state, say, which outlives the
+/// router. The binding of the two is in the router's arena. The server
+/// calls `function` from many tasks at once: what it changes through
+/// `context` it guards.
+pub fn addFor(r: *Router, pattern: []const u8, context: anytype, comptime function: fn (@TypeOf(context), Io, *Request, *Response) anyerror!void) AddError!void {
+    const Context = @TypeOf(context);
+    const Binding = struct {
+        context: Context,
+        handling: Handler = .{ .handleFn = call },
+
+        fn call(h: *Handler, io: Io, request: *Request, response: *Response) anyerror!void {
+            const b: *const @This() = @alignCast(@fieldParentPtr("handling", h));
+            return function(b.context, io, request, response);
+        }
+    };
+    const binding = try r.arena.allocator().create(Binding);
+    binding.* = .{ .context = context };
+    return r.add(pattern, &binding.handling);
+}
+
 fn rootFor(r: *Router, host: ?[]const u8) Allocator.Error!*Node {
     const h = host orelse return &r.any_host;
     for (r.hosts.items) |*t| if (std.ascii.eqlIgnoreCase(t.host, h)) return &t.root;
@@ -317,24 +338,24 @@ pub fn serve(r: *const Router, io: Io, request: *Request, response: *Response) a
     return dispatch(r, io, request, response);
 }
 
-/// The router's side of `dispatch`.
+/// Private: the router's side of `dispatch`.
 pub fn find(r: *const Router, method: Method, host: []const u8, path: []const u8, allowed: *Allowed) ?Match {
     return r.match(method, host, path, allowed);
 }
 
-/// Call the handler `found` names, its captures in `request.params`.
+/// Private: call the handler `found` names, its captures in `request.params`.
 pub fn run(_: *const Router, found: Match, io: Io, request: *Request, response: *Response) anyerror!void {
     try capture(io, request, found.route.pattern.segments, found.values[0..found.len]);
     return found.route.handler.handle(io, request, response);
 }
 
-/// What a request no pattern matches gets.
+/// Private: what a request no pattern matches gets.
 pub fn notFound(r: *const Router, io: Io, request: *Request, response: *Response) anyerror!void {
     if (r.not_found) |h| return h.handle(io, request, response);
     return plain(io, response, .not_found, "not found\n");
 }
 
-/// Answer `request` as a router does, whichever router `table` is: a
+/// Private: answer `request` as a router does, whichever router `table` is: a
 /// value with `find`, `run` and `notFound` as `Router` has them. A path
 /// that is not clean is redirected to its clean form, one with a broken
 /// escape is a 400, one that names a subtree without its `/` is
@@ -405,8 +426,8 @@ fn redirect(io: Io, request: *const Request, response: *Response, path: []const 
     return plain(io, response, response.status, "");
 }
 
-/// The values captured for `segments`' wildcards, their escapes undone,
-/// in `request.params`.
+/// Private: the values captured for `segments`' wildcards, their escapes
+/// undone, in `request.params`.
 pub fn capture(io: Io, request: *Request, segments: []const Pattern.Segment, values: []const []const u8) error{OutOfMemory}!void {
     if (values.len == 0) return;
     var need: usize = 0;

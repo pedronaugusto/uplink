@@ -63,22 +63,25 @@ const uplink = @import("uplink");
 // Any `std.Io`: here a reactor runtime's, the evented one.
 const io = runtime.io();
 
-// A server: patterns with Go 1.22's semantics, routed to handlers,
-// each given the request, with what the router captured, and the
-// response that answers it.
-const Echo = struct {
-    fn handle(hio: Io, request: *uplink.server.Request, response: *uplink.server.Response) anyerror!void {
+// A server: patterns with Go 1.22's semantics, routed to functions,
+// each given the program's own state, the request, with what the
+// router captured, and the response that answers it.
+const App = struct {
+    greeting: []const u8,
+
+    fn echo(app: *const @This(), hio: Io, request: *uplink.server.Request, response: *uplink.server.Response) anyerror!void {
         var buffer: [256]u8 = undefined;
         const body = try request.reader(hio).readSliceShort(&buffer);
         try response.header("Content-Type", "text/plain");
         const w = try response.writer(hio);
-        try w.print("{s}: {s}", .{ request.param("name").?, buffer[0..body] });
+        try w.print("{s} {s}: {s}", .{ app.greeting, request.param("name").?, buffer[0..body] });
         try response.end(hio);
     }
 };
+const app: App = .{ .greeting = "from" };
 var router: uplink.server.Router = .init(gpa);
 defer router.deinit();
-try router.add("POST /echo/{name}", .of(Echo.handle));
+try router.addFor("POST /echo/{name}", &app, App.echo);
 var server: uplink.Server = .init(gpa, .{ .compression = .{ .codecs = uplink.Server.offer(&.{ .zstd, .gzip }) } }, router.handler());
 defer server.deinit(io);
 var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
@@ -121,7 +124,7 @@ defer response.deinit(io);
 std.debug.assert(response.status == .ok);
 const body = try response.collect(gpa, io, .limited(1 << 20));
 defer gpa.free(body);
-std.debug.assert(std.mem.eql(u8, body, "ping: hello"));
+std.debug.assert(std.mem.eql(u8, body, "from ping: hello"));
 ```
 <!-- END GENERATED -->
 
@@ -321,7 +324,10 @@ is not clean or names a subtree without its `/` is redirected, and segments
 are matched with their escapes undone. Patterns live in a tree of segments,
 and a match allocates nothing. `server.Routes` takes the patterns at compile
 time: a conflict is a compile error, and each handler takes its captures as
-a struct, so `captures.id` exists or the program does not build.
+a struct, so `captures.id` exists or the program does not build. A handler
+that needs the program's state is given it by its own type: `Router.addFor`
+routes to a function with the context it takes first, and `Routes` is made for
+one.
 `OPTIONS *` is answered 200, and a `CONNECT` to a host and port 405. An
 extended `CONNECT` (a WebSocket over HTTP/2) is routed by its path as
 method `CONNECT`, so a WebSocket route that takes both versions is added

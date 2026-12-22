@@ -1004,7 +1004,7 @@ test "comptime routes serve with typed captures, their escapes undone" {
     try test_io.simulated(struct {
         fn inSim() !void {
             const gpa = testing.allocator;
-            const routes = server_ns.Routes(.{.{ "GET /files/{name}/{rest...}", file }});
+            var routes: server_ns.Routes(void, .{.{ "GET /files/{name}/{rest...}", file }}) = .init({});
             const running = try Running.start(gpa, .{}, routes.handler());
             defer running.stop();
             const got = try running.raw(gpa, "GET /files/a%20b/c/d%2Fe HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
