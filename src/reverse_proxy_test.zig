@@ -236,6 +236,23 @@ test "a HEAD comes back with the length a GET would have" {
     }.inSim, .{});
 }
 
+test "a HEAD whose upstream says no length comes back saying none" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            var f: Fixture = undefined;
+            try f.start(.of(chunked), "", .{ .upstream = undefined });
+            defer f.stop();
+            const got = try f.front.raw(gpa, "HEAD / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+            defer gpa.free(got);
+            try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 200 OK\r\n"));
+            try testing.expect(std.mem.find(u8, got, "Content-Length:") == null);
+            // The head is all there is.
+            try expect.equal(@as(?usize, got.len - 4), std.mem.find(u8, got, "\r\n\r\n"));
+        }
+    }.inSim, .{});
+}
+
 /// Answer with the body's bytes as they came, under the coding they came
 /// in, and say what `Accept-Encoding` asked for.
 fn coded(io: Io, request: *Request, response: *Response) anyerror!void {

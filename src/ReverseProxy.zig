@@ -314,6 +314,9 @@ fn answerWith(io: Io, response: *Response, upstream: *ClientResponse) Error!void
         if (length != null and !announced) return error.TrailerAfterLength;
         for (t.fields) |f| response.trailer(f.name, f.value) catch |err| return sendFailed(err);
     }
+    // A HEAD's answer with no length declared goes as a streamed body's head
+    // does: ended with nothing written, it would say the length is zero.
+    if (response.head_only and (length == null or announced)) response.flush(io) catch |err| return sendFailed(err);
     response.end(io) catch |err| return sendFailed(err);
 }
 
