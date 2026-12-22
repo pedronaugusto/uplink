@@ -387,6 +387,7 @@ fn outboundFields(arena: Allocator, request: *const Request, out: *std.ArrayList
     const h = &request.headers;
     try out.ensureTotalCapacity(arena, h.count() + 3);
     var offers_codings = false;
+    var cookies = false;
     for (h.fields) |f| {
         if (std.ascii.eqlIgnoreCase(f.name, "te")) {
             // `trailers` is the one element that reaches past a hop: it
@@ -397,6 +398,11 @@ fn outboundFields(arena: Allocator, request: *const Request, out: *std.ArrayList
         if (hopByHop(h, f.name)) continue;
         if (std.ascii.eqlIgnoreCase(f.name, "host") or std.ascii.eqlIgnoreCase(f.name, "content-length") or
             std.ascii.eqlIgnoreCase(f.name, "expect")) continue;
+        if (std.ascii.eqlIgnoreCase(f.name, "cookie")) {
+            if (!cookies) out.appendAssumeCapacity(.{ .name = f.name, .value = try joinedCookie(arena, h) });
+            cookies = true;
+            continue;
+        }
         if (std.ascii.eqlIgnoreCase(f.name, "accept-encoding")) offers_codings = true;
         out.appendAssumeCapacity(.{ .name = f.name, .value = f.value });
     }
@@ -408,6 +414,14 @@ fn outboundFields(arena: Allocator, request: *const Request, out: *std.ArrayList
         try out.append(arena, .{ .name = "Connection", .value = "Upgrade" });
         try out.append(arena, .{ .name = "Upgrade", .value = protocol });
     }
+}
+
+/// The request's cookies as one field's value: HTTP/2 lets a client send
+/// them in several, which are one again before they go on (RFC 9113 §8.2.3).
+fn joinedCookie(arena: Allocator, h: *const fields.Headers) error{OutOfMemory}![]const u8 {
+    var pieces: std.ArrayList([]const u8) = .empty;
+    for (h.fields) |f| if (std.ascii.eqlIgnoreCase(f.name, "cookie")) try pieces.append(arena, f.value);
+    return std.mem.join(arena, "; ", pieces.items);
 }
 
 /// The protocol an HTTP/1.1 request asks its connection to switch to,

@@ -462,7 +462,8 @@ the lock, and say so where they are declared.
   `Proxy-Connection`, `TE` (except `trailers`), `Trailer`,
   `Transfer-Encoding`, `Upgrade`, `Proxy-Authenticate` and
   `Proxy-Authorization` (RFC 9110 §7.6.1). `Host` and `Content-Length` are
-  each side's to write. The proxy appends itself to `Forwarded` (RFC 7239:
+  each side's to write. A `Cookie` an HTTP/2 client sent in several fields
+  goes on as one (RFC 9113 §8.2.3). The proxy appends itself to `Forwarded` (RFC 7239:
   `for`, `host`, `proto`), after any element the request carried.
 - **Bytes pass as they came.** The request's body is read with its codings
   on (`Request.rawReader`) and sent with the length the server holds it to

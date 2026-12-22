@@ -158,6 +158,32 @@ test "a request goes upstream under the upstream's path, its connection's fields
     }.inSim, .{});
 }
 
+test "a Cookie sent in pieces goes upstream as one field, where the first piece was" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            var f: Fixture = undefined;
+            try f.start(.of(describe), "", .{ .upstream = undefined });
+            defer f.stop();
+            const front = try Running.start(gpa, .{ .h2c = .alongside_http1 }, &f.proxy.handler);
+            defer front.stop();
+            var client: Client = .init(gpa, .{ .http2 = .prior_knowledge });
+            defer client.deinit(io);
+            var buf: [64]u8 = undefined;
+            const seen = try sent(gpa, &client, io, .{ .url = front.url(&buf, "/"), .headers = &.{
+                .{ .name = "cookie", .value = "a=1" },
+                .{ .name = "x-between", .value = "1" },
+                .{ .name = "cookie", .value = "b=2; c=3" },
+                .{ .name = "cookie", .value = "sid=xyz" },
+            } });
+            defer gpa.free(seen);
+            try testing.expect(std.mem.find(u8, seen, "cookie: a=1; b=2; c=3; sid=xyz\nx-between: 1\n") != null);
+            try expect.equal(@as(usize, 1), std.mem.count(u8, seen, "cookie: "));
+        }
+    }.inSim, .{});
+}
+
 /// A chunked body in two flushed pieces, with a trailer.
 fn chunked(io: Io, _: *Request, response: *Response) anyerror!void {
     try response.header("Connection", "X-Upstream-Hop");
