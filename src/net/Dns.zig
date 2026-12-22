@@ -136,31 +136,56 @@ fn lookupName(d: *const Dns, io: Io, name: []const u8, port: u16, family: ?IpAdd
     var v6: [reactor.net.max_addresses]IpAddress = undefined;
     const half = @min(out.len, v6.len);
     var aaaa_task = io.concurrent(ask, .{ d, io, name, dns.Type.aaaa, port, v6[0..half] }) catch null;
-    const a_found = d.ask(io, name, .a, port, out) catch |err| {
-        // This name's lookup failed: the other family's question is
-        // canceled, and whatever it found, this failure is the answer.
-        if (aaaa_task) |*t| return if (t.cancel(io)) |_| err else |_| err;
-        return err;
+    // One family failing leaves the other's answer; it is the lookup's
+    // failure when the other has no address.
+    var a_failure: ?NameError = null;
+    const a_found: Found = d.ask(io, name, .a, port, out) catch |err| a: {
+        if (!familysOwn(err)) {
+            // The lookup is over: the other family's question is canceled,
+            // and whatever it found, this is the answer.
+            if (aaaa_task) |*t| return if (t.cancel(io)) |_| err else |_| err;
+            return err;
+        }
+        a_failure = err;
+        break :a .{ .addresses = 0 };
     };
-    const aaaa_found: NameError!Found = if (aaaa_task) |*t| t.await(io) else d.ask(io, name, .aaaa, port, v6[0..half]);
-    const six: usize = switch (aaaa_found catch |err| switch (err) {
-        // One family failing leaves the other's answer.
-        error.NoAnswer, error.NoServers, error.InvalidQuery, error.SendFailed, error.ReceiveFailed, error.TimedOut, error.StrayReplies, error.BadAnswer, error.Refused => Found{ .addresses = 0 },
-        else => |e| return e,
-    }) {
+    var aaaa_failure: ?NameError = null;
+    const aaaa_asked: NameError!Found = if (aaaa_task) |*t| t.await(io) else d.ask(io, name, .aaaa, port, v6[0..half]);
+    const aaaa_found: Found = aaaa_asked catch |err| aaaa: {
+        if (!familysOwn(err)) return err;
+        aaaa_failure = err;
+        break :aaaa .{ .addresses = 0 };
+    };
+    const six: usize = switch (aaaa_found) {
         .addresses => |n| n,
         .no_name => 0,
     };
     const four: usize = switch (a_found) {
         .addresses => |n| n,
-        .no_name => if (six == 0) return error.NoName else 0,
+        .no_name => 0,
     };
+    if (six == 0 and four == 0) {
+        // A name that does not exist has no record of either family: where
+        // A's question failed, AAAA's answer says so for both.
+        if (a_found == .no_name or (a_failure != null and aaaa_found == .no_name)) return error.NoName;
+        if (a_failure orelse aaaa_failure) |failure| return failure;
+    }
     // IPv6 first, the IPv4 after them, as many as fit.
     const keep_four = @min(four, out.len -| six);
     @memmove(out[@min(six, out.len)..][0..keep_four], out[0..keep_four]);
     const keep_six = @min(six, out.len);
     @memcpy(out[0..keep_six], v6[0..keep_six]);
     return keep_six + keep_four;
+}
+
+/// Whether a question's failure is its own family's: the server's, or the
+/// exchange's, where the other family's question may be answered. The rest
+/// end the lookup.
+fn familysOwn(err: NameError) bool {
+    return switch (err) {
+        error.NoAnswer, error.NoServers, error.InvalidQuery, error.SendFailed, error.ReceiveFailed, error.TimedOut, error.StrayReplies, error.BadAnswer, error.Refused => true,
+        error.InvalidName, error.NoName, error.ConcurrencyUnavailable, error.Canceled => false,
+    };
 }
 
 /// One question: `name`'s records of `kind`, the addresses in `out`.
@@ -611,6 +636,27 @@ test "a lookup's failure is named by what the server said" {
     try expect.failure(error.NameServerFailure, r.lookup(io, "refused.test", 80, null, &out));
 }
 
+test "one family's failure leaves the other's addresses, and is the answer when it has none" {
+    const io = @import("../testing/io.zig").io();
+    var fake: FakeServer = undefined;
+    try fake.start(io);
+    defer fake.stop(io);
+    const servers = [_]IpAddress{fake.address};
+    var stub: Stub = .init(&servers, .{ .timeout = .literal("2s"), .attempts = 1 });
+    var d: Dns = .{ .transport = stub.transport() };
+    const r = d.resolver();
+    var out: [8]IpAddress = undefined;
+    // SERVFAIL for one, an address for the other.
+    const six = try r.lookup(io, "six.test", 80, null, &out);
+    try expect.equal(1, six.len);
+    try std.testing.expect(six[0] == .ip6);
+    const four = try r.lookup(io, "fourfail.test", 80, null, &out);
+    try expect.equal(1, four.len);
+    try std.testing.expect(four[0] == .ip4);
+    // SERVFAIL for one, no record of the other.
+    try expect.failure(error.NameServerFailure, r.lookup(io, "halffail.test", 80, null, &out));
+}
+
 test "a server that never answers fails the lookup at the stub's timeout" {
     const io = @import("../testing/io.zig").io();
     var fake: FakeServer = undefined;
@@ -717,8 +763,8 @@ test "the system's configuration is read: its servers, at most three" {
 
 /// A name server on loopback for the tests, over UDP: `small.test` has an A
 /// and an AAAA record and an HTTPS record; `big.test` comes truncated, as an
-/// answer too long for a datagram; any other name does not exist. Its port
-/// is the one the system gives a datagram socket, with no TCP listener to
+/// answer too long for a datagram; `answer` names a few more; any other name
+/// does not exist. Its port is the one the system gives a datagram socket, with no TCP listener to
 /// share it: a port given to one protocol can be one Windows excludes for
 /// the other, and a bind there is refused as access denied. `FakeTcpServer`
 /// answers over TCP on a port of its own.
@@ -789,6 +835,21 @@ const FakeServer = struct {
                 records[0] = "\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\xc0\x00\x02\x04";
                 n = 1;
             }
+        } else if (std.mem.eql(u8, name, "six.test")) {
+            // An AAAA record, and a failure for any other kind.
+            if (kind == 28) {
+                records[0] = "\xc0\x0c\x00\x1c\x00\x01\x00\x00\x00\x3c\x00\x10\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x06";
+                n = 1;
+            } else flags |= 2;
+        } else if (std.mem.eql(u8, name, "fourfail.test")) {
+            // An A record, and a failure for any other kind.
+            if (kind == 1) {
+                records[0] = "\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\xc0\x00\x02\x04";
+                n = 1;
+            } else flags |= 2;
+        } else if (std.mem.eql(u8, name, "halffail.test")) {
+            // NOERROR and no A record, and a failure for any other kind.
+            if (kind != 1) flags |= 2;
         } else if (std.mem.eql(u8, name, "servfail.test")) {
             flags |= 2;
         } else if (std.mem.eql(u8, name, "refused.test")) {
