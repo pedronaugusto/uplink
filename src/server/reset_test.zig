@@ -86,6 +86,6 @@ test "a handler failing after 20 KB over HTTP/1.0 is a reset to its client" {
 
         // A cut one never does: the client's socket reads the reset.
         try expect.failure(error.ReadFailed, ask(port, trust, "/cut", &cause));
-        try expect.equal(error.ConnectionResetByPeer, cause);
+        try expect.equal(@as(?Io.net.Stream.Reader.Error, error.ConnectionResetByPeer), cause);
     }
 }
