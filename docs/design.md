@@ -129,7 +129,7 @@ the lock, and say so where they are declared.
   where request smuggling lives, so the grammar is held to the RFC in one
   place: a status is three digits, a `Content-Length` is digits only, `Connection`
   and `Transfer-Encoding` are read as the lists RFC 9110 defines, a chunk size is
-  hex digits and overflow-checked, a chunk extension is skipped under a cap
+  at most sixteen hex digits, a chunk extension is skipped under a cap
   (4 KiB), and a head is capped (64 KiB). Heads are parsed in place, lines found
   thirty-two bytes at a time, values checked for control characters sixteen at
   a time, and the twenty names the client reads indexed once, so a lookup of

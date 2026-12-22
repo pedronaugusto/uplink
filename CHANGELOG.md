@@ -66,6 +66,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Dns` goes on to the next search domain where the name has no address in one, or its server fails, as the C library does, and says so only when none has an address.
 - A request sent with `Upgrade: h2c` whose response fails after the 101 leaves no stream behind on the HTTP/2 connection.
 - A chunked request's trailer section is read as strictly as its head: each line a field ended by CRLF, with no fold, bare LF or control character, or the body is malformed (a 400).
+- A chunk's size line is bounded: at most sixteen hex digits, leading zeros included, and 4 KiB of whitespace after them, on a client's responses and a server's requests alike.
 
 ## [0.11.3] - 2026-12-20
 

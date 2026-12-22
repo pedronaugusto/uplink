@@ -411,8 +411,8 @@ pub const ChunkedDecoder = struct {
     lenience: Lenience = .response,
     /// Data bytes left in the current chunk, or the size being read.
     remaining: u64 = 0,
-    /// Digits of the size read so far, or bytes of the current extension
-    /// or trailer line.
+    /// Digits of the size read so far, or bytes of the whitespace after it
+    /// or of the current extension.
     count: u32 = 0,
     /// Trailer bytes so far.
     trailer_len: u32 = 0,
@@ -423,7 +423,10 @@ pub const ChunkedDecoder = struct {
     /// `*( BWS ";" BWS name [ BWS "=" BWS ( token / quoted-string ) ] )`.
     pub const Extension = enum { name_start, name, after_name, value_start, token, quoted, escaped, quoted_end, after_value };
 
-    /// The longest chunk extension skipped, and the most trailer bytes.
+    /// The most digits of a chunk size, leading zeros included: a `u64`'s.
+    pub const max_size_digits = 16;
+    /// The longest chunk extension skipped, the longest whitespace before
+    /// it, and the most trailer bytes.
     pub const max_extension = 4 << 10;
     pub const max_trailer = 64 << 10;
 
@@ -434,6 +437,7 @@ pub const ChunkedDecoder = struct {
     /// Why a chunked body is malformed.
     pub const Error = error{
         InvalidChunkSize,
+        /// A size of more than `max_size_digits`.
         ChunkSizeOverflow,
         ChunkExtensionTooLong,
         /// A chunk's data not followed by its line end.
@@ -504,7 +508,10 @@ pub const ChunkedDecoder = struct {
         switch (d.state) {
             .size => try d.sizeByte(c),
             .size_space => switch (c) {
-                ' ', '\t' => {},
+                ' ', '\t' => {
+                    d.count += 1;
+                    if (d.count > max_extension) return error.ChunkExtensionTooLong;
+                },
                 ';' => d.enter(.extension),
                 // Whitespace after a size is the BWS before an extension.
                 '\r' => if (d.lenience == .response) {
@@ -584,14 +591,14 @@ pub const ChunkedDecoder = struct {
             else => null,
         };
         if (digit) |v| {
-            if (d.remaining >> 60 != 0) return error.ChunkSizeOverflow;
-            d.remaining = (d.remaining << 4) | v;
+            if (d.count == max_size_digits) return error.ChunkSizeOverflow;
+            d.remaining = (d.remaining << 4) | v; // sixteen digits fill the u64, and no seventeenth comes
             d.count += 1;
             return;
         }
         if (d.count == 0) return error.InvalidChunkSize;
         switch (c) {
-            ' ', '\t' => d.state = .size_space,
+            ' ', '\t' => d.enter(.size_space),
             ';' => d.enter(.extension),
             '\r' => d.state = .size_lf,
             '\n' => try d.lineFeedAfterSize(),
@@ -1060,6 +1067,8 @@ test "chunk sizes are hex only and overflow is refused; data must end its line" 
         .{ "0x5\r\n", error.InvalidChunkSize },
         .{ "1_0\r\n", error.InvalidChunkSize },
         .{ "10000000000000000\r\n", error.ChunkSizeOverflow },
+        .{ "00000000000000001\r\n", error.ChunkSizeOverflow },
+        .{ repeat("0", 64), error.ChunkSizeOverflow },
         .{ "1\r\nab", error.InvalidChunkEnd },
         .{ "1\r\na\rb", error.InvalidChunkEnd },
         .{ "1\r\na\r\n0\r\n\rX", error.InvalidTrailer },
@@ -1076,6 +1085,20 @@ test "chunk sizes are hex only and overflow is refused; data must end its line" 
     defer out.deinit(testing.allocator);
     var d: ChunkedDecoder = .{};
     try expect.failure(error.ChunkExtensionTooLong, decodeAll(&d, &long_ext, &out, 64));
+    // Whitespace before an extension, or before a line's end, is bounded too.
+    var long_space: [ChunkedDecoder.max_extension + 8]u8 = @splat(' ');
+    long_space[0] = '1';
+    for ([_]Lenience{ .request, .response }) |lenience| {
+        var spaced: ChunkedDecoder = .{ .lenience = lenience };
+        try expect.failure(error.ChunkExtensionTooLong, decodeAll(&spaced, &long_space, &out, 64));
+    }
+    // The largest size, and one with leading zeros.
+    var most: ChunkedDecoder = .{};
+    try expect.equal(18, (try most.feed("ffffffffffffffff\r\n")).consumed);
+    try expect.equal(std.math.maxInt(u64), most.pending());
+    var padded: ChunkedDecoder = .{};
+    try expect.equal(18, (try padded.feed("0000000000000010\r\n")).consumed);
+    try expect.equal(16, padded.pending());
     // Strict decoding, as a request's body is decoded, wants CRLF, and
     // extensions as RFC 9112 writes them.
     for ([_][]const u8{ "1\na\r\n", "5;\r\n", "5;a b\r\n", "5;a=\r\n", "5 \r\n", "5;a=b \r\n", "5;=b\r\n", "5;a=\"b\r\n", "5;a@b\r\n" }) |bad| {
