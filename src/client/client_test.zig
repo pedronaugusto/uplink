@@ -1051,3 +1051,129 @@ test "an HTTP/2 response is read while another request's body waits on a server 
         }
     }.inSim, .{});
 }
+
+/// An HTTP/2 server of raw frames: what the test says, when it says it, its
+/// protocol state kept as a server's is.
+const RawServer = struct {
+    const h2 = RawH2.h2;
+    const hpack = RawH2.hpack;
+
+    stream: Io.net.Stream,
+    proto: h2.Connection,
+    reader: Io.net.Stream.Reader,
+    writer: Io.net.Stream.Writer,
+    /// The last frame, still in the reader: its event's bytes are the reader's.
+    taken: usize = 0,
+    memory: RawH2 = .{},
+    read_buffer: [64 << 10]u8 = undefined,
+    write_buffer: [4096]u8 = undefined,
+
+    /// Take `listener`'s next connection and its preface, and say `settings`.
+    fn accept(s: *RawServer, listener: *Io.net.Server, settings: h2.Settings) !void {
+        const io = test_io.io();
+        const stream = try listener.accept(io);
+        errdefer stream.close(io);
+        s.* = .{ .stream = stream, .proto = undefined, .reader = undefined, .writer = undefined };
+        s.reader = stream.reader(io, &s.read_buffer);
+        s.writer = stream.writer(io, &s.write_buffer);
+        s.proto = .init(.server, settings, .{}, s.memory.memory());
+        const r = &s.reader.interface;
+        try testing.expect(s.proto.checkPreface(try r.peek(h2.preface.len)));
+        r.toss(h2.preface.len);
+        try s.proto.start(&s.writer.interface);
+        try s.writer.interface.flush();
+    }
+
+    fn close(s: *RawServer) void {
+        s.stream.close(test_io.io());
+    }
+
+    /// Read a frame: what it says, or null when that is nothing. Data is
+    /// left for the test to give back.
+    fn next(s: *RawServer) !?h2.Connection.Event {
+        const r = &s.reader.interface;
+        const w = &s.writer.interface;
+        r.toss(s.taken);
+        s.taken = 0;
+        const head = h2.Head.parse((try r.peek(h2.head_len))[0..h2.head_len]);
+        const whole = h2.head_len + @as(usize, head.len);
+        const event = try s.proto.receive(w, head, (try r.peek(whole))[h2.head_len..]);
+        s.taken = whole;
+        try w.flush();
+        return event;
+    }
+
+    /// Read to the next request's head: its stream.
+    fn request(s: *RawServer) !u31 {
+        while (true) if (try s.next()) |event| if (event == .headers) return event.headers.stream;
+    }
+
+    /// Send a head of `fields` on `id`.
+    fn respond(s: *RawServer, id: u31, fields: []const hpack.Field, last: bool) !void {
+        var scratch: [1024]u8 = undefined;
+        try s.proto.writeHeaders(&s.writer.interface, id, fields, last, &scratch);
+        try s.writer.interface.flush();
+    }
+
+    /// Send a frame as it is, whatever the protocol says of it.
+    fn frame(s: *RawServer, frame_type: h2.FrameType, flags: u8, id: u31, payload: []const u8) !void {
+        try h2.writeFrame(&s.writer.interface, .{ .len = @intCast(payload.len), .type = frame_type, .flags = flags, .stream = id }, &.{payload});
+        try s.writer.interface.flush();
+    }
+};
+
+/// A request on a task of its own, and what came of it.
+const Sending = struct {
+    const Request = @import("Request.zig");
+
+    status: ?std.http.Status = null,
+    body_len: usize = 0,
+    failure: ?anyerror = null,
+
+    fn run(s: *Sending, client: *Client, request: Request) void {
+        s.exchange(client, request) catch |err| {
+            s.failure = err;
+        };
+    }
+
+    fn exchange(s: *Sending, client: *Client, request: Request) !void {
+        const io = test_io.io();
+        var response = try client.send(io, request);
+        defer response.deinit(io);
+        s.status = response.status;
+        const body = try response.collect(testing.allocator, io, .limited(16 << 20));
+        defer testing.allocator.free(body);
+        s.body_len = body.len;
+    }
+};
+
+test "an HTTP/2 response that declares a body and ends without it fails its request alone" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
+            defer listener.deinit(io);
+            var client: Client = .init(testing.allocator, .{ .http2 = .prior_knowledge });
+            defer client.deinit(io);
+            var buf: [64]u8 = undefined;
+            const url = try std.mem.print(&buf, "http://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
+            const head = [_]RawH2.hpack.Field{ .{ .name = ":status", .value = "200" }, .{ .name = "content-length", .value = "5" } };
+            var short: Sending = .{};
+            var sending = io.concurrent(Sending.run, .{ &short, &client, .{ .url = url } }) catch return error.SkipZigTest;
+            defer sending.cancel(io);
+            var server: RawServer = undefined;
+            try server.accept(&listener, .{});
+            defer server.close();
+            try server.respond(try server.request(), &head, true);
+            sending.await(io);
+            try expect.equal(error.ConnectionFailed, short.failure.?);
+            // A `HEAD`'s answer says the length its body would have had.
+            var whole: Sending = .{};
+            var asking = io.concurrent(Sending.run, .{ &whole, &client, .{ .url = url, .method = .head } }) catch return error.SkipZigTest;
+            defer asking.cancel(io);
+            try server.respond(try server.request(), &head, true);
+            asking.await(io);
+            try expect.equal(std.http.Status.ok, whole.status.?);
+        }
+    }.inSim, .{});
+}

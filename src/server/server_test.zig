@@ -2514,3 +2514,172 @@ test "a handler learns its client left while it computes: a stream the client re
         }
     }.inSim, .{});
 }
+
+/// An HTTP/2 client of raw frames on a socket of its own: what the test
+/// says, when it says it, its protocol state kept as a client's is.
+const RawClient = struct {
+    const wire = @import("uplink.wire");
+    const h2 = wire.h2;
+    const hpack = wire.hpack;
+
+    stream: Io.net.Stream,
+    proto: h2.Connection,
+    reader: Io.net.Stream.Reader,
+    writer: Io.net.Stream.Writer,
+    /// The last frame, still in the reader: its event's bytes are the reader's.
+    taken: usize = 0,
+    streams: [8]h2.Connection.Stream = @splat(.{}),
+    block: [4096]u8 = undefined,
+    field_bytes: [4096]u8 = undefined,
+    fields: [32]hpack.Field = undefined,
+    db: [hpack.Table.bytesFor(4096)]u8 = undefined,
+    de: [hpack.Table.entriesFor(4096)]hpack.Table.Entry = undefined,
+    eb: [hpack.Table.bytesFor(4096)]u8 = undefined,
+    ee: [hpack.Table.entriesFor(4096)]hpack.Table.Entry = undefined,
+    read_buffer: [32 << 10]u8 = undefined,
+    write_buffer: [4096]u8 = undefined,
+
+    /// Connect to `running` and say the preface and `settings`.
+    fn connect(c: *RawClient, running: *const Running, settings: h2.Settings) !void {
+        try c.over(try dialRaw(running), settings);
+    }
+
+    /// Speak on `stream`, which is the client's from here on.
+    fn over(c: *RawClient, stream: Io.net.Stream, settings: h2.Settings) !void {
+        const io = test_io.io();
+        c.* = .{ .stream = stream, .proto = undefined, .reader = undefined, .writer = undefined };
+        c.reader = stream.reader(io, &c.read_buffer);
+        c.writer = stream.writer(io, &c.write_buffer);
+        c.proto = .init(.client, settings, .{}, .{
+            .streams = &c.streams,
+            .block = &c.block,
+            .field_bytes = &c.field_bytes,
+            .fields = &c.fields,
+            .decoder_bytes = &c.db,
+            .decoder_entries = &c.de,
+            .encoder_bytes = &c.eb,
+            .encoder_entries = &c.ee,
+        });
+        errdefer stream.close(io);
+        try c.proto.start(&c.writer.interface);
+        try c.writer.interface.flush();
+    }
+
+    fn close(c: *RawClient) void {
+        c.stream.close(test_io.io());
+    }
+
+    /// Send the head of a `method` for `path`, `more` after its pseudo-fields.
+    fn request(c: *RawClient, method: []const u8, path: []const u8, more: []const hpack.Field, end: bool) !u31 {
+        var head: [16]hpack.Field = undefined;
+        head[0..4].* = .{ .{ .name = ":method", .value = method }, .{ .name = ":scheme", .value = "http" }, .{ .name = ":authority", .value = "127.0.0.1" }, .{ .name = ":path", .value = path } };
+        @memcpy(head[4..][0..more.len], more);
+        return c.requestAs(head[0 .. 4 + more.len], end);
+    }
+
+    /// Send a request's head of `head` alone.
+    fn requestAs(c: *RawClient, head: []const hpack.Field, end: bool) !u31 {
+        var scratch: [2048]u8 = undefined;
+        const id = try c.proto.open();
+        try c.proto.writeHeaders(&c.writer.interface, id, head, end, &scratch);
+        try c.writer.interface.flush();
+        return id;
+    }
+
+    /// Send all of `bytes` on `id`, one frame at a time, which the windows
+    /// have room for.
+    fn data(c: *RawClient, id: u31, bytes: []const u8, end: bool) !void {
+        var rest = bytes;
+        while (true) {
+            const n = try c.proto.writeData(&c.writer.interface, id, rest, end);
+            rest = rest[n..];
+            if (rest.len == 0) break;
+            try testing.expect(n != 0);
+        }
+        try c.writer.interface.flush();
+    }
+
+    /// Send a frame as it is, whatever the protocol says of it.
+    fn frame(c: *RawClient, frame_type: h2.FrameType, flags: u8, id: u31, payload: []const u8) !void {
+        try h2.writeFrame(&c.writer.interface, .{ .len = @intCast(payload.len), .type = frame_type, .flags = flags, .stream = id }, &.{payload});
+        try c.writer.interface.flush();
+    }
+
+    /// Read a frame: what it says, or null when that is nothing. Data is
+    /// given back as it comes.
+    fn next(c: *RawClient) !?h2.Connection.Event {
+        const r = &c.reader.interface;
+        const w = &c.writer.interface;
+        r.toss(c.taken);
+        c.taken = 0;
+        const head = h2.Head.parse((try r.peek(h2.head_len))[0..h2.head_len]);
+        const whole = h2.head_len + @as(usize, head.len);
+        const event = try c.proto.receive(w, head, (try r.peek(whole))[h2.head_len..]);
+        c.taken = whole;
+        if (event) |e| if (e == .data) try c.proto.giveBack(w, e.data.stream, e.data.bytes.len);
+        try w.flush();
+        return event;
+    }
+
+    /// What came of a stream: its response to the end, or a reset.
+    const Answer = struct { status: u10 = 0, len: usize = 0, reset: ?h2.ErrorCode = null };
+
+    /// Read until `id` has its answer.
+    fn answer(c: *RawClient, id: u31) !Answer {
+        var a: Answer = .{};
+        while (true) {
+            switch ((try c.next()) orelse continue) {
+                .headers => |hd| if (hd.stream == id) {
+                    if (a.status == 0) a.status = try std.fmt.parseUnsigned(u10, hd.fields[0].value, 10);
+                    if (hd.end_stream) return a;
+                },
+                .data => |d| if (d.stream == id) {
+                    a.len += d.bytes.len;
+                    if (d.end_stream) return a;
+                },
+                .reset => |rs| if (rs.stream == id) {
+                    a.reset = rs.code;
+                    return a;
+                },
+                else => {},
+            }
+        }
+    }
+
+    /// Read until the server ends the connection: the code its GOAWAY
+    /// said, null when it said none.
+    fn ended(c: *RawClient) !?h2.ErrorCode {
+        var code: ?h2.ErrorCode = null;
+        while (true) {
+            const event = c.next() catch |err| switch (err) {
+                error.EndOfStream, error.ReadFailed, error.WriteFailed => return code,
+                else => |e| return e,
+            };
+            if (event) |e| if (e == .goaway) {
+                code = e.goaway.code;
+            };
+        }
+    }
+};
+
+test "a request that declares data and ends short of it is reset" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const running = try Running.start(testing.allocator, .{ .h2c = .only }, .of(h2Echo));
+            defer running.stop();
+            var client: RawClient = undefined;
+            try client.connect(running, .{});
+            defer client.close();
+            const short = try client.request("POST", "/echo", &.{.{ .name = "content-length", .value = "5" }}, true);
+            try expect.equal(.protocol_error, (try client.answer(short)).reset.?);
+            const cut = try client.request("POST", "/echo", &.{.{ .name = "content-length", .value = "5" }}, false);
+            try client.data(cut, "four", false);
+            var scratch: [64]u8 = undefined;
+            try client.proto.writeHeaders(&client.writer.interface, cut, &.{.{ .name = "x-sum", .value = "1" }}, true, &scratch);
+            try client.writer.interface.flush();
+            try expect.equal(.protocol_error, (try client.answer(cut)).reset.?);
+            const none = try client.request("POST", "/echo", &.{.{ .name = "content-length", .value = "0" }}, true);
+            try expect.equal(@as(u10, 200), (try client.answer(none)).status);
+        }
+    }.inSim, .{});
+}

@@ -638,10 +638,16 @@ fn dispatch(h: *H2, io: Io, shared: *Shared, event: h2.Connection.Event) Allocat
                     st.interim +|= 1;
                     return;
                 }
+                const has_body = st.expects_body and head.status != 204 and head.status != 304;
+                // A length declared for a body that has already ended (RFC 9113 §8.1.1).
+                if (has_body and hd.end_stream and (head.content_length orelse 0) != 0) {
+                    h.ctx.buffers.release(io, buffer);
+                    return h.malformed(shared, st);
+                }
                 st.head_buffer = buffer;
                 st.fields = head.fields;
                 st.status = head.status;
-                if (st.expects_body and head.status != 204 and head.status != 304) {
+                if (has_body) {
                     if (shared.proto.stream(st.id)) |s| s.content_length = head.content_length;
                 }
             } else {

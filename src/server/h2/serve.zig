@@ -284,9 +284,11 @@ fn startStream(session: *Session, shared: *Session.Shared, id: u31, fields: []co
     const buffer = try pool.acquire(io, class);
     errdefer pool.release(io, buffer);
     const kept = place.fields(buffer, fields) orelse aegis.assert.never("the class fits the fields");
-    // A malformed request is a stream error at once (RFC 9113 §8.1.1), and a
-    // declared length is checked against the data as it comes.
-    const head = h2.message.checkRequest(kept) orelse {
+    // A malformed request is a stream error at once (RFC 9113 §8.1.1), one
+    // that declares data and ends without any among them; a declared length
+    // is checked against the data as it comes.
+    const checked = h2.message.checkRequest(kept);
+    const head = if (checked != null and !(end_stream and (checked.?.content_length orelse 0) != 0)) checked.? else {
         pool.release(io, buffer);
         // The reset is the answer; one the outbox cannot take ends the connection.
         shared.conn.reset(Session.out(shared), id, .protocol_error) catch {

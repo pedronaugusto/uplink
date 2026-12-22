@@ -567,6 +567,9 @@ fn headerBlock(c: *Connection, w: *Io.Writer, id: u31) Error!?Event {
         if (s.headers_received and c.role == .server and !end_stream) return c.streamError(w, id, .protocol_error);
         const f = fields orelse return c.streamError(w, id, .refused_stream);
         s.headers_received = true;
+        // An end that comes in a header block ends the data as one in a
+        // DATA frame does: at the length declared (RFC 9113 §8.1.1).
+        if (end_stream) if (s.content_length) |n| if (s.data_received != n) return c.streamError(w, id, .protocol_error);
         if (end_stream) c.endRemote(s);
         return .{ .headers = .{ .stream = id, .fields = f, .end_stream = end_stream } };
     }
@@ -884,6 +887,35 @@ test "data no stream takes is given back to the connection's window, its padding
     server.release(1);
     _ = try feedOne(&server, &out, .{ .len = 0, .type = .data, .flags = Flags.padded, .stream = 1 }, padded);
     try expect.equal(total, server.recv_window + @as(i64, @intCast(server.recv_unacked)));
+}
+
+test "a stream's data is as long as its head declared when a trailer section ends it" {
+    for ([_]struct { sent: []const u8, whole: bool }{ .{ .sent = "body", .whole = true }, .{ .sent = "bod", .whole = false }, .{ .sent = "", .whole = false } }) |case| {
+        var cm: TestMemory = .{};
+        var sm: TestMemory = .{};
+        var client: Connection = .init(.client, .{}, .{}, cm.memory());
+        var server: Connection = .init(.server, .{}, .{}, sm.memory());
+        var out_buf: [256]u8 = undefined;
+        var out: Io.Writer = .fixed(&out_buf);
+        var sent_buf: [256]u8 = undefined;
+        var sent: Io.Writer = .fixed(&sent_buf);
+        var scratch: [128]u8 = undefined;
+        var events: [4]?Event = undefined;
+        const id = try client.open();
+        try client.writeHeaders(&sent, id, &.{.{ .name = ":method", .value = "POST" }}, false, &scratch);
+        _ = try feed(&server, &out, sent.buffered(), &events);
+        server.stream(id).?.content_length = 4;
+        sent.end = 0;
+        _ = try client.writeData(&sent, id, case.sent, false);
+        try client.writeHeaders(&sent, id, &.{.{ .name = "x-sum", .value = "1" }}, true, &scratch);
+        const n = try feed(&server, &out, sent.buffered(), &events);
+        const last = events[n - 1].?;
+        if (case.whole) {
+            try testing.expect(last.headers.end_stream);
+        } else {
+            try expect.equal(ErrorCode.protocol_error, last.reset_sent.code);
+        }
+    }
 }
 
 test "a header list past the limit refuses its stream, and the next one's fields are as they were sent" {
