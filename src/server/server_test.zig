@@ -1811,6 +1811,66 @@ test "bodies past every window go both ways over HTTP/2, and trailers come after
     }.inSim, .{});
 }
 
+/// What `leaving` and its client leave unread at once: a stream's window on
+/// the server, and on the client.
+const left_up = 256 << 10;
+const left_down = 1 << 20;
+
+/// Echo `/echo`, answer `/down` with `left_down` bytes, and any other after
+/// a second, its data come by then and unread.
+fn leaving(io: Io, request: *Request, response: *Response) anyerror!void {
+    if (std.mem.eql(u8, request.path, "/echo")) return h2Echo(io, request, response);
+    if (std.mem.eql(u8, request.path, "/down")) {
+        const w = try response.writer(io);
+        const chunk: [16 << 10]u8 = @splat('d');
+        for (0..left_down / chunk.len) |_| try w.writeAll(&chunk);
+        return response.end(io);
+    }
+    try io.sleep(.fromSeconds(1), .awake);
+    return response.send(io, "left");
+}
+
+test "data an HTTP/2 stream's reader leaves unread takes nothing from the streams after it" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            const running = try Running.start(gpa, .{ .h2c = .alongside_http1 }, .of(leaving));
+            defer running.stop();
+            var client: Client = .init(gpa, .{ .http2 = .prior_knowledge, .timeouts = .{ .activity = .literal("30s") } });
+            defer client.deinit(io);
+            var up_buf: [64]u8 = undefined;
+            var down_buf: [64]u8 = undefined;
+            var echo_buf: [64]u8 = undefined;
+            const up = running.url(&up_buf, "/up");
+            const down = running.url(&down_buf, "/down");
+            const body = try gpa.alloc(u8, left_down);
+            defer gpa.free(body);
+            @memset(body, 'u');
+            // More than the connection's window both ways, 16 MiB.
+            for (0..(16 << 20) / left_up + 2) |_| {
+                var response = try client.send(io, .{ .url = up, .method = .post, .body = .{ .bytes = body[0..left_up] } });
+                defer response.deinit(io);
+                try expect.equal(std.http.Status.ok, response.status);
+            }
+            for (0..(16 << 20) / left_down + 2) |_| {
+                var unread = try client.send(io, .{ .url = down });
+                defer unread.deinit(io);
+                // Its answer comes a second later, behind the other's data.
+                var after = try client.send(io, .{ .url = up });
+                defer after.deinit(io);
+                try expect.equal(std.http.Status.ok, after.status);
+            }
+            var response = try client.send(io, .{ .url = running.url(&echo_buf, "/echo"), .method = .post, .body = .{ .bytes = body } });
+            defer response.deinit(io);
+            const echoed = try response.collect(gpa, io, .limited(left_down));
+            defer gpa.free(echoed);
+            try expect.equalSlices(u8, body, echoed);
+            try expect.equal(@as(u64, 1), client.stats().connections_opened);
+        }
+    }.inSim, .{});
+}
+
 test "requests at once share one HTTP/2 connection" {
     try test_io.simulated(struct {
         fn inSim() !void {

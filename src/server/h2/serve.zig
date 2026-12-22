@@ -281,7 +281,8 @@ fn requestExpect(fields: []const Field) []const u8 {
 }
 
 /// Forget `st`: off the session's list, its slot freed once it is closed
-/// both ways, its buffers back.
+/// both ways, the data its handler left given back to the connection's
+/// window, its buffers back.
 fn finish(session: *Session, st: *Stream) void {
     const io = session.socket.io;
     const pool = &session.context.buffers;

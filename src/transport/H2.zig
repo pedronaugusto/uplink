@@ -793,7 +793,13 @@ fn dispatch(h: *H2, io: Io, shared: *Shared, event: h2.Connection.Event) Allocat
             if (hd.end_stream) st.recv_end = true;
         },
         .data => |d| {
-            const st = find(shared, d.stream) orelse return;
+            const st = find(shared, d.stream) orelse {
+                // No one is left to read it: given back.
+                shared.proto.giveBack(shared.outbox.writer(), d.stream, d.bytes.len) catch {
+                    shared.failure = .{ .io = h.conn.writeError() };
+                };
+                return;
+            };
             if (d.bytes.len != 0) {
                 if (st.recv.len == 0) st.recv = try h.ctx.gpa.alloc(u8, stream_window.raw());
                 var at = (st.recv_start + st.recv_len) % st.recv.len;
@@ -873,7 +879,8 @@ pub fn endAndFinish(h: *H2, io: Io, st: *Stream) void {
 }
 
 /// The exchange on `st` is done: a stream still open is reset (CANCEL),
-/// and its memory goes back.
+/// the data no one read is given back to the connection's window, and the
+/// stream's memory goes back.
 pub fn finish(h: *H2, io: Io, st: *Stream) void {
     {
         var held = h.shared.acquireUncancelable(io);
