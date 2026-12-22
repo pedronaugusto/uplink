@@ -65,8 +65,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Dns` answers with the addresses of the family that has some when the other's question fails, A's as AAAA's; when neither has one, a question that failed is `NameServerFailure`, no longer `NoAddressReturned`.
 - `Dns` goes on to the next search domain where the name has no address in one, or its server fails, as the C library does, and says so only when none has an address.
 - A request sent with `Upgrade: h2c` whose response fails after the 101 leaves no stream behind on the HTTP/2 connection.
-- A chunked request's trailer section is read as strictly as its head: each line a field ended by CRLF, with no fold, bare LF or control character, or the body is malformed (a 400).
-- A chunk's size line is bounded: at most sixteen hex digits, leading zeros included, and 4 KiB of whitespace after them, on a client's responses and a server's requests alike.
+- A chunked request's trailer section is read as strictly as its head: each line a field ended by CRLF, with no fold, bare LF or control character, or the body is malformed (a 400). `wire.h1.ChunkedDecoder.State` gains `trailer_name` and `trailer_lf`.
+- A chunk's size line is bounded: at most sixteen hex digits, leading zeros included, and 4 KiB of whitespace after them, on a client's responses and a server's requests alike (`wire.h1.ChunkedDecoder.max_size_digits`).
 - A response's folded field is unfolded in time proportional to its bytes, however many continuation lines it has.
 - `wire.multipart.Reader`: a part's data starts at its own first byte. `next` drops what the last part's reader still held, also when a `peek` or `take` had met that part's end.
 - `wire.multipart.contentType` quotes a boundary that is not a token, as RFC 2046 asks.
