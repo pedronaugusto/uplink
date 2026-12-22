@@ -54,9 +54,11 @@ pub fn isBoundary(boundary: []const u8) bool {
 }
 
 /// `multipart/form-data; boundary=…`, in `buffer`, for the body's
-/// `Content-Type`.
+/// `Content-Type`: the boundary quoted when it is not a token (RFC 2046
+/// §5.1.1). None of a boundary's characters is escaped in quotes.
 pub fn contentType(boundary: []const u8, buffer: []u8) error{NoSpaceLeft}![]const u8 {
-    return std.mem.print(buffer, "multipart/form-data; boundary={s}", .{boundary}) catch error.NoSpaceLeft;
+    const quote: []const u8 = if (fields.isToken(boundary)) "" else "\"";
+    return std.mem.print(buffer, "multipart/form-data; boundary={s}{s}{s}", .{ quote, boundary, quote }) catch error.NoSpaceLeft;
 }
 
 /// Parts written onto `out`: `part` writes a head, the caller then writes
@@ -501,6 +503,15 @@ test "boundaries are made from random bytes and checked against RFC 2046" {
     try testing.expect(!isBoundary(&(@as([71]u8, @splat('a')))));
     var buf: [128]u8 = undefined;
     try testing.expectEqualStrings("multipart/form-data; boundary=" ++ b, try contentType(&b, &buf));
+    // Quoted where its characters are not a token's, and read back.
+    for ("(),/:=? ") |c| {
+        const special = [_]u8{ 'a', c, 'b' };
+        try testing.expect(isBoundary(&special));
+        const value = try contentType(&special, &buf);
+        var want: [64]u8 = undefined;
+        try testing.expectEqualStrings(try std.mem.print(&want, "multipart/form-data; boundary=\"a{c}b\"", .{c}), value);
+        try testing.expectEqualStrings(&special, boundaryFrom(value).?);
+    }
 }
 
 test "a body is read part by part as it arrives, whatever the pieces it comes in" {
