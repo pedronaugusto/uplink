@@ -9,19 +9,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - `Files` on Windows answers a path with a colon in it with a 404: no file under the root has such a name.
-- With `max_per_route`, requests waiting for a route go on its connection when it turns out to speak HTTP/2, as many as it has room for, and the next each time a stream on it ends. They waited until it closed. The room on a shared connection counts the requests about to open their stream too.
+- With `max_per_route`, requests waiting for a route go on its connection when it turns out to speak HTTP/2, as many as it has room for, and the next each time a stream on it ends. The room on a shared connection counts the requests about to open their stream too.
 - A handler may answer on an `Io` of its own (a layer over the one it was given): the connection goes back to the server's as soon as the handler returns.
 - A body sent to an HTTP/1.0 client without its length, and cut short, ends its TLS connection without a close_notify, and is reset on Windows, so the client can tell it from a whole one.
 - A body the server compresses goes out with its `ETag` made weak (`W/"..."`): a range asked for with `If-Range` and that tag gets the whole file, never bytes of the uncompressed one.
 - `Files` answers a `HEAD` from the file's size, without reading the file.
 - `100 Continue` goes out before a response's head or not at all: a handler that starts its answer before it reads the body sends none.
 - A `HEAD` whose handler streams its body is answered with the head alone: no last chunk follows it on a kept connection.
-- `Response.trailer` is sent after a body of any length, over HTTP/1.1 (chunked) and HTTP/2; it was dropped when the body fitted the response's buffer. Where the head has already gone out in a form with no place for a trailer it is `error.HeadSent`.
+- `Response.trailer` is sent after a body of any length, over HTTP/1.1 (chunked) and HTTP/2. Where the head has already gone out in a form with no place for a trailer it is `error.HeadSent`.
 - An answer sent in place of one part set (`Response.reset`, as the reverse proxy's 502 after it had begun the upstream's answer) goes out on its request's HTTP/2 stream.
 - `Request.scratchBuffer` gives back every buffer it handed out, however often one request asks for a larger one.
 - A route's captures have a buffer of their own: `Request.param` reads the same after the handler has written to `Request.scratchBuffer`, or handed the request to a router within it.
-- A server the system has no descriptor or memory to accept with waits before it asks again, 5 ms doubled up to a second, or until a connection ends, where it asked again at once.
-- A request canceled just as a full route gives it a connection is canceled at its next wait, where it ran on to its end.
+- A server the system has no descriptor or memory to accept with waits before it asks again, 5 ms doubled up to a second, or until a connection ends.
+- A request canceled just as a full route gives it a connection is canceled at its next wait.
 - Over a named pipe, an HTTP/2 connection waits for its streams' answers however long they take, as over a socket, and a client's low-speed limit counts its reads.
 - An HTTP/2 header block past the field or size limit is read to its end before its stream is refused, so the connection's HPACK table stays the peer's and the blocks after it decode as they were written. `wire.hpack.Decoder.decode` does so for any caller.
 - Data no HTTP/2 stream takes, and what a handler or a response's reader left unread, goes back to the connection's window once, its padding with it: a connection's uploads and downloads go on however many were left before their end.
@@ -39,17 +39,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - An HTTP/2 connection has at most as many handlers under way as the streams it may have open (100), counting those whose stream the client has left: a request past them is refused with REFUSED_STREAM, which a client may send again.
 - `Timeouts.activity` bounds an HTTP/2 stream's waits too: one whose client sends no data the handler waits for, or opens no window for its answer, is reset. A stream a handler took over keeps its own time, as a connection does.
 - An HTTP/2 message is as long as its `content-length` however it ends, with a trailer section or with its head alone, or its stream is reset.
-- A cached variant answers only a request whose values of the fields its `Vary` names are the ones it was stored for, whatever bytes a value ends in. A response whose `Vary` has a member that is no field's name is not stored.
 - A cached variant answers only a request whose values of the fields its `Vary` names are the ones it was stored for. A response whose `Vary` has a member that is no field's name is not stored.
 - A 304, 412 or 416 is not stored: it answers the condition or the range of the request that made it, and goes to that caller alone.
 - A secret from `Credentials` goes into a field only where the field can carry it: an empty token, a token with a control character, or such a user name in a Digest answer that does not hash it, is refused to the store and the request fails with `CredentialsUnavailable`. An HTTP proxy whose user has a control character is `InvalidProxy`. `wire.auth.isBearer` and `wire.auth.Digest.names` say what may go, and `wire.auth.writeBearer` and `wire.auth.Digest.writeAnswer` assert it of a direct caller.
 - The cookies an HTTP/2 client splits over several fields reach a handler, and the upstream of a `ReverseProxy`, as one `Cookie`. `wire.h2.message.copyRequest`, new, joins them.
-- `ReverseProxy` answers a `HEAD` whose upstream declares no length without one, no longer with `Content-Length: 0`.
+- `ReverseProxy` answers a `HEAD` whose upstream declares no length without one.
 - `ws.connect` sends every field of `ConnectOptions.headers`, however many.
 - `ws.connect` refuses, with `InvalidHandshake`, an answer that asks for a compression window below 2^9, which its encoder cannot keep to.
 - A request whose method is not idempotent is sent once on a kept connection that fails without an answer, with a body or without one.
 - The success of an unsafe method whose body went through `Client.begin` removes what the cache stores for its URL, as one from `Client.send` does.
-- The cookies of a response the cache gives are not stored in the jar again: they were when it came from the server, and a later one stands.
+- The cookies of a response the cache gives are not stored in the jar again: the jar has had them since it came from the server, and a later one stands.
 - A `CookieJar` forgets a domain with its last cookie, however the cookie went: past a cap, expired or with the session.
 - The cache judges a request by all it sends: `Vary` and a shared cache's rule for `Authorization` count every field, the credentials, cookies and `Prepare` fields the client adds among them, and a field's repeated lines count together. A store is given a digest of an `Authorization` or `Cookie` value, never the value.
 - A caller's `If-None-Match` or `If-Modified-Since` goes alone, without the stored variant's beside it, and its 304 is returned as it came; it brings the stored variant up to date only when it names that variant's `ETag`.
