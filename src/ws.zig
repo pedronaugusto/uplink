@@ -126,6 +126,7 @@ pub fn accept(out: *Accepted, gpa: Allocator, io: Io, request: *ServerRequest, r
         .flushFn = flushAccepted,
         .readableFn = readableAccepted,
         .canceledFn = canceledAccepted,
+        .readByFn = readAcceptedBy,
     }, options.conn, agreed);
     out.conn.keepsPingInterval(io) catch |err| {
         out.conn.deinit();
@@ -149,6 +150,10 @@ fn readableAccepted(t: *Conn.Transport, io: Io, timeout: Io.Duration) Io.Cancela
 
 fn canceledAccepted(t: *Conn.Transport) bool {
     return acceptedOf(t).stream.canceled();
+}
+
+fn readAcceptedBy(t: *Conn.Transport, until: ?Io.Timestamp) void {
+    acceptedOf(t).stream.readBy(until);
 }
 
 fn refuse(io: Io, response: *ServerResponse, status: std.http.Status, err: AcceptError) AcceptError {
@@ -348,6 +353,7 @@ fn open(out: *Opened, client: *Client, gpa: Allocator, io: Io, http_url: []const
         .flushFn = flushOpened,
         .readableFn = readableOpened,
         .canceledFn = canceledOpened,
+        .readByFn = readOpenedBy,
     }, options.conn, agreed);
     out.conn.keepsPingInterval(io) catch |err| {
         out.deinit(io);
@@ -371,6 +377,10 @@ fn readableOpened(t: *Conn.Transport, io: Io, timeout: Io.Duration) Io.Cancelabl
 
 fn canceledOpened(t: *Conn.Transport) bool {
     return openedOf(t).stream.readFailure() == error.Canceled;
+}
+
+fn readOpenedBy(t: *Conn.Transport, until: ?Io.Timestamp) void {
+    openedOf(t).stream.readBy(until);
 }
 
 /// `url` with `ws` made `http` and `wss` made `https`, in `buffer`.

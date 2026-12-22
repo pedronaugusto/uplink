@@ -129,6 +129,16 @@ pub fn unbind(u: *Upgraded) void {
     }
 }
 
+/// End every read of an unbound stream from here on at `until`, on the
+/// awake clock; null, as at first, ends none. A read that runs out fails
+/// with `TimedOut`, and the stream is read no more. For the reading task.
+pub fn readBy(u: *Upgraded, until: ?Io.Timestamp) void {
+    switch (u.carrier) {
+        .conn => |conn| conn.read_until = until,
+        .stream => |s| s.stream.read_deadline = until,
+    }
+}
+
 /// Close the stream; TLS close_notify is sent as a courtesy. A stream of
 /// an HTTP/2 connection is ended, or reset when its peer has not ended
 /// its side, and the connection goes on for the others.

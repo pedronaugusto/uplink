@@ -15,6 +15,7 @@
 //!
 //! No task watches the connection: with `ping_interval` set, a reader that
 //! waits that long for a frame sends a ping, and closes after twice that.
+//! Within a frame, where no pong can come, it closes after twice that alone.
 //! An interval the `Io` cannot keep (no bounded wait for a frame) is
 //! refused with `ConcurrencyUnavailable` when the connection is made, and
 //! never left to a reader that just reads.
@@ -60,6 +61,10 @@ read_buffer: [4096]u8 = undefined,
 /// Private: the `Io` of the reading task, for the message reader, which
 /// cannot take one per call.
 read_io: Io = undefined,
+/// Private: when the stream was last told its reads end (`bound`).
+read_by: ?Io.Timestamp = null,
+/// Private: while `close` waits for the peer's, when it gives up.
+close_by: ?Io.Timestamp = null,
 
 /// Which end of the connection this is: a client masks what it sends,
 /// and a server refuses what is not masked.
@@ -88,7 +93,8 @@ pub const Options = struct {
     /// How long `close` waits for the peer's close.
     close_timeout: Duration = .literal("5s"),
     /// Ping after this much silence, and close after twice it; null never
-    /// pings.
+    /// pings. A peer silent within a frame is not pinged, since it could not
+    /// answer, and is closed after twice it too.
     ping_interval: ?Duration = null,
     /// The level messages are compressed at, 1-9, when compression is
     /// agreed.
@@ -109,6 +115,11 @@ pub const Transport = struct {
     /// Whether the stream's read or write failed for a cancelation, after
     /// the reader or writer reported a failure.
     canceledFn: *const fn (t: *Transport) bool,
+    /// End every read from here on at `until`, on the awake clock, or at
+    /// none; a stream a read ran out on is read no more. Null for a stream
+    /// that cannot: `ping_interval` and `close_timeout` then bound the wait
+    /// for a frame, and not a wait within one.
+    readByFn: ?*const fn (t: *Transport, until: ?Io.Timestamp) void = null,
 };
 
 /// Why a read failed.
@@ -118,7 +129,7 @@ pub const ReadError = error{
     ProtocolError,
     /// The stream failed or ended without a close.
     ConnectionFailed,
-    /// No frame came within twice `ping_interval`.
+    /// Nothing came within twice `ping_interval`.
     TimedOut,
     /// The `Io` cannot wait a bounded time for a frame, which
     /// `ping_interval` needs.
@@ -318,13 +329,41 @@ fn readHeader(c: *Conn, io: Io) ReadError!ws.Header {
             c.reading.clear = 0;
             return h;
         }
-        in.fillMore() catch |err| return c.lost(err);
+        try c.more(io);
     }
 }
 
+/// Read more of the stream into its reader's buffer.
+fn more(c: *Conn, io: Io) ReadError!void {
+    c.bound(io);
+    c.transport.reader.fillMore() catch |err| return c.lost(io, err);
+}
+
+/// Bound the stream's next read: by the time `close` gives up, or by twice
+/// `ping_interval` from now.
+fn bound(c: *Conn, io: Io) void {
+    const readBy = c.transport.readByFn orelse return;
+    c.read_by = c.close_by orelse if (c.options.ping_interval) |interval|
+        Io.Clock.awake.now(io).addDuration(span.toIo(interval)).addDuration(span.toIo(interval))
+    else
+        null;
+    readBy(&c.transport, c.read_by);
+}
+
 /// Wait for the next frame: with `ping_interval`, a ping after one interval
-/// of silence and a close after the second.
+/// of silence and a close after the second; while closing, for what `close`
+/// has left.
 fn waitForFrame(c: *Conn, io: Io) ReadError!void {
+    if (c.close_by) |until| {
+        const left = Io.Clock.awake.now(io).durationTo(until);
+        if (span.spent(left)) return error.TimedOut;
+        return switch (try c.transport.readableFn(&c.transport, io, left)) {
+            .ready => {},
+            .timed_out => error.TimedOut,
+            // Never left to read unbounded.
+            .unbounded => error.ConcurrencyUnavailable,
+        };
+    }
     const interval = c.options.ping_interval orelse return;
     // An `Io` that cannot wait a bounded time is refused, never left to
     // just read (`keepsPingInterval` refused it at the start where it could
@@ -340,7 +379,14 @@ fn waitForFrame(c: *Conn, io: Io) ReadError!void {
         .unbounded => return error.ConcurrencyUnavailable,
         .timed_out => {},
     }
-    c.failure = ws.Close.going_away;
+    return c.silent(io);
+}
+
+/// The peer was silent for longer than the connection waits.
+fn silent(c: *Conn, io: Io) ReadError {
+    // Its close did not come in time, and this end's went already.
+    if (c.close_by != null) return error.TimedOut;
+    if (c.failure == null) c.failure = ws.Close.going_away;
     // The peer is gone or silent, and the close a courtesy; a cancel that
     // stops it is the read's answer.
     c.sendClose(io, ws.Close.going_away, "") catch |err| switch (err) {
@@ -350,13 +396,18 @@ fn waitForFrame(c: *Conn, io: Io) ReadError!void {
     return error.TimedOut;
 }
 
-fn lost(c: *Conn, err: Io.Reader.Error) ReadError {
+/// A read of the stream ended without bytes: at the stream's end, or failed,
+/// by the time it was given (`bound`) among others.
+fn lost(c: *Conn, io: Io, err: Io.Reader.Error) ReadError {
     return switch (err) {
         error.EndOfStream => {
             if (c.failure == null) c.failure = ws.Close.abnormal;
             return error.ConnectionFailed;
         },
         error.ReadFailed => {
+            if (!c.transport.canceledFn(&c.transport)) if (c.read_by) |until| {
+                if (!span.before(Io.Clock.awake.now(io), until)) return c.silent(io);
+            };
             if (c.failure == null) c.failure = ws.Close.abnormal;
             return c.streamFailed();
         },
@@ -382,7 +433,7 @@ fn check(c: *Conn, io: Io, h: ws.Header) ReadError!void {
 fn control(c: *Conn, io: Io, h: ws.Header) ReadError!?u16 {
     var payload: [125]u8 = undefined;
     const n: usize = @intCast(h.len); // safe: a control frame is at most 125 bytes, checked
-    try c.readPayload(payload[0..n]);
+    try c.readPayload(io, payload[0..n]);
     switch (h.opcode) {
         .ping => {
             c.pong(io, payload[0..n]) catch |err| switch (err) {
@@ -418,9 +469,10 @@ fn control(c: *Conn, io: Io, h: ws.Header) ReadError!?u16 {
 }
 
 /// Read the current frame's whole payload into `out`, unmasked.
-fn readPayload(c: *Conn, out: []u8) ReadError!void {
+fn readPayload(c: *Conn, io: Io, out: []u8) ReadError!void {
     aegis.assert.invariant(out.len == c.reading.remaining, "out.len == c.reading.remaining");
-    c.transport.reader.readSliceAll(out) catch |err| return c.lost(switch (err) {
+    if (c.transport.reader.bufferedLen() < out.len) c.bound(io);
+    c.transport.reader.readSliceAll(out) catch |err| return c.lost(io, switch (err) {
         error.EndOfStream => error.EndOfStream,
         error.ReadFailed => error.ReadFailed,
     });
@@ -514,7 +566,7 @@ fn streamPayload(c: *Conn, w: *Io.Writer, limit: Io.Limit) StreamError!usize {
                 else => return c.fail(io, ws.Close.protocol_error),
             }
         }
-        if (in.bufferedLen() == 0) in.fillMore() catch |err| return c.lost(err);
+        if (in.bufferedLen() == 0) try c.more(io);
         const avail = in.buffered();
         const take: usize = @intCast(@min(avail.len, rd.remaining));
         // Unmask what has not been, in place.
@@ -713,16 +765,12 @@ pub fn close(c: *Conn, io: Io, code: u16, reason: []const u8) Io.Cancelable!void
         error.ConnectionFailed, error.PayloadTooLarge, error.OutOfMemory => return,
     };
     const until = Io.Clock.awake.now(io).addDuration(span.toIo(c.options.close_timeout));
+    c.close_by = until;
+    defer c.close_by = null;
     while (c.peer_close == null and c.failure == null) {
-        const left = Io.Clock.awake.now(io).durationTo(until);
-        if (span.spent(left)) return;
-        // A close that cannot wait a bounded time for the peer's ends
-        // without it, never reading unbounded.
-        switch (try c.transport.readableFn(&c.transport, io, left)) {
-            .ready => {},
-            .timed_out, .unbounded => return,
-        }
-        // A close that cannot read the peer's ends without it.
+        if (span.spent(Io.Clock.awake.now(io).durationTo(until))) return;
+        // A close that cannot read the peer's, or cannot wait a bounded
+        // time for it, ends without it.
         _ = c.next(io, &c.read_buffer) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             error.ProtocolError, error.ConnectionFailed, error.TimedOut, error.ConcurrencyUnavailable, error.OutOfMemory => return,

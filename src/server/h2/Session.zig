@@ -541,7 +541,8 @@ pub const ReadError = error{
     StreamClosed,
     /// The data passed the most the stream may bring.
     BodyTooLarge,
-    /// No data came within the activity timeout: the stream is reset.
+    /// No data came within the activity timeout, which resets the stream, or
+    /// by the time its handler gave the reads (`Stream.read_until`).
     TimedOut,
     Canceled,
 };
@@ -581,6 +582,9 @@ pub const Stream = struct {
     interface: Io.Reader,
     read_io: Io = undefined,
     read_failure: ?ReadError = null,
+    /// When the reads of a stream taken over end, on the awake clock; null
+    /// for none.
+    read_until: ?Io.Timestamp = null,
 
     /// The request's data, as it comes.
     pub fn reader(st: *Stream, io: Io) *Io.Reader {
@@ -607,13 +611,14 @@ pub const Stream = struct {
         const io = st.read_io;
         var held = s.shared.acquire(io) catch return error.Canceled;
         defer held.deinit(io);
-        const until = st.activity(io);
+        const until: Io.Timeout = if (!st.unbound) st.activity(io) else if (st.read_until) |at| .{ .deadline = .{ .raw = at, .clock = .awake } } else .none;
         while (st.recv_len == 0) {
             if (st.recv_end) return error.EndOfStream;
             if (st.reset_code != null or held.value().closed) return error.StreamClosed;
             s.awaitChange(io, &held, until) catch |err| return switch (err) {
                 error.TimedOut => {
-                    st.resetHeld(held.value(), .cancel);
+                    // Whoever took the stream over ends it.
+                    if (!st.unbound) st.resetHeld(held.value(), .cancel);
                     return error.TimedOut;
                 },
                 error.Canceled, error.WaiterLimit => error.Canceled,

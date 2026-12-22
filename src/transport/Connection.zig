@@ -98,6 +98,9 @@ given_up: bool = false,
 diagnostics: ?*Diagnostics = null,
 /// Private: no timeout bounds its operations any more (`unbind`).
 unbound: bool = false,
+/// When an unbound connection's reads end, on the awake clock; null for
+/// none. The reading task's own.
+read_until: ?Io.Timestamp = null,
 
 /// What bounds a shared connection's reads for the exchange that reads it.
 /// Neither ends the connection: what came is there for the next read.
@@ -806,7 +809,11 @@ fn paced(conn: *const Connection, reading: bool) bool {
 /// The deadline of an operation starting now, or null when none applies,
 /// found without reading the clock.
 fn operationLimit(conn: *Connection, io: Io, reading: bool) ?Limit {
-    if (conn.unbound) return null;
+    if (conn.unbound) {
+        // A write, which another task may be making, has no limit.
+        if (!reading) return null;
+        return .{ .at = conn.read_until orelse return null, .kind = .deadline };
+    }
     var t = conn.ctx.timeouts;
     if (!conn.paced(reading)) t.low_speed = null;
     if (conn.handshake_until == null and t.activity == null and conn.deadline == null and t.low_speed == null) return null;

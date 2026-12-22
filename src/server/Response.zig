@@ -452,6 +452,13 @@ pub const Hijacked = struct {
         return h.socket.awaitReadable(io, timeout);
     }
 
+    /// End every read from here on at `until`, on the awake clock; null, as
+    /// at first, ends none. A read that runs out fails, and the stream is
+    /// read no more. For the reading task.
+    pub fn readBy(h: Hijacked, until: ?Io.Timestamp) void {
+        if (h.stream) |st| st.read_until = until else h.socket.until = until;
+    }
+
     /// Whether a read or write failed for a cancelation: the handler's
     /// task's, or the connection's.
     pub fn canceled(h: Hijacked) bool {

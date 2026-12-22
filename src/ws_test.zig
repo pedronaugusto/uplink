@@ -128,6 +128,55 @@ test "a peer silent between a message's frames, its ping unanswered, is a read t
     }.inSim, .{});
 }
 
+test "a peer silent within a frame is a read that timed out, after twice the ping interval" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            for ([_]bool{ false, true }) |http2| {
+                // A head cut, a payload cut, and a control frame's payload cut.
+                for ([_][]const u8{ "\x81", "\x82\xe4\x00\x00\x00\x00ten bytes!", "\x89\x84\x00\x00\x00\x00hi" }) |cut| {
+                    const took = try silence(http2, cut);
+                    try testing.expect(pinged_end.? == error.TimedOut);
+                    try testing.expect(took.nanoseconds >= 2 * std.time.ns_per_s and took.nanoseconds < 3 * std.time.ns_per_s);
+                }
+            }
+        }
+    }.inSim, .{});
+}
+
+/// Send the first byte of a frame, then nothing until the client is gone.
+fn stalled(io: Io, request: *Request, response: *Response) anyerror!void {
+    var accepted: ws.Accepted = undefined;
+    try ws.accept(&accepted, testing.allocator, io, request, response, .{});
+    defer accepted.deinit();
+    try accepted.stream.writer.writeByte(0x88);
+    try accepted.stream.flush();
+    // however the client's side ends, the wait for it is over
+    _ = accepted.stream.reader.discardRemaining() catch return;
+}
+
+test "a close waits its timeout for the peer's, a frame begun or not" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            const running = try Running.startWith(gpa, .{ .h2c = .alongside_http1 }, .of(stalled));
+            defer running.stop();
+            for ([_]Client.Options{ .{ .http2 = .off }, .{ .http2 = .prior_knowledge } }) |options| {
+                var client: Client = .init(gpa, options);
+                defer client.deinit(io);
+                var opened: ws.Opened = undefined;
+                try open(running, &client, &opened, .{ .conn = .{ .close_timeout = .literal("1s") } });
+                defer opened.deinit(io);
+                const began = Io.Clock.awake.now(io);
+                try opened.conn.close(io, wire.ws.Close.normal, "");
+                const took = began.durationTo(Io.Clock.awake.now(io));
+                try testing.expect(took.nanoseconds >= std.time.ns_per_s and took.nanoseconds < 2 * std.time.ns_per_s);
+                try testing.expect(opened.conn.peer_close == null);
+            }
+        }
+    }.inSim, .{});
+}
+
 fn open(running: *Running, client: *Client, opened: *ws.Opened, options: ws.ConnectOptions) !void {
     var buf: [64]u8 = undefined;
     try ws.connect(opened, client, testing.allocator, test_io.io(), running.url(&buf, "/"), options);

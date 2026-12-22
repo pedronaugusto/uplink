@@ -456,7 +456,9 @@ the lock, and say so where they are declared.
   as bytes come, never after.
 - **No task watches.** A keepalive is the reader's: a wait for a frame with
   `ping_interval` asks the stream whether anything came, without a deadline
-  that would end it, pings, and closes after a second silence.
+  that would end it, pings, and closes after a second silence. Within a
+  frame a pong has no place, so the read itself ends at twice the interval
+  (`Transport.readByFn`), and while `close` waits, at its timeout.
 - **A server keeps no compressor between messages by default**
   (`no_context_takeover`): a kept DEFLATE state costs its memory per
   connection.

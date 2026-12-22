@@ -42,7 +42,7 @@ session_buffers: [2]BufferPool.Buffer = .{ &.{}, &.{} },
 /// the next read.
 phase: Phases.Runtime(void) = .init({}),
 /// The end of the handshake, the idle wait or the head, on the awake
-/// clock.
+/// clock; or of a hijacked connection's reads, when its handler set one.
 until: ?Io.Timestamp = null,
 /// Why the first operation that failed did; `failed` reads it.
 failure: aegis.Atomic(Failure) = .init(.none),
@@ -546,7 +546,10 @@ fn deadline(c: *Socket, op: Io.Operation) ?Io.Timestamp {
     if (c.multiplexed and !stream_owner.Endpoint.isRead(op)) return c.activityDeadline();
     return switch (c.phase.current()) {
         .handshake, .idle, .head, .drain => c.until,
-        .hijacked, .h2 => null,
+        // The handler's own time for its reads, and none for its writes,
+        // which another task may be making.
+        .hijacked => if (stream_owner.Endpoint.isRead(op)) c.until else null,
+        .h2 => null,
         .answer => c.activityDeadline(),
     };
 }
