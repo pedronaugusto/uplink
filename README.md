@@ -394,7 +394,9 @@ while the streams write it, which cloak's `tls.Session` allows.
 `Last-Modified` and a strong `ETag`, the conditional requests of RFC 9110 in
 their order, one byte range or several as `multipart/byteranges` (a request
 for overlapping ranges past the whole is answered whole), the directory's
-index, and nothing outside the root.
+index, and nothing outside the root. On Windows a path that names a device
+(`NUL`, `com1.txt`), a file's other stream, or a segment ending in a dot or a
+space is a 404 too.
 
 **Proxies.** `Proxy.parse` reads `host:port` or a URL with scheme `http`,
 `https`, `socks4`, `socks4a`, `socks5` or `socks5h`. `Proxy.fromEnvironment`

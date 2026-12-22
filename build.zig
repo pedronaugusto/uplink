@@ -17,9 +17,10 @@ pub fn build(b: *std.Build) void {
     // own libraries on macOS and Windows.
     //
     // reactor, cloak, warp (the codings), xenoglyph (domain names) and
-    // airlock (the disk cache's durable files) are lazy dependencies: fetched
-    // with uplink, and compiled only in a program that imports `uplink`. A
-    // program that imports `uplink.wire` alone compiles std and aegis.
+    // airlock (the disk cache's durable files, and which paths a file server
+    // refuses) are lazy dependencies: fetched with uplink, and compiled only
+    // in a program that imports `uplink`. A program that imports
+    // `uplink.wire` alone compiles std and aegis.
     //=====================================================================
 
     const aegis = b.dependency("aegis", .{ .target = target, .optimize = optimize }).module("aegis");

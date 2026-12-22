@@ -7,13 +7,15 @@
 //! directory named without its `/` redirected to it.
 //!
 //! Nothing outside the root is reached: a path with a `..` segment, a
-//! backslash, a NUL or, on Windows, a colon is refused before the directory
-//! is asked, and every open is relative to the root. A path is matched with
+//! backslash or a NUL is refused before the directory is asked, and every
+//! open is relative to the root. So is, on Windows, a path with a colon, a
+//! device's name (`NUL`, `com1.txt`) or a segment that ends in a dot or a
+//! space, which the system reads as another name. A path is matched with
 //! its escapes undone.
 
-const builtin = @import("builtin");
 const std = @import("std");
 const aegis = @import("aegis");
+const airlock = @import("airlock");
 const Io = std.Io;
 const wire = @import("uplink.wire");
 const range = wire.range;
@@ -67,7 +69,7 @@ pub fn serve(f: *const Files, io: Io, request: *Request, response: *Response) an
     const rest = path[f.options.prefix.len..];
     const scratch = try request.scratchBuffer(io, rest.len + 1);
     const name = Pattern.unescape(rest, scratch) orelse return Router.plain(io, response, .bad_request, "bad request\n");
-    if (!safe(name, builtin.target.os.tag)) return Router.plain(io, response, .not_found, "not found\n");
+    if (!safe(name)) return Router.plain(io, response, .not_found, "not found\n");
     const relative = if (name.len == 0) "." else std.mem.trimEnd(u8, name, "/");
     const stat = f.root.get().statFile(io, if (relative.len == 0) "." else relative, .{}) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
@@ -86,16 +88,19 @@ pub fn serve(f: *const Files, io: Io, request: *Request, response: *Response) an
     return f.serveFile(io, request, response, relative);
 }
 
-/// Whether `name` stays under the root on `os`: no `..` segment, no
-/// backslash, no NUL, not absolute; and on Windows no colon, which there
-/// names a drive or a file's other stream and is in no file's name.
-fn safe(name: []const u8, os: std.Target.Os.Tag) bool {
-    if (std.mem.findAny(u8, name, "\\\x00") != null) return false;
-    if (os == .windows and std.mem.findScalar(u8, name, ':') != null) return false;
-    if (name.len != 0 and name[0] == '/') return false;
-    var it = std.mem.splitScalar(u8, name, '/');
-    while (it.next()) |seg| if (std.mem.eql(u8, seg, "..")) return false;
-    return true;
+/// Whether `name` names something under the root, by the rules of this
+/// system.
+fn safe(name: []const u8) bool {
+    return stays(name, airlock.escapes(name));
+}
+
+/// Whether `name`, which escapes as `escaped` says, stays under the root. A
+/// name of nothing but `.` and empty segments is the root itself. A
+/// backslash separates on Windows, and is refused everywhere.
+fn stays(name: []const u8, escaped: ?airlock.Escaped) bool {
+    if (std.mem.findScalar(u8, name, '\\') != null) return false;
+    const found = escaped orelse return true;
+    return found.why == .empty;
 }
 
 fn redirectTo(io: Io, request: *const Request, response: *Response, suffix: []const u8) anyerror!void {
@@ -303,7 +308,13 @@ pub fn typeOf(name: []const u8) []const u8 {
     return "application/octet-stream";
 }
 
+const builtin = @import("builtin");
 const testing = std.testing;
+
+/// `safe`, by the rules of Windows on any system.
+fn safeOnWindows(name: []const u8) bool {
+    return stays(name, airlock.windowsEscapes(name));
+}
 
 test "on Windows every name std opens anywhere but from the root's handle is refused" {
     const kindOf = std.Io.Dir.path.getWin32PathType;
@@ -315,14 +326,7 @@ test "on Windows every name std opens anywhere but from the root's handle is ref
         "//?/UNC/server/share/a", "\\??\\C:\\a.txt",      "//.",          "//?",
     }) |name| {
         try testing.expect(kindOf(u8, name) != .relative);
-        try testing.expect(!safe(name, .windows));
-    }
-    // A file's other stream, which std opens from the handle.
-    try testing.expect(!safe("a.txt::$DATA", .windows));
-    // A device's name alone is a file's under the handle, as std opens it.
-    for ([_][]const u8{ "NUL", "com1", "con.txt", "a/aux", "a.txt" }) |name| {
-        try testing.expect(kindOf(u8, name) == .relative);
-        try testing.expect(safe(name, .windows));
+        try testing.expect(!safeOnWindows(name));
     }
     // Any name of these bytes that is let through is relative.
     const bytes = "aC:/\\.? ";
@@ -333,22 +337,29 @@ test "on Windows every name std opens anywhere but from the root's handle is ref
             c.* = bytes[rest % bytes.len];
             rest /= bytes.len;
         }
-        for (0..name.len + 1) |len| if (safe(name[0..len], .windows)) try testing.expect(kindOf(u8, name[0..len]) == .relative);
+        for (0..name.len + 1) |len| if (safeOnWindows(name[0..len])) try testing.expect(kindOf(u8, name[0..len]) == .relative);
     }
 }
 
-test "names that leave the root are refused, and types are found by extension" {
-    for ([_]std.Target.Os.Tag{ .linux, .macos, .windows }) |os| {
-        try testing.expect(safe("a/b.txt", os));
-        try testing.expect(safe("", os));
-        try testing.expect(!safe("a/../b", os));
-        try testing.expect(!safe("..", os));
-        try testing.expect(!safe("/etc/passwd", os));
-        try testing.expect(!safe("a\\b", os));
-        try testing.expect(!safe("a\x00b", os));
-        // A colon is a name's own everywhere but on Windows.
-        for ([_][]const u8{ "c:/a.txt", "c:a.txt", "a.txt:b", "a/c:/b.txt" }) |name|
-            try testing.expect(safe(name, os) == (os != .windows));
+test "on Windows a device's name, a file's other stream and a stripped end are refused, and are names elsewhere" {
+    for ([_][]const u8{
+        "NUL",     "com1",     "con.txt",    "a/aux",  "a/prn/b.txt", "NUL .txt",
+        "COM0",    "lpt9.tar", "COM\u{b9}",  "conin$", "CONOUT$",     "a.txt::$DATA",
+        "a.txt:b", "c:a.txt",  "a/c:/b.txt", "a.txt.", "a.txt ",      "a/... /b",
+    }) |name| {
+        try testing.expect(!safeOnWindows(name));
+        try testing.expect(safe(name) == (builtin.target.os.tag != .windows));
+    }
+    for ([_][]const u8{ "a.txt", "null", "com", "com10", "a/console.txt", ".well-known/x", "a b.txt" }) |name| {
+        try testing.expect(safeOnWindows(name));
+        try testing.expect(safe(name));
+    }
+}
+
+test "names that leave the root are refused, the root's own are not, and types are found by extension" {
+    for ([_]*const fn ([]const u8) bool{ &safe, &safeOnWindows }) |check| {
+        for ([_][]const u8{ "a/b.txt", "a/", "a//b", "a/./b", "", ".", "./", "./." }) |name| try testing.expect(check(name));
+        for ([_][]const u8{ "a/../b", "..", "../", "/etc/passwd", "/", "a\\b", ".\\", "a\x00b", "\x00" }) |name| try testing.expect(!check(name));
     }
     try testing.expectEqualStrings("text/html; charset=utf-8", typeOf("x/index.HTML"));
     try testing.expectEqualStrings("application/octet-stream", typeOf("noext"));

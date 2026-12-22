@@ -24,6 +24,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - Any span or timeout may be given, `std.Io.Duration.max` included, to an option, a request's `timeout`, `Request.gone` or a wait for something to read: one below zero is zero, one past 584 years is that, and no deadline overflows.
+- `server.Files` on Windows answers a path that names a device, in any directory and with any extension (`NUL`, `com1.txt`, `a/aux`), with a 404, as it does one with a segment that ends in a dot or a space.
 
 ## [0.12.3] - 2026-12-22
 

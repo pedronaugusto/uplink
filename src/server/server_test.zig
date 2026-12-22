@@ -1097,6 +1097,32 @@ const Reads = struct {
     }
 };
 
+test "the root is served by its empty name and by a dot, and by a dot without its slash redirected" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            // On the node's disk, which goes with the simulation.
+            const dir = try Io.Dir.cwd().createDirPathOpen(io, "served", .{});
+            defer dir.close(io);
+            try dir.writeFile(io, .{ .sub_path = "index.html", .data = "<h1>root</h1>" });
+            var files: server_ns.Files = .init(dir, .{});
+            const running = try Running.start(gpa, .{}, files.handler());
+            defer running.stop();
+            for ([_][]const u8{ "/", "/./" }) |path| {
+                var request_buf: [64]u8 = undefined;
+                const got = try running.raw(gpa, try std.mem.print(&request_buf, "GET {s} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", .{path}));
+                defer gpa.free(got);
+                try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 200 "));
+                try testing.expect(std.mem.endsWith(u8, got, "\r\n\r\n<h1>root</h1>"));
+            }
+            const dot = try running.raw(gpa, "GET /. HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+            defer gpa.free(dot);
+            try testing.expect(std.mem.find(u8, dot, "Location: /./\r\n") != null);
+        }
+    }.inSim, .{});
+}
+
 test "a HEAD for a file is answered with its length, the file not read" {
     try test_io.simulated(struct {
         fn inSim() !void {
