@@ -81,6 +81,9 @@ left_origin: bool = false,
 sent: bool = false,
 /// Whether the current attempt saw a byte of a response.
 progress: bool = false,
+/// Whether some of a body from a reader was taken: what is left of it is
+/// not the body.
+body_taken: bool = false,
 /// The cached answer the current attempt sent, held until judged.
 origin_entry: ?*OriginAuth.Entry = null,
 /// A 401 was answered with a filled secret in this run.
@@ -348,7 +351,8 @@ fn multiplex(run: *Run, io: Io, conn: *Connection) Error!*H2 {
 /// One attempt: a connection, the request on it, the response's head. A
 /// kept connection that fails before a byte of the response comes back is
 /// replaced once, when the request can go again; a request an HTTP/2
-/// server refused unprocessed goes again on another connection.
+/// server refused unprocessed goes again on another connection, while its
+/// body is whole.
 fn attempt(run: *Run, io: Io) Error!Response {
     const c = run.shared;
     const r = try run.route(io);
@@ -373,7 +377,7 @@ fn attempt(run: *Run, io: Io) Error!Response {
             const err = switch (failure) {
                 error.Refused => {
                     refusals += 1;
-                    if (refusals < max_refusals) continue;
+                    if (refusals < max_refusals and run.bodyWhole()) continue;
                     return error.ConnectionFailed;
                 },
                 else => |e| e,
@@ -392,6 +396,16 @@ fn attempt(run: *Run, io: Io) Error!Response {
         if (lease.reused) sync.bump(&c.context.counters.reused);
         return response;
     }
+}
+
+/// Whether the whole body is still there to send: bytes always, a reader's
+/// until some of it was taken.
+fn bodyWhole(run: *const Run) bool {
+    return switch (run.body) {
+        .none, .bytes => true,
+        .reader => !run.body_taken,
+        .streamed => false,
+    };
 }
 
 /// Requests an HTTP/2 server refuses unprocessed are sent again, on
@@ -583,6 +597,7 @@ fn sendReaderH2(run: *Run, io: Io, h: *H2, st: *H2.Stream, source: *Io.Reader, l
             if (left != null) return error.BodyIncomplete;
             return run.sendH2(io, h, st, "", true);
         }
+        run.body_taken = true;
         if (left) |*n| n.* -= got;
         try run.sendH2(io, h, st, buffer[0..got], false);
     }
@@ -713,6 +728,7 @@ pub fn prepareAttempt(run: *Run, io: Io) Error!void {
 fn writeReader(run: *Run, io: Io, conn: *Connection, source: *Io.Reader, length: ?u64) Error!void {
     const w = conn.writer();
     if (length) |n| {
+        if (n != 0) run.body_taken = true;
         source.streamExact64(w, n) catch |err| return switch (err) {
             error.ReadFailed => error.BodyReadFailed,
             error.EndOfStream => error.BodyIncomplete,
@@ -723,6 +739,7 @@ fn writeReader(run: *Run, io: Io, conn: *Connection, source: *Io.Reader, length:
     const buffer = try run.shared.context.buffers.acquire(io, .record);
     defer run.shared.context.buffers.release(io, buffer);
     var chunked: h1.ChunkedWriter = .init(w, buffer);
+    run.body_taken = true;
     _ = source.streamRemaining(&chunked.interface) catch |err| return switch (err) {
         error.ReadFailed => error.BodyReadFailed,
         error.WriteFailed => conn.writeError(),
@@ -1138,7 +1155,7 @@ fn retryFailure(run: *Run, io: Io, err: Error) Error!bool {
     // Some of it may have gone: only an idempotent request whose body can
     // go again. None went: anything whose body has not been read.
     if (run.sent and !(run.method.idempotent() and run.body.replayable())) return false;
-    if (!run.sent and run.body == .streamed) return false;
+    if (!run.sent and !run.bodyWhole()) return false;
     const wait = r.backoff(run.tries + 1, random(io));
     if (!run.withinDeadline(io, wait)) return false;
     try run.pause(io, wait, null, @errorName(err));

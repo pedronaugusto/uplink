@@ -371,8 +371,8 @@ task reads on its own: a request waiting for its head or its data reads the
 next frame for whichever stream it carries, and the others wait their turn,
 so a request's deadline ends its own wait and never the connection. A
 request the server refused before it processed it goes again on another
-connection. `CONNECT`, a request with `Upgrade` and one sent whole to an
-HTTP proxy go in HTTP/1.1.
+connection, unless some of its reader's body is gone. `CONNECT`, a request
+with `Upgrade` and one sent whole to an HTTP proxy go in HTTP/1.1.
 
 Over TLS both ends offer `h2` first by ALPN: one task reads the session
 while the streams write it, which cloak's `tls.Session` allows.

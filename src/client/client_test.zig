@@ -8,6 +8,7 @@ const expect = @import("shakedown").expect;
 const test_io = @import("../testing/io.zig");
 const Client = @import("Client.zig");
 const Server = @import("../testing/Server.zig");
+const H2Server = @import("../testing/H2Server.zig");
 const Diagnostics = @import("../transport/Diagnostics.zig");
 const shakedown = @import("shakedown");
 const Proxy = @import("../transport/Proxy.zig");
@@ -1299,6 +1300,76 @@ test "a request's timeout ends its wait within an HTTP/2 frame too, and leaves t
             asking.await(io);
             try expect.equal(std.http.Status.no_content, next.status.?);
             try expect.equal(@as(u64, 1), client.stats().connections_opened);
+        }
+    }.inSim, .{});
+}
+
+/// Refuses the first request, before its body or, with `after_data`, once
+/// some of it came, and gives the next one the go-ahead: a 200 when its
+/// body is as long as `body`, else a 400.
+const Refusing = struct {
+    const body = "the body, whole";
+
+    fn on(c: *H2Server.Conn, event: RawH2.h2.Connection.Event, after_data: bool) anyerror!bool {
+        switch (event) {
+            .headers => |hd| if (hd.stream != 1) {
+                try c.answer(hd.stream, "100", false);
+            } else if (!after_data) try c.proto.reset(c.w, hd.stream, .refused_stream),
+            .data => |d| {
+                if (d.stream == 1) {
+                    try c.proto.reset(c.w, d.stream, .refused_stream);
+                    return true;
+                }
+                c.came += d.bytes.len;
+                if (d.end_stream) try c.answer(d.stream, if (c.came == body.len) "200" else "400", true);
+            },
+            else => {},
+        }
+        return true;
+    }
+
+    fn beforeBody(c: *H2Server.Conn, event: RawH2.h2.Connection.Event) anyerror!bool {
+        return on(c, event, false);
+    }
+
+    fn afterData(c: *H2Server.Conn, event: RawH2.h2.Connection.Event) anyerror!bool {
+        return on(c, event, true);
+    }
+};
+
+test "a request an HTTP/2 server refuses goes again while its reader's body is whole" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            const cases = [_]struct { on: @FieldType(H2Server.Script, "on"), expect_continue: bool, length: ?u64, answered: bool }{
+                .{ .on = Refusing.beforeBody, .expect_continue = true, .length = null, .answered = true },
+                .{ .on = Refusing.beforeBody, .expect_continue = true, .length = Refusing.body.len, .answered = true },
+                // Some of the body went with the first try: the rest of it
+                // is not the request.
+                .{ .on = Refusing.afterData, .expect_continue = false, .length = null, .answered = false },
+                .{ .on = Refusing.afterData, .expect_continue = false, .length = Refusing.body.len, .answered = false },
+            };
+            for (cases) |case| {
+                const server = try H2Server.start(testing.allocator, io, .{ .on = case.on });
+                defer server.stop();
+                var client: Client = .init(testing.allocator, .{ .http2 = .prior_knowledge, .expect_continue_timeout = .literal("10s") });
+                defer client.deinit(io);
+                var url_buf: [64]u8 = undefined;
+                var source: Io.Reader = .fixed(Refusing.body);
+                const result = client.send(io, .{
+                    .method = .post,
+                    .url = server.url(&url_buf, "/"),
+                    .body = .{ .reader = .{ .reader = &source, .length = case.length } },
+                    .expect_continue = case.expect_continue,
+                });
+                if (!case.answered) {
+                    try expect.failure(error.ConnectionFailed, result);
+                    continue;
+                }
+                var response = try result;
+                defer response.deinit(io);
+                try expect.equal(.ok, response.status);
+            }
         }
     }.inSim, .{});
 }
