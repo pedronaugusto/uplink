@@ -240,6 +240,8 @@ pub const WriteError = error{
 pub const ReadError = error{
     /// The peer reset the stream, or the connection ended under it.
     StreamClosed,
+    /// The data passed the most the stream may bring.
+    BodyTooLarge,
     Canceled,
 };
 
@@ -259,6 +261,9 @@ pub const Stream = struct {
     /// The length the request's head declared, which the connection holds
     /// its data to.
     content_length: ?u64 = null,
+    /// What the stream's data may still bring a reader, `Options.max_body`
+    /// less what was read; null is no limit.
+    allowance: ?u64 = null,
     /// The peer's reset, or the connection's end.
     reset_code: ?h2.ErrorCode = null,
     /// The request's trailer fields, in their own pooled buffer.
@@ -284,7 +289,7 @@ pub const Stream = struct {
         return st.take(w, limit) catch |err| switch (err) {
             error.EndOfStream => error.EndOfStream,
             error.WriteFailed => error.WriteFailed,
-            error.StreamClosed, error.Canceled => |e| {
+            error.StreamClosed, error.BodyTooLarge, error.Canceled => |e| {
                 st.read_failure = e;
                 return error.ReadFailed;
             },
@@ -303,9 +308,12 @@ pub const Stream = struct {
             if (st.reset_code != null or held.value().closed) return error.StreamClosed;
             held.wait(&s.changed, io, .none) catch return error.Canceled;
         }
-        const first = @min(st.recv_len, st.recv.len - st.recv_start);
+        if (st.allowance == 0) return error.BodyTooLarge;
+        const allowed = if (st.allowance) |left| std.math.lossyCast(usize, left) else std.math.maxInt(usize);
+        const first = @min(st.recv_len, st.recv.len - st.recv_start, allowed);
         const n = @min(first, limit.toInt() orelse first);
         try w.writeAll(st.recv[st.recv_start..][0..n]);
+        if (st.allowance) |*left| left.* -= n;
         st.recv_start = (st.recv_start + n) % st.recv.len;
         st.recv_len -= n;
         const shared = held.value();

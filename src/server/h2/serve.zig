@@ -351,9 +351,12 @@ fn answer(session: *Session, handler: *Handler, st: *Stream) void {
         .expects_continue = std.ascii.eqlIgnoreCase(std.mem.trim(u8, requestExpect(head.fields), " \t"), "100-continue") and body_coming,
     };
     defer request.release(io);
-    // A body coded in a way the server cannot read is refused (RFC 9110, section 8.4.1),
-    // never handed on as if it were decoded.
-    const unreadable: ?wire.coding.Codings.Error = if (context.options.decompress and body_coming) codings: {
+    if (context.options.max_body) |max| st.allowance = max.raw();
+    // A body declared longer than the server takes is refused before it is read,
+    // and so is one coded in a way the server cannot read (RFC 9110, section
+    // 8.4.1), never handed on as if it were decoded.
+    const too_large = if (context.options.max_body) |max| (head.content_length orelse 0) > max.raw() else false;
+    const unreadable: ?wire.coding.Codings.Error = if (context.options.decompress and body_coming and !too_large) codings: {
         const headers: wire.fields.Headers = .init(head.fields);
         const codings = wire.coding.Codings.of(&headers) catch |err| break :codings err;
         if (codings.len != 0 and Decoder.decodes(codings.slice()))
@@ -365,12 +368,8 @@ fn answer(session: *Session, handler: *Handler, st: *Stream) void {
     response.stream = st;
     defer response.release(io);
     sync.bump(&context.counters.requests);
-    if (unreadable) |err| {
-        if (context.options.observer) |o| o.emit(.{ .refused = .{ .status = @backingInt(std.http.Status.unsupported_media_type), .reason = codingRefusal(err) } });
-        response.status = .unsupported_media_type;
-        response.end(io) catch |e| return ended(st, io, e);
-        return st.refuseRest(io);
-    }
+    if (too_large) return refuse(st, io, context, &response, .payload_too_large, "body too large");
+    if (unreadable) |err| return refuse(st, io, context, &response, .unsupported_media_type, codingRefusal(err));
     const arrived = Io.Clock.awake.now(io);
     handler.handle(io, &request, &response) catch |err| {
         if (context.options.observer) |o| o.emit(.{ .failed = .{ .method = head.method.name, .path = target.path, .error_name = @errorName(err), .head_sent = response.headSent() } });
@@ -381,11 +380,20 @@ fn answer(session: *Session, handler: *Handler, st: *Stream) void {
         response.status = request.bodyFault() orelse .internal_server_error;
         // A 500 that cannot be written ends the stream too: it does not stay open with no answer.
         response.send(io, "") catch |e| return ended(st, io, e);
-        return;
+        return st.refuseRest(io);
     };
     response.end(io) catch |err| return ended(st, io, err);
     if (context.options.observer) |o| o.emit(.{ .answered = .{ .method = head.method.name, .path = target.path, .status = @backingInt(response.status), .took = span.of(arrived.durationTo(Io.Clock.awake.now(io))) } });
     // A request body the handler left: the client is told to stop sending.
+    st.refuseRest(io);
+}
+
+/// Answer a request the server refuses before any handler sees it with
+/// `status`, and tell its client to stop sending the body.
+fn refuse(st: *Stream, io: Io, context: *Context, response: *Response, status: std.http.Status, reason: []const u8) void {
+    if (context.options.observer) |o| o.emit(.{ .refused = .{ .status = @backingInt(status), .reason = reason } });
+    response.status = status;
+    response.end(io) catch |err| return ended(st, io, err);
     st.refuseRest(io);
 }
 

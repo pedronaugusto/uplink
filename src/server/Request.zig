@@ -241,6 +241,7 @@ pub fn collect(r: *Request, gpa: Allocator, io: Io, limit: Io.Limit) CollectErro
 pub fn failure(r: *const Request) ReadError {
     if (r.stream) |st| return if (st.read_failure) |e| switch (e) {
         error.StreamClosed => error.ConnectionFailed,
+        error.BodyTooLarge => error.BodyTooLarge,
         error.Canceled => error.Canceled,
     } else error.BadContentEncoding;
     return switch (r.body.state.current()) {
@@ -268,11 +269,13 @@ pub fn cookie(r: *const Request, name: []const u8) ?[]const u8 {
 /// does not parse, 413 for a body past `Options.max_body`; null when the
 /// body was not at fault.
 pub fn bodyFault(r: *const Request) ?std.http.Status {
-    if (r.stream == null) switch (r.body.state.current()) {
+    if (r.stream) |st| {
+        if (st.read_failure) |err| if (err == error.BodyTooLarge) return .payload_too_large;
+    } else switch (r.body.state.current()) {
         .malformed => return .bad_request,
         .too_large => return .payload_too_large,
         .incomplete, .read_failed, .reading, .done => {},
-    };
+    }
     if (r.decodingFailure() != null) return .bad_request;
     return null;
 }

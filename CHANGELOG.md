@@ -28,6 +28,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - HTTP/2 streams an end resets for its peer's errors count against `wire.h2.Connection.Limits.max_resets` with those the peer resets itself, and a peer that leaves more than 1 MiB of answers unread has its connection ended.
 - Frames under way to an HTTP/2 stream this end reset are dropped, their data given back: they drew a reset each, and a trailer section the end of the connection.
 - A client's HTTP/2 connection that has used its last stream identifier is retired as one its server is leaving, and the next request opens another. `wire.h2.Connection.opens` says whether a connection may still open streams.
+- `Options.max_body` holds over HTTP/2 as over HTTP/1.1: a body declared longer is a 413 before any handler sees it, and one that turns out longer fails its read with `error.BodyTooLarge`, a 413 when the handler fails on it.
 - An HTTP/2 message is as long as its `content-length` however it ends, with a trailer section or with its head alone, or its stream is reset.
 
 ## [0.11.3] - 2026-12-20

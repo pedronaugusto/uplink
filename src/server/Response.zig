@@ -478,6 +478,8 @@ pub fn hijack(r: *Response, io: Io) Error!Hijacked {
         r.tunnel_in = try r.socket.context.buffers.acquire(io, .record);
         const in = st.reader(io);
         in.buffer = r.tunnel_in;
+        // It is no body any more, to be held to a body's limit.
+        st.allowance = null;
         r.advance(.hijack);
         return .{ .reader = in, .writer = &r.tunnel, .socket = r.socket, .stream = st, .response = r };
     }

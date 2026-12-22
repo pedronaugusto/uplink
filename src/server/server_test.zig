@@ -2750,3 +2750,29 @@ test "bodies no handler reads leave an HTTP/2 connection its whole window" {
         }
     }.inSim, .{});
 }
+
+test "a body past max_body is a 413 over HTTP/2 too, declared or not" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const running = try Running.start(testing.allocator, .{ .h2c = .only, .max_body = .literal("1KiB") }, .of(h2Echo));
+            defer running.stop();
+            var client: RawClient = undefined;
+            try client.connect(running, .{});
+            defer client.close();
+            const body: [1025]u8 = @splat('x');
+            // Refused from its head, the body never sent.
+            const declared = try client.request("POST", "/echo", &.{.{ .name = "content-length", .value = "1025" }}, false);
+            try expect.equal(@as(u10, 413), (try client.answer(declared)).status);
+            // Found out as it is read, and the client told to stop sending.
+            const counted = try client.request("POST", "/echo", &.{}, false);
+            try client.data(counted, &body, false);
+            try expect.equal(@as(u10, 413), (try client.answer(counted)).status);
+            try expect.equal(.no_error, (try client.answer(counted)).reset.?);
+            const whole = try client.request("POST", "/echo", &.{}, false);
+            try client.data(whole, body[0..1024], true);
+            const answer = try client.answer(whole);
+            try expect.equal(@as(u10, 200), answer.status);
+            try expect.equal(@as(usize, 1024), answer.len);
+        }
+    }.inSim, .{});
+}
