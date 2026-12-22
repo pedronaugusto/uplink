@@ -62,8 +62,9 @@ pub fn hop(status: u10, method: wire.Method) ?Hop {
 
 /// Which failures and statuses are tried again, and how long apart.
 pub const Retries = struct {
-    /// Attempts in all, the first included: 1 tries nothing again. A kept
-    /// connection found stale is sent once more besides, and not counted.
+    /// Attempts in all, the first included: 1 tries nothing again. A request
+    /// a kept connection fails under goes once more on another besides, not
+    /// counted, when its method is idempotent and its body can be sent twice.
     max_attempts: u8 = 3,
     /// Try again when the connection failed before any byte of a response
     /// arrived, and the request can be sent again: nothing of it went out,

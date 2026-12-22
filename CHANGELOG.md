@@ -41,6 +41,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - An HTTP/2 message is as long as its `content-length` however it ends, with a trailer section or with its head alone, or its stream is reset.
 - A cached variant answers only a request whose values of the fields its `Vary` names are the ones it was stored for, whatever bytes a value ends in. A response whose `Vary` has a member that is no field's name is not stored.
 - A 304, 412 or 416 is not stored: it answers the condition or the range of the request that made it, and goes to that caller alone.
+- A request whose method is not idempotent is sent once on a kept connection that fails without an answer, with a body or without one.
 - The cache judges a request by all it sends: `Vary` and a shared cache's rule for `Authorization` count the credentials, cookies and `Prepare` fields the client adds, a field's repeated lines count together, and so do fields past the sixty-fourth. A store is given a digest of an `Authorization` or `Cookie` value, never the value.
 - A caller's `If-None-Match` or `If-Modified-Since` goes alone, without the stored variant's beside it, and its 304 is returned as it came; it brings the stored variant up to date only when it names that variant's `ETag`.
 - A body on its way into the cache is read as it arrives, each read returning what has come: an event stream's events are not held until its buffer fills.

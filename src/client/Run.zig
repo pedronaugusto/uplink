@@ -362,9 +362,9 @@ fn attempt(run: *Run, io: Io) Error!Response {
                 },
                 else => |e| e,
             };
+            // The server may have acted on what it did not answer.
             const replayable = switch (run.body) {
-                .none => true,
-                .bytes => run.method.idempotent(),
+                .none, .bytes => run.method.idempotent(),
                 .reader, .streamed => false,
             };
             if (err == error.ConnectionFailed and lease.reused and !resent and !run.progress and replayable) {

@@ -579,7 +579,8 @@ test "a kept connection the server closed is noticed before it is used, or repla
             }
             {
                 // Closed after the request arrived, with no answer: a GET goes
-                // again on a new connection; a POST with a body does not.
+                // again on a new connection; a POST does not, with a body or
+                // without.
                 var client: Client = .init(testing.allocator, .{});
                 defer client.deinit(io);
                 const first = try get(&client, io, server.url(&buf, "/keep"));
@@ -588,6 +589,12 @@ test "a kept connection the server closed is noticed before it is used, or repla
                 testing.allocator.free(again);
                 try expect.equal(@as(u64, 2), client.stats().connections_opened);
                 try expect.failure(error.ConnectionFailed, client.send(io, .{ .method = .post, .url = server.url(&buf, "/keep"), .body = .{ .bytes = "x" } }));
+                const kept = try get(&client, io, server.url(&buf, "/keep"));
+                testing.allocator.free(kept);
+                try expect.failure(error.ConnectionFailed, client.send(io, .{ .method = .post, .url = server.url(&buf, "/keep") }));
+                const seen = try server.received(testing.allocator);
+                defer testing.allocator.free(seen);
+                try expect.equal(@as(usize, 2), std.mem.count(u8, seen, "POST /keep"));
                 try expect.equal(@as(u32, 0), client.stats().in_use);
             }
         }
