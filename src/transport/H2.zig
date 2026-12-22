@@ -478,7 +478,9 @@ pub fn send(h: *H2, io: Io, st: *Stream, bytes: []const u8, end_stream: bool, de
         // A frame no larger than the room a stream waits for, whatever size
         // the server takes.
         const piece = rest[0..@min(rest.len, Outbox.high_water)];
-        const n = shared.proto.writeData(shared.outbox.writer(), st.id, piece, end_stream and piece.len == rest.len) catch {
+        const n = shared.proto.writeData(shared.outbox.writer(), st.id, piece, end_stream and piece.len == rest.len) catch |err| {
+            // A frame cut short in the outbox: nothing after it could be read.
+            if (err == error.WriteFailed) shared.failure = .{ .io = h.conn.writeError() };
             return error.ConnectionFailed;
         };
         rest = rest[n..];
