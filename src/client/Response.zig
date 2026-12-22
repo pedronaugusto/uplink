@@ -199,7 +199,8 @@ pub fn reader(r: *Response, io: Io) *Io.Reader {
 /// more of the body at once, as a protocol of long framed lines does. A
 /// body the client decodes is buffered in its decoder's window, 32 KiB or
 /// more, and leaves `buffer` unused. It takes effect when called in place of the
-/// first `reader`, and `buffer` must outlive the reads.
+/// first `reader`, and `buffer` must outlive the reads; `deinit` leaves it
+/// alone.
 pub fn readerBuffered(r: *Response, io: Io, buffer: []u8) *Io.Reader {
     return r.open(io, buffer);
 }
@@ -374,12 +375,14 @@ pub fn deinit(r: *Response, io: Io) void {
                 if (t.observer) |o| o.emit(.{ .cache_failed = .{ .error_name = @errorName(err) } });
             };
         } else t.cache.store.abort(io, t.writing);
-        // The body's buffer back from the tee, for the drain below.
-        if (r.started) {
-            r.body.interface.buffer = t.interface.buffer;
-            r.body.interface.seek = 0;
-            r.body.interface.end = 0;
-        }
+    }
+    // The drain below reads through the response's own buffer, whichever
+    // the caller read through or the tee held, and what was left in that one
+    // is dropped with the rest.
+    if (r.started) {
+        r.body.interface.buffer = r.body_buffer;
+        r.body.interface.seek = 0;
+        r.body.interface.end = 0;
     }
     if (r.conn) |c| {
         c.io = io;

@@ -380,6 +380,38 @@ test "a body read through the caller's buffer is peeked as far as that buffer ho
     }.inSim, .{});
 }
 
+test "a response released with its body unread leaves the caller's buffer alone and keeps the connection" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            // More than the connection's buffer holds, and under what a
+            // release reads to keep the connection.
+            const server = try Server.start(gpa, io, Server.fixed("HTTP/1.1 200 OK\r\nContent-Length: 40960\r\n\r\n" ++ @as([40 << 10]u8, @splat('x'))));
+            defer server.stop();
+            var client: Client = .init(gpa, .{});
+            defer client.deinit(io);
+            var url_buf: [64]u8 = undefined;
+            const url = server.url(&url_buf, "/");
+            const buffer = try gpa.alloc(u8, 64 << 10);
+            defer gpa.free(buffer);
+            {
+                var response = try client.send(io, .{ .url = url });
+                defer response.deinit(io);
+                const r = response.readerBuffered(io, buffer);
+                try testing.expect(std.mem.allEqual(u8, try r.take(1 << 10), 'x'));
+                // The caller's again once its reads are done.
+                @memset(buffer, '-');
+            }
+            try testing.expect(std.mem.allEqual(u8, buffer, '-'));
+            const body = try get(&client, io, url);
+            defer gpa.free(body);
+            try expect.equal(40 << 10, body.len);
+            try expect.equal(1, client.stats().connections_opened);
+        }
+    }.inSim, .{});
+}
+
 test "a range or a HEAD is asked for without a coding, whose bytes and length it would count instead" {
     try test_io.simulated(struct {
         fn inSim() !void {
