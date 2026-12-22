@@ -789,7 +789,7 @@ fn nearer(best: *?Limit, candidate: Limit) void {
 fn perform(conn: *Connection, op: Io.Operation) error{Failed}!Io.Operation.Result {
     if (conn.failed() == .canceled) return error.Failed;
     const io = conn.io;
-    const limit = conn.operationLimit(io, op == .net_read);
+    const limit = conn.operationLimit(io, stream_owner.Endpoint.isRead(op));
     if (limit) |l| conn.armed.store(l.kind, .monotonic);
     return conn.timed.perform(io, op, if (limit) |l| l.at else null) catch |err| switch (err) {
         error.TimedOut => {

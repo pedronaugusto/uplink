@@ -499,7 +499,7 @@ pub fn failed(c: *const Socket) Failure {
 /// reading task: a multiplexed connection's writes, from any task, keep
 /// the activity timeout alone.
 fn deadline(c: *Socket, op: Io.Operation) ?Io.Timestamp {
-    if (c.multiplexed and op != .net_read) return c.activityDeadline();
+    if (c.multiplexed and !stream_owner.Endpoint.isRead(op)) return c.activityDeadline();
     return switch (c.phase.current()) {
         .handshake, .idle, .head, .drain => c.until,
         .hijacked, .h2 => null,
@@ -632,3 +632,27 @@ const SocketWriter = struct {
         return w.consume(n);
     }
 };
+
+const testing = std.testing;
+const expect = @import("shakedown").expect;
+const test_io = @import("../testing/io.zig");
+
+test "HTTP/2's reads wait as long as its streams take over a pipe too, and its writes keep the activity timeout" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            var context: Context = .init(testing.allocator, .{});
+            defer context.deinit(io);
+            // Nothing is read or written: any file stands for a pipe's end.
+            const file = try Io.Dir.cwd().createFile(io, "end", .{});
+            var c: Socket = .init(&context, io, .ofPipe(file));
+            defer c.stream.deinit(io);
+            c.multiplex();
+            c.startH2();
+            var byte: [1]u8 = undefined;
+            var data: [1][]u8 = .{&byte};
+            try expect.equal(null, c.deadline(c.stream.borrow().readOp(&data)));
+            try testing.expect(c.deadline(c.stream.borrow().writeOp("", &.{"x"}, 1)) != null);
+        }
+    }.inSim, .{});
+}

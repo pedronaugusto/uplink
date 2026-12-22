@@ -61,3 +61,37 @@ test "a client and a server speak HTTP over a named pipe, the connection kept" {
     }
     try expect.equal(@as(u64, 1), client.stats().connections_opened);
 }
+
+/// Answer after longer than the server's activity timeout, the client silent
+/// meanwhile.
+fn patient(io: Io, _: *Request, response: *Response) anyerror!void {
+    try io.sleep(.fromMilliseconds(300), .awake);
+    try response.send(io, "patient");
+}
+
+test "an HTTP/2 answer over a named pipe may take longer than the activity timeout" {
+    if (builtin.target.os.tag != .windows) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = test_io.io();
+    var random: [8]u8 = undefined;
+    io.random(&random);
+    var name_buffer: [64]u8 = undefined;
+    const name = try std.mem.print(&name_buffer, "\\\\.\\pipe\\uplink-test-{x}", .{&random});
+    var listener = try reactor.net.listenPipe(io, name, .{ .security = .{ .sddl = "D:P(A;;GA;;;OW)(A;;GA;;;SY)" } });
+    defer listener.deinit(io);
+    var server: Server = .init(gpa, .{ .h2c = .only, .timeouts = .{ .activity = .literal("100ms") } }, .of(patient));
+    defer server.deinit(io);
+    var serving = io.concurrent(Server.servePipe, .{ &server, io, &listener }) catch return error.SkipZigTest;
+    defer {
+        server.shutdown(io);
+        // serve ends with the shutdown; its result is not what the test checks
+        serving.await(io) catch {};
+    }
+    var client: Client = .init(gpa, .{ .http2 = .prior_knowledge, .dial = .{ .named_pipe = name } });
+    defer client.deinit(io);
+    var response = try client.send(io, .{ .url = "http://docker/" });
+    defer response.deinit(io);
+    const body = try response.collect(gpa, io, .limited(1 << 10));
+    defer gpa.free(body);
+    try testing.expectEqualStrings("patient", body);
+}

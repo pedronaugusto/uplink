@@ -38,6 +38,14 @@ pub const Endpoint = union(enum) {
         };
     }
 
+    /// Whether `op` is a read, of either kind.
+    pub fn isRead(op: Io.Operation) bool {
+        return switch (op) {
+            .net_read, .file_read_streaming => true,
+            else => false,
+        };
+    }
+
     /// A write of `header`, then `data`, the last of it `splat` times.
     pub fn writeOp(e: Endpoint, header: []const u8, data: []const []const u8, splat: usize) Io.Operation {
         return switch (e) {
