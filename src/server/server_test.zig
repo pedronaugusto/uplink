@@ -2528,6 +2528,8 @@ const RawClient = struct {
     writer: Io.net.Stream.Writer,
     /// The last frame, still in the reader: its event's bytes are the reader's.
     taken: usize = 0,
+    /// What the server's GOAWAY said, once it came.
+    told: ?h2.ErrorCode = null,
     streams: [8]h2.Connection.Stream = @splat(.{}),
     block: [4096]u8 = undefined,
     field_bytes: [4096]u8 = undefined,
@@ -2616,7 +2618,11 @@ const RawClient = struct {
         const whole = h2.head_len + @as(usize, head.len);
         const event = try c.proto.receive(w, head, (try r.peek(whole))[h2.head_len..]);
         c.taken = whole;
-        if (event) |e| if (e == .data) try c.proto.giveBack(w, e.data.stream, e.data.bytes.len);
+        if (event) |e| switch (e) {
+            .data => |d| try c.proto.giveBack(w, d.stream, d.bytes.len),
+            .goaway => |g| c.told = g.code,
+            else => {},
+        };
         try w.flush();
         return event;
     }
@@ -2649,16 +2655,10 @@ const RawClient = struct {
     /// Read until the server ends the connection: the code its GOAWAY
     /// said, null when it said none.
     fn ended(c: *RawClient) !?h2.ErrorCode {
-        var code: ?h2.ErrorCode = null;
-        while (true) {
-            const event = c.next() catch |err| switch (err) {
-                error.EndOfStream, error.ReadFailed, error.WriteFailed => return code,
-                else => |e| return e,
-            };
-            if (event) |e| if (e == .goaway) {
-                code = e.goaway.code;
-            };
-        }
+        while (true) _ = c.next() catch |err| switch (err) {
+            error.EndOfStream, error.ReadFailed, error.WriteFailed => return c.told,
+            else => |e| return e,
+        };
     }
 };
 
@@ -2932,6 +2932,57 @@ test "an HTTP/2 connection is idle from its last stream's end, and as long as on
             try expect.equal(null, try client.ended());
             const took = answered.durationTo(Io.Clock.awake.now(io));
             try testing.expect(took.nanoseconds >= 30 * std.time.ns_per_ms);
+            try testing.expect(took.nanoseconds < 5 * std.time.ns_per_s);
+        }
+    }.inSim, .{});
+}
+
+test "shutdown ends an HTTP/2 connection with no stream open at once" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            const running = try Running.start(testing.allocator, .{ .h2c = .only }, .of(hello));
+            var client: RawClient = undefined;
+            try client.connect(running, .{});
+            defer client.close();
+            const id = try client.request("GET", "/", &.{}, true);
+            try expect.equal(@as(u10, 200), (try client.answer(id)).status);
+            try io.sleep(.fromMilliseconds(100), .awake);
+            const started = Io.Clock.awake.now(io);
+            running.halt();
+            const took = started.durationTo(Io.Clock.awake.now(io));
+            running.free();
+            try testing.expect(took.nanoseconds < std.time.ns_per_s);
+            _ = try client.ended();
+        }
+    }.inSim, .{});
+}
+
+test "shutdown lets an HTTP/2 stream under way finish, says so, and ends the connection its client leaves open" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            const running = try Running.start(testing.allocator, .{ .h2c = .only }, .of(slow));
+            var client: RawClient = undefined;
+            try client.connect(running, .{});
+            defer client.close();
+            const id = try client.request("GET", "/", &.{}, true);
+            while (running.server.stats(io).requests == 0) try io.sleep(.fromMilliseconds(1), .awake);
+            const Stop = struct {
+                fn run(r: *Running) Io.Cancelable!void {
+                    r.halt();
+                }
+            };
+            const started = Io.Clock.awake.now(io);
+            var stopping = io.concurrent(Stop.run, .{running}) catch return error.SkipZigTest;
+            const answer = try client.answer(id);
+            try expect.equal(@as(u10, 200), answer.status);
+            try expect.equal(@as(usize, "late but whole".len), answer.len);
+            try expect.equal(.no_error, (try client.ended()).?);
+            try stopping.await(io);
+            const took = started.durationTo(Io.Clock.awake.now(io));
+            running.free();
+            // The answer's time and the linger's, well short of the shutdown's.
             try testing.expect(took.nanoseconds < 5 * std.time.ns_per_s);
         }
     }.inSim, .{});

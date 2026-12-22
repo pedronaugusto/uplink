@@ -71,6 +71,8 @@ fn run(context: *Context, handler: *Handler, socket: *Socket, upgrade: ?Upgrade)
         var held = session.shared.acquireUncancelable(io);
         defer held.deinit(io);
         held.value().closed = true;
+        // What the connection still has to say goes before it closes.
+        session.stir(held.value());
     }
     // The streams end, and the sending task once what is encoded (a
     // GOAWAY, say) has gone.
@@ -155,15 +157,10 @@ fn readFrames(session: *Session, handler: *Handler, tasks: *Io.Group, concurrent
             var held = session.shared.acquireUncancelable(io);
             defer held.deinit(io);
             const shared = held.value();
+            shared.serving = true;
             if (context.isStopping()) {
-                if (shared.conn.goaway_sent == null) {
-                    // The connection drains its streams and ends; a GOAWAY the
-                    // outbox cannot take for want of memory ends it at once.
-                    shared.conn.goaway(Session.out(shared), .no_error) catch {
-                        shared.closed = true;
-                    };
-                    session.post(shared);
-                }
+                // The connection drains its streams and ends.
+                session.leave(shared);
                 if (shared.streams.items.len == 0) return;
             } else session.rest(shared);
         }

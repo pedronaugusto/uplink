@@ -60,6 +60,14 @@ pub const Shared = struct {
     streams: std.ArrayList(*Stream) = .empty,
     /// Where a header block is encoded before it goes.
     scratch: []u8,
+    /// The connection serves streams: its preface came, and the request it
+    /// was upgraded with, if any, has its stream.
+    serving: bool = false,
+    /// The connection is marked idle on the server's live list.
+    resting: bool = false,
+    /// The server is stopping, and every stream is answered and written:
+    /// when the connection ends if its client has not ended it.
+    leave_by: ?Io.Timestamp = null,
     /// The connection ended: nothing more is read or written.
     closed: bool = false,
 };
@@ -199,7 +207,11 @@ pub fn sendFrames(s: *Session) Io.Cancelable!void {
             continue;
         }
         if (held.value().closed) return;
-        held.wait(&s.changed, io, .none) catch |err| switch (err) {
+        s.rest(held.value());
+        // A GOAWAY, when the server is stopping.
+        if (held.value().outbox.ready()) continue;
+        const until: Io.Timeout = if (held.value().leave_by) |t| .{ .deadline = .{ .raw = t, .clock = .awake } } else .none;
+        held.wait(&s.changed, io, until) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             // A sender that cannot wait sends nothing more: the connection
             // ends, and those waiting on it are told.
@@ -208,7 +220,14 @@ pub fn sendFrames(s: *Session) Io.Cancelable!void {
                 s.changed.broadcast(io);
                 return;
             },
-            error.Timeout => unreachable, // unreachable: the wait has no deadline
+            // The client had its time to end the connection, as a linger
+            // gives it: this ends the read that waits for it.
+            error.Timeout => {
+                held.value().closed = true;
+                s.socket.cut();
+                s.changed.broadcast(io);
+                return;
+            },
         };
     }
 }
@@ -246,10 +265,45 @@ fn awaitRoom(s: *Session, st: *Stream, io: Io, held: anytype) WriteError!void {
     }
 }
 
-/// With no stream open the connection is idle, under the lock: its idle
-/// timeout runs from now, whatever the reading task waits for.
+/// With no stream open and everything written the connection is idle, under
+/// the lock: its idle timeout runs from now, whatever the reading task waits
+/// for, and `shutdown` may end it. Under a server already stopping it says
+/// so, and has the linger's time to end (`sendFrames`); with no sending task
+/// to keep that time, the time `shutdown` has.
 pub fn rest(s: *Session, shared: *Shared) void {
-    if (shared.streams.items.len == 0) s.socket.startQuiet();
+    if (!shared.serving or shared.closed or shared.streams.items.len != 0 or !shared.outbox.drained()) return;
+    s.socket.startQuiet();
+    if (shared.resting) return;
+    const io = s.socket.io;
+    if (s.context.setIdle(io, &s.socket.entry, true)) {
+        shared.resting = true;
+    } else if (shared.conn.goaway_sent == null) {
+        s.leave(shared);
+    } else if (shared.leave_by == null) {
+        const time = if (s.context.options.timeouts.linger) |t| span.toIo(t) else Io.Duration.zero;
+        shared.leave_by = Io.Clock.awake.now(io).addDuration(time);
+    }
+}
+
+/// The connection is idle no more, under the lock.
+pub fn stir(s: *Session, shared: *Shared) void {
+    s.socket.endQuiet();
+    if (!shared.resting) return;
+    shared.resting = false;
+    // A server that began to stop meanwhile has ended the socket, or the
+    // reading task finds it stopping before its next frame.
+    _ = s.context.setIdle(s.socket.io, &s.socket.entry, false);
+}
+
+/// Tell the client, under the lock, that no stream past those it has opened
+/// is answered: the server is stopping. A GOAWAY the outbox cannot take for
+/// want of memory ends the connection at once.
+pub fn leave(s: *Session, shared: *Shared) void {
+    if (shared.conn.goaway_sent != null) return;
+    shared.conn.goaway(out(shared), .no_error) catch {
+        shared.closed = true;
+    };
+    s.post(shared);
 }
 
 /// What reading a frame came to.
@@ -407,7 +461,7 @@ pub fn startStream(s: *Session, shared: *Shared, id: u31, fields: []const hpack.
     st.* = .{ .session = s, .id = id, .head_buffer = buffer, .fields = kept, .recv_end = end_stream, .content_length = head.content_length, .interface = undefined };
     st.initReader();
     try shared.streams.append(gpa, st);
-    s.socket.endQuiet();
+    s.stir(shared);
     return st;
 }
 /// The socket, as the outbox writes to it.

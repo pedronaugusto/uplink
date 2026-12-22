@@ -65,6 +65,11 @@ pub fn ready(o: *const Outbox) bool {
     return !o.busy and o.backlog() != 0;
 }
 
+/// Whether everything encoded has been written.
+pub fn drained(o: *const Outbox) bool {
+    return !o.busy and o.backlog() == 0;
+}
+
 /// Hand what is pending to the sender, as `sending`; the sender's last
 /// buffer, emptied, takes new frames from here on.
 fn take(o: *Outbox, sending: *std.ArrayList(u8)) void {
