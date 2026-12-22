@@ -153,6 +153,9 @@ pub const Reading = struct {
     /// How much of the sync-flush tail a compressed message's end feeds
     /// the decoder has gone through it.
     tail_fed: u8 = 0,
+    /// A compressed message's data so far ends with a final block, so the
+    /// decoder has no block open for the tail to end.
+    ended: bool = false,
     /// Payload bytes at the front of the stream's buffer already unmasked.
     clear: usize = 0,
     inflate: ?*Inflater = null,
@@ -247,6 +250,7 @@ pub fn next(c: *Conn, io: Io, buffer: []u8) ReadError!?*Message {
                 c.reading.total = 0;
                 c.reading.utf8 = .{};
                 c.reading.tail_fed = 0;
+                c.reading.ended = false;
                 c.reading.clear = 0;
                 if (h.rsv1) try c.startInflate();
                 c.message = .{
@@ -476,7 +480,7 @@ fn streamPayload(c: *Conn, w: *Io.Writer, limit: Io.Limit) StreamError!usize {
     while (true) {
         if (rd.remaining == 0) {
             if (rd.header.fin) {
-                if (rd.compressed and rd.tail_fed < 4) {
+                if (rd.compressed and !rd.ended and rd.tail_fed < 4) {
                     const n = try c.inflateInto(w, limit, sync_tail[rd.tail_fed..], .tail);
                     if (n != 0) return n;
                     continue;
@@ -555,19 +559,15 @@ fn inflateInto(c: *Conn, w: *Io.Writer, limit: Io.Limit, input: []const u8, what
     const step = rd.inflate.?.state.decode(input, dest) catch return c.fail(io, ws.Close.invalid_payload);
     switch (what) {
         .payload => c.consume(step.in_len),
-        .tail => {
-            rd.tail_fed += @intCast(step.in_len);
-            // The tail ends the message's stream at a block's end.
-            if (rd.tail_fed == 4 and step.out_len == 0 and step.status != .output_full) rd.tail_fed = 4;
-        },
+        .tail => rd.tail_fed += @intCast(step.in_len),
     }
+    // A final block ends a DEFLATE stream, and not the message or its
+    // history: what follows it is read as the next stream (RFC 7692 §7.2.1).
+    rd.ended = step.status == .done;
+    if (rd.ended) rd.inflate.?.state.reset(.history);
     if (step.out_len != 0) {
         try c.deliver(io, dest[0..step.out_len]);
         w.advance(step.out_len);
-    } else if (step.in_len == 0 and what == .payload and step.status == .done) {
-        // A peer that ended the stream with a final block: nothing more
-        // decodes, and more payload is an error.
-        return c.fail(io, ws.Close.invalid_payload);
     }
     return step.out_len;
 }

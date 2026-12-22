@@ -72,6 +72,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `wire.multipart.contentType` quotes a boundary that is not a token, as RFC 2046 asks.
 - `Dns` under `search .` in `resolv.conf`, as systemd-resolved writes it, asks a name as it is and names an unknown one `UnknownHostName`. A search domain that is no name is passed over, as `wire.dns.Config.candidates` says.
 - `ws.accept` takes a `Sec-WebSocket-Key` only when it is sixteen bytes in base64 with its padding, and answers any other with a 400 (`wire.ws.validKey`).
+- A compressed WebSocket message may hold final DEFLATE blocks, at its end or before it, as RFC 7692 §7.2.1 allows, and a read of one always ends. The blocks after one, and the next message, keep its history.
 
 ## [0.11.3] - 2026-12-20
 

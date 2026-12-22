@@ -588,3 +588,36 @@ test "a whole message too long for its limit leaves the connection reading the n
     try expect.equal(ws.Conn.Kind.text, kind);
     try testing.expectEqualStrings("hi", payload);
 }
+
+test "a compressed message may hold final blocks, at its end or before it, and the next keeps their history" {
+    const io = test_io.io();
+    const gpa = testing.allocator;
+    // RFC 7692 §7.2.3.4's "Hello" in a final block, with its zero byte and
+    // without; §7.2.3.2's, which reaches into the message before it; a
+    // final block in each of two fragments; and an empty one.
+    const hello = "\xf3\x48\xcd\xc9\xc9\x07\x00";
+    const again = "\xc1\x05\xf2\x00\x11\x00\x00";
+    const bytes = "\xc1\x08" ++ hello ++ "\x00" ++ again ++ "\xc1\x07" ++ hello ++ again ++
+        "\x41\x07" ++ hello ++ "\x80\x07" ++ hello ++ again ++ "\xc1\x02\x03\x00" ++ again;
+    const want = [_][]const u8{ "Hello", "Hello", "Hello", "Hello", "HelloHello", "Hello", "", "Hello" };
+    var whole: Frames = .{ .reader = undefined };
+    const conn = whole.open(bytes);
+    defer conn.deinit();
+    conn.deflate = .{};
+    for (want) |text| {
+        _, const got = (try conn.readMessage(io, gpa, .limited(64))).?;
+        defer gpa.free(got);
+        try testing.expectEqualStrings(text, got);
+    }
+    // The same a byte at a time, the decoder's output full at every one.
+    var single: Frames = .{ .reader = undefined };
+    const slow = single.open(bytes);
+    defer slow.deinit();
+    slow.deflate = .{};
+    for (want) |text| {
+        var one: [1]u8 = undefined;
+        const m = (try slow.next(io, &one)).?;
+        for (text) |c| try expect.equal(c, try m.reader().takeByte());
+        try expect.failure(error.EndOfStream, m.reader().takeByte());
+    }
+}
