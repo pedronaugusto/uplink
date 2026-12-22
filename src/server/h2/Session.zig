@@ -502,6 +502,7 @@ pub fn startStream(s: *Session, shared: *Shared, id: u31, fields: []const hpack.
     s.stir(shared);
     return st;
 }
+
 /// A frame of a stream's was cut short in the outbox for want of memory:
 /// nothing after it could be read as a frame, so the connection ends, under
 /// the lock.
