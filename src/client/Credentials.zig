@@ -39,11 +39,14 @@ pub const Query = struct {
     scheme: auth.Scheme,
 };
 
-/// A secret.
+/// A secret. One the answer's field cannot carry is refused (`done`), and
+/// the request fails with `CredentialsUnavailable`.
 pub const Secret = union(enum) {
-    /// Answered by Digest when the server offers it, else Basic.
+    /// Answered by Digest when the server offers it, else Basic. Digest
+    /// carries the user as it is: no control character in it.
     password: struct { user: []const u8, password: []const u8 },
-    /// Answered by Bearer.
+    /// Answered by Bearer, which carries it as it is: not empty, with no
+    /// control character, a line's end among them, and no space at either end.
     token: []const u8,
 };
 

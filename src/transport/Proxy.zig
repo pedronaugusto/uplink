@@ -73,6 +73,8 @@ pub const Rules = enum {
 
 /// A proxy's credential.
 pub const Credential = struct {
+    /// For an HTTP proxy, with no control character: a request through one
+    /// that has any is `InvalidProxy`.
     user: []const u8,
     password: []const u8,
     /// `any` sends nothing until the proxy asks, then answers the strongest
@@ -108,8 +110,9 @@ pub const ParseError = error{
 /// `host:port`, or a URL with scheme `http`, `https`, `socks4`, `socks4a`,
 /// `socks5` or `socks5h`, with an optional percent-encoded user and
 /// password. A missing port is 1080 for SOCKS, 443 for `https`, and for
-/// `http` 1080 under `.lowercase` or 80 under `.uppercase`. Every string
-/// belongs to `arena`.
+/// `http` 1080 under `.lowercase` or 80 under `.uppercase`. A user with a
+/// control character is refused for an HTTP proxy. Every string belongs to
+/// `arena`.
 pub fn parse(arena: Allocator, text: []const u8, rules: Rules) ParseError!Proxy {
     // Exactly the bytes needed: `parseKept` parses in scratch sized from `text`.
     const url = if (std.mem.find(u8, text, "://") == null) try std.mem.concat(arena, u8, &.{ "http://", text }) else try arena.dupe(u8, text);
@@ -127,7 +130,16 @@ pub fn parse(arena: Allocator, text: []const u8, rules: Rules) ParseError!Proxy 
         .user = if (parts.user) |u| try decoded(arena, u) else "",
         .password = if (parts.password) |p| try decoded(arena, p) else "",
     };
+    if (!proxy.answerable()) return error.InvalidProxy;
     return proxy;
+}
+
+/// Whether the proxy can be answered with its credential: a field carries an
+/// HTTP proxy's user, in a Digest answer as it is, so it has no control
+/// character (RFC 7617 §2). SOCKS sends one in no field.
+pub fn answerable(proxy: *const Proxy) bool {
+    const c = proxy.credential orelse return true;
+    return proxy.kind.socks() or !wire.fields.hasControl(c.user);
 }
 
 /// `text` with its percent escapes undone: `text` itself when it has none.
@@ -411,12 +423,14 @@ test "proxy URLs keep IPv6 hosts and decoded credentials, and default their port
     try expect.equal(@as(u16, 80), (try parse(a, "proxy.example", .uppercase)).port);
     try expect.equal(@as(u16, 443), (try parse(a, "https://proxy.example", .uppercase)).port);
     try expect.equal(Kind.https, (try parse(a, "HTTPS://proxy.example:8443", .lowercase)).kind);
-    for ([_][]const u8{ "unsupported://host", "socks5://", "socks5://host:bad", "socks5://h%00st", "ftp://h" }) |text| {
+    for ([_][]const u8{ "unsupported://host", "socks5://", "socks5://host:bad", "socks5://h%00st", "ftp://h", "http://us%0D%0Aer:p@h", "https://us%00er@h" }) |text| {
         try expect.failure(error.InvalidProxy, parse(a, text, .lowercase));
     }
     const explicit = try parse(a, "socks4://user@host:7777", .lowercase);
     try expect.equal(@as(u16, 7777), explicit.port);
     try testing.expectEqualStrings("", explicit.credential.?.password);
+    // SOCKS sends a user as its own bytes, by length.
+    try testing.expectEqualStrings("us\ner", (try parse(a, "socks5://us%0Aer:p@h", .lowercase)).credential.?.user);
 }
 
 test "a kept parse leaves the password in its secret and in no freed memory unwiped" {

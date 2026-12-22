@@ -270,7 +270,8 @@ pub const Proxies = struct {
 
     /// Errors from `forUrl`.
     pub const Error = error{
-        /// The environment names a proxy that cannot be read.
+        /// The environment names a proxy that cannot be read, or the fixed
+        /// one has a credential no field carries (`Proxy.answerable`).
         InvalidProxy,
         OutOfMemory,
     };
@@ -279,7 +280,7 @@ pub const Proxies = struct {
     pub fn forUrl(p: *Proxies, io: Io, url: url_mod.Url) Error!?*Slot {
         switch (p.choice) {
             .none => return null,
-            .fixed => return &p.fixed,
+            .fixed => return if (p.fixed.proxy.answerable()) &p.fixed else error.InvalidProxy,
             .environment => |e| {
                 const slot = &p.from_env[@intFromBool(url.secure)];
                 if (slot.state.load(.acquire) == .unread) try p.read(io, e, url.secure);
@@ -440,6 +441,18 @@ test "the environment's proxies are read once per scheme, and no_proxy applies p
     var bad: Proxies = .init(testing.allocator, .{ .environment = .{ .env = &env, .rules = .lowercase } });
     defer bad.deinit(io);
     try expect.failure(error.InvalidProxy, bad.forUrl(io, try url_mod.parse("https://git.test/")));
+}
+
+test "a fixed proxy whose user its field cannot carry is refused, and SOCKS, which has none, is not" {
+    const io = test_io.io();
+    const url = try url_mod.parse("http://git.test/");
+    for ([_]struct { Proxy.Kind, bool }{ .{ .http, false }, .{ .https, false }, .{ .socks5h, true } }) |case| {
+        var p: Proxies = .init(testing.allocator, .{ .fixed = .{ .kind = case[0], .host = "proxy.test", .port = 1, .credential = .{ .user = "a\r\nb", .password = "p" } } });
+        defer p.deinit(io);
+        if (case[1]) {
+            try testing.expect(try p.forUrl(io, url) != null);
+        } else try expect.failure(error.InvalidProxy, p.forUrl(io, url));
+    }
 }
 
 test "an environment proxy's password is in no freed memory unwiped" {

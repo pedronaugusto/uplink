@@ -17,6 +17,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const wire = @import("uplink.wire");
 const auth = wire.auth;
+const fields = wire.fields;
 const url_mod = wire.url;
 const Credentials = @import("Credentials.zig");
 
@@ -123,7 +124,8 @@ pub const AnswerError = error{
 /// Answer `challenges`, a 401's, for `url` (its text `url_text`): fill a
 /// secret from `credentials` and keep it for the origin, in place of any
 /// answer it had. False when nothing can answer: no challenge a secret can
-/// take, or no secret given.
+/// take, or no secret given. A secret the field cannot carry is refused to
+/// `credentials`, and is `CredentialsUnavailable`.
 pub fn answer(oa: *OriginAuth, io: Io, credentials: *Credentials, url: url_mod.Url, url_text: []const u8, challenges: []const auth.Challenge) AnswerError!bool {
     const best = strongest(challenges) orelse return false;
     const query: Credentials.Query = .{
@@ -154,6 +156,15 @@ pub fn answer(oa: *OriginAuth, io: Io, credentials: *Credentials, url: url_mod.U
         oa.free(e);
         return false;
     };
+    // A token goes as it is, and so does a Digest answer's user name.
+    const carried = switch (e.secret) {
+        .token => |t| t.len != 0 and fields.isFieldValue(t),
+        .password => |p| ch.scheme != .digest or !fields.hasControl(p.user),
+    };
+    if (!carried) {
+        credentials.done(io, e.query(), e.secret, false);
+        return error.CredentialsUnavailable;
+    }
     if (ch.scheme == .digest) {
         var raw: [16]u8 = undefined;
         io.random(&raw);
@@ -397,6 +408,31 @@ test "a token answers Bearer, and nothing answers what no secret can" {
     // A token offered only Basic is refused at once.
     try testing.expect(!try oa.answer(io, store.credentials(), url, "https://api.test/", try challengesOf(arena.allocator(), "Basic realm=\"x\"")));
     try expect.equal(@as(u32, 1), store.refused);
+}
+
+test "a secret its field cannot carry is refused, and no request sends it" {
+    const io = test_io.io();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var oa: OriginAuth = .init(testing.allocator);
+    defer oa.deinit(io);
+    const url = try url_mod.parse("https://api.test/");
+    const offered = "Bearer realm=\"api\", Digest realm=\"r\", nonce=\"n1\", qop=\"auth\"";
+    const secrets = [_]Credentials.Secret{
+        .{ .token = "" },
+        .{ .token = "t0k3n\n" },
+        .{ .token = "a\r\nX-Other: 1" },
+        .{ .password = .{ .user = "a\r\nX-Other: 1", .password = "p" } },
+    };
+    for (secrets) |secret| {
+        var store: Store = .{ .secret = secret };
+        try expect.failure(error.CredentialsUnavailable, oa.answer(io, store.credentials(), url, "https://api.test/", try challengesOf(arena.allocator(), offered)));
+        try expect.equal(@as(u32, 1), store.refused);
+        var buf: [128]u8 = undefined;
+        var w: Io.Writer = .fixed(&buf);
+        try expect.equal(null, try oa.writeField(io, &w, url, "GET", "/"));
+        try testing.expectEqualStrings("", w.buffered());
+    }
 }
 
 test "a forgotten answer is wiped before it is freed" {

@@ -41,6 +41,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - An HTTP/2 message is as long as its `content-length` however it ends, with a trailer section or with its head alone, or its stream is reset.
 - A cached variant answers only a request whose values of the fields its `Vary` names are the ones it was stored for, whatever bytes a value ends in. A response whose `Vary` has a member that is no field's name is not stored.
 - A 304, 412 or 416 is not stored: it answers the condition or the range of the request that made it, and goes to that caller alone.
+- A secret from `Credentials` that its field cannot carry as it is, an empty token or a token or Digest user name with a control character, is refused to the store and the request fails with `CredentialsUnavailable`; an HTTP proxy whose user has a control character is `InvalidProxy`.
 - A request whose method is not idempotent is sent once on a kept connection that fails without an answer, with a body or without one.
 - The success of an unsafe method whose body went through `Client.begin` removes what the cache stores for its URL, as one from `Client.send` does.
 - The cookies of a response the cache gives are not stored in the jar again: they were when it came from the server, and a later one stands.
