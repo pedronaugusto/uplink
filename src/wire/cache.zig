@@ -436,8 +436,12 @@ test "what may be stored: GET, a final understood status, no no-store, a shared 
     const plain = headersOf(&.{.{ .name = "Cache-Control", .value = "max-age=60" }});
     try testing.expect(storable(.private, true, 200, &none, &plain));
     try testing.expect(!storable(.private, false, 200, &none, &plain));
-    // What answers a condition or a range answers only the request that made it.
-    for ([_]u16{ 206, 304, 412, 416 }) |status| try testing.expect(!storable(.private, true, status, &none, &plain));
+    // The answer to one request's range or condition is no other's.
+    const validated = headersOf(&.{ .{ .name = "ETag", .value = "\"v1\"" }, .{ .name = "Cache-Control", .value = "public, must-understand, max-age=60" } });
+    for ([_]Kind{ .private, .shared }) |kind| for ([_]u16{ 206, 304, 412, 416 }) |status| {
+        try testing.expect(!storable(kind, true, status, &none, &plain));
+        try testing.expect(!storable(kind, true, status, &none, &validated));
+    };
     const no_store = headersOf(&.{.{ .name = "Cache-Control", .value = "no-store" }});
     try testing.expect(!storable(.private, true, 200, &no_store, &plain));
     try testing.expect(!storable(.private, true, 200, &none, &no_store));
