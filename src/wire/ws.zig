@@ -154,7 +154,7 @@ pub fn keyOf(random: [16]u8) [24]u8 {
 pub fn validKey(key: []const u8) bool {
     const decoder = std.base64.standard.Decoder;
     var raw: [16]u8 = undefined;
-    // The decoder writes as many bytes as the text says, so that is asked first.
+    // The decoder takes a buffer of the size `calcSizeForSlice` gives.
     if ((decoder.calcSizeForSlice(key) catch return false) != raw.len) return false;
     decoder.decode(&raw, key) catch return false;
     return true;

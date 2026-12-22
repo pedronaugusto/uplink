@@ -72,14 +72,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `wire.multipart.contentType` quotes a boundary that is not a token, as RFC 2046 asks.
 - `Dns` under `search .` in `resolv.conf`, as systemd-resolved writes it, asks a name as it is and names an unknown one `UnknownHostName`. A search domain that is no name is passed over, as `wire.dns.Config.candidates` says.
 - `ws.accept` takes a `Sec-WebSocket-Key` only when it is sixteen bytes in base64 with its padding, and answers any other with a 400 (`wire.ws.validKey`).
-- A compressed WebSocket message may hold final DEFLATE blocks, at its end or before it, as RFC 7692 §7.2.1 allows, and a read of one always ends. The blocks after one, and the next message, keep its history.
+- A compressed WebSocket message may hold final DEFLATE blocks, at its end or before it, as RFC 7692 §7.2.1 allows. The blocks after one, and the next message, keep its history.
 - `Credentials.Netrc` answers with a quoted login or password as the file has it. A store that makes its answer as it is asked makes it in `Credentials.Query.buffer`, new, which lasts until the client has copied the secret and is wiped then.
 - A `.netrc` line or line end commented out with `#` is passed over, as curl passes it; a value keeps its `#` (`wire.netrc.find`, `Credentials.Netrc`).
 - A `.netrc` entry is found however many quoted values come before it, the buffer holding its own alone, and a macro in a file with CRLF line ends stops at its blank line (`wire.netrc.find`, `Credentials.Netrc`).
 - `ws.Conn.readMessage` and `next` name why a message's read failed: `TimedOut` where the peer fell silent between its frames for twice `ping_interval`, no longer `ProtocolError`.
-- `ws.Conn`: `ping_interval` and `close_timeout` bound every wait for the peer, one within a frame too, over HTTP/1.1, TLS and HTTP/2. `ws.Conn.Transport.readByFn`, `client.Upgraded.readBy` and `server.Response.Hijacked.readBy`, new, set when a stream's reads end.
+- `ws.Conn`: `ping_interval` and `close_timeout` bound every wait for the peer, one within a frame too, over HTTP/1.1, TLS and HTTP/2, on a socket or a named pipe. `ws.Conn.Transport.readByFn`, `client.Upgraded.readBy` and `server.Response.Hijacked.readBy`, new, set when a stream's reads end.
 - A WebSocket message that runs out of memory sends none of itself, and the next is whole; a control frame takes no memory. One written in pieces that fails after its first frame went ends the sending (`ConnectionFailed`), control frames and the close aside.
-- An HTTP/2 request whose `:authority`, `:scheme` or `:protocol` holds a control character, or a space at either end, is malformed, as its path and fields are.
+- An HTTP/2 request whose `:authority`, `:scheme` or `:protocol` holds a control character, or a space at either end, is malformed, as its path and fields are. So is one whose `:scheme` or `:protocol` is not a token.
 
 ## [0.11.3] - 2026-12-20
 
