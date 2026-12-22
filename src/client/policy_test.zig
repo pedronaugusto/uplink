@@ -218,7 +218,7 @@ test "statuses the retries cover are tried again after Retry-After or a backoff,
         fn inSim() !void {
             const gpa = testing.allocator;
             const io = test_io.io();
-            const fast: Client.Options = .{ .retries = .{ .statuses = policy.Retries.transient, .base = .literal("1ms"), .cap = .literal("5ms") } };
+            const fast: Client.Options = .{ .retries = .{ .statuses = policy.Retries.transient, .base = .fromMilliseconds(1), .cap = .fromMilliseconds(5) } };
             var buf: [64]u8 = undefined;
             for ([_][]const u8{ "0", "Thu, 01 Jan 1970 00:00:00 GMT" }) |after| {
                 const server = try Server.start(gpa, io, .{ .context = @ptrCast(@constCast(&after)), .answer = unavailableFirst }); // safe: the handler only reads it
@@ -276,7 +276,7 @@ test "a connection that fails before any answer is tried again when the request 
             const gpa = testing.allocator;
             const io = test_io.io();
             var buf: [64]u8 = undefined;
-            const fast: Client.Options = .{ .retries = .{ .base = .literal("1ms") } };
+            const fast: Client.Options = .{ .retries = .{ .base = .fromMilliseconds(1) } };
             {
                 const server = try Server.start(gpa, io, .{ .answer = hangUpFirst });
                 defer server.stop();
@@ -577,7 +577,7 @@ test "a cancel that lands while a finished response drains its body is still ask
             defer server.stop();
             var buf: [64]u8 = undefined;
             // A drain long enough that the cancel lands inside it.
-            var client: Client = .init(gpa, .{ .pool = .{ .drain = .{ .time = .literal("10s") } } });
+            var client: Client = .init(gpa, .{ .pool = .{ .drain = .{ .time = .fromSeconds(10) } } });
             defer client.deinit(io);
             var task = try io.concurrent(dropDraining, .{ &client, io, server.url(&buf, "/") });
             try io.sleep(.fromMilliseconds(300), .awake);
@@ -628,7 +628,7 @@ test "a connection slower than the low-speed limit is given up on" {
             const trickle = "HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n" ++ "abcdefghijklmnopqrst";
             const server = try Server.start(gpa, io, Server.fixedAnswer(.{ .bytes = trickle, .piece = 1, .pause = .fromMilliseconds(30) }));
             defer server.stop();
-            var client: Client = .init(gpa, .{ .timeouts = .{ .low_speed = .{ .bytes_per_second = 1000, .window = .literal("200ms") } } });
+            var client: Client = .init(gpa, .{ .timeouts = .{ .low_speed = .{ .bytes_per_second = 1000, .window = .fromMilliseconds(200) } } });
             defer client.deinit(io);
             var buf: [64]u8 = undefined;
             var d: Diagnostics = .{};
@@ -655,7 +655,7 @@ test "Expect: 100-continue sends the body on the go-ahead, or never when refused
                 if (expectation == .refuse and builtin.target.os.tag == .windows) continue;
                 const server = try Server.start(gpa, io, .{ .answer = redirecting, .expect = expectation });
                 defer server.stop();
-                var client: Client = .init(gpa, .{ .expect_continue_timeout = .literal("50ms") });
+                var client: Client = .init(gpa, .{ .expect_continue_timeout = .fromMilliseconds(50) });
                 defer client.deinit(io);
                 var response = try client.send(io, .{ .method = .put, .url = server.url(&buf, "/echo"), .body = .{ .bytes = "payload" }, .expect_continue = true });
                 defer response.deinit(io);
@@ -955,7 +955,7 @@ test "an event of a response on its way into the cache is read as it comes" {
             var memory: Cache.Memory = .init(gpa, .literal("1MiB"));
             defer memory.deinit(io);
             var cache: Cache = .init(memory.store(), .{});
-            var client: Client = .init(gpa, .{ .cache = &cache, .timeouts = .{ .activity = .literal("1s") } });
+            var client: Client = .init(gpa, .{ .cache = &cache, .timeouts = .{ .activity = .fromSeconds(1) } });
             defer client.deinit(io);
             var buf: [64]u8 = undefined;
             var response = try client.send(io, .{ .url = server.url(&buf, "/events") });
@@ -1009,7 +1009,7 @@ test "a warm client with cookies and a kept answer still allocates nothing per r
             var jar: CookieJar = .init(testing.allocator, .{});
             defer jar.deinit(io);
             var store: Store = .{ .secret = .{ .password = .{ .user = "a", .password = "b" } } };
-            var client: Client = .init(counting.allocator(), .{ .cookies = &jar, .credentials = store.credentials(), .timeouts = .{ .activity = .literal("30s") } });
+            var client: Client = .init(counting.allocator(), .{ .cookies = &jar, .credentials = store.credentials(), .timeouts = .{ .activity = .fromSeconds(30) } });
             defer client.deinit(io);
             var buf: [64]u8 = undefined;
             const url = server.url(&buf, "/");

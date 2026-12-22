@@ -2,6 +2,7 @@
 //! pool of idle connections, the answers to servers' challenges, and the
 //! options. A client is one of these; each request's run points at it.
 
+const std = @import("std");
 const aegis = @import("aegis");
 const wire = @import("uplink.wire");
 const h1 = wire.h1;
@@ -17,7 +18,6 @@ const Credentials = @import("Credentials.zig");
 const OriginAuth = @import("OriginAuth.zig");
 const Prepare = @import("Prepare.zig");
 const policy = @import("policy.zig");
-const Duration = @import("../span.zig").Duration;
 
 context: Context,
 pool: Pool,
@@ -70,7 +70,7 @@ pub const Options = struct {
     prepare: ?*Prepare = null,
     /// How long a request with `expect_continue` waits for the server's
     /// go-ahead before sending its body anyway.
-    expect_continue_timeout: Duration = .literal("1s"),
+    expect_continue_timeout: std.Io.Duration = .fromSeconds(1),
     /// The largest response head, and the most fields in one; past 64 KiB
     /// and 256 fields, those.
     limits: h1.Limits = .{},

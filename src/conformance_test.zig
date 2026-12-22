@@ -169,7 +169,7 @@ test "a connection the server closed while idle is replaced before a POST goes o
         try running.start(.{
             .tls = if (secure) .{ .credentials = &pki.credentials } else null,
             .h2c = if (secure) .off else .alongside_http1,
-            .timeouts = .{ .idle = .literal("50ms") },
+            .timeouts = .{ .idle = .fromMilliseconds(50) },
         }, .of(echo));
         defer running.stop();
         var buf: [64]u8 = undefined;
@@ -365,7 +365,7 @@ test "an activity timeout ends a request its server leaves unanswered, as TimedO
     const io = test_io.io();
     const server = try TestServer.start(testing.allocator, io, TestServer.fixedAnswer(.{ .silent = true }));
     defer server.stop();
-    var client: Client = .init(testing.allocator, .{ .timeouts = .{ .activity = .literal("100ms") } });
+    var client: Client = .init(testing.allocator, .{ .timeouts = .{ .activity = .fromMilliseconds(100) } });
     defer client.deinit(io);
     var buf: [64]u8 = undefined;
     try expect.failure(error.TimedOut, client.send(io, .{ .url = server.url(&buf, "/") }));

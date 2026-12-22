@@ -36,4 +36,5 @@ test {
     _ = @import("server/host.zig");
     _ = @import("server/h2.zig");
     _ = @import("server/server_test.zig");
+    _ = @import("server/span_test.zig");
 }

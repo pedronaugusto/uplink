@@ -6,6 +6,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Breaking
+
+- Every timeout, delay and lifetime an option takes, and every duration an event reports, is a `std.Io.Duration`; `uplink.Duration` does not exist. Write `.fromSeconds(10)` for `.literal("10s")` and `.zero` for `.fromRaw(0)`. The defaults are the same. This is `Client.Options`, `Server.Options`, `Timeouts` on both sides, `Dial`, `Pool.Options`, `Body.Drain`, `policy.Retries`, `Cache.Options.heuristic_cap`, `tls.ClientOptions.Resumption`, `tls.ServerOptions.Rotation`, `net.dial.Options`, `net.dial.Dialed.lookup`, `net.Dns.Stub`, `net.Resolver.Cache.Options`, `net.Resolver.lookupWithin`, `ws.Conn.Options`, `wire.dns.Config.timeout` and both `Observer`s' events.
+- `tls.ServerOptions.Rotation` with a lifetime and a rotation that together need more than 32 keys (the lifetime over the rotation, rounded up, and one) is refused when the server is made, as a lifetime past seven days is. Give a longer rotation.
+
+### Fixed
+
+- Any span or timeout may be given, `std.Io.Duration.max` included, to an option, a request's `timeout`, `Request.gone` or a wait for something to read: one below zero is zero, one past 584 years is that, and no deadline overflows.
+
 ## [0.12.3] - 2026-12-22
 
 ### Changed

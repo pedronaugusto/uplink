@@ -15,8 +15,6 @@ const Resolver = @import("../net/Resolver.zig");
 const wire = @import("uplink.wire");
 const url_mod = wire.url;
 const BufferPool = @import("BufferPool.zig");
-const span = @import("../span.zig");
-const Duration = span.Duration;
 const Windows = @import("../coding/windows.zig").Windows;
 const Observer = @import("Observer.zig");
 const Proxy = @import("Proxy.zig");
@@ -114,12 +112,12 @@ pub fn deinit(ctx: *Context, io: Io) void {
 pub const Timeouts = struct {
     /// The name's lookup and the TCP connection, every address included;
     /// with a SOCKS proxy, its negotiation and local lookup too.
-    connect: ?Duration = null,
+    connect: ?Io.Duration = null,
     /// Each TLS handshake, SOCKS negotiation and `CONNECT` exchange.
-    handshake: ?Duration = null,
+    handshake: ?Io.Duration = null,
     /// Any single read or write that moves no byte: an answer that stops
     /// coming, a server that stops taking a body.
-    activity: ?Duration = null,
+    activity: ?Io.Duration = null,
     /// A connection moving fewer than `bytes_per_second` on average over
     /// `window`, while a request waits on it, is given up on: git's
     /// `http.lowSpeedLimit` and `http.lowSpeedTime`.
@@ -127,17 +125,17 @@ pub const Timeouts = struct {
 
     pub const LowSpeed = struct {
         bytes_per_second: u32,
-        window: Duration,
+        window: Io.Duration,
     };
 
     /// The bytes a low-speed window must move.
     pub fn lowSpeedNeed(l: LowSpeed) aegis.units.Bytes(u64) {
-        const window = aegis.int.Checked(u128).init(l.window.raw());
+        const window = aegis.int.Checked(u128).init(aegis.units.Duration(.nanosecond, u64).fromIoDurationClamped(l.window, .exact).raw());
         // Nanoseconds times bytes per second, over a second in nanoseconds:
         // exact in u128, where the window's own conversion to seconds would
         // round it.
         const moved = window.mul(l.bytes_per_second) catch aegis.assert.never("a u64 times a u32 fits a u128");
-        const need = moved.div(Duration.literal("1s").raw()) catch aegis.assert.never("a second is a nonzero divisor");
+        const need = moved.div(std.time.ns_per_s) catch aegis.assert.never("a second is a nonzero divisor");
         return .fromRaw(aegis.int.cast(u64, need.raw()) catch std.math.maxInt(u64));
     }
 };
@@ -154,7 +152,7 @@ pub const Dial = struct {
     interface: Io.net.Interface = .none,
     /// How long one address is tried alone before the next joins it
     /// (Happy Eyeballs, RFC 8305).
-    attempt_delay: Duration = .literal("250ms"),
+    attempt_delay: Io.Duration = .fromMilliseconds(250),
     /// Connect to this Unix socket instead, whatever the URL's host, for
     /// local daemons. The URL still names the `Host`.
     unix_socket: ?[]const u8 = null,
@@ -419,7 +417,7 @@ test "routes are equal without case in the host, and a low-speed window's need i
     try testing.expect(!a.eql(&try .init(true, "example.com", 8443, null)));
     const long: [Io.net.HostName.max_len + 1]u8 = @splat('a');
     try expect.failure(error.InvalidHostName, Route.init(true, &long, 443, null));
-    const slow: Timeouts = .{ .low_speed = .{ .bytes_per_second = 1000, .window = .literal("2s") } };
+    const slow: Timeouts = .{ .low_speed = .{ .bytes_per_second = 1000, .window = .fromSeconds(2) } };
     try expect.equal(@as(u64, 2000), Timeouts.lowSpeedNeed(slow.low_speed.?).raw());
 }
 

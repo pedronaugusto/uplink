@@ -33,7 +33,7 @@ pub const Options = struct {
     kind: rules.Kind = .private,
     /// The longest lifetime the heuristic of §4.2.2 gives a response with
     /// none of its own.
-    heuristic_cap: aegis.units.Duration(.second, u32) = .literal("1d"),
+    heuristic_cap: Io.Duration = .fromSeconds(std.time.s_per_day),
     /// A response whose body is larger, as it came, is not stored: not begun
     /// when its length says so, and given up where it passes this.
     max_entry: aegis.units.Bytes(u64) = .literal("8MiB"),
@@ -41,6 +41,11 @@ pub const Options = struct {
 
 pub fn init(store: *Store, options: Options) Cache {
     return .{ .store = store, .options = options };
+}
+
+/// Private: `Options.heuristic_cap` in the whole seconds a lifetime is counted in.
+pub fn heuristicCap(c: *const Cache) u32 {
+    return aegis.units.Duration(.second, u32).fromIoDurationClamped(c.options.heuristic_cap, .down).raw();
 }
 
 const store_types = @import("CacheStore.zig");
@@ -386,3 +391,14 @@ pub const Memory = struct {
         }
     }
 };
+
+test "a heuristic cap counts whole seconds, from none to the most a lifetime holds" {
+    const expect = @import("shakedown").expect;
+    var memory: Memory = .init(std.testing.allocator, .fromRaw(1 << 10));
+    defer memory.deinit(std.testing.io);
+    for ([_]struct { Io.Duration, u32 }{
+        .{ .fromMilliseconds(1999), 1 },
+        .{ .fromSeconds(-1), 0 },
+        .{ .max, std.math.maxInt(u32) },
+    }) |case| try expect.equal(case[1], init(memory.store(), .{ .heuristic_cap = case[0] }).heuristicCap());
+}

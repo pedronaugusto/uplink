@@ -32,7 +32,6 @@ const Allocator = std.mem.Allocator;
 const Resolver = @import("Resolver.zig");
 const OwnedStream = @import("stream.zig").Owned;
 const span = @import("../span.zig");
-const Duration = span.Duration;
 
 const max_addresses = reactor.net.max_addresses;
 
@@ -47,12 +46,12 @@ pub const Options = struct {
     /// Send through this interface only.
     interface: Io.net.Interface = .none,
     /// The name's lookup and every attempt, together.
-    timeout: ?Duration = null,
+    timeout: ?Io.Duration = null,
     /// What looks names up.
     resolver: Resolver = .system,
     /// How long an attempt runs alone before the next address is tried
     /// beside it: RFC 8305's recommended Connection Attempt Delay.
-    attempt_delay: Duration = .literal("250ms"),
+    attempt_delay: Io.Duration = .fromMilliseconds(250),
 };
 
 /// A connected stream, and what it took.
@@ -64,7 +63,7 @@ pub const Dialed = struct {
     /// stream's own `socket.address` is the local end.)
     peer: ?IpAddress = null,
     /// How long the name's lookup took; zero for an address.
-    lookup: Duration = .fromRaw(0),
+    lookup: Io.Duration = .zero,
     /// How many addresses the name had.
     addresses: u8 = 1,
 };
@@ -107,15 +106,15 @@ fn dialBy(io: Io, host: []const u8, port: u16, hints: []const IpAddress, options
         error.UnknownHostName, error.NoAddressReturned => if (hints.len != 0) hints else return err,
         else => |e| return e,
     };
-    const lookup: Duration = if (literal) .fromRaw(0) else span.of(looking.durationTo(Io.Clock.awake.now(io)));
+    const lookup: Io.Duration = if (literal) .zero else span.since(io, looking);
     // The lookup took its share of the one limit; the attempts end at what
     // is left.
-    const deadline: Io.Timeout = if (options.timeout) |t| .{ .deadline = .{ .raw = started.addDuration(span.toIo(t)), .clock = .awake } } else .none;
+    const deadline: Io.Timeout = if (options.timeout) |t| .{ .deadline = .{ .raw = span.after(started, t), .clock = .awake } } else .none;
     var same: [max_addresses]IpAddress = undefined;
     const usable = if (options.local_address) |local| ofFamily(addresses, local, &same) else addresses;
     if (usable.len == 0) return error.AddressFamilyMismatch;
     var ordered: [max_addresses]IpAddress = undefined;
-    var connected = try connectAny(io, interleave(usable, &ordered), span.toIo(options.attempt_delay), deadline, .of(options));
+    var connected = try connectAny(io, interleave(usable, &ordered), aegis.units.clampSpan(options.attempt_delay), deadline, .of(options));
     return .{
         .stream = connected.stream.move(),
         .peer = connected.address,
@@ -125,9 +124,9 @@ fn dialBy(io: Io, host: []const u8, port: u16, hints: []const IpAddress, options
 }
 
 /// What is left of `timeout` counted from `started`; null for no limit.
-fn remaining(io: Io, timeout: ?Duration, started: Io.Timestamp) ?Duration {
+fn remaining(io: Io, timeout: ?Io.Duration, started: Io.Timestamp) ?Io.Duration {
     const t = timeout orelse return null;
-    return span.of(Io.Clock.awake.now(io).durationTo(started.addDuration(span.toIo(t))));
+    return aegis.units.clampSpan(Io.Clock.awake.now(io).durationTo(span.after(started, t)));
 }
 
 /// What an `https` origin's dial needs to know of the connection.
@@ -162,7 +161,7 @@ pub fn dialHttps(io: Io, gpa: Allocator, host: []const u8, port: u16, https: Htt
     const started = Io.Clock.awake.now(io);
     var binding = try serviceWithin(options.resolver, io, gpa, host, port, options.timeout);
     errdefer if (binding) |*b| b.deinit(gpa);
-    const looked: Duration = span.of(started.durationTo(Io.Clock.awake.now(io)));
+    const looked: Io.Duration = span.since(io, started);
     var reliant = false;
     var last: HttpsError = error.ConnectionFailed;
     if (binding) |b| for (b.records) |*record| {
@@ -177,12 +176,12 @@ pub fn dialHttps(io: Io, gpa: Allocator, host: []const u8, port: u16, https: Htt
                 continue;
             },
         };
-        dialed.lookup = looked.add(dialed.lookup) catch dialed.lookup;
+        dialed.lookup = span.sum(looked, dialed.lookup);
         return .{ .dialed = dialed, .binding = binding, .record = record };
     };
     if (reliant) return last;
     var dialed = try dialBy(io, host, port, &.{}, options, started);
-    dialed.lookup = looked.add(dialed.lookup) catch dialed.lookup;
+    dialed.lookup = span.sum(looked, dialed.lookup);
     if (binding) |*b| b.deinit(gpa);
     return .{ .dialed = dialed, .binding = null, .record = null };
 }
@@ -218,7 +217,7 @@ fn hintsOf(s: @import("uplink.wire").dns.Service, port: u16, out: *[max_addresse
 /// The service binding's lookup, abandoned once `timeout` runs out, as
 /// `Resolver.lookupWithin` bounds a lookup: refused with
 /// `ConcurrencyUnavailable` when no task can be had, never run unbounded.
-fn serviceWithin(r: Resolver, io: Io, gpa: Allocator, host: []const u8, port: u16, timeout: ?Duration) HttpsError!?Resolver.Binding {
+fn serviceWithin(r: Resolver, io: Io, gpa: Allocator, host: []const u8, port: u16, timeout: ?Io.Duration) HttpsError!?Resolver.Binding {
     if (!r.readsServices()) return null;
     const limit = timeout orelse return serviceNow(r, io, gpa, host, port);
     const Race = union(enum) {
@@ -235,7 +234,7 @@ fn serviceWithin(r: Resolver, io: Io, gpa: Allocator, host: []const u8, port: u1
         .expired => {},
     };
     // The timer first: a lookup is started only once its bound is kept.
-    race.concurrent(.expired, Io.sleep, .{ io, span.toIo(limit), .awake }) catch return error.ConcurrencyUnavailable;
+    race.concurrent(.expired, Io.sleep, .{ io, aegis.units.clampSpan(limit), .awake }) catch return error.ConcurrencyUnavailable;
     race.concurrent(.found, serviceNow, .{ r, io, gpa, host, port }) catch return error.ConcurrencyUnavailable;
     return switch (try race.await()) {
         .found => |result| result,
@@ -271,7 +270,7 @@ pub fn dialUnix(io: Io, path: []const u8, options: Options) DialError!Dialed {
         .expired => {},
     };
     // The timer first: the attempt is started only once its bound is kept.
-    race.concurrent(.expired, Io.sleep, .{ io, span.toIo(limit), .awake }) catch return error.ConcurrencyUnavailable;
+    race.concurrent(.expired, Io.sleep, .{ io, aegis.units.clampSpan(limit), .awake }) catch return error.ConcurrencyUnavailable;
     race.concurrent(.connected, unixNow, .{ io, path }) catch return error.ConcurrencyUnavailable;
     return switch (try race.await()) {
         .connected => |result| result,
@@ -283,7 +282,7 @@ pub fn dialUnix(io: Io, path: []const u8, options: Options) DialError!Dialed {
 /// waiting for a free instance of a busy one within `options.timeout`;
 /// the socket options do not apply. Elsewhere `NamedPipeUnsupported`.
 pub fn dialPipe(io: Io, path: []const u8, options: Options) DialError!Dialed {
-    const timeout: Io.Timeout = if (options.timeout) |t| .{ .duration = .{ .raw = span.toIo(t), .clock = .awake } } else .none;
+    const timeout: Io.Timeout = if (options.timeout) |t| aegis.units.clampTimeout(.{ .duration = .{ .raw = t, .clock = .awake } }) else .none;
     var file = reactor.net.connectPipe(io, path, .{ .timeout = timeout }) catch |err| return switch (err) {
         error.Canceled => error.Canceled,
         error.NamedPipeUnsupported => error.NamedPipeUnsupported,

@@ -15,7 +15,6 @@ const h1 = wire.h1;
 const tls = @import("../tls.zig");
 const span = @import("../span.zig");
 const Body = @import("../transport/Body.zig");
-const Duration = span.Duration;
 const BufferPool = @import("../transport/BufferPool.zig");
 const Head = @import("../transport/Head.zig");
 const Windows = @import("../coding/windows.zig").Windows;
@@ -139,23 +138,23 @@ pub const Timeouts = struct {
     /// A whole request head, from its first byte (from the accept, for a
     /// connection's first): a client that sends a head a byte at a time is
     /// cut off here, whatever its pace.
-    head: ?Duration = .literal("10s"),
+    head: ?Io.Duration = .fromSeconds(10),
     /// Between requests on a kept connection.
-    idle: ?Duration = .literal("60s"),
+    idle: ?Io.Duration = .fromSeconds(60),
     /// Any single read or write, while a request is answered, that moves
     /// nothing.
-    activity: ?Duration = .literal("30s"),
+    activity: ?Io.Duration = .fromSeconds(30),
     /// A TLS handshake.
-    handshake: ?Duration = .literal("10s"),
+    handshake: ?Io.Duration = .fromSeconds(10),
     /// How long `shutdown` lets requests under way finish before it ends
     /// their connections.
-    shutdown: Duration = .literal("10s"),
+    shutdown: Io.Duration = .fromSeconds(10),
     /// How long a connection the server ends waits for its client to end
     /// it too, reading and dropping what still comes (RFC 9112 §9.6):
     /// closed with bytes unread, a connection is reset, and a reset can
     /// take the server's last bytes (a refusal, a TLS alert) from the
     /// client before it reads them. Null closes at once.
-    linger: ?Duration = .literal("2s"),
+    linger: ?Io.Duration = .fromSeconds(2),
 };
 
 /// Every request as it is answered, with its timing, in one callback,
@@ -174,7 +173,7 @@ pub const Observer = struct {
         accepted: struct { remote: ?Io.net.IpAddress },
         /// A request was answered: its response's status, and how long
         /// from its head's arrival to the response's end.
-        answered: struct { method: []const u8, path: []const u8, status: u16, took: Duration },
+        answered: struct { method: []const u8, path: []const u8, status: u16, took: Io.Duration },
         /// A request was refused before a handler saw it.
         refused: struct { status: u16, reason: []const u8 },
         /// A handler failed.
@@ -230,18 +229,13 @@ pub fn init(gpa: Allocator, options: Options) Context {
         .own => |r| r,
         .none, .keys => null,
     } else null;
-    if (own) |r| {
-        const week: Duration = .literal("7d");
-        aegis.assert.invariant(r.lifetime.compare(.literal("1s")) != .lt and r.lifetime.compare(week) != .gt, "a ticket lives one second to seven days");
-        aegis.assert.invariant(r.rotation.compare(.literal("1s")) != .lt and r.rotation.compare(week) != .gt, "a ticket key issues one second to seven days");
-    }
     return .{
         .gpa = gpa,
         .options = options,
         .buffers = .init(gpa, options.max_free_buffers),
         .windows = .init(options.max_zstd_window, options.max_brotli_window),
         .encoders = if (options.compression) |c| .init(gpa, c.codecs, c.settings, options.max_free_buffers) else null,
-        .tickets = if (own) |r| cloak.tls.TicketKeys.init(gpa, .{ .lifetime = span.toIo(r.lifetime), .rotation = span.toIo(r.rotation) }) catch aegis.assert.never("both spans were checked above") else null,
+        .tickets = if (own) |r| cloak.tls.TicketKeys.init(gpa, .{ .lifetime = r.lifetime, .rotation = r.rotation }) catch aegis.assert.never("a ticket lives one second to seven days, its key issues as long, and the two need at most 32 keys") else null,
         .key_log = if (options.tls) |t| if (t.key_log) |w| .init(w) else null else null,
         .live = .init(.{}),
     };
@@ -376,7 +370,7 @@ pub fn setIdle(c: *Context, io: Io, entry: *Entry, idle: bool) bool {
 pub fn stop(c: *Context, io: Io) void {
     c.stopping.store(.set, .release);
     c.abort(io, .idle);
-    c.drain(io, .{ .deadline = .{ .raw = Io.Clock.awake.now(io).addDuration(span.toIo(c.options.timeouts.shutdown)), .clock = .awake } });
+    c.drain(io, .{ .deadline = .{ .raw = span.after(Io.Clock.awake.now(io), c.options.timeouts.shutdown), .clock = .awake } });
     c.abort(io, .all);
 }
 

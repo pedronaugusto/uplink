@@ -95,7 +95,7 @@ defer {
 var jar: uplink.CookieJar = .init(gpa, .{});
 defer jar.deinit(io);
 var client: uplink.Client = .init(gpa, .{
-    .timeouts = .{ .connect = .literal("10s"), .activity = .literal("30s") },
+    .timeouts = .{ .connect = .fromSeconds(10), .activity = .fromSeconds(30) },
     .cookies = &jar,
     .user_agent = "example/1.0",
 });

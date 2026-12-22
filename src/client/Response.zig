@@ -471,7 +471,7 @@ fn readFramingEnd(r: *Response, io: Io, t: *Tee) void {
     if (r.body.state.current() != .reading) return;
     // A known length ends with its last byte: there is more of this one.
     if (r.body.framing == .length) return;
-    const until = Io.Clock.awake.now(io).addDuration(span.toIo(r.pool.options.drain.time));
+    const until = span.after(Io.Clock.awake.now(io), r.pool.options.drain.time);
     if (r.conn) |c| c.drainBy(until);
     if (r.stream) |st| if (st.read_deadline == null or span.before(until, st.read_deadline.?)) {
         st.read_deadline = until;
@@ -504,7 +504,7 @@ fn drain(r: *Response, io: Io) void {
         r.body.in = r.conn.?.reader();
     }
     r.body.trailer_io = io;
-    r.conn.?.drainBy(Io.Clock.awake.now(io).addDuration(span.toIo(budget.time)));
+    r.conn.?.drainBy(span.after(Io.Clock.awake.now(io), budget.time));
     const before = r.conn.?.failed();
     _ = r.body.drain(budget.bytes);
     // A cancel the drain met stays asked for at the task's next cancelation

@@ -255,7 +255,7 @@ test "a client that expects 100 Continue gets it, and its body is echoed" {
             const io = test_io.io();
             const running = try Running.start(gpa, .{}, .of(echo));
             defer running.stop();
-            var client: Client = .init(gpa, .{ .expect_continue_timeout = .literal("10s") });
+            var client: Client = .init(gpa, .{ .expect_continue_timeout = .fromSeconds(10) });
             defer client.deinit(io);
             var buf: [64]u8 = undefined;
             var response = try client.send(io, .{ .method = .post, .url = running.url(&buf, "/"), .body = .{ .bytes = "payload" }, .expect_continue = true });
@@ -873,7 +873,7 @@ test "a head sent a byte at a time is cut off at the head timeout, whatever its 
         fn inSim() !void {
             const gpa = testing.allocator;
             const io = test_io.io();
-            const running = try Running.start(gpa, .{ .timeouts = .{ .head = .literal("200ms") } }, .of(hello));
+            const running = try Running.start(gpa, .{ .timeouts = .{ .head = .fromMilliseconds(200) } }, .of(hello));
             defer running.stop();
             const stream = try dialRaw(running);
             defer stream.close(io);
@@ -941,7 +941,7 @@ test "a kept connection idle past the idle timeout is closed" {
         fn inSim() !void {
             const gpa = testing.allocator;
             const io = test_io.io();
-            const running = try Running.start(gpa, .{ .timeouts = .{ .idle = .literal("150ms") } }, .of(hello));
+            const running = try Running.start(gpa, .{ .timeouts = .{ .idle = .fromMilliseconds(150) } }, .of(hello));
             defer running.stop();
             const stream = try dialRaw(running);
             defer stream.close(io);
@@ -1860,7 +1860,7 @@ test "data an HTTP/2 stream's reader leaves unread takes nothing from the stream
             const io = test_io.io();
             const running = try Running.start(gpa, .{ .h2c = .alongside_http1 }, .of(leaving));
             defer running.stop();
-            var client: Client = .init(gpa, .{ .http2 = .prior_knowledge, .timeouts = .{ .activity = .literal("30s") } });
+            var client: Client = .init(gpa, .{ .http2 = .prior_knowledge, .timeouts = .{ .activity = .fromSeconds(30) } });
             defer client.deinit(io);
             var up_buf: [64]u8 = undefined;
             var down_buf: [64]u8 = undefined;
@@ -1976,7 +1976,7 @@ test "an HTTP/2 connection idle past the pool's idle timeout is closed, and the 
             const io = test_io.io();
             const running = try Running.start(gpa, .{ .h2c = .alongside_http1 }, .of(h2Echo));
             defer running.stop();
-            var client: Client = .init(gpa, .{ .http2 = .prior_knowledge, .pool = .{ .idle_timeout = .literal("50ms") } });
+            var client: Client = .init(gpa, .{ .http2 = .prior_knowledge, .pool = .{ .idle_timeout = .fromMilliseconds(50) } });
             defer client.deinit(io);
             var buf: [64]u8 = undefined;
             for (0..2) |round| {
@@ -2874,7 +2874,7 @@ test "a stream that moves nothing for the activity timeout is reset, and one tak
     try test_io.simulated(struct {
         fn inSim() !void {
             const io = test_io.io();
-            const running = try Running.start(testing.allocator, .{ .h2c = .only, .timeouts = .{ .activity = .literal("150ms") } }, .of(echoOrTunnel));
+            const running = try Running.start(testing.allocator, .{ .h2c = .only, .timeouts = .{ .activity = .fromMilliseconds(150) } }, .of(echoOrTunnel));
             defer running.stop();
             // The body never ends.
             var client: RawClient = undefined;
@@ -2967,13 +2967,13 @@ test "an HTTP/2 connection says its preface and ends what frame it begins in tim
             const Case = struct { timeouts: Server.Timeouts, begin: ?[]const u8 };
             const cases = [_]Case{
                 // Nothing at all.
-                .{ .timeouts = .{ .head = .literal("150ms") }, .begin = null },
+                .{ .timeouts = .{ .head = .fromMilliseconds(150) }, .begin = null },
                 // A header block, begun and left; one that goes on, no
                 // frame of it cut short.
-                .{ .timeouts = .{ .head = .literal("150ms") }, .begin = "\x00\x40\x00\x01\x04\x00\x00\x00\x01" },
-                .{ .timeouts = .{ .head = .literal("150ms") }, .begin = "\x00\x00\x01\x01\x00\x00\x00\x00\x01\x82" },
+                .{ .timeouts = .{ .head = .fromMilliseconds(150) }, .begin = "\x00\x40\x00\x01\x04\x00\x00\x00\x01" },
+                .{ .timeouts = .{ .head = .fromMilliseconds(150) }, .begin = "\x00\x00\x01\x01\x00\x00\x00\x00\x01\x82" },
                 // Data for no stream, begun and left.
-                .{ .timeouts = .{ .idle = .literal("150ms") }, .begin = "\x00\x40\x00\x00\x00\x00\x00\x00\x01" },
+                .{ .timeouts = .{ .idle = .fromMilliseconds(150) }, .begin = "\x00\x40\x00\x00\x00\x00\x00\x00\x01" },
             };
             for (cases) |case| {
                 const running = try Running.start(gpa, .{ .h2c = .only, .timeouts = case.timeouts }, .of(h2Echo));
@@ -3006,7 +3006,7 @@ test "an HTTP/2 connection is idle from its last stream's end, and as long as on
     try test_io.simulated(struct {
         fn inSim() !void {
             const io = test_io.io();
-            const running = try Running.start(testing.allocator, .{ .h2c = .only, .timeouts = .{ .idle = .literal("50ms") } }, .of(slow));
+            const running = try Running.start(testing.allocator, .{ .h2c = .only, .timeouts = .{ .idle = .fromMilliseconds(50) } }, .of(slow));
             defer running.stop();
             var client: RawClient = undefined;
             try client.connect(running, .{});

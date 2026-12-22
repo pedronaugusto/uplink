@@ -115,7 +115,7 @@ pub fn awaitReadable(io: Io, endpoint: Endpoint, r: *Io.Reader, timeout: Io.Dura
     if (r.seek != r.end) return .ready;
     r.seek = 0;
     r.end = 0;
-    const bound: Io.Timeout = .{ .duration = .{ .raw = timeout, .clock = .awake } };
+    const bound = aegis.units.clampTimeout(.{ .duration = .{ .raw = timeout, .clock = .awake } });
     const handle = switch (endpoint) {
         .socket => |s| s.get().socket.handle,
         .pipe => |f| {

@@ -6,8 +6,6 @@ const std = @import("std");
 const reactor = @import("reactor");
 const Io = std.Io;
 const IpAddress = Io.net.IpAddress;
-const span = @import("../span.zig");
-const Duration = span.Duration;
 const Resolver = @import("Resolver.zig");
 const dialing = @import("dial.zig");
 const Options = dialing.Options;
@@ -46,7 +44,7 @@ test "a dial with no task to spare tries a name's addresses one after another" {
     by_address.stream.deinit(io);
     // A timeout no task can keep refuses the dial before it connects, never
     // a connect that waits unbounded.
-    try expect.failure(error.ConcurrencyUnavailable, dial(serial.io(), "127.0.0.1", port, .{ .timeout = .literal("5s") }));
+    try expect.failure(error.ConcurrencyUnavailable, dial(serial.io(), "127.0.0.1", port, .{ .timeout = .fromSeconds(5) }));
     // A name is looked up on a target that can do it without a task, and
     // refused on one that cannot; it never waits on itself.
     var by_name = dial(serial.io(), "localhost", port, .{}) catch |err| {
@@ -77,7 +75,7 @@ test "a connection expires at its controlled connect deadline and cancels the at
             var hanging: Hanging = .init(clock.io(), 0);
             const Run = struct {
                 fn run(io: Io, out: *DialError!Dialed) void {
-                    out.* = dial(io, "127.0.0.1", 1, .{ .timeout = .literal("200ms") });
+                    out.* = dial(io, "127.0.0.1", 1, .{ .timeout = .fromMilliseconds(200) });
                 }
             };
             var result: DialError!Dialed = undefined;
@@ -126,7 +124,7 @@ const Silent = struct {
     const L = shakedown.Layer(u8, .{ .netLookup = lookup, .netConnectIp = connect });
 
     fn run(io: Io, out: *DialError!Dialed) void {
-        out.* = dial(io, "silent.example", 80, .{ .timeout = .literal("200ms"), .attempt_delay = .literal("50ms") });
+        out.* = dial(io, "silent.example", 80, .{ .timeout = .fromMilliseconds(200), .attempt_delay = .fromMilliseconds(50) });
     }
 };
 
@@ -174,7 +172,7 @@ test "a dial with a timeout is bounded, on a runtime by the kernel with no fallb
     var listener = try (try IpAddress.parse("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
     const before = reactor.fallbacks();
-    var dialed = try dial(io, "127.0.0.1", listener.socket.address.getPort(), .{ .timeout = .literal("5s") });
+    var dialed = try dial(io, "127.0.0.1", listener.socket.address.getPort(), .{ .timeout = .fromSeconds(5) });
     dialed.stream.deinit(io);
     // The peer is the listener, not the stream's own end.
     try testing.expect(dialed.peer.?.eql(&listener.socket.address));
@@ -241,7 +239,7 @@ const Eyeballs = struct {
 
     const L = shakedown.Layer(u8, .{ .netLookup = lookup, .netConnectIp = connect });
 
-    fn run(io: Io, delay: Duration, out: *DialError!Dialed) void {
+    fn run(io: Io, delay: Io.Duration, out: *DialError!Dialed) void {
         out.* = dial(io, "stuck.example", 8080, .{ .attempt_delay = delay });
     }
 };
@@ -265,7 +263,7 @@ test "a black-holed first address costs one attempt delay, and a refused one non
                 Eyeballs.abandoned.store(false, .release);
                 Eyeballs.refuse_first = refuse;
                 Eyeballs.first_ran = .unset;
-                const delay: Duration = if (refuse) .literal("30s") else .literal("100ms");
+                const delay: Io.Duration = if (refuse) .fromSeconds(30) else .fromMilliseconds(100);
                 var result: DialError!Dialed = undefined;
                 var seamed: test_io.Seamed = .{};
                 var task = io.concurrent(Eyeballs.run, .{ seamed.over(layer.io()), delay, &result }) catch return error.SkipZigTest;
@@ -291,7 +289,7 @@ test "a black-holed first address costs one attempt delay, and a refused one non
                     // that never moved.
                     try expect.equal(@as(i96, 0), gap);
                 } else {
-                    try expect.equal(@as(i96, delay.raw()), gap);
+                    try expect.equal(delay.nanoseconds, gap);
                     try testing.expect(Eyeballs.abandoned.load(.acquire));
                 }
             }
@@ -309,7 +307,7 @@ test "a Unix socket is connected by its path, and a missing one named" {
             const address = try Io.net.UnixAddress.init(path);
             var server = address.listen(io, .{}) catch return error.SkipZigTest;
             defer server.deinit(io);
-            var d = try dialUnix(io, path, .{ .timeout = .literal("5s") });
+            var d = try dialUnix(io, path, .{ .timeout = .fromSeconds(5) });
             d.stream.deinit(io);
             try expect.failure(error.FileNotFound, dialUnix(io, "/run/none.sock", .{}));
         }
@@ -335,7 +333,7 @@ test "an origin is dialed as it is when its endpoints fail, unless one publishes
             };
             var z: zone.Zone = .{ .entries = &entries };
             var d: Dns = .{ .transport = z.transport() };
-            const options: Options = .{ .resolver = d.resolver(), .timeout = .literal("5s") };
+            const options: Options = .{ .resolver = d.resolver(), .timeout = .fromSeconds(5) };
             const protocols: []const []const u8 = &.{"http/1.1"};
             var plain = try dialHttps(io, gpa, "origin.test", port, .{ .protocols = protocols, .ech = false }, options);
             plain.dialed.stream.deinit(io);
@@ -362,7 +360,7 @@ test "an endpoint's hints are dialed when its name has no address" {
             } }} }};
             var z: zone.Zone = .{ .entries = &entries };
             var d: Dns = .{ .transport = z.transport() };
-            var got = try dialHttps(io, gpa, "hinted.test", 443, .{ .protocols = &.{"http/1.1"}, .ech = false }, .{ .resolver = d.resolver(), .timeout = .literal("5s") });
+            var got = try dialHttps(io, gpa, "hinted.test", 443, .{ .protocols = &.{"http/1.1"}, .ech = false }, .{ .resolver = d.resolver(), .timeout = .fromSeconds(5) });
             defer got.binding.?.deinit(gpa);
             got.dialed.stream.deinit(io);
             try testing.expectEqualStrings("nameless.test", got.record.?.target);
@@ -406,7 +404,7 @@ test "a cancel in an endpoint's lookup is the dial's, never a turn to its hints"
             var z: zone.Zone = .{ .entries = &entries };
             var d: Dns = .{ .transport = z.transport() };
             var canceling: Canceling = .{ .inner = d.resolver() };
-            try expect.failure(error.Canceled, dialHttps(io, gpa, "hinted.test", 443, .{ .protocols = &.{"http/1.1"}, .ech = false }, .{ .resolver = .{ .interface = &canceling.resolving }, .timeout = .literal("5s") }));
+            try expect.failure(error.Canceled, dialHttps(io, gpa, "hinted.test", 443, .{ .protocols = &.{"http/1.1"}, .ech = false }, .{ .resolver = .{ .interface = &canceling.resolving }, .timeout = .fromSeconds(5) }));
         }
     }.inSim, .{});
 }

@@ -268,8 +268,8 @@ fn openOnce(ctx: *Context, io: Io, route: Context.Route, options: OpenOptions, a
     if (options.deadline) |d| {
         const left = started.durationTo(d);
         if (span.spent(left)) return timedOutBeforeOpen(diagnostics);
-        if (limit == null or span.of(left).compare(limit.?) == .lt) {
-            limit = span.of(left);
+        if (limit == null or span.shorter(left, limit.?)) {
+            limit = left;
             limit_kind = .deadline;
         }
     }
@@ -312,7 +312,7 @@ fn openOnce(ctx: *Context, io: Io, route: Context.Route, options: OpenOptions, a
         .port = first_port,
         .peer = dialed.peer,
         .lookup = dialed.lookup,
-        .took = span.of(started.durationTo(Io.Clock.awake.now(io))),
+        .took = span.since(io, started),
     } });
     const conn = create(ctx, io, route, .{ .endpoint = &dialed.stream }, diagnostics) catch |err| {
         dialed.stream.deinit(io);
@@ -443,7 +443,7 @@ fn observeStart(conn: *Connection) ?Io.Timestamp {
 
 fn observeTunnel(conn: *Connection, at: ?Io.Timestamp) void {
     const o = conn.ctx.observer orelse return;
-    o.emit(.{ .tunnel = .{ .took = span.of(at.?.durationTo(Io.Clock.awake.now(conn.io))) } });
+    o.emit(.{ .tunnel = .{ .took = span.since(conn.io, at.?) } });
 }
 
 /// Close politely: TLS close_notify, within the activity timeout, unless an
@@ -879,7 +879,7 @@ fn operationLimit(conn: *Connection, io: Io, reading: bool) ?Limit {
     const now = Io.Clock.awake.now(io);
     var best: ?Limit = null;
     if (conn.handshake_until) |h| nearer(&best, .{ .at = h, .kind = conn.handshake_bound });
-    if (t.activity) |a| nearer(&best, .{ .at = now.addDuration(span.toIo(a)), .kind = if (conn.handshake_until != null) .handshake else .activity });
+    if (t.activity) |a| nearer(&best, .{ .at = span.after(now, a), .kind = if (conn.handshake_until != null) .handshake else .activity });
     if (conn.deadline) |d| nearer(&best, .{ .at = d, .kind = .deadline });
     if (t.low_speed) |l| nearer(&best, .{ .at = conn.speed.deadline(now, l), .kind = .low_speed });
     return best;
@@ -917,7 +917,7 @@ fn readShared(conn: *Connection, data: [][]u8) error{ EndOfStream, Failed }!usiz
     const io = conn.io;
     var until = conn.patience.until;
     if (conn.patience.silence) |silence| {
-        const quiet = Io.Clock.awake.now(io).addDuration(silence);
+        const quiet = span.after(Io.Clock.awake.now(io), silence);
         if (until == null or span.before(quiet, until.?)) until = quiet;
     }
     if (conn.ctx.timeouts.low_speed) |l| if (!conn.unbound) {
@@ -1004,15 +1004,15 @@ const Speed = struct {
 
     /// When an operation starting `now` gives up for want of speed.
     fn deadline(s: *Speed, now: Io.Timestamp, l: Context.Timeouts.LowSpeed) Io.Timestamp {
-        const over = if (s.start) |start| !span.before(now, start.addDuration(span.toIo(l.window))) else true;
+        const over = if (s.start) |start| !span.before(now, span.after(start, l.window)) else true;
         if (over) {
             s.start = now;
             s.bytes = .fromRaw(0);
         }
-        const end = s.start.?.addDuration(span.toIo(l.window));
+        const end = span.after(s.start.?, l.window);
         // This window has moved enough: the operation may run into the
         // next, which must move enough by its own end.
-        return if (s.bytes.sub(Context.Timeouts.lowSpeedNeed(l))) |_| end.addDuration(span.toIo(l.window)) else |_| end;
+        return if (s.bytes.sub(Context.Timeouts.lowSpeedNeed(l))) |_| span.after(end, l.window) else |_| end;
     }
 };
 
@@ -1145,7 +1145,7 @@ fn startTls(conn: *Connection, slot: usize, host: []const u8, offer: Offer) (Ope
     const write_buffer = try ctx.buffers.acquire(io, .record);
     errdefer ctx.buffers.release(io, write_buffer);
     const started = conn.observeStart();
-    if (ctx.timeouts.handshake) |limit| conn.handshake_until = Io.Clock.awake.now(io).addDuration(span.toIo(limit));
+    if (ctx.timeouts.handshake) |limit| conn.handshake_until = span.after(Io.Clock.awake.now(io), limit);
     defer conn.handshake_until = null;
     const session = &conn.sessions[slot];
     var report: cloak.tls.Session.Diagnostics = .{};
@@ -1164,7 +1164,7 @@ fn startTls(conn: *Connection, slot: usize, host: []const u8, offer: Offer) (Ope
         .resumption = if (ctx.tls.resumption) |r| .{
             .cache = try ctx.sessions.get(ctx.gpa, io, r),
             .namespace = conn.ticketNamespace(slot, &namespace_buf),
-            .max_age = span.toIo(r.max_age),
+            .max_age = r.max_age,
             .tls12 = r.tls12,
         } else null,
         .certificate_compression = switch (ctx.tls.certificate_compression) {
@@ -1183,7 +1183,7 @@ fn startTls(conn: *Connection, slot: usize, host: []const u8, offer: Offer) (Ope
     conn.session_on[slot] = true;
     if (ctx.observer) |o| {
         const info = session.info().?;
-        o.emit(.{ .tls = .{ .host = host, .proxy = slot == 0, .took = span.of(started.?.durationTo(Io.Clock.awake.now(io))), .resumed = info.resumed, .ech = info.ech_accepted } });
+        o.emit(.{ .tls = .{ .host = host, .proxy = slot == 0, .took = span.since(io, started.?), .resumed = info.resumed, .ech = info.ech_accepted } });
     }
 }
 
@@ -1248,7 +1248,7 @@ fn tunnel(conn: *Connection, proxy: Proxy, again: *bool) OpenError!void {
     const ctx = conn.ctx;
     const io = conn.io;
     if (conn.diagnostics) |d| d.stage = .tunnel;
-    if (ctx.timeouts.handshake) |limit| conn.handshake_until = Io.Clock.awake.now(io).addDuration(span.toIo(limit));
+    if (ctx.timeouts.handshake) |limit| conn.handshake_until = span.after(Io.Clock.awake.now(io), limit);
     defer conn.handshake_until = null;
     var authority_buf: [Io.net.HostName.max_len + 8]u8 = undefined;
     var aw: Io.Writer = .fixed(&authority_buf);
@@ -1324,9 +1324,9 @@ fn socksTunnel(conn: *Connection, proxy: Proxy, started: Io.Timestamp) OpenError
     if (conn.diagnostics) |d| d.stage = .tunnel;
     var until: ?Io.Timestamp = null;
     var bound: Diagnostics.Timeout = .connect;
-    if (ctx.timeouts.connect) |limit| until = started.addDuration(span.toIo(limit));
+    if (ctx.timeouts.connect) |limit| until = span.after(started, limit);
     if (ctx.timeouts.handshake) |limit| {
-        const h = Io.Clock.awake.now(io).addDuration(span.toIo(limit));
+        const h = span.after(Io.Clock.awake.now(io), limit);
         if (until == null or span.before(h, until.?)) {
             until = h;
             bound = .handshake;
@@ -1376,7 +1376,7 @@ fn socksLookup(conn: *Connection, ipv4: bool, until: ?Io.Timestamp) OpenError!Io
     const timeout: ?Io.Duration = if (until) |u| Io.Clock.awake.now(io).durationTo(u) else null;
     if (timeout) |t| if (span.spent(t)) return conn.timedOutOpen();
     // Resolver.lookupWithin's contract returns the part of `out` it wrote; a resolver is any implementor's, behind a function pointer
-    const addresses = conn.ctx.resolve().lookupWithin(io, conn.route.host(), conn.route.port, if (ipv4) .ip4 else null, &storage, if (timeout) |t| span.of(t) else null) catch |err| return switch (err) {
+    const addresses = conn.ctx.resolve().lookupWithin(io, conn.route.host(), conn.route.port, if (ipv4) .ip4 else null, &storage, timeout) catch |err| return switch (err) {
         error.Canceled => error.Canceled,
         error.ConcurrencyUnavailable => error.ConcurrencyUnavailable,
         error.TimedOut => conn.timedOutOpen(),

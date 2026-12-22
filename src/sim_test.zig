@@ -710,7 +710,7 @@ const ServerSweep = struct {
     fn once(s: *ServerSweep, server: *Server, ended: *bool) anyerror!void {
         const io = s.client_seam.io();
         const result = result: {
-            var options: Client.Options = .{ .timeouts = .{ .connect = .literal("5s"), .activity = .literal("5s") } };
+            var options: Client.Options = .{ .timeouts = .{ .connect = .fromSeconds(5), .activity = .fromSeconds(5) } };
             if (s.pki) |p| options.tls = .{ .trust = p.trust };
             var client: Client = .init(testing.allocator, options);
             defer client.deinit(io);

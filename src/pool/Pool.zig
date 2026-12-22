@@ -23,7 +23,6 @@ const aegis = @import("aegis");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const awake = @import("../transport/awake.zig");
-const Duration = @import("../span.zig").Duration;
 const Connection = @import("../transport/Connection.zig");
 const Body = @import("../transport/Body.zig");
 const H2 = @import("../transport/H2.zig");
@@ -65,7 +64,7 @@ pub const Options = struct {
     max_per_route: ?u16 = null,
     /// A connection idle longer is closed instead of used; null keeps it
     /// until the server closes it.
-    idle_timeout: ?Duration = .literal("90s"),
+    idle_timeout: ?Io.Duration = .fromSeconds(90),
     /// What a finished response reads of a body left unread to keep its
     /// connection: a body that does not end within it closes the connection
     /// instead.
@@ -247,7 +246,7 @@ fn expiredAt(p: *Pool, entry: Idle, now: awake.Instant) bool {
     const since = entry.since orelse return false;
     // A span too long to hold is far past any timeout, if it is forward.
     const idle = since.durationTo(now) catch |err| return err == error.Overflow;
-    return std.math.order(idle.raw(), limit.raw()) != .lt;
+    return !span.shorter(idle.toIoDuration(), aegis.units.clampSpan(limit));
 }
 
 /// The state of a limited route, made when it is first asked for.
@@ -488,7 +487,7 @@ test "a connection idle past its time is handed out to be closed, not used" {
         fn inSim() !void {
             var clock: shakedown.Clock = .init(test_io.io(), .{});
             const io = clock.io();
-            var pool: Pool = .init(testing.allocator, .{ .idle_timeout = .literal("90s") });
+            var pool: Pool = .init(testing.allocator, .{ .idle_timeout = .fromSeconds(90) });
             defer pool.deinit(io);
             const route: Route = try .init(false, "a", 80, null);
             var a: Connection = undefined;
@@ -634,7 +633,7 @@ fn waitForWaiters(p: *Pool, route: *const Route, n: usize) !void {
         const have = if (findState(held.value(), route)) |state| state.waiters.len() else 0;
         held.deinit(test_io.io());
         if (have == n) return;
-        try test_io.io().sleep(span.toIo(.literal("1ms")), .awake);
+        try test_io.io().sleep(.fromMilliseconds(1), .awake);
     }
     return error.TestUnexpectedResult;
 }

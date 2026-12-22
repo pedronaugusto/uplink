@@ -86,7 +86,7 @@ fn awaitRequest(c: *Connection, first: bool) bool {
     // An idle connection past its time is closed cleanly where the `Io`
     // can wait without a deadline that aborts the socket: a FIN, not a
     // reset that could take the last response's bytes with it.
-    if (s.options.timeouts.idle) |idle| switch (c.socket.awaitReadable(io, span.toIo(idle)) catch |err| switch (err) {
+    if (s.options.timeouts.idle) |idle| switch (c.socket.awaitReadable(io, idle) catch |err| switch (err) {
         // The task serving the connection was canceled: it ends here.
         error.Canceled => {
             _ = s.setIdle(io, &c.socket.entry, false);
@@ -218,7 +218,7 @@ fn serveOne(c: *Connection) bool {
     if (c.socket.hijacked) return false;
     // A handler that did not end its response has it ended now.
     response.end(io) catch return false;
-    if (options.observer) |o| o.emit(.{ .answered = .{ .method = rh.method.name, .path = target.path, .status = @backingInt(response.status), .took = span.of(arrived.durationTo(Io.Clock.awake.now(io))) } });
+    if (options.observer) |o| o.emit(.{ .answered = .{ .method = rh.method.name, .path = target.path, .status = @backingInt(response.status), .took = span.since(io, arrived) } });
     if (!response.keepsConnection() or c.socket.failed() != .none or c.socket.timed.fired()) return false;
     return c.finishBody(&request);
 }

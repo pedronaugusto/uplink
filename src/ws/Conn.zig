@@ -32,7 +32,6 @@ const wire = @import("uplink.wire");
 const ws = wire.ws;
 const span = @import("../span.zig");
 const Timed = @import("../net/Timed.zig");
-const Duration = span.Duration;
 
 const Conn = @This();
 
@@ -94,11 +93,11 @@ pub const Options = struct {
     /// The largest frame on the wire.
     max_frame: aegis.units.Bytes(u64) = .literal("16MiB"),
     /// How long `close` waits for the peer's close.
-    close_timeout: Duration = .literal("5s"),
+    close_timeout: Io.Duration = .fromSeconds(5),
     /// Ping after this much silence, and close after twice it; null never
     /// pings. A peer silent within a frame is not pinged, since it could not
     /// answer, and is closed after twice it too.
-    ping_interval: ?Duration = null,
+    ping_interval: ?Io.Duration = null,
     /// The level messages are compressed at, 1-9, when compression is
     /// agreed.
     deflate_level: u4 = 6,
@@ -206,7 +205,7 @@ pub fn init(gpa: Allocator, role: Role, transport: Transport, options: Options, 
 /// to a reader that just reads.
 pub fn keepsPingInterval(c: *Conn, io: Io) error{ ConcurrencyUnavailable, Canceled }!void {
     if (c.options.ping_interval == null) return;
-    if (try c.transport.readableFn(&c.transport, io, span.toIo(.fromRaw(0))) == .unbounded) return error.ConcurrencyUnavailable;
+    if (try c.transport.readableFn(&c.transport, io, .zero) == .unbounded) return error.ConcurrencyUnavailable;
 }
 
 /// Free what the connection holds. The stream under it is its owner's to
@@ -347,7 +346,7 @@ fn more(c: *Conn, io: Io) ReadError!void {
 fn bound(c: *Conn, io: Io) void {
     const readBy = c.transport.readByFn orelse return;
     c.read_by = c.close_by orelse if (c.options.ping_interval) |interval|
-        Io.Clock.awake.now(io).addDuration(span.toIo(interval)).addDuration(span.toIo(interval))
+        span.after(span.after(Io.Clock.awake.now(io), interval), interval)
     else
         null;
     readBy(&c.transport, c.read_by);
@@ -371,13 +370,13 @@ fn waitForFrame(c: *Conn, io: Io) ReadError!void {
     // An `Io` that cannot wait a bounded time is refused, never left to
     // just read (`keepsPingInterval` refused it at the start where it could
     // tell).
-    switch (try c.transport.readableFn(&c.transport, io, span.toIo(interval))) {
+    switch (try c.transport.readableFn(&c.transport, io, interval)) {
         .ready => return,
         .unbounded => return error.ConcurrencyUnavailable,
         .timed_out => {},
     }
     c.ping(io, "") catch |err| return answerFailed(err);
-    switch (try c.transport.readableFn(&c.transport, io, span.toIo(interval))) {
+    switch (try c.transport.readableFn(&c.transport, io, interval)) {
         .ready => return,
         .unbounded => return error.ConcurrencyUnavailable,
         .timed_out => {},
@@ -780,7 +779,7 @@ pub fn close(c: *Conn, io: Io, code: u16, reason: []const u8) Io.Cancelable!void
         // The stream is gone: there is nothing to wait for.
         error.ConnectionFailed, error.PayloadTooLarge, error.OutOfMemory => return,
     };
-    const until = Io.Clock.awake.now(io).addDuration(span.toIo(c.options.close_timeout));
+    const until = span.after(Io.Clock.awake.now(io), c.options.close_timeout);
     c.close_by = until;
     defer c.close_by = null;
     while (c.peer_close == null and c.failure == null) {

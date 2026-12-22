@@ -83,7 +83,7 @@ fn openOnce(ctx: *Context, io: Io, route: Context.Route, options: Connection.Ope
         h.close(io);
         return err;
     };
-    if (ctx.observer) |o| o.emit(.{ .tunnel = .{ .took = span.of(started.?.durationTo(Io.Clock.awake.now(io))) } });
+    if (ctx.observer) |o| o.emit(.{ .tunnel = .{ .took = span.since(io, started.?) } });
 
     const tunnel = ctx.gpa.create(H2Tunnel) catch {
         h.finish(io, st);
@@ -125,7 +125,7 @@ fn connect(ctx: *Context, io: Io, h: *H2, route: Context.Route, slot: *Context.P
 
     var until = options.deadline;
     if (ctx.timeouts.handshake) |limit| {
-        const bound = Io.Clock.awake.now(io).addDuration(span.toIo(limit));
+        const bound = span.after(Io.Clock.awake.now(io), limit);
         if (until == null or span.before(bound, until.?)) until = bound;
     }
     const st = h.open(io, list[0..n], false, false) catch |err| return switch (err) {

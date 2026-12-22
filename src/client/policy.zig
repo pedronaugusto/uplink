@@ -5,9 +5,10 @@
 const std = @import("std");
 const wire = @import("uplink.wire");
 const aegis = @import("aegis");
+const Io = std.Io;
+const span = @import("../span.zig");
 const date = wire.date;
 const url_mod = wire.url;
-const Duration = @import("../span.zig").Duration;
 
 /// Which redirects are followed.
 pub const Redirects = union(enum) {
@@ -78,11 +79,11 @@ pub const Retries = struct {
     /// The first wait; each later one may be twice the last, up to `cap`.
     /// The wait is a random time up to that ("full jitter"), so many
     /// clients failing at once do not come back at once.
-    base: Duration = .literal("100ms"),
-    cap: Duration = .literal("10s"),
+    base: Io.Duration = .fromMilliseconds(100),
+    cap: Io.Duration = .fromSeconds(10),
     /// The longest `Retry-After` honoured; a server asking for longer gets
     /// its response handed back instead.
-    max_wait: Duration = .literal("60s"),
+    max_wait: Io.Duration = .fromSeconds(60),
 
     /// Nothing tried again.
     pub const none: Retries = .{ .max_attempts = 1, .connection = false };
@@ -98,31 +99,32 @@ pub const Retries = struct {
     /// The wait before attempt `next` (2 for the first retry): a random
     /// time up to `base` doubled each attempt, at most `cap`. `random` is
     /// a fresh random number.
-    pub fn backoff(r: Retries, next: u8, random: u64) Duration {
+    pub fn backoff(r: Retries, next: u8, random: u64) Io.Duration {
         aegis.assert.invariant(next >= 2, "next >= 2");
         const shift: u6 = @intCast(@min(next - 2, 40));
-        // Past what a Duration holds is past any cap.
-        const grown = r.base.mul(@as(u64, 1) << shift) catch r.cap;
-        const ceiling = if (grown.compare(r.cap) == .gt) r.cap else grown;
-        // A wait of up to every Duration is any random one.
-        const choices = ceiling.add(.fromRaw(1)) catch return .fromRaw(random);
+        const longest: Wait = .fromIoDurationClamped(r.cap, .exact);
+        // Past what a Wait holds is past any cap.
+        const grown = Wait.fromIoDurationClamped(r.base, .exact).mul(@as(u64, 1) << shift) catch longest;
+        const ceiling = if (grown.compare(longest) == .gt) longest else grown;
+        // A wait of up to every Wait is any random one.
+        const choices = ceiling.add(.fromRaw(1)) catch return Wait.fromRaw(random).toIoDuration();
         const drawn = aegis.int.Checked(u64).init(random).rem(choices.raw()) catch aegis.assert.never("`choices` is the ceiling and one, never zero");
-        return .fromRaw(drawn.raw());
+        return Wait.fromRaw(drawn.raw()).toIoDuration();
     }
+
+    /// A wait as it is doubled and drawn: every clamped span, in nanoseconds.
+    const Wait = aegis.units.Duration(.nanosecond, u64);
 };
 
 /// How long a `Retry-After` value asks to wait: seconds, or an HTTP date
 /// against `now` on the calendar clock. Null when the value is neither.
-pub fn retryAfter(value: []const u8, now: date.Second) ?Duration {
+pub fn retryAfter(value: []const u8, now: date.Second) ?Io.Duration {
     const text = std.mem.trim(u8, value, " \t");
     // A value that is no count of seconds is read as an HTTP date below.
-    if (std.fmt.parseUnsigned(u32, text, 10) catch null) |n| {
-        return date.Seconds.fromRaw(n).convert(.nanosecond, u64, .exact) catch aegis.assert.never("a u32 of seconds is 136 years of nanoseconds");
-    }
+    if (std.fmt.parseUnsigned(u32, text, 10) catch null) |n| return .fromSeconds(n);
     const at = date.parse(text) orelse return null;
-    const ahead = now.saturatingDurationTo(at);
-    if (ahead.compare(.fromRaw(0)) != .gt) return .fromRaw(0);
-    return ahead.convert(.nanosecond, u64, .exact) catch .fromRaw(std.math.maxInt(u64));
+    // A date already past asks for no wait.
+    return now.saturatingDurationTo(at).convertClamped(.nanosecond, u64, .exact).toIoDuration();
 }
 
 /// Whether a status says the server did not act on the request, so even a
@@ -160,26 +162,27 @@ test "a redirect is refused past its count, from https to http, and off its orig
 }
 
 test "backoff grows from its base to its cap, at random below each" {
-    const r: Retries = .{ .base = .literal("100ms"), .cap = .literal("1s") };
-    try expect.equal(@as(u64, 100 * std.time.ns_per_ms), r.backoff(2, 100 * std.time.ns_per_ms).raw());
-    try expect.equal(@as(u64, 0), r.backoff(2, 100 * std.time.ns_per_ms + 1).raw());
+    const r: Retries = .{ .base = .fromMilliseconds(100), .cap = .fromSeconds(1) };
+    try expect.equal(Io.Duration.fromMilliseconds(100), r.backoff(2, 100 * std.time.ns_per_ms));
+    try expect.equal(Io.Duration.zero, r.backoff(2, 100 * std.time.ns_per_ms + 1));
     for (2..60) |n| {
         const d = r.backoff(@intCast(n), 0xdead_beef_cafe);
-        try testing.expect(d.compare(.literal("1s")) != .gt);
+        try testing.expect(!span.shorter(.fromSeconds(1), d));
     }
-    try expect.equal(@as(u64, 0), (Retries{ .base = .fromRaw(0) }).backoff(3, 7).raw());
-    // A cap at the longest Duration: no overflow past it.
-    const unbounded: Retries = .{ .base = .fromRaw(std.math.maxInt(u64) / 2 + 1), .cap = .fromRaw(std.math.maxInt(u64)) };
-    try expect.equal(@as(u64, 12345), unbounded.backoff(2, 12345).raw());
-    try expect.equal(@as(u64, 12345), unbounded.backoff(40, 12345).raw());
+    try expect.equal(Io.Duration.zero, (Retries{ .base = .zero }).backoff(3, 7));
+    try expect.equal(Io.Duration.zero, (Retries{ .base = .fromSeconds(-1) }).backoff(3, 7));
+    // A cap at the longest span: no overflow past it.
+    const unbounded: Retries = .{ .base = .fromNanoseconds(std.math.maxInt(u64) / 2 + 1), .cap = .max };
+    try expect.equal(Io.Duration.fromNanoseconds(12345), unbounded.backoff(2, 12345));
+    try expect.equal(Io.Duration.fromNanoseconds(12345), unbounded.backoff(40, 12345));
     try testing.expect(r.retriesStatus(.ok) == false);
     try testing.expect((Retries{ .statuses = Retries.transient }).retriesStatus(.service_unavailable));
 }
 
 test "Retry-After is read as seconds or as a date" {
-    try expect.equal(Duration.literal("120s"), retryAfter(" 120 ", .fromRaw(0)).?);
-    try expect.equal(Duration.literal("37s"), retryAfter("Sun, 06 Nov 1994 08:49:37 GMT", .fromRaw(784111740)).?);
-    try expect.equal(@as(u64, 0), retryAfter("Sun, 06 Nov 1994 08:49:37 GMT", .fromRaw(784111800)).?.raw());
+    try expect.equal(Io.Duration.fromSeconds(120), retryAfter(" 120 ", .fromRaw(0)).?);
+    try expect.equal(Io.Duration.fromSeconds(37), retryAfter("Sun, 06 Nov 1994 08:49:37 GMT", .fromRaw(784111740)).?);
+    try expect.equal(Io.Duration.zero, retryAfter("Sun, 06 Nov 1994 08:49:37 GMT", .fromRaw(784111800)).?);
     try expect.equal(null, retryAfter("soon", .fromRaw(0)));
     try expect.equal(null, retryAfter("-1", .fromRaw(0)));
 }

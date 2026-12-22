@@ -19,7 +19,6 @@ const aegis = @import("aegis");
 const IpAddress = Io.net.IpAddress;
 const dns = @import("uplink.wire").dns;
 const span = @import("../span.zig");
-const Duration = span.Duration;
 const Resolver = @import("Resolver.zig");
 const Timed = @import("Timed.zig");
 
@@ -350,7 +349,7 @@ fn turnOf(turn: sync.Events, servers: usize) usize {
 
 pub const Stub = struct {
     servers: []const IpAddress,
-    timeout: Duration = .literal("5s"),
+    timeout: Io.Duration = .fromSeconds(5),
     attempts: u8 = 2,
     /// Start each query at the next server in turn.
     rotate: bool = false,
@@ -370,7 +369,7 @@ pub const Stub = struct {
     }
 
     pub const Options = struct {
-        timeout: Duration = .literal("5s"),
+        timeout: Io.Duration = .fromSeconds(5),
         attempts: u8 = 2,
         rotate: bool = false,
     };
@@ -445,7 +444,7 @@ pub const Stub = struct {
             else => error.SendFailed,
         };
         var timed: Timed = .init(.ofSocket(.{ .socket = socket }));
-        const deadline = Io.Clock.awake.now(io).addDuration(span.toIo(s.timeout));
+        const deadline = span.after(Io.Clock.awake.now(io), s.timeout);
         var strays = false;
         while (true) {
             var message: Io.net.IncomingMessage = .init;
@@ -476,7 +475,7 @@ pub const Stub = struct {
     /// The answer to `query` from `server` over TCP, each message after its
     /// two-byte length.
     fn overTcp(s: *Stub, io: Io, server: IpAddress, query: []const u8, answer: []u8) TryError![]u8 {
-        const deadline = Io.Clock.awake.now(io).addDuration(span.toIo(s.timeout));
+        const deadline = span.after(Io.Clock.awake.now(io), s.timeout);
         var connected = reactor.net.connect(io, &server, .{ .mode = .stream, .timeout = .{ .deadline = .{ .raw = deadline, .clock = .awake } } }) catch |err| return switch (err) {
             error.Canceled => error.Canceled,
             error.Timeout => error.TimedOut,
@@ -603,7 +602,7 @@ test "a stub asks a server over UDP, and over TCP when the answer is truncated" 
     try fake.start(io);
     defer fake.stop(io);
     const servers = [_]IpAddress{fake.address};
-    var stub: Stub = .init(&servers, .{ .timeout = .literal("2s"), .attempts = 1 });
+    var stub: Stub = .init(&servers, .{ .timeout = .fromSeconds(2), .attempts = 1 });
     var d: Dns = .{ .transport = stub.transport() };
     const r = d.resolver();
     var out: [8]IpAddress = undefined;
@@ -635,7 +634,7 @@ test "a lookup's failure is named by what the server said" {
     try fake.start(io);
     defer fake.stop(io);
     const servers = [_]IpAddress{fake.address};
-    var stub: Stub = .init(&servers, .{ .timeout = .literal("200ms"), .attempts = 1 });
+    var stub: Stub = .init(&servers, .{ .timeout = .fromMilliseconds(200), .attempts = 1 });
     var d: Dns = .{ .transport = stub.transport() };
     const r = d.resolver();
     var out: [8]IpAddress = undefined;
@@ -655,7 +654,7 @@ test "one family's failure leaves the other's addresses, and is the answer when 
     try fake.start(io);
     defer fake.stop(io);
     const servers = [_]IpAddress{fake.address};
-    var stub: Stub = .init(&servers, .{ .timeout = .literal("2s"), .attempts = 1 });
+    var stub: Stub = .init(&servers, .{ .timeout = .fromSeconds(2), .attempts = 1 });
     var d: Dns = .{ .transport = stub.transport() };
     const r = d.resolver();
     var out: [8]IpAddress = undefined;
@@ -676,7 +675,7 @@ test "a server that never answers fails the lookup at the stub's timeout" {
     try fake.start(io);
     defer fake.stop(io);
     const servers = [_]IpAddress{fake.address};
-    var stub: Stub = .init(&servers, .{ .timeout = .literal("200ms"), .attempts = 1 });
+    var stub: Stub = .init(&servers, .{ .timeout = .fromMilliseconds(200), .attempts = 1 });
     var d: Dns = .{ .transport = stub.transport() };
     var out: [8]IpAddress = undefined;
     try expect.failure(error.NameServerFailure, d.resolver().lookup(io, "silent.test", 80, .ip4, &out));
@@ -715,7 +714,7 @@ test "a service lookup on an Io with no task to spare and no bound of its own is
     try fake.start(base);
     defer fake.stop(base);
     const servers = [_]IpAddress{fake.address};
-    var stub: Stub = .init(&servers, .{ .timeout = .literal("2s"), .attempts = 1 });
+    var stub: Stub = .init(&servers, .{ .timeout = .fromSeconds(2), .attempts = 1 });
     var d: Dns = .{ .transport = stub.transport() };
     var layer: Unbounding = .init(base, 0);
     // reactor bounds the stub's datagram receive on the calling thread.
@@ -735,7 +734,7 @@ test "a stub canceled at its socket returns error.Canceled, not the next server'
     defer fake.stop(base);
     // The same server twice: a failure moves on to the second, a cancelation ends the query.
     const servers = [_]IpAddress{ fake.address, fake.address };
-    var stub: Stub = .init(&servers, .{ .timeout = .literal("2s"), .attempts = 1 });
+    var stub: Stub = .init(&servers, .{ .timeout = .fromSeconds(2), .attempts = 1 });
     var query_buf: [dns.max_name + 64]u8 = undefined;
     const query = try dns.writeQuery(&query_buf, 7, "small.test", .a);
     var answer: [dns.max_message]u8 = undefined;
@@ -755,7 +754,7 @@ test "search domains are tried as resolv.conf orders them" {
     try fake.start(io);
     defer fake.stop(io);
     const servers = [_]IpAddress{fake.address};
-    var stub: Stub = .init(&servers, .{ .timeout = .literal("2s"), .attempts = 1 });
+    var stub: Stub = .init(&servers, .{ .timeout = .fromSeconds(2), .attempts = 1 });
     var d: Dns = .{ .transport = stub.transport(), .config = .parse("search nowhere.test test\n") };
     var out: [8]IpAddress = undefined;
     const got = try d.resolver().lookup(io, "small", 80, .ip4, &out);
@@ -768,7 +767,7 @@ test "a search domain where the name has no address, or whose server fails, leav
     try fake.start(io);
     defer fake.stop(io);
     const servers = [_]IpAddress{fake.address};
-    var stub: Stub = .init(&servers, .{ .timeout = .literal("2s"), .attempts = 1 });
+    var stub: Stub = .init(&servers, .{ .timeout = .fromSeconds(2), .attempts = 1 });
     var out: [8]IpAddress = undefined;
     for ([_][]const u8{ "search empty.test test\n", "search broken.test test\n" }) |config| {
         var d: Dns = .{ .transport = stub.transport(), .config = .parse(config) };
@@ -795,7 +794,7 @@ test "with the root as the search domain a name is asked as it is, and an unknow
     try fake.start(io);
     defer fake.stop(io);
     const servers = [_]IpAddress{fake.address};
-    var stub: Stub = .init(&servers, .{ .timeout = .literal("2s"), .attempts = 1 });
+    var stub: Stub = .init(&servers, .{ .timeout = .fromSeconds(2), .attempts = 1 });
     // `ndots` past the names' dots: the search domains come first.
     for ([_][]const u8{ "search .\n", "search .\noptions ndots:2\n" }) |conf| {
         var d: Dns = .{ .transport = stub.transport(), .config = .parse(conf) };
@@ -1009,7 +1008,7 @@ test "service answers are kept for their time, none included, and a static name 
     const entries = [_]zone.Entry{.{ .name = "svc.example", .https = &.{ .{ .priority = 2, .target = "b.example" }, .{ .priority = 1 } } }};
     var z: zone.Zone = .{ .entries = &entries };
     var d: Dns = .{ .transport = z.transport() };
-    var cache: Cache = .init(gpa, d.resolver(), .{ .ttl = .literal("60s") });
+    var cache: Cache = .init(gpa, d.resolver(), .{ .ttl = .fromSeconds(60) });
     defer cache.deinit(io);
     const r = cache.resolver();
     for (0..2) |_| {

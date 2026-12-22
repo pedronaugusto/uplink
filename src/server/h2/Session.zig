@@ -296,8 +296,8 @@ pub fn settle(s: *Session, shared: *Shared) void {
     } else if (shared.conn.goaway_sent == null) {
         s.leave(shared);
     } else if (shared.leave_by == null) {
-        const time = if (s.context.options.timeouts.linger) |t| span.toIo(t) else Io.Duration.zero;
-        shared.leave_by = Io.Clock.awake.now(io).addDuration(time);
+        const time = s.context.options.timeouts.linger orelse Io.Duration.zero;
+        shared.leave_by = span.after(Io.Clock.awake.now(io), time);
     }
 }
 
@@ -684,7 +684,7 @@ pub const Stream = struct {
     fn activity(st: *const Stream, io: Io) Io.Timeout {
         if (st.unbound) return .none;
         const limit = st.session.context.options.timeouts.activity orelse return .none;
-        return .{ .deadline = .{ .raw = Io.Clock.awake.now(io).addDuration(span.toIo(limit)), .clock = .awake } };
+        return .{ .deadline = .{ .raw = span.after(Io.Clock.awake.now(io), limit), .clock = .awake } };
     }
 
     /// Write `bytes` as DATA, waiting for the windows as they allow, and
@@ -738,7 +738,7 @@ pub const Stream = struct {
         const s = st.session;
         var held = try s.shared.acquire(io);
         defer held.deinit(io);
-        const until: Io.Timeout = .{ .deadline = .{ .raw = Io.Clock.awake.now(io).addDuration(timeout), .clock = .awake } };
+        const until: Io.Timeout = .{ .deadline = .{ .raw = span.after(Io.Clock.awake.now(io), timeout), .clock = .awake } };
         while (st.recv_len == 0 and !st.recv_end and st.reset_code == null and !held.value().closed) {
             s.awaitChange(io, &held, until) catch |err| switch (err) {
                 error.TimedOut => return .timed_out,
@@ -756,7 +756,7 @@ pub const Stream = struct {
         const s = st.session;
         var held = try s.shared.acquire(io);
         defer held.deinit(io);
-        const deadline = timeout.toDeadline(io);
+        const deadline = aegis.units.clampTimeout(timeout).toDeadline(io);
         while (st.reset_code == null and !held.value().closed) {
             s.awaitChange(io, &held, deadline) catch |err| return switch (err) {
                 error.TimedOut, error.WaiterLimit => false,

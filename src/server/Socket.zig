@@ -85,8 +85,7 @@ const Quiet = enum(u64) {
 
     fn at(t: Io.Timestamp) Quiet {
         // The awake clock counts up from its zero, and 584 years on from it.
-        const moment = Moment.fromTimestamp(t, .exact) catch Moment.epoch;
-        return @fromBackingInt(moment.raw());
+        return @fromBackingInt(Moment.fromTimestampClamped(t, .exact).raw());
     }
 
     fn since(q: Quiet) ?Io.Timestamp {
@@ -169,13 +168,13 @@ pub fn init(context: *Context, io: Io, endpoint: stream_owner.Endpoint) Socket {
 /// Start the wait for a head: until the head timeout from now.
 pub fn startHead(c: *Socket, io: Io) void {
     c.enter(.head);
-    c.until = if (c.context.options.timeouts.head) |d| Io.Clock.awake.now(io).addDuration(span.toIo(d)) else null;
+    c.until = if (c.context.options.timeouts.head) |d| span.after(Io.Clock.awake.now(io), d) else null;
 }
 
 /// Start the wait between requests: until the idle timeout from now.
 pub fn startIdle(c: *Socket, io: Io) void {
     c.enter(.idle);
-    c.until = if (c.context.options.timeouts.idle) |d| Io.Clock.awake.now(io).addDuration(span.toIo(d)) else null;
+    c.until = if (c.context.options.timeouts.idle) |d| span.after(Io.Clock.awake.now(io), d) else null;
 }
 
 /// From here on the connection is HTTP/2: one task reads and others write.
@@ -226,9 +225,9 @@ pub fn alpn(c: *const Socket) []const u8 {
 }
 
 /// Read what a request left of its body: until `time` from now.
-pub fn startDrain(c: *Socket, io: Io, time: span.Duration) void {
+pub fn startDrain(c: *Socket, io: Io, time: Io.Duration) void {
     c.enter(.drain);
-    c.until = Io.Clock.awake.now(io).addDuration(span.toIo(time));
+    c.until = span.after(Io.Clock.awake.now(io), time);
 }
 
 /// Answer a request: each operation ends at the activity timeout.
@@ -263,7 +262,7 @@ pub fn awaitReadable(c: *Socket, io: Io, timeout: Io.Duration) Io.Cancelable!Tim
 /// any task, while the handler runs.
 pub fn awaitEnd(c: *Socket, io: Io, timeout: Io.Timeout) Io.Cancelable!bool {
     if (c.failed() != .none) return true;
-    const until = timeout.toDeadline(io);
+    const until = aegis.units.clampTimeout(timeout).toDeadline(io);
     const r = &c.input.interface;
     const stream = c.stream.borrow().socketStream() orelse return c.awaitPipeEnd(io, until);
     while (true) {
@@ -398,7 +397,7 @@ fn linger(c: *Socket) void {
     const stream = c.stream.borrow().socketStream() orelse return;
     // A socket that cannot half close has nothing left to linger for.
     stream.shutdown(io, .send) catch return c.noteBroken();
-    const until = Io.Clock.awake.now(io).addDuration(span.toIo(time));
+    const until = span.after(Io.Clock.awake.now(io), time);
     var buf: [4096]u8 = undefined;
     // the kernel writes what each read takes into `buf`, which the drain never reads
     var data: [1][]u8 = .{&buf};
@@ -436,7 +435,7 @@ pub fn handshake(c: *Socket, options: tls.ServerOptions) bool {
         return dropped(s);
     };
     c.enter(.handshake);
-    c.until = if (s.options.timeouts.handshake) |t| Io.Clock.awake.now(io).addDuration(span.toIo(t)) else null;
+    c.until = if (s.options.timeouts.handshake) |t| span.after(Io.Clock.awake.now(io), t) else null;
     const tickets = s.ticketKeys(io) catch |err| {
         if (err == error.Canceled) c.note(.canceled);
         pool.release(io, read_buffer);
@@ -559,7 +558,7 @@ fn deadline(c: *Socket, op: Io.Operation) ?Io.Timestamp {
 
 fn activityDeadline(c: *Socket) ?Io.Timestamp {
     const a = c.context.options.timeouts.activity orelse return null;
-    return Io.Clock.awake.now(c.io).addDuration(span.toIo(a));
+    return span.after(Io.Clock.awake.now(c.io), a);
 }
 
 /// One socket operation within the deadline of the wait at hand. None
@@ -610,7 +609,7 @@ fn readMultiplexed(c: *Socket, data: [][]u8) error{Failed}!usize {
         // The last stream may end while this waits: it looks again after an
         // idle timeout, the soonest that one begun meanwhile runs out.
         const idle = c.context.options.timeouts.idle;
-        const look = if (limit == null and idle != null) Io.Clock.awake.now(io).addDuration(span.toIo(idle.?)) else null;
+        const look = if (limit == null and idle != null) span.after(Io.Clock.awake.now(io), idle.?) else null;
         const got = Timed.readWithin(io, c.stream.borrow().*, data, earliest(.{ limit, look, c.patience })) catch |err| switch (err) {
             error.Canceled => {
                 c.note(.canceled);
@@ -644,7 +643,7 @@ fn readMultiplexed(c: *Socket, data: [][]u8) error{Failed}!usize {
 fn quietEnd(c: *const Socket) ?Io.Timestamp {
     const idle = c.context.options.timeouts.idle orelse return null;
     const since = c.quiet.load(.acquire).since() orelse return null;
-    return since.addDuration(span.toIo(idle));
+    return span.after(since, idle);
 }
 
 fn earliest(times: [3]?Io.Timestamp) ?Io.Timestamp {

@@ -17,7 +17,6 @@ const aegis = @import("aegis");
 const sync = @import("../sync.zig");
 const Io = std.Io;
 const span = @import("../span.zig");
-const Duration = span.Duration;
 const wire = @import("uplink.wire");
 const h1 = wire.h1;
 const fields = wire.fields;
@@ -136,7 +135,7 @@ pub fn init(c: *Shared, io: Io, request: Request) Error!Run {
         .bearer => |t| if (!wire.auth.isBearer(t)) return error.InvalidHeader,
     };
     var deadline: ?Io.Timestamp = null;
-    if (request.timeout.toTimestamp(io)) |t| deadline = t.toClock(io, .awake).raw;
+    if (aegis.units.clampTimeout(request.timeout).toTimestamp(io)) |t| deadline = t.toClock(io, .awake).raw;
     const ascii = try asciiUrl(c, io, request.url, url);
     return .{
         .shared = c,
@@ -630,7 +629,7 @@ pub fn endH2(run: *Run, io: Io, h: *H2, st: *H2.Stream) H2Error!void {
 /// the body — an interim head came, or nothing in time; else the server's
 /// final answer, and the body is never sent.
 pub fn awaitContinueH2(run: *Run, io: Io, h: *H2, st: *H2.Stream) H2Error!?Response {
-    const until = Io.Clock.awake.now(io).addDuration(span.toIo(run.shared.options.expect_continue_timeout));
+    const until = span.after(Io.Clock.awake.now(io), run.shared.options.expect_continue_timeout);
     h.awaitInterim(io, st, until) catch |err| return run.h2Failure(io, err);
     if (st.status == null) return null;
     return try run.receiveH2(io, h, st);
@@ -652,7 +651,7 @@ pub fn receiveH2(run: *Run, io: Io, h: *H2, st: *H2.Stream) H2Error!Response {
         .deadline = run.deadline,
     });
     if (run.diagnostics()) |d| d.stage = .body;
-    if (c.context.observer) |o| o.emit(.{ .head = .{ .status = @backingInt(response.status), .wait = span.of(run.sent_at.?.durationTo(Io.Clock.awake.now(io))) } });
+    if (c.context.observer) |o| o.emit(.{ .head = .{ .status = @backingInt(response.status), .wait = span.since(io, run.sent_at.?) } });
     return response;
 }
 
@@ -661,7 +660,7 @@ pub fn receiveH2(run: *Run, io: Io, h: *H2, st: *H2.Stream) H2Error!Response {
 /// else the server's final answer, sent before the body, which then is
 /// never sent and the connection never reused.
 pub fn awaitContinue(run: *Run, io: Io, conn: *Connection) Error!?Response {
-    if (!try conn.readable(io, span.toIo(run.shared.options.expect_continue_timeout))) return null;
+    if (!try conn.readable(io, run.shared.options.expect_continue_timeout)) return null;
     var interim = try run.receive(io, conn, true);
     if (interim.status == .@"continue") {
         interim.releaseHead(io);
@@ -688,7 +687,7 @@ pub fn receive(run: *Run, io: Io, conn: *Connection, want_continue: bool) Error!
         .progress = &run.progress,
         .want_continue = want_continue,
     });
-    if (c.context.observer) |o| o.emit(.{ .head = .{ .status = @backingInt(response.status), .wait = span.of(run.sent_at.?.durationTo(Io.Clock.awake.now(io))) } });
+    if (c.context.observer) |o| o.emit(.{ .head = .{ .status = @backingInt(response.status), .wait = span.since(io, run.sent_at.?) } });
     return response;
 }
 
@@ -922,7 +921,7 @@ const Next = union(enum) {
     /// Another attempt, at once.
     again,
     /// Another attempt, after a wait, for a status the retries cover.
-    wait: struct { duration: Duration, status: u16 },
+    wait: struct { duration: Io.Duration, status: u16 },
 };
 
 /// Decide what follows `response`, which stays the caller's to release.
@@ -1163,7 +1162,7 @@ fn retryStatus(run: *Run, io: Io, response: *Response) Error!Next {
     if (!run.method.idempotent() and !policy.notActedOn(response.status)) return .done;
     var wait = r.backoff(run.tries + 1, random(io));
     if (response.headers.getKnown(.@"retry-after")) |value| if (policy.retryAfter(value, span.calendar(io))) |asked| {
-        if (asked.compare(r.max_wait) == .gt) return .done;
+        if (span.shorter(aegis.units.clampSpan(r.max_wait), asked)) return .done;
         wait = asked;
     };
     if (!run.withinDeadline(io, wait)) return .done;
@@ -1185,17 +1184,17 @@ fn retryFailure(run: *Run, io: Io, err: Error) Error!bool {
     return true;
 }
 
-fn withinDeadline(run: *const Run, io: Io, wait: Duration) bool {
+fn withinDeadline(run: *const Run, io: Io, wait: Io.Duration) bool {
     const d = run.deadline orelse return true;
-    return span.before(Io.Clock.awake.now(io).addDuration(span.toIo(wait)), d);
+    return span.before(span.after(Io.Clock.awake.now(io), wait), d);
 }
 
 /// Wait before the next try, counting it.
-fn pause(run: *Run, io: Io, wait: Duration, status: ?u16, error_name: ?[]const u8) Error!void {
+fn pause(run: *Run, io: Io, wait: Io.Duration, status: ?u16, error_name: ?[]const u8) Error!void {
     run.tries += 1;
     if (run.diagnostics()) |d| d.retries +|= 1;
     if (run.shared.context.observer) |o| o.emit(.{ .retry = .{ .attempt = run.tries, .delay = wait, .status = status, .error_name = error_name } });
-    if (wait.compare(.fromRaw(0)) == .gt) io.sleep(span.toIo(wait), .awake) catch return error.Canceled;
+    if (!span.spent(wait)) io.sleep(wait, .awake) catch return error.Canceled;
 }
 
 fn random(io: Io) u64 {
@@ -1436,7 +1435,7 @@ fn fromCache(run: *Run, io: Io) Error!?Response {
     };
     const now = span.calendar(io);
     const age = rules.currentAge(&parsed.headers, .{ .requested = entry.meta.requested, .received = entry.meta.received }, now);
-    const life = rules.lifetime(cache.options.kind, parsed.status, &parsed.headers, cache.options.heuristic_cap.raw()) orelse 0;
+    const life = rules.lifetime(cache.options.kind, parsed.status, &parsed.headers, cache.heuristicCap()) orelse 0;
     switch (rules.use(cache.options.kind, &parsed.headers, life, age, asked)) {
         .fresh, .stale => |use| {
             parsed.deinit(c.context.gpa);
@@ -1537,7 +1536,7 @@ fn throughCache(run: *Run, io: Io, response: Response) Error!Response {
         if (status >= 500) {
             const stored = rules.readResponse(&v.parsed.headers);
             const age = rules.currentAge(&v.parsed.headers, .{ .requested = v.entry.meta.requested, .received = v.entry.meta.received }, now);
-            const life = rules.lifetime(cache.options.kind, v.parsed.status, &v.parsed.headers, cache.options.heuristic_cap.raw()) orelse 0;
+            const life = rules.lifetime(cache.options.kind, v.parsed.status, &v.parsed.headers, cache.heuristicCap()) orelse 0;
             if (stored.stale_if_error) |allowed| if (age -| life <= allowed and !stored.must_revalidate) {
                 const entry = v.entry;
                 v.parsed.deinit(c.context.gpa);

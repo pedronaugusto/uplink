@@ -72,7 +72,7 @@ var pinged_end: ?anyerror = null;
 /// Read messages with a ping after a second's silence, until a read fails.
 fn pinged(io: Io, request: *Request, response: *Response) anyerror!void {
     var accepted: ws.Accepted = undefined;
-    try ws.accept(&accepted, testing.allocator, io, request, response, .{ .conn = .{ .ping_interval = .literal("1s") } });
+    try ws.accept(&accepted, testing.allocator, io, request, response, .{ .conn = .{ .ping_interval = .fromSeconds(1) } });
     defer accepted.deinit();
     while (true) {
         const message = accepted.conn.readMessage(io, testing.allocator, .limited(1 << 16)) catch |err| {
@@ -165,7 +165,7 @@ test "a close waits its timeout for the peer's, a frame begun or not" {
                 var client: Client = .init(gpa, options);
                 defer client.deinit(io);
                 var opened: ws.Opened = undefined;
-                try open(running, &client, &opened, .{ .conn = .{ .close_timeout = .literal("1s") } });
+                try open(running, &client, &opened, .{ .conn = .{ .close_timeout = .fromSeconds(1) } });
                 defer opened.deinit(io);
                 const began = Io.Clock.awake.now(io);
                 try opened.conn.close(io, wire.ws.Close.normal, "");
@@ -215,7 +215,7 @@ test "a ping interval the Io cannot keep refuses the connection at setup, never 
             defer client.deinit(bare);
             var buf: [64]u8 = undefined;
             var opened: ws.Opened = undefined;
-            if (ws.connect(&opened, &client, gpa, bare, running.url(&buf, "/"), .{ .conn = .{ .ping_interval = .literal("1s") } })) |_| {
+            if (ws.connect(&opened, &client, gpa, bare, running.url(&buf, "/"), .{ .conn = .{ .ping_interval = .fromSeconds(1) } })) |_| {
                 opened.deinit(bare);
                 return error.TestUnexpectedResult;
             } else |err| try expect.equal(@as(anyerror, error.ConcurrencyUnavailable), @as(anyerror, err));

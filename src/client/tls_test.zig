@@ -455,7 +455,7 @@ test "a proxy named http2 that does not speak it fails, and is not asked again o
             var client: Client = .init(gpa, .{
                 .tls = .{ .trust = trust },
                 .proxy = .{ .fixed = proxy },
-                .timeouts = .{ .handshake = .literal("500ms") },
+                .timeouts = .{ .handshake = .fromMilliseconds(500) },
             });
             defer client.deinit(io);
             var page_url_buf: [64]u8 = undefined;
@@ -559,7 +559,7 @@ test "a handshake that does not come is given up on at the handshake timeout" {
             const io = test_io.io();
             const server = try Server.start(gpa, io, Server.fixedAnswer(.{ .silent = true }));
             defer server.stop();
-            var client: Client = .init(gpa, .{ .tls = .{ .verify = .none }, .timeouts = .{ .handshake = .literal("100ms") } });
+            var client: Client = .init(gpa, .{ .tls = .{ .verify = .none }, .timeouts = .{ .handshake = .fromMilliseconds(100) } });
             defer client.deinit(io);
             var diagnostics: Diagnostics = .{};
             try expect.failure(error.TimedOut, fetch(gpa, io, &client, server.port, &diagnostics));
@@ -778,7 +778,7 @@ test "a TLS connection the server closed while idle is replaced before a POST go
                 errdefer std.debug.print("through {t}, HTTP/2 to the target: {}\n", .{ through, http2 });
                 var counting: Counting = .{};
                 var target: H2Proxy.Running = undefined;
-                try target.startOn(gpa, io, .{ .http2 = http2, .tls = .{ .credentials = &pki.credentials }, .timeouts = .{ .idle = .literal("50ms") } }, &counting.handler);
+                try target.startOn(gpa, io, .{ .http2 = http2, .tls = .{ .credentials = &pki.credentials }, .timeouts = .{ .idle = .fromMilliseconds(50) } }, &counting.handler);
                 defer target.stop(io);
                 var tunnels: H2Proxy = .{};
                 var proxying: H2Proxy.Running = undefined;

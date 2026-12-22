@@ -1,12 +1,11 @@
-//! The span every timeout, delay, keepalive and lifetime uplink is given is
-//! in, and every duration it reports: aegis's duration in nanoseconds,
-//! never negative, read and written in aegis's text form (`30s`, `1m30s`,
-//! `250ms`) and logged with `{f}`. A default reads as one:
-//! `.literal("90s")`.
-//!
-//! std's `Io.Duration` is what an `Io` call takes and what two timestamps
-//! subtract to; `toIo` and `of` are where the two meet. The calendar clock
-//! is read in one place, `calendar`, as the instant HTTP dates name.
+//! uplink's spans of time: std's `Io.Duration`, in every option it takes and
+//! every event it reports. A caller may write any span: one below zero is
+//! zero, and one past what a u64 of nanoseconds holds (584 years) is that
+//! (aegis's `clampSpan`). A span meets a clock in one place, `after`, so no
+//! moment overflows; an `Io.Timeout` a caller gives goes through aegis's
+//! `clampTimeout` before it is turned into a deadline, for the same reason.
+//! The calendar clock is read in one place, `calendar`, as the instant HTTP
+//! dates name.
 
 const std = @import("std");
 const expect = @import("shakedown").expect;
@@ -14,32 +13,42 @@ const aegis = @import("aegis");
 const Io = std.Io;
 const date = @import("uplink.wire").date;
 
-/// A span of time, in nanoseconds: up to 584 years.
-pub const Duration = aegis.units.Duration(.nanosecond, u64);
-
 /// The calendar clock now, in the whole seconds an HTTP date names: what a
 /// cache stamps a response with and a cookie's expiry is measured against.
 pub fn calendar(io: Io) date.Second {
-    // Only a clock 292 billion years from the epoch holds more seconds than
-    // an i64: the end of the calendar.
-    return date.Second.fromTimestamp(Io.Clock.real.now(io), .down) catch .fromRaw(std.math.maxInt(i64));
+    return .fromTimestampClamped(Io.Clock.real.now(io), .down);
 }
 
-/// `d` as std's duration, for an `Io` call. Every span fits.
-pub fn toIo(d: Duration) Io.Duration {
-    return d.toIoDuration();
+/// The moment `d` after `from`: `from` itself for a span below zero, and
+/// 584 years on for one longer.
+pub fn after(from: Io.Timestamp, d: Io.Duration) Io.Timestamp {
+    return from.addDuration(aegis.units.clampSpan(d));
 }
 
-/// A measured span as uplink's: one negative (a clock that stepped back)
-/// is zero, and one past 584 years the longest there is.
-pub fn of(d: Io.Duration) Duration {
-    const exact = IoSpan.fromIoDuration(d, .exact);
-    if (exact.compare(.fromRaw(0)) != .gt) return .fromRaw(0);
-    return exact.convert(.nanosecond, u64, .exact) catch .fromRaw(std.math.maxInt(u64));
+/// How long ago `from` was, on the awake clock it was read from: zero when
+/// the clock stepped back since.
+pub fn since(io: Io, from: Io.Timestamp) Io.Duration {
+    return aegis.units.clampSpan(from.durationTo(Io.Clock.awake.now(io)));
 }
 
 /// std's span, as aegis holds it: the same nanoseconds, signed.
-const IoSpan = aegis.units.Duration(.nanosecond, i96);
+const Span = aegis.units.Duration(.nanosecond, i96);
+
+/// Whether `a` is a shorter span than `b`.
+pub fn shorter(a: Io.Duration, b: Io.Duration) bool {
+    return Span.fromIoDuration(a, .exact).compare(.fromIoDuration(b, .exact)) == .lt;
+}
+
+/// `a` and `b` one after the other, clamped as one span is.
+pub fn sum(a: Io.Duration, b: Io.Duration) Io.Duration {
+    return aegis.units.clampSpan(Span.fromIoDuration(a, .exact).saturatingAdd(.fromIoDuration(b, .exact)).toIoDuration());
+}
+
+/// Whether what is left of a wait is nothing: none, or less, its deadline
+/// passed.
+pub fn spent(left: Io.Duration) bool {
+    return !Span.fromIoDuration(left, .exact).isPositive();
+}
 
 /// A moment as std's timestamps hold it, on the clock it was read from: what
 /// two timestamps of one clock compare as.
@@ -55,16 +64,21 @@ pub fn before(a: Io.Timestamp, b: Io.Timestamp) bool {
     return order(a, b) == .lt;
 }
 
-/// Whether what is left of a wait is nothing: none, or less, its deadline
-/// passed.
-pub fn spent(left: Io.Duration) bool {
-    return IoSpan.fromIoDuration(left, .exact).compare(.fromRaw(0)) != .gt;
+test "a moment after any span is no earlier than its start, and never overflows" {
+    const now: Io.Timestamp = .fromNanoseconds(1_800_000_000 * std.time.ns_per_s);
+    const longest: Io.Timestamp = .fromNanoseconds(now.nanoseconds + std.math.maxInt(u64));
+    try expect.equal(now, after(now, .fromSeconds(-1)));
+    try expect.equal(now, after(now, .fromNanoseconds(std.math.minInt(i96))));
+    try expect.equal(Io.Timestamp.fromNanoseconds(now.nanoseconds + 250 * std.time.ns_per_ms), after(now, .fromMilliseconds(250)));
+    try expect.equal(longest, after(now, .max));
 }
 
-test "spans meet std's: negative is zero, and every span converts back" {
-    try expect.equal(@as(u64, 0), of(.fromSeconds(-1)).raw());
-    try expect.equal(@as(i96, 250 * std.time.ns_per_ms), toIo(.literal("250ms")).nanoseconds);
-    try expect.equal(@as(i96, std.math.maxInt(u64)), toIo(of(.{ .nanoseconds = std.math.maxInt(i96) })).nanoseconds);
+test "spans compare and add as they are, a sum held to what one span may be" {
+    try std.testing.expect(shorter(.fromSeconds(-1), .zero));
+    try std.testing.expect(shorter(.fromMilliseconds(999), .fromSeconds(1)));
+    try std.testing.expect(!shorter(.max, .max));
+    try expect.equal(Io.Duration.fromMilliseconds(1250), sum(.fromSeconds(1), .fromMilliseconds(250)));
+    try expect.equal(Io.Duration.fromNanoseconds(std.math.maxInt(u64)), sum(.max, .max));
 }
 
 test "timestamps order as their clock's moments, and a span left is spent at zero or less" {

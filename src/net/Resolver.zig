@@ -16,7 +16,6 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const dns = @import("uplink.wire").dns;
 const span = @import("../span.zig");
-const Duration = span.Duration;
 const IpAddress = Io.net.IpAddress;
 
 const Resolver = @This();
@@ -166,7 +165,7 @@ pub const LookupWithinError = LookupError || error{
 /// task to spare for either it is refused with `ConcurrencyUnavailable`
 /// before it starts, and never runs unbounded. A name that is an address
 /// needs no lookup.
-pub fn lookupWithin(r: Resolver, io: Io, host: []const u8, port: u16, family: ?IpAddress.Family, out: []IpAddress, timeout: ?Duration) LookupWithinError![]IpAddress {
+pub fn lookupWithin(r: Resolver, io: Io, host: []const u8, port: u16, family: ?IpAddress.Family, out: []IpAddress, timeout: ?Io.Duration) LookupWithinError![]IpAddress {
     const limit = timeout orelse return r.lookupMapped(io, host, port, family, out);
     if (reactor.net.literal(host, port) != null) return r.lookupMapped(io, host, port, family, out);
     const Race = union(enum) {
@@ -177,7 +176,7 @@ pub fn lookupWithin(r: Resolver, io: Io, host: []const u8, port: u16, family: ?I
     var race: Io.Select(Race) = .init(io, &buffer);
     defer while (race.cancel()) |_| {};
     // The timer first: a lookup is started only once its bound is kept.
-    race.concurrent(.expired, Io.sleep, .{ io, span.toIo(limit), .awake }) catch return error.ConcurrencyUnavailable;
+    race.concurrent(.expired, Io.sleep, .{ io, aegis.units.clampSpan(limit), .awake }) catch return error.ConcurrencyUnavailable;
     race.concurrent(.found, lookup, .{ r, io, host, port, family, out }) catch return error.ConcurrencyUnavailable;
     return switch (try race.await()) {
         .found => |result| result,
@@ -319,7 +318,7 @@ pub const Cache = struct {
 
     pub const Options = struct {
         /// How long an answer is kept.
-        ttl: Duration = .literal("60s"),
+        ttl: Io.Duration = .fromSeconds(60),
         /// The most names kept, and apart from them the most service
         /// names; past it, expired answers go, then the one closest to
         /// expiring.
@@ -421,7 +420,7 @@ pub const Cache = struct {
     /// Keep `binding`, or that there is none, for `key`. One that cannot be
     /// kept for want of memory is simply not kept.
     fn keepService(c: *Cache, io: Io, key: []const u8, now: Io.Timestamp, binding: ?Binding) void {
-        var entry: ServiceEntry = .{ .binding = null, .expires = now.addDuration(span.toIo(c.options.ttl)) };
+        var entry: ServiceEntry = .{ .binding = null, .expires = span.after(now, c.options.ttl) };
         // A binding that cannot be kept for want of memory is not kept: the
         // next lookup asks again.
         if (binding) |b| entry.binding = (b.clone(c.gpa) catch null) orelse return;
@@ -514,7 +513,7 @@ pub const Cache = struct {
     /// Keep `addresses` for `key`. An answer that cannot be kept for want
     /// of memory is simply not kept.
     fn keep(c: *Cache, io: Io, key: []const u8, now: Io.Timestamp, addresses: []const IpAddress) void {
-        var entry: Entry = .{ .addresses = undefined, .len = @intCast(@min(addresses.len, max_kept)), .expires = now.addDuration(span.toIo(c.options.ttl)) };
+        var entry: Entry = .{ .addresses = undefined, .len = @intCast(@min(addresses.len, max_kept)), .expires = span.after(now, c.options.ttl) };
         @memcpy(entry.addresses[0..entry.len], addresses[0..entry.len]);
         var held = c.entries.acquireUncancelable(io);
         defer held.deinit(io);
@@ -604,7 +603,7 @@ const Slow = struct {
     fn answer(io: Io, interface: *Interface, _: []const u8, port: u16, _: ?IpAddress.Family, out: []IpAddress) LookupError![]IpAddress {
         const s: *Slow = @alignCast(@fieldParentPtr("resolving", interface));
         s.started += 1;
-        try io.sleep(span.toIo(.literal("20ms")), .awake);
+        try io.sleep(.fromMilliseconds(20), .awake);
         out[0] = .{ .ip4 = .{ .bytes = .{ 10, 0, 0, 1 }, .port = port } };
         return out[0..1];
     }
@@ -618,7 +617,7 @@ test "a lookup with no task for its limit is refused, and never runs unbounded" 
         defer fio.deinit();
         var out: [4]IpAddress = undefined;
         var slow: Slow = .{};
-        try expect.failure(error.ConcurrencyUnavailable, slow.resolver().lookupWithin(fio.io(), "slow.example", 80, null, &out, .literal("5s")));
+        try expect.failure(error.ConcurrencyUnavailable, slow.resolver().lookupWithin(fio.io(), "slow.example", 80, null, &out, .fromSeconds(5)));
         try expect.equal(@as(u32, 0), slow.started);
     }
 }
@@ -676,7 +675,7 @@ test "a cached answer is kept for its time, for either family and any port" {
     var clock: shakedown.Clock = .init(test_io.io(), .{});
     const io = clock.io();
     var counting: Counting = .{};
-    var cache: Cache = .init(testing.allocator, counting.resolver(), .{ .ttl = .literal("60s"), .max_entries = 2 });
+    var cache: Cache = .init(testing.allocator, counting.resolver(), .{ .ttl = .fromSeconds(60), .max_entries = 2 });
     defer cache.deinit(io);
     const r = cache.resolver();
     var out: [4]IpAddress = undefined;

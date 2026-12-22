@@ -262,7 +262,7 @@ fn answer(session: *Session, handler: *Handler, st: *Stream) void {
         return st.refuseRest(io);
     };
     response.end(io) catch |err| return ended(st, io, err);
-    if (context.options.observer) |o| o.emit(.{ .answered = .{ .method = head.method.name, .path = target.path, .status = @backingInt(response.status), .took = span.of(arrived.durationTo(Io.Clock.awake.now(io))) } });
+    if (context.options.observer) |o| o.emit(.{ .answered = .{ .method = head.method.name, .path = target.path, .status = @backingInt(response.status), .took = span.since(io, arrived) } });
     // A request body the handler left: the client is told to stop sending.
     st.refuseRest(io);
 }

@@ -14,7 +14,6 @@ const wire = @import("uplink.wire");
 const h1 = wire.h1;
 const Field = wire.fields.Field;
 const BufferPool = @import("BufferPool.zig");
-const Duration = @import("../span.zig").Duration;
 
 const Body = @This();
 
@@ -218,7 +217,7 @@ pub fn cap(b: *Body, max: u64) void {
 /// ends).
 pub const Drain = struct {
     bytes: aegis.units.Bytes(u32) = .literal("64KiB"),
-    time: Duration = .literal("100ms"),
+    time: Io.Duration = .fromMilliseconds(100),
 };
 
 /// Reads the rest of the body for a drain of `bytes`, and says whether the

@@ -129,7 +129,7 @@ fn serveFile(f: *const Files, io: Io, request: *Request, response: *Response, re
     const size = stat.size;
     // The last whole second, as HTTP dates name it; a file a calendar can
     // no longer hold is at its end.
-    const modified = wire.date.Second.fromTimestamp(stat.mtime, .down) catch wire.date.Second.fromRaw(std.math.maxInt(i64));
+    const modified = wire.date.Second.fromTimestampClamped(stat.mtime, .down);
     var etag_buf: [48]u8 = undefined;
     // The modification time's bits in hex, big-endian: nothing reads them as a time.
     const etag = try std.mem.print(&etag_buf, "\"{x}-{x}\"", .{ size, &Mtime.fromTimestamp(stat.mtime, .exact).encode(.big) });

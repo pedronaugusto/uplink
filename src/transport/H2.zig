@@ -68,7 +68,7 @@ pub const Failure = union(enum) {
 };
 
 /// How long a reader without a deadline waits for a frame at a time.
-const idle_wait = span.toIo(.literal("1h"));
+const idle_wait: Io.Duration = .fromSeconds(std.time.s_per_hour);
 
 /// The receive window each stream gets: what its buffer may hold.
 pub const stream_window: h2.Connection.Limits.Bytes = .literal("1MiB");
@@ -450,7 +450,7 @@ pub const Stream = struct {
         const h = st.h2;
         var held = h.shared.acquire(io) catch return error.Canceled;
         defer held.deinit(io);
-        const until: Wait = .by(Io.Clock.awake.now(io).addDuration(timeout));
+        const until: Wait = .by(span.after(Io.Clock.awake.now(io), timeout));
         while (st.recv_len == 0 and !st.recv_end) {
             h.failed(st, held.value()) catch return .ready;
             h.pump(io, &held, until) catch |err| switch (err) {
@@ -663,8 +663,8 @@ const Wait = struct {
 fn waitUntil(h: *const H2, io: Io, deadline: ?Io.Timestamp) Wait {
     var wait: Wait = .by(deadline);
     const activity = h.ctx.timeouts.activity orelse return wait;
-    wait.patience.silence = span.toIo(activity);
-    const quiet = Io.Clock.awake.now(io).addDuration(span.toIo(activity));
+    wait.patience.silence = activity;
+    const quiet = span.after(Io.Clock.awake.now(io), activity);
     if (deadline == null or span.before(quiet, deadline.?)) wait.end = quiet;
     return wait;
 }

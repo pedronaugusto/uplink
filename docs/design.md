@@ -255,13 +255,14 @@ the lock, and say so where they are declared.
   `ConcurrencyUnavailable` where it cannot; a lookup, a service binding's
   lookup and a Unix socket's connect, which only a task can bound, are
   refused so too, and so is a connect with a timeout.
-- **Every span uplink takes or reports is aegis's** (`Duration`, nanoseconds,
-  never negative): a timeout, a delay, a keepalive, a lifetime, and what the
-  observer is told a step took. It reads and writes the same text a command
-  line or a configuration file would (`30s`, `250ms`), a default is written
-  so (`.literal("90s")`), and it logs with `{f}`. Sizes are aegis's `Bytes`
-  the same way (`max_head`, `drain.bytes`, the zstd window). std's
-  `Io.Duration` is met only where an `Io` call takes one.
+- **Every span uplink takes or reports is std's `Io.Duration`**: a timeout, a
+  delay, a keepalive, a lifetime, and what the observer is told a step took. Any
+  value may be written: one below zero is zero, and one longer than 584 years is
+  that, held to it by aegis's `clampSpan` where a span meets a clock
+  (`span.after`) and by `clampTimeout` for an `Io.Timeout`, so no deadline
+  overflows. Sizes are aegis's `Bytes` (`max_head`, `drain.bytes`, the zstd
+  window). A value of the wire (`wire.sse.Retry`, `wire.cookie.MaxAge`,
+  `wire.date.Second`) keeps the unit its field is counted in.
 - **Instants on the awake clock are a type of their own** (`transport.awake`),
   stored as `i64` nanoseconds in the pool's idle list. A time
   from another clock cannot meet one, spans are checked, and a deadline too far

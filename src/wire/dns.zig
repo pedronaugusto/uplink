@@ -517,7 +517,7 @@ pub const Config = struct {
     /// first.
     ndots: u8 = 1,
     /// How long a server is waited for, and the rounds over the servers.
-    timeout: aegis.units.Duration(.nanosecond, u64) = .literal("5s"),
+    timeout: std.Io.Duration = .fromSeconds(5),
     attempts: u8 = 2,
     /// Start at a different server each query.
     rotate: bool = false,
@@ -557,7 +557,7 @@ pub const Config = struct {
                     } else if (number(o, "ndots:", 15)) |n| {
                         c.ndots = n;
                     } else if (number(o, "timeout:", 30)) |n| {
-                        c.timeout = aegis.units.Duration(.second, u8).fromRaw(@max(n, 1)).convert(.nanosecond, u64, .exact);
+                        c.timeout = .fromSeconds(@max(n, 1));
                     } else if (number(o, "attempts:", 5)) |n| {
                         c.attempts = @max(n, 1);
                     }
@@ -792,7 +792,7 @@ test "resolv.conf is read as the C library reads it, and names are tried in its 
     try testing.expectEqualStrings("2001:db8::1", c.serverList()[1]);
     try expect.equal(2, c.searchList().len);
     try expect.equal(2, c.ndots);
-    try expect.equal(aegis.units.Duration(.nanosecond, u64).literal("3s"), c.timeout);
+    try expect.equal(std.Io.Duration.fromSeconds(3), c.timeout);
     try expect.equal(5, c.attempts);
     try testing.expect(c.rotate);
     var buf: [max_name]u8 = undefined;

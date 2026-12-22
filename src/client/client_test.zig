@@ -640,7 +640,7 @@ test "an answer that stops coming is given up on at the activity timeout, and it
             const io = test_io.io();
             const server = try Server.start(testing.allocator, io, Server.fixedAnswer(.{ .silent = true }));
             defer server.stop();
-            var client: Client = .init(testing.allocator, .{ .timeouts = .{ .activity = .literal("100ms") } });
+            var client: Client = .init(testing.allocator, .{ .timeouts = .{ .activity = .fromMilliseconds(100) } });
             defer client.deinit(io);
             var buf: [64]u8 = undefined;
             var diagnostics: Diagnostics = .{};
@@ -676,7 +676,7 @@ test "with no task to spare, reads are bounded by the Io where it can" {
             var serial: Serial = .init(test_io.io(), 0);
             var seamed: test_io.Seamed = .{};
             const io = seamed.over(serial.io());
-            var client: Client = .init(testing.allocator, .{ .timeouts = .{ .activity = .literal("100ms") } });
+            var client: Client = .init(testing.allocator, .{ .timeouts = .{ .activity = .fromMilliseconds(100) } });
             defer client.deinit(io);
             var buf: [64]u8 = undefined;
             if (builtin.target.os.tag == .windows) {
@@ -696,7 +696,7 @@ test "tasks sending at once through one client share the connections it keeps" {
             const io = test_io.io();
             const server = try Server.start(testing.allocator, io, Server.fixed(ok_answer));
             defer server.stop();
-            var client: Client = .init(testing.allocator, .{ .pool = .{ .max_idle_per_route = 4 }, .timeouts = .{ .connect = .literal("10s"), .activity = .literal("10s") } });
+            var client: Client = .init(testing.allocator, .{ .pool = .{ .max_idle_per_route = 4 }, .timeouts = .{ .connect = .fromSeconds(10), .activity = .fromSeconds(10) } });
             defer client.deinit(io);
             var buf: [64]u8 = undefined;
             const url = server.url(&buf, "/");
@@ -731,7 +731,7 @@ test "a request on a warm client allocates nothing" {
             const server = try Server.start(testing.allocator, io, Server.fixed(ok_answer));
             defer server.stop();
             var counting: shakedown.alloc.Counting = .init(testing.allocator);
-            var client: Client = .init(counting.allocator(), .{ .timeouts = .{ .activity = .literal("30s") } });
+            var client: Client = .init(counting.allocator(), .{ .timeouts = .{ .activity = .fromSeconds(30) } });
             defer client.deinit(io);
             var buf: [64]u8 = undefined;
             const url = server.url(&buf, "/");
@@ -970,8 +970,8 @@ test "a SOCKS negotiation that stalls is given up on at the connect timeout, and
             var arena: std.heap.ArenaAllocator = .init(gpa);
             defer arena.deinit();
             const cases = [_]struct { Timeouts, Diagnostics.Timeout }{
-                .{ .{ .connect = .literal("50ms") }, .connect },
-                .{ .{ .handshake = .literal("50ms") }, .handshake },
+                .{ .{ .connect = .fromMilliseconds(50) }, .connect },
+                .{ .{ .handshake = .fromMilliseconds(50) }, .handshake },
             };
             for (cases) |case| {
                 const proxy = try TestProxy.start(gpa, io, .{ .kind = .socks, .stall = true });
@@ -1385,7 +1385,7 @@ test "a request an HTTP/2 server refuses goes again while its reader's body is w
             for (cases) |case| {
                 const server = try H2Server.start(testing.allocator, io, .{ .on = case.on });
                 defer server.stop();
-                var client: Client = .init(testing.allocator, .{ .http2 = .prior_knowledge, .expect_continue_timeout = .literal("10s") });
+                var client: Client = .init(testing.allocator, .{ .http2 = .prior_knowledge, .expect_continue_timeout = .fromSeconds(10) });
                 defer client.deinit(io);
                 var url_buf: [64]u8 = undefined;
                 var source: Io.Reader = .fixed(Refusing.body);
@@ -1545,7 +1545,7 @@ test "an HTTP/2 answer that comes before the request's body went is the response
                 const server = try H2Server.start(gpa, io, .{ .on = on });
                 defer server.stop();
                 // A body that waits for a window nobody opens fails here.
-                var client: Client = .init(gpa, .{ .http2 = .prior_knowledge, .timeouts = .{ .activity = .literal("10s") } });
+                var client: Client = .init(gpa, .{ .http2 = .prior_knowledge, .timeouts = .{ .activity = .fromSeconds(10) } });
                 defer client.deinit(io);
                 var url_buf: [64]u8 = undefined;
                 const url = server.url(&url_buf, "/");
