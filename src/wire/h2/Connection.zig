@@ -483,17 +483,11 @@ fn data(c: *Connection, w: *Io.Writer, h: Head, payload: []const u8) Error!?Even
     });
     // The padding is given back at once.
     c.recv_unacked += payload.len - body.len;
-    const s = c.stream(h.stream) orelse {
-        try c.giveBack(w, null, payload.len);
-        return c.streamError(w, h.stream, .stream_closed);
-    };
-    if (!receives(s.state)) {
-        try c.giveBack(w, null, payload.len);
-        return c.streamError(w, h.stream, .stream_closed);
-    }
-    if (!s.headers_received) return c.streamError(w, h.stream, .protocol_error);
+    const s = c.stream(h.stream) orelse return c.dataError(w, h.stream, .stream_closed, body.len);
+    if (!receives(s.state)) return c.dataError(w, h.stream, .stream_closed, body.len);
+    if (!s.headers_received) return c.dataError(w, h.stream, .protocol_error, body.len);
     s.recv_window -= @intCast(payload.len); // safe: a frame is under 2^24 bytes
-    if (s.recv_window < 0) return c.streamError(w, h.stream, .flow_control_error);
+    if (s.recv_window < 0) return c.dataError(w, h.stream, .flow_control_error, body.len);
     s.recv_unacked += payload.len - body.len;
     if (body.len == 0 and !h.has(Flags.end_stream)) {
         c.empty += 1;
@@ -501,9 +495,16 @@ fn data(c: *Connection, w: *Io.Writer, h: Head, payload: []const u8) Error!?Even
     }
     s.data_received += body.len;
     const end = h.has(Flags.end_stream);
-    if (s.content_length) |n| if (s.data_received > n or (end and s.data_received != n)) return c.streamError(w, h.stream, .protocol_error);
+    if (s.content_length) |n| if (s.data_received > n or (end and s.data_received != n)) return c.dataError(w, h.stream, .protocol_error, body.len);
     if (end) c.endRemote(s);
     return .{ .data = .{ .stream = h.stream, .bytes = body, .end_stream = end } };
+}
+
+/// Reset stream `id` for an error in its data: no one takes the frame's
+/// `n` bytes, which go back to the connection's window.
+fn dataError(c: *Connection, w: *Io.Writer, id: u31, code: ErrorCode, n: usize) Error!?Event {
+    try c.giveBack(w, null, n);
+    return c.streamError(w, id, code);
 }
 
 fn endRemote(c: *Connection, s: *Stream) void {
@@ -843,6 +844,48 @@ test "a frame on stream 0 that belongs to a stream, a lone CONTINUATION, and a f
     try expect.equal(ErrorCode.enhance_your_calm, s3.closed_with);
 }
 
+/// Hand `to` one frame of `payload`.
+fn feedOne(to: *Connection, w: *Io.Writer, h: Head, payload: []const u8) Error!?Event {
+    var whole = h;
+    whole.len = @intCast(payload.len);
+    return to.receive(w, whole, payload);
+}
+
+test "data no stream takes is given back to the connection's window, its padding once" {
+    var cm: TestMemory = .{};
+    var sm: TestMemory = .{};
+    var client: Connection = .init(.client, .{}, .{}, cm.memory());
+    var server: Connection = .init(.server, .{ .initial_window_size = 8 }, .{}, sm.memory());
+    var out_buf: [1024]u8 = undefined;
+    var out: Io.Writer = .fixed(&out_buf);
+    var sent_buf: [1024]u8 = undefined;
+    var sent: Io.Writer = .fixed(&sent_buf);
+    var scratch: [512]u8 = undefined;
+    var events: [4]?Event = undefined;
+    const post = [_]hpack.Field{.{ .name = ":method", .value = "POST" }};
+    for (0..3) |i| try client.writeHeaders(&sent, try client.open(), &post, i == 0, &scratch);
+    try expect.equal(@as(usize, 3), try feed(&server, &out, sent.buffered(), &events));
+    server.stream(5).?.content_length = 2;
+    const total = server.recv_window;
+    // A pad length of 3, "body", three of padding: on a stream that has
+    // ended, and last on one this end has forgotten.
+    const padded = "\x03body\x00\x00\x00";
+    const Case = struct { stream: u31, flags: u8 = 0, payload: []const u8, code: ErrorCode };
+    for ([_]Case{
+        .{ .stream = 1, .flags = Flags.padded, .payload = padded, .code = .stream_closed },
+        // More than the stream's window, and more than its declared length.
+        .{ .stream = 3, .payload = "nine byte", .code = .flow_control_error },
+        .{ .stream = 5, .payload = "four", .code = .protocol_error },
+    }) |case| {
+        const event = (try feedOne(&server, &out, .{ .len = 0, .type = .data, .flags = case.flags, .stream = case.stream }, case.payload)).?;
+        try expect.equal(case.code, event.reset_sent.code);
+        try expect.equal(total, server.recv_window + @as(i64, @intCast(server.recv_unacked)));
+    }
+    server.release(1);
+    _ = try feedOne(&server, &out, .{ .len = 0, .type = .data, .flags = Flags.padded, .stream = 1 }, padded);
+    try expect.equal(total, server.recv_window + @as(i64, @intCast(server.recv_unacked)));
+}
+
 test "a header list past the limit refuses its stream, and the next one's fields are as they were sent" {
     var cm: TestMemory = .{};
     var sm: TestMemory = .{};
@@ -897,6 +940,8 @@ test "fuzz: any frames after the preface are taken or end the connection, and no
                     .data => |d| server.giveBack(&out, d.stream, d.bytes.len) catch break,
                     else => {},
                 };
+                // Every byte that came is given back once, whoever it was for.
+                try expect.equal(@as(i64, 65535), server.recv_window + @as(i64, @intCast(server.recv_unacked)));
             }
         }
     }.one, .{});
