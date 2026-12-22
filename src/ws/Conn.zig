@@ -158,6 +158,8 @@ pub const Reading = struct {
     ended: bool = false,
     /// Payload bytes at the front of the stream's buffer already unmasked.
     clear: usize = 0,
+    /// Why a read of the message failed; every later one fails with it.
+    failed: ?ReadError = null,
     inflate: ?*Inflater = null,
 };
 
@@ -252,6 +254,7 @@ pub fn next(c: *Conn, io: Io, buffer: []u8) ReadError!?*Message {
                 c.reading.tail_fed = 0;
                 c.reading.ended = false;
                 c.reading.clear = 0;
+                c.reading.failed = null;
                 if (h.rsv1) try c.startInflate();
                 c.message = .{
                     .kind = c.reading.kind,
@@ -278,9 +281,9 @@ pub fn readMessage(c: *Conn, io: Io, gpa: Allocator, limit: Io.Limit) (ReadError
     return .{ m.kind, bytes };
 }
 
-fn readError(c: *Conn) ReadError {
-    if (c.failure) |code| return if (code == ws.Close.abnormal) c.streamFailed() else error.ProtocolError;
-    return c.streamFailed();
+/// Why the message's reader failed, which says `error.ReadFailed` alone.
+fn readError(c: *const Conn) ReadError {
+    return c.reading.failed orelse aegis.assert.never("the message's reader keeps why it failed");
 }
 
 /// The stream failed under a read or write: `error.Canceled` when it was
@@ -465,7 +468,10 @@ fn streamMessage(r: *Io.Reader, w: *Io.Writer, limit: Io.Limit) Io.Reader.Stream
     return c.streamPayload(w, limit) catch |err| switch (err) {
         error.WriteFailed => error.WriteFailed,
         error.EndOfStream => error.EndOfStream,
-        else => error.ReadFailed,
+        else => |e| {
+            c.reading.failed = e;
+            return error.ReadFailed;
+        },
     };
 }
 
@@ -474,6 +480,7 @@ const StreamError = ReadError || error{ WriteFailed, EndOfStream };
 fn streamPayload(c: *Conn, w: *Io.Writer, limit: Io.Limit) StreamError!usize {
     const io = c.read_io;
     const rd = &c.reading;
+    if (rd.failed) |err| return err;
     if (!rd.open) return error.EndOfStream;
     if (limit == .nothing) return 0;
     const in = c.transport.reader;

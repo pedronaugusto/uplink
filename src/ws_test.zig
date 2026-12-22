@@ -66,6 +66,68 @@ fn echo(io: Io, request: *Request, response: *Response) anyerror!void {
     }
 }
 
+/// Why the last connection `pinged` read ended, once its handler returned.
+var pinged_end: ?anyerror = null;
+
+/// Read messages with a ping after a second's silence, until a read fails.
+fn pinged(io: Io, request: *Request, response: *Response) anyerror!void {
+    var accepted: ws.Accepted = undefined;
+    try ws.accept(&accepted, testing.allocator, io, request, response, .{ .conn = .{ .ping_interval = .literal("1s") } });
+    defer accepted.deinit();
+    while (true) {
+        const message = accepted.conn.readMessage(io, testing.allocator, .limited(1 << 16)) catch |err| {
+            pinged_end = err;
+            return;
+        };
+        _, const bytes = message orelse return;
+        testing.allocator.free(bytes);
+    }
+}
+
+/// How long the server waits for more than `bytes` on a connection to
+/// `pinged`, whose client sends them and nothing after: until its close or
+/// the connection's end reaches the client.
+fn silence(http2: bool, bytes: []const u8) !Io.Duration {
+    const gpa = testing.allocator;
+    const io = test_io.io();
+    pinged_end = null;
+    const running = try Running.startWith(gpa, .{ .h2c = .alongside_http1 }, .of(pinged));
+    // Stopped last, so the handler has returned.
+    defer running.stop();
+    var client: Client = .init(gpa, .{ .http2 = if (http2) .prior_knowledge else .off });
+    defer client.deinit(io);
+    var opened: ws.Opened = undefined;
+    try open(running, &client, &opened, .{ .compression = null });
+    defer opened.deinit(io);
+    const t = &opened.conn.transport;
+    const began = Io.Clock.awake.now(io);
+    try t.writer.writeAll(bytes);
+    try t.flushFn(t, io);
+    // The raw reader, so no ping is answered.
+    while (true) {
+        const h, const size = (wire.ws.parseHeader(t.reader.buffered()) catch break) orelse {
+            t.reader.fillMore() catch break;
+            continue;
+        };
+        if (h.opcode == .close) break;
+        t.reader.toss(size);
+        t.reader.discardAll(@intCast(h.len)) catch break;
+    }
+    return began.durationTo(Io.Clock.awake.now(io));
+}
+
+test "a peer silent between a message's frames, its ping unanswered, is a read that timed out" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            for ([_]bool{ false, true }) |http2| {
+                const took = try silence(http2, "\x01\x82\x00\x00\x00\x00hi");
+                try testing.expect(pinged_end.? == error.TimedOut);
+                try testing.expect(took.nanoseconds >= 2 * std.time.ns_per_s and took.nanoseconds < 3 * std.time.ns_per_s);
+            }
+        }
+    }.inSim, .{});
+}
+
 fn open(running: *Running, client: *Client, opened: *ws.Opened, options: ws.ConnectOptions) !void {
     var buf: [64]u8 = undefined;
     try ws.connect(opened, client, testing.allocator, test_io.io(), running.url(&buf, "/"), options);

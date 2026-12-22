@@ -76,6 +76,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Credentials.Netrc` answers with a quoted login or password as the file has it. A store that makes its answer as it is asked makes it in `Credentials.Query.buffer`, new, which lasts until the client has copied the secret and is wiped then.
 - A `.netrc` line or line end commented out with `#` is passed over, as curl passes it; a value keeps its `#` (`wire.netrc.find`, `Credentials.Netrc`).
 - A `.netrc` entry is found however many quoted values come before it, the buffer holding its own alone, and a macro in a file with CRLF line ends stops at its blank line (`wire.netrc.find`, `Credentials.Netrc`).
+- `ws.Conn.readMessage` and `next` name why a message's read failed: `TimedOut` where the peer fell silent between its frames for twice `ping_interval`, no longer `ProtocolError`.
 
 ## [0.11.3] - 2026-12-20
 
