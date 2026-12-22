@@ -250,6 +250,10 @@ pub const Reader = struct {
 
     /// Move to the next part and read its head, or null after the last.
     pub fn next(r: *Reader) ReadError!?PartHead {
+        // What a part's reader still holds is that part's, read to its end
+        // or not.
+        r.interface.seek = 0;
+        r.interface.end = 0;
         switch (r.state.current()) {
             .done => return null,
             .preamble => {
@@ -257,11 +261,9 @@ pub const Reader = struct {
                 // before it; anything before it is a preamble to skip.
                 try r.skipTo(r.delimiter()[2..], true);
             },
-            .body => {
-                // Skip what is left of the current part.
-                r.interface.seek = 0;
-                r.interface.end = 0;
-                while (r.state.current() == .body) _ = try r.dataSlice(std.math.maxInt(usize));
+            // Skip what is left of the current part.
+            .body => while (r.state.current() == .body) {
+                _ = try r.dataSlice(std.math.maxInt(usize));
             },
             .between => {},
         }
@@ -551,4 +553,26 @@ test "a part not read is skipped, a preamble ignored, and a body cut short refus
     _ = try r2.next();
     try expect.failure(error.ReadFailed, r2.body().readSliceShort(&data));
     try expect.equal(ReadError.Malformed, r2.failure.?);
+}
+
+test "a part's data starts at its own first byte, whatever the last part's reader still held" {
+    const body = "--b\r\nContent-Disposition: form-data; name=a\r\n\r\nabc" ++
+        "\r\n--b\r\nContent-Disposition: form-data; name=c\r\n\r\nhello" ++
+        "\r\n--b\r\nContent-Disposition: form-data; name=d\r\n\r\nlast\r\n--b--\r\n";
+    var source: Io.Reader = .fixed(body);
+    var head_buf: [128]u8 = undefined;
+    var part_buf: [16]u8 = undefined;
+    var r: Reader = .init(&source, "b", &head_buf, &part_buf);
+    _ = (try r.next()).?;
+    // Shorter than what is asked for: the part ends with its bytes buffered.
+    try expect.failure(error.EndOfStream, r.body().peek(8));
+    try testing.expectEqualStrings("abc", r.body().buffered());
+    _ = (try r.next()).?;
+    var data: [16]u8 = undefined;
+    try testing.expectEqualStrings("hello", data[0..try r.body().readSliceShort(&data)]);
+    _ = (try r.next()).?;
+    try expect.failure(error.EndOfStream, r.body().peek(8));
+    // Past the last part there is no data at all.
+    try expect.equal(null, try r.next());
+    try expect.equal(0, try r.body().readSliceShort(&data));
 }

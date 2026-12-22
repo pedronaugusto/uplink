@@ -68,6 +68,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A chunked request's trailer section is read as strictly as its head: each line a field ended by CRLF, with no fold, bare LF or control character, or the body is malformed (a 400).
 - A chunk's size line is bounded: at most sixteen hex digits, leading zeros included, and 4 KiB of whitespace after them, on a client's responses and a server's requests alike.
 - A response's folded field is unfolded in time proportional to its bytes, however many continuation lines it has.
+- `wire.multipart.Reader`: a part's data starts at its own first byte. `next` drops what the last part's reader still held, also when a `peek` or `take` had met that part's end.
 
 ## [0.11.3] - 2026-12-20
 
