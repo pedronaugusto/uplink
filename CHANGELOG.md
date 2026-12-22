@@ -23,6 +23,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A server the system has no descriptor or memory to accept with waits before it asks again, 5 ms doubled up to a second, or until a connection ends, where it asked again at once.
 - A request canceled just as a full route gives it a connection is canceled at its next wait, where it ran on to its end.
 - Over a named pipe, an HTTP/2 connection waits for its streams' answers however long they take, as over a socket, and a client's low-speed limit counts its reads.
+- An HTTP/2 header block past the field or size limit is read to its end before its stream is refused, so the connection's HPACK table stays the peer's and the blocks after it decode as they were written. `wire.hpack.Decoder.decode` does so for any caller.
 
 ## [0.11.3] - 2026-12-20
 

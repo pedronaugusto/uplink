@@ -117,9 +117,19 @@ pub const Table = struct {
     /// Add an entry, evicting the oldest as RFC 7541 §4.4 says; one larger
     /// than the table empties it and is not added.
     pub fn add(t: *Table, name: []const u8, value: []const u8) void {
-        const len = name.len + value.len;
+        const entry = t.place(name.len, value.len) orelse return;
+        @memcpy(entry[0..name.len], name);
+        @memcpy(entry[name.len..], value);
+    }
+
+    /// `add` for a name and a value of these lengths: the entry's bytes, for
+    /// the caller to write, the name first, or null when it is larger than
+    /// the table. Until they are written they hold what was there, evicted
+    /// entries' bytes included.
+    fn place(t: *Table, name_len: usize, value_len: usize) ?[]u8 {
+        const len = name_len + value_len;
         while (t.count != 0 and t.size + len + 32 > t.max_size) t.evictOldest();
-        if (len + 32 > t.max_size) return;
+        if (len + 32 > t.max_size) return null;
         var at = t.write;
         if (at + len > t.bytes.len) at = 0;
         // The oldest entries whose bytes the new one would cover go too.
@@ -131,12 +141,11 @@ pub const Table = struct {
             t.evictOldest();
             if (t.count == 0) at = 0;
         }
-        @memcpy(t.bytes[at..][0..name.len], name);
-        @memcpy(t.bytes[at + name.len ..][0..value.len], value);
-        t.entries[(t.first + t.count) % t.entries.len] = .{ .at = @intCast(at), .name_len = @intCast(name.len), .value_len = @intCast(value.len) };
+        t.entries[(t.first + t.count) % t.entries.len] = .{ .at = @intCast(at), .name_len = @intCast(name_len), .value_len = @intCast(value_len) };
         t.count += 1;
         t.size += len + 32;
         t.write = at + len;
+        return t.bytes[at..][0..len];
     }
 };
 
@@ -248,6 +257,12 @@ const decode_table: [256][16]Step = blk: {
 
 /// Decode a Huffman-coded string into `out`; the bytes written.
 pub fn huffmanDecode(in: []const u8, out: []u8) error{ Compression, HeaderListTooLarge }!usize {
+    return huffmanRead(in, .keep, out);
+}
+
+/// Decode a Huffman-coded string into `out`, or, for `.count`, only count
+/// the bytes it decodes to.
+fn huffmanRead(in: []const u8, comptime what: enum { keep, count }, out: []u8) error{ Compression, HeaderListTooLarge }!usize {
     var state: u8 = 0;
     var accept = true;
     var n: usize = 0;
@@ -256,8 +271,10 @@ pub fn huffmanDecode(in: []const u8, out: []u8) error{ Compression, HeaderListTo
             const step = decode_table[state][nibble];
             if (step.fail) return error.Compression;
             if (step.emits) {
-                if (n == out.len) return error.HeaderListTooLarge;
-                out[n] = step.symbol;
+                if (what == .keep) {
+                    if (n == out.len) return error.HeaderListTooLarge;
+                    out[n] = step.symbol;
+                }
                 n += 1;
             }
             state = step.next;
@@ -304,15 +321,18 @@ pub const Decoder = struct {
     }
 
     /// Decode `block` into `fields`, every name and value copied into
-    /// `out`; the fields read.
+    /// `out`; the fields read. A block past either is refused only once it
+    /// is read to its end: the table then holds what the peer's does, and
+    /// the next block decodes as the peer wrote it.
     pub fn decode(d: *Decoder, block: []const u8, out: []u8, fields: []Field) Error![]Field {
         var pos: usize = 0;
         var used: usize = 0;
         var n: usize = 0;
         var updates_allowed = true;
+        // The limit the block is past, once it is.
+        var past: ?Error = null;
         while (pos < block.len) {
-            const b = block[pos];
-            if (b & 0xe0 == 0x20) {
+            if (block[pos] & 0xe0 == 0x20) {
                 // A dynamic table size update: only before any field.
                 if (!updates_allowed) return error.Compression;
                 const size = try readInt(block, &pos, 5);
@@ -321,24 +341,65 @@ pub const Decoder = struct {
                 continue;
             }
             updates_allowed = false;
-            if (n == fields.len) return error.TooManyFields;
-            if (b & 0x80 != 0) {
-                const index = try readInt(block, &pos, 7);
-                const name, const value = try d.lookup(index);
-                fields[n] = .{ .name = try copy(out, &used, name), .value = try copy(out, &used, value) };
-            } else {
-                const indexing = b & 0x40 != 0;
-                const never = !indexing and b & 0x10 != 0;
-                const prefix: u4 = if (indexing) 6 else 4;
-                const index = if (prefix == 6) try readInt(block, &pos, 6) else try readInt(block, &pos, 4);
-                const name = if (index == 0) try readString(block, &pos, out, &used) else try copy(out, &used, (try d.lookup(index))[0]);
-                const value = try readString(block, &pos, out, &used);
-                if (indexing) d.table.add(name, value);
-                fields[n] = .{ .name = name, .value = value, .never_index = never };
+            if (past == null) {
+                const start = pos;
+                if (n == fields.len) {
+                    past = error.TooManyFields;
+                } else if (d.field(block, &pos, out, &used)) |f| {
+                    fields[n] = f;
+                    n += 1;
+                    continue;
+                } else |err| switch (err) {
+                    error.HeaderListTooLarge => {
+                        past = err;
+                        pos = start;
+                    },
+                    else => return err,
+                }
             }
-            n += 1;
+            try d.follow(block, &pos);
         }
+        if (past) |err| return err;
         return fields[0..n];
+    }
+
+    /// The field at `pos.*`, copied into `out`, and indexed when it says so.
+    /// One that does not fit `out` leaves the table as it was.
+    fn field(d: *Decoder, block: []const u8, pos: *usize, out: []u8, used: *usize) Error!Field {
+        const b = block[pos.*];
+        if (b & 0x80 != 0) {
+            const name, const value = try d.lookup(try readInt(block, pos, 7));
+            return .{ .name = try copy(out, used, name), .value = try copy(out, used, value) };
+        }
+        const indexing = b & 0x40 != 0;
+        const never = !indexing and b & 0x10 != 0;
+        const index = if (indexing) try readInt(block, pos, 6) else try readInt(block, pos, 4);
+        const name = if (index == 0) try readString(block, pos, out, used) else try copy(out, used, (try d.lookup(index))[0]);
+        const value = try readString(block, pos, out, used);
+        if (indexing) d.table.add(name, value);
+        return .{ .name = name, .value = value, .never_index = never };
+    }
+
+    /// The field at `pos.*` read for what it does to the table, and kept
+    /// nowhere else.
+    fn follow(d: *Decoder, block: []const u8, pos: *usize) Error!void {
+        const b = block[pos.*];
+        if (b & 0x80 != 0) {
+            _ = try d.lookup(try readInt(block, pos, 7));
+            return;
+        }
+        const indexing = b & 0x40 != 0;
+        const index = if (indexing) try readInt(block, pos, 6) else try readInt(block, pos, 4);
+        const name: Literal = if (index == 0) try Literal.read(block, pos) else .{ .bytes = (try d.lookup(index))[0] };
+        const value = try Literal.read(block, pos);
+        const name_len = try name.decodedLen();
+        const value_len = try value.decodedLen();
+        if (!indexing) return;
+        const entry = d.table.place(name_len, value_len) orelse return;
+        // The name may be an entry's own, evicted for this one (RFC 7541
+        // §4.4): its bytes are there until the first write.
+        try name.decodeInto(entry[0..name_len]);
+        try value.decodeInto(entry[name_len..]);
     }
 
     fn lookup(d: *const Decoder, index: u64) Error!struct { []const u8, []const u8 } {
@@ -356,15 +417,37 @@ fn copy(out: []u8, used: *usize, bytes: []const u8) Error![]const u8 {
     return dest;
 }
 
+/// A string literal (RFC 7541 §5.2) as its block holds it.
+const Literal = struct {
+    bytes: []const u8,
+    huffman: bool = false,
+
+    fn read(block: []const u8, pos: *usize) Error!Literal {
+        if (pos.* >= block.len) return error.Compression;
+        const huffman = block[pos.*] & 0x80 != 0;
+        const len = try readInt(block, pos, 7);
+        if (len > block.len - pos.*) return error.Compression;
+        const bytes = block[pos.*..][0..@intCast(len)];
+        pos.* += bytes.len;
+        return .{ .bytes = bytes, .huffman = huffman };
+    }
+
+    fn decodedLen(l: Literal) Error!usize {
+        return if (l.huffman) huffmanRead(l.bytes, .count, &.{}) else l.bytes.len;
+    }
+
+    /// Decode into `out`, `decodedLen` bytes that may overlap its own.
+    fn decodeInto(l: Literal, out: []u8) Error!void {
+        if (l.huffman) {
+            _ = try huffmanDecode(l.bytes, out);
+        } else @memmove(out, l.bytes);
+    }
+};
+
 fn readString(block: []const u8, pos: *usize, out: []u8, used: *usize) Error![]const u8 {
-    if (pos.* >= block.len) return error.Compression;
-    const huffman = block[pos.*] & 0x80 != 0;
-    const len = try readInt(block, pos, 7);
-    if (len > block.len - pos.*) return error.Compression;
-    const raw = block[pos.*..][0..@intCast(len)];
-    pos.* += raw.len;
-    if (!huffman) return copy(out, used, raw);
-    const n = try huffmanDecode(raw, out[used.*..]);
+    const literal = try Literal.read(block, pos);
+    if (!literal.huffman) return copy(out, used, literal.bytes);
+    const n = try huffmanDecode(literal.bytes, out[used.*..]);
     const s = out[used.*..][0..n];
     used.* += n;
     return s;
@@ -524,6 +607,114 @@ test "broken blocks are refused, and a block past its buffer is too large" {
     var w: Io.Writer = .fixed(&enc);
     try huffmanEncode(&w, "www.example.com");
     try expect.equalSlices(u8, &fromHex("f1e3c2e5f23a6ba0ab90f4ff"), w.buffered());
+}
+
+fn expectSameTable(want: *const Table, got: *const Table) !void {
+    try expect.equal(want.count, got.count);
+    try expect.equal(want.size, got.size);
+    for (0..want.count) |i| {
+        const want_name, const want_value = want.get(i).?;
+        const got_name, const got_value = got.get(i).?;
+        try expect.equalSlices(u8, want_name, got_name);
+        try expect.equalSlices(u8, want_value, got_value);
+    }
+}
+
+test "a block past a limit is refused with the table brought up to date, and the next block reads as it was written" {
+    var eb: [Table.bytesFor(256)]u8 = undefined;
+    var ee: [Table.entriesFor(256)]Table.Entry = undefined;
+    var db: [Table.bytesFor(256)]u8 = undefined;
+    var de: [Table.entriesFor(256)]Table.Entry = undefined;
+    var e: Encoder = .init(.init(&eb, &ee, 256));
+    var d: Decoder = .init(.init(&db, &de, 256));
+    var block: [1024]u8 = undefined;
+    var out: [64]u8 = undefined;
+    var fields: [3]Field = undefined;
+    const last = [_]Field{.{ .name = "x-last", .value = "v" }};
+
+    // More fields than there is room for, the last of them indexed.
+    var w: Io.Writer = .fixed(&block);
+    try e.encode(&w, &.{
+        .{ .name = "x-a", .value = "1" },
+        .{ .name = "x-b", .value = "2" },
+        .{ .name = "x-c", .value = "3" },
+        .{ .name = "x-d", .value = "4" },
+        last[0],
+    });
+    try expect.failure(error.TooManyFields, d.decode(w.buffered(), &out, &fields));
+    try expectSameTable(&e.table, &d.table);
+    w = .fixed(&block);
+    try e.encode(&w, &last);
+    try expect.equal(1, w.end);
+    var got = try d.decode(w.buffered(), &out, &fields);
+    try testing.expectEqualStrings("x-last", got[0].name);
+    try testing.expectEqualStrings("v", got[0].value);
+
+    // A value longer than the buffer, Huffman-coded and as it is, under a
+    // name the table holds, which the entry evicts in its turn.
+    const coded: [80]u8 = @splat('e');
+    const plain: [80]u8 = @splat(0xff);
+    for ([_][]const u8{ &coded, &plain, &coded, &plain }) |value| {
+        w = .fixed(&block);
+        try e.encode(&w, &.{ .{ .name = "x-last", .value = value }, .{ .name = "x-after", .value = "w" } });
+        try expect.failure(error.HeaderListTooLarge, d.decode(w.buffered(), &out, &fields));
+        try expectSameTable(&e.table, &d.table);
+    }
+
+    // An entry larger than the table empties it.
+    const large: [300]u8 = @splat(0xff);
+    w = .fixed(&block);
+    try w.writeByte(0x40);
+    try writeString(&w, "x-large");
+    try writeString(&w, &large);
+    try expect.failure(error.HeaderListTooLarge, d.decode(w.buffered(), &out, &fields));
+    try expect.equal(0, d.table.count);
+    e.table.add("x-large", &large);
+    w = .fixed(&block);
+    try e.encode(&w, &last);
+    got = try d.decode(w.buffered(), &out, &fields);
+    try testing.expectEqualStrings("v", got[0].value);
+
+    // What follows the limit is still held to HPACK.
+    try expect.failure(error.Compression, d.decode(&.{ 0x82, 0x82, 0x82, 0x82, 0x80 }, &out, &fields));
+}
+
+test "fuzz: whatever limit a block is past, the decoder's table is the encoder's after it" {
+    const shakedown = @import("shakedown");
+    try shakedown.check(testing.allocator, {}, struct {
+        fn one(_: void, case: *shakedown.Case) anyerror!void {
+            const s = case.source;
+            var eb: [Table.bytesFor(256)]u8 = undefined;
+            var ee: [Table.entriesFor(256)]Table.Entry = undefined;
+            var db: [Table.bytesFor(256)]u8 = undefined;
+            var de: [Table.entriesFor(256)]Table.Entry = undefined;
+            var e: Encoder = .init(.init(&eb, &ee, 256));
+            var d: Decoder = .init(.init(&db, &de, 256));
+            const names = [_][]const u8{ ":path", "x-a", "x-b", "cookie", "a-longer-name-than-the-others" };
+            for (0..4) |_| {
+                var text: [8][100]u8 = undefined;
+                var sent: [8]Field = undefined;
+                const count = gen.intRange(s, usize, 0, sent.len);
+                for (sent[0..count], text[0..count]) |*f, *t| {
+                    const len = gen.intRange(s, usize, 0, t.len);
+                    @memset(t[0..len], gen.int(s, u8));
+                    f.* = .{ .name = gen.oneOf(s, []const u8, &names), .value = t[0..len], .never_index = gen.boolean(s) };
+                }
+                var wire_buf: [2048]u8 = undefined;
+                var w: Io.Writer = .fixed(&wire_buf);
+                try e.encode(&w, sent[0..count]);
+                var out: [1024]u8 = undefined;
+                var fields: [8]Field = undefined;
+                const room = gen.intRange(s, usize, 0, out.len);
+                const most = gen.intRange(s, usize, 0, fields.len);
+                if (d.decode(w.buffered(), out[0..room], fields[0..most])) |got| {
+                    try expect.equal(count, got.len);
+                } else |err| try testing.expect(err != error.Compression);
+                try expectSameTable(&e.table, &d.table);
+            }
+        }
+        const gen = shakedown.gen;
+    }.one, .{});
 }
 
 test "fuzz: any block decodes or is refused, and what the encoder writes decodes back" {

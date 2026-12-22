@@ -843,6 +843,30 @@ test "a frame on stream 0 that belongs to a stream, a lone CONTINUATION, and a f
     try expect.equal(ErrorCode.enhance_your_calm, s3.closed_with);
 }
 
+test "a header list past the limit refuses its stream, and the next one's fields are as they were sent" {
+    var cm: TestMemory = .{};
+    var sm: TestMemory = .{};
+    var client: Connection = .init(.client, .{}, .{}, cm.memory());
+    var server: Connection = .init(.server, .{}, .{}, sm.memory());
+    var out_buf: [1024]u8 = undefined;
+    var out: Io.Writer = .fixed(&out_buf);
+    var sent_buf: [1024]u8 = undefined;
+    var sent: Io.Writer = .fixed(&sent_buf);
+    var scratch: [512]u8 = undefined;
+    var events: [4]?Event = undefined;
+    // One field more than the server has room for, the last one indexed.
+    var many: [33]hpack.Field = @splat(.{ .name = "x-a", .value = "1" });
+    many[32] = .{ .name = "x-last", .value = "v" };
+    try client.writeHeaders(&sent, try client.open(), &many, true, &scratch);
+    try client.writeHeaders(&sent, try client.open(), many[32..], true, &scratch);
+    try expect.equal(@as(usize, 2), try feed(&server, &out, sent.buffered(), &events));
+    try expect.equal(ErrorCode.refused_stream, events[0].?.reset_sent.code);
+    const got = events[1].?.headers.fields;
+    try expect.equal(@as(usize, 1), got.len);
+    try testing.expectEqualStrings("x-last", got[0].name);
+    try testing.expectEqualStrings("v", got[0].value);
+}
+
 test "fuzz: any frames after the preface are taken or end the connection, and nothing more" {
     const shakedown = @import("shakedown");
     const inputs = @import("../../testing/inputs.zig");
