@@ -74,6 +74,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `ws.accept` takes a `Sec-WebSocket-Key` only when it is sixteen bytes in base64 with its padding, and answers any other with a 400 (`wire.ws.validKey`).
 - A compressed WebSocket message may hold final DEFLATE blocks, at its end or before it, as RFC 7692 §7.2.1 allows, and a read of one always ends. The blocks after one, and the next message, keep its history.
 - `Credentials.Netrc` answers with a quoted login or password as the file has it. A store that makes its answer as it is asked makes it in `Credentials.Query.buffer`, new, which lasts until the client has copied the secret and is wiped then.
+- A `.netrc` line or line end commented out with `#` is passed over, as curl passes it; a value keeps its `#` (`wire.netrc.find`, `Credentials.Netrc`).
 
 ## [0.11.3] - 2026-12-20
 

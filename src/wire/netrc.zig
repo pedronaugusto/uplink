@@ -4,7 +4,8 @@
 //! reads it. `machine <name>` starts an entry, `default` the entry for any
 //! machine, which ends the file's search; `login`, `password` and
 //! `account` fill the entry; `macdef <name>` skips its macro, to the next
-//! blank line.
+//! blank line. A `#` where a keyword may stand starts a comment, to the
+//! line's end; in a value it is the value's.
 //!
 //! Nothing here reads a file: the caller hands over the text, and the
 //! result's slices point into it, or into the buffer a quoted value is
@@ -34,7 +35,9 @@ pub fn find(text: []const u8, host: []const u8, buffer: []u8) Error!?Entry {
     var t: Tokens = .{ .text = text, .buffer = buffer };
     var current: ?Entry = null;
     var matching = false;
-    while (try t.next()) |word| {
+    while (true) {
+        while (t.comment()) {}
+        const word = (try t.next()) orelse break;
         if (std.mem.eql(u8, word, "machine") or std.mem.eql(u8, word, "default")) {
             if (matching) return current;
             const is_default = word[0] == 'd';
@@ -64,8 +67,20 @@ const Tokens = struct {
     buffer: []u8,
     used: usize = 0,
 
-    fn next(t: *Tokens) Error!?[]const u8 {
+    /// Pass over the comment that comes next, if one does.
+    fn comment(t: *Tokens) bool {
+        t.space();
+        if (t.at == t.text.len or t.text[t.at] != '#') return false;
+        t.at = std.mem.findScalarPos(u8, t.text, t.at, '\n') orelse t.text.len;
+        return true;
+    }
+
+    fn space(t: *Tokens) void {
         while (t.at < t.text.len and isSpace(t.text[t.at])) t.at += 1;
+    }
+
+    fn next(t: *Tokens) Error!?[]const u8 {
+        t.space();
         if (t.at == t.text.len) return null;
         if (t.text[t.at] != '"') {
             const start = t.at;
@@ -143,10 +158,30 @@ test "the entry for a machine, the default after none, and quoted values" {
     try expect.failure(error.ValueTooLong, find("machine a password \"long\"", "a", &tiny));
 }
 
+test "a comment is passed over where a keyword may stand, and a value keeps its #" {
+    const text =
+        \\# machine example.com login alice password old
+        \\machine example.com login alice # login bob
+        \\  #password older
+        \\  password #new"#
+        \\#
+        \\machine other.example login "#carol" password a#b # account c
+    ;
+    var buf: [16]u8 = undefined;
+    const a = (try find(text, "example.com", &buf)).?;
+    try testing.expectEqualStrings("alice", a.login.?);
+    try testing.expectEqualStrings("#new\"#", a.password.?);
+    const b = (try find(text, "other.example", &buf)).?;
+    try testing.expectEqualStrings("#carol", b.login.?);
+    try testing.expectEqualStrings("a#b", b.password.?);
+    try expect.equal(null, b.account);
+    try expect.equal(null, try find("# default login a password b", "example.com", &buf));
+}
+
 test "fuzz: any text is read or refused, and an entry found is the host's" {
     const shakedown = @import("shakedown");
     const inputs = @import("../testing/inputs.zig");
-    const seeds = [_][]const u8{ "machine h login u password p\n", "default login \"a\\tb\"\nmacdef m\nx\n\nmachine h", "machine H account x" };
+    const seeds = [_][]const u8{ "machine h login u password p\n", "default login \"a\\tb\"\nmacdef m\nx\n\nmachine h", "machine H account x", "# machine h\nmachine h login #a # b" };
     try shakedown.check(testing.allocator, {}, struct {
         fn one(_: void, case: *shakedown.Case) anyerror!void {
             var text_buf: [128]u8 = undefined;
