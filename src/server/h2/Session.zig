@@ -215,7 +215,7 @@ pub fn sendFrames(s: *Session) Io.Cancelable!void {
             continue;
         }
         if (held.value().closed) return;
-        s.rest(held.value());
+        s.settle(held.value());
         // A GOAWAY, when the server is stopping.
         if (held.value().outbox.ready()) continue;
         const until: Io.Timeout = if (held.value().leave_by) |t| .{ .deadline = .{ .raw = t, .clock = .awake } } else .none;
@@ -284,7 +284,7 @@ fn awaitRoom(s: *Session, st: *Stream, io: Io, held: anytype) WriteError!void {
 /// for, and `shutdown` may end it. Under a server already stopping it says
 /// so, and has the linger's time to end (`sendFrames`); with no sending task
 /// to keep that time, the time `shutdown` has.
-pub fn rest(s: *Session, shared: *Shared) void {
+pub fn settle(s: *Session, shared: *Shared) void {
     if (!shared.serving or shared.streams.items.len != 0) return;
     // One that has failed is read no longer than the timeout either.
     if (!shared.closed and !shared.outbox.drained()) return;

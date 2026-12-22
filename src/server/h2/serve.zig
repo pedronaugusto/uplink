@@ -164,7 +164,7 @@ fn readFrames(session: *Session, handler: *Handler, tasks: *Io.Group) void {
                 // The connection drains its streams and ends.
                 session.leave(shared);
                 if (shared.streams.items.len == 0) return;
-            } else session.rest(shared);
+            } else session.settle(shared);
         }
         const read = session.readFrame();
         if (read.began) |st| {
@@ -304,7 +304,7 @@ fn finish(session: *Session, st: *Stream) void {
             };
             session.post(shared);
         }
-        session.rest(shared);
+        session.settle(shared);
     }
     pool.release(io, st.head_buffer);
     if (st.trailer_buffer.len != 0) pool.release(io, st.trailer_buffer);

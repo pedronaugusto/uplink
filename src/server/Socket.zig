@@ -649,14 +649,6 @@ fn earliest(times: [3]?Io.Timestamp) ?Io.Timestamp {
     return first;
 }
 
-fn earliest(times: [3]?Io.Timestamp) ?Io.Timestamp {
-    var first: ?Io.Timestamp = null;
-    for (times) |time| if (time) |t| {
-        if (first == null or span.before(t, first.?)) first = t;
-    };
-    return first;
-}
-
 fn note(c: *Socket, failure: Failure) void {
     _ = c.failure.cmpxchgStrong(.none, failure, .monotonic, .monotonic);
 }
