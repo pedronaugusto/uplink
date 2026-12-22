@@ -322,7 +322,7 @@ fn varyVariants(kind: Kind) !void {
     try expect.equal(@as(u64, 3), server.requests.load(.monotonic).raw());
 }
 
-test "a variant answers only the values it was stored for, whatever bytes they end in" {
+test "a variant answers only the values it was stored for" {
     const Sent = struct {
         value: ?[]const u8,
 
@@ -341,10 +341,10 @@ test "a variant answers only the values it was stored for, whatever bytes they e
     }
     // A member that is no field's name selects nothing: not stored.
     try testing.expect(try Cache.varyOf(testing.allocator, "Accept-Language, a:b", &Sent{ .value = null }, Sent.of) == null);
-    for (kinds) |kind| try variantEndsAsAbsent(kind);
+    for (kinds) |kind| try valuesTellApart(kind);
 }
 
-fn variantEndsAsAbsent(kind: Kind) !void {
+fn valuesTellApart(kind: Kind) !void {
     const io = test_io.io();
     const server = try Server.start(testing.allocator, io, .{ .answer = Varying.answer });
     defer server.stop();

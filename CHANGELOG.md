@@ -40,6 +40,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Timeouts.activity` bounds an HTTP/2 stream's waits too: one whose client sends no data the handler waits for, or opens no window for its answer, is reset. A stream a handler took over keeps its own time, as a connection does.
 - An HTTP/2 message is as long as its `content-length` however it ends, with a trailer section or with its head alone, or its stream is reset.
 - A cached variant answers only a request whose values of the fields its `Vary` names are the ones it was stored for, whatever bytes a value ends in. A response whose `Vary` has a member that is no field's name is not stored.
+- A cached variant answers only a request whose values of the fields its `Vary` names are the ones it was stored for. A response whose `Vary` has a member that is no field's name is not stored.
 - A 304, 412 or 416 is not stored: it answers the condition or the range of the request that made it, and goes to that caller alone.
 - A secret from `Credentials` that its field cannot carry as it is, an empty token or a token or Digest user name with a control character, is refused to the store and the request fails with `CredentialsUnavailable`; an HTTP proxy whose user has a control character is `InvalidProxy`.
 - `ReverseProxy` sends the cookies an HTTP/2 client split over several fields upstream as one `Cookie`.
@@ -50,7 +51,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The success of an unsafe method whose body went through `Client.begin` removes what the cache stores for its URL, as one from `Client.send` does.
 - The cookies of a response the cache gives are not stored in the jar again: they were when it came from the server, and a later one stands.
 - A `CookieJar` forgets a domain with its last cookie, however the cookie went: past a cap, expired or with the session.
-- The cache judges a request by all it sends: `Vary` and a shared cache's rule for `Authorization` count the credentials, cookies and `Prepare` fields the client adds, a field's repeated lines count together, and so do fields past the sixty-fourth. A store is given a digest of an `Authorization` or `Cookie` value, never the value.
+- The cache judges a request by all it sends: `Vary` and a shared cache's rule for `Authorization` count every field, the credentials, cookies and `Prepare` fields the client adds among them, and a field's repeated lines count together. A store is given a digest of an `Authorization` or `Cookie` value, never the value.
 - A caller's `If-None-Match` or `If-Modified-Since` goes alone, without the stored variant's beside it, and its 304 is returned as it came; it brings the stored variant up to date only when it names that variant's `ETag`.
 - A body on its way into the cache is read as it arrives, each read returning what has come: an event stream's events are not held until its buffer fills.
 - A response whose body is larger than `Cache.Options.max_entry` is not stored.
