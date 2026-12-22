@@ -516,7 +516,7 @@ pub fn keepsConnection(r: *const Response) bool {
 
 /// Private: whether a body that ends with the connection was cut short:
 /// nothing the client has read says so, so the connection's end must
-/// (`Socket.cut`).
+/// (`Socket.resetOnClose`).
 pub fn cutShort(r: *const Response) bool {
     return r.framing == .close and !r.head_only and (r.broken or r.state.current() == .streaming);
 }

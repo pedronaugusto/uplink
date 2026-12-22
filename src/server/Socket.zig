@@ -60,6 +60,8 @@ impatient: bool = false,
 hijacked: bool = false,
 /// The final head of the request being answered went out, on HTTP/1.1.
 responded: bool = false,
+/// Private: `close` ends the connection with a reset (`resetOnClose`).
+reset_on_close: bool = false,
 
 pub const Phase = enum {
     handshake,
@@ -350,7 +352,8 @@ pub fn noteTimeout(c: *Socket, phase: Context.Timeout) void {
 }
 
 /// Close the connection: TLS's close_notify first unless an operation
-/// failed, then the socket, and every buffer back to the pool.
+/// failed, then the socket, with a reset where `resetOnClose` asked for
+/// one, and every buffer back to the pool.
 pub fn close(c: *Socket) void {
     const io = c.io;
     const pool = &c.context.buffers;
@@ -367,14 +370,23 @@ pub fn close(c: *Socket) void {
     }
     c.linger();
     c.context.closing(io, &c.entry);
-    c.stream.deinit(io);
+    if (c.reset_on_close) stream_owner.reset(&c.stream, io) else c.stream.deinit(io);
     for ([_]BufferPool.Buffer{ c.input.reclaim(), c.output.reclaim() }) |b| if (b.len != 0) pool.release(io, b);
 }
 
-/// Break the connection off, its last body cut short: `close` then neither
-/// says TLS's close_notify nor lingers, as after a whole one, so a TLS client
-/// sees a truncation. Without TLS the end is a reset on Windows alone;
-/// elsewhere it is the FIN a shutdown sends.
+/// The last body was cut short, and only the connection's end marks where a
+/// body ends: `close` then says no close_notify, does not linger, and ends
+/// the connection with a reset, so the client's read fails and the body is
+/// never taken for a whole one. The socket itself is untouched until then.
+pub fn resetOnClose(c: *Socket) void {
+    c.noteBroken();
+    c.reset_on_close = true;
+}
+
+/// Break an HTTP/2 connection off, from any of its tasks: every read and
+/// write waiting on it ends, and `close` then neither says TLS's
+/// close_notify nor lingers. The client sees what was cut short by its
+/// frames, whether the end is a reset (on Windows) or a FIN (elsewhere).
 pub fn cut(c: *Socket) void {
     c.noteBroken();
     switch (c.stream.borrow().*) {

@@ -296,9 +296,9 @@ sends nothing until it must: a body that fits its buffer goes out with its
 length counted, a longer one is chunked, a `HEAD` gets the head a `GET` would,
 and a handler that fails before its head gets a 500 while one that fails after
 it has its connection cut, so its client sees a truncation and never a short
-success. One client cannot tell: over plain TCP on a POSIX system, an HTTP/1.0
-one sent a body of no declared length reads a cut one as whole, since the
-connection's end is all that marks either. `100 Continue` goes out when the handler first reads the body.
+success. An HTTP/1.0 client sent a body of no declared length has only the
+connection's end to go by, so a cut one ends with a TCP reset: its read fails,
+where a whole one ends with a FIN. `100 Continue` goes out when the handler first reads the body.
 Request bodies under gzip, deflate or zstd are decoded, their checksums
 verified, and responses of a compressible type are compressed when the client
 accepts one the server offers (`Options.compression`, its codecs named at compile time by `Server.offer`, so a server that compresses nothing compiles no encoder). Every wait is bounded: the whole
@@ -306,9 +306,9 @@ of a request's head (10 seconds, however slowly it trickles in), the time
 between requests (60), each read and write while answering (30), the TLS
 handshake (10), by the same reactor deadlines the client keeps. `shutdown`
 stops accepting, ends idle connections at once, lets requests under way finish
-with `Connection: close` for up to `Timeouts.shutdown`, then ends the rest. A
-connection the server ends goes with its FIN, and what the client still sends
-is read and dropped for up to `Timeouts.linger` (2 seconds), so a refusal is
+with `Connection: close` for up to `Timeouts.shutdown`, then ends the rest. But
+for a cut body's reset, a connection the server ends goes with its FIN, and what
+the client still sends is read and dropped for up to `Timeouts.linger` (2 seconds), so a refusal is
 not lost to a reset.
 `Response.hijack` hands the connection to the handler after a 101, and
 `trailer` writes a chunked body's trailer. TLS termination is cloak's, client

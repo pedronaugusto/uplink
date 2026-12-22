@@ -202,7 +202,7 @@ fn serveOne(c: *Connection) bool {
 
     var response: Response = .init(&c.socket, rh.method.eql(.head), rh.version == .http1_0, rh.headers.getKnown(.@"accept-encoding"));
     defer response.release(io);
-    defer if (response.cutShort()) c.socket.cut();
+    defer if (response.cutShort()) c.socket.resetOnClose();
     const keep_alive = h1.keepAlive(rh.version, &rh.headers);
     if (!keep_alive) response.closeAfter();
     sync.bump(&s.counters.requests);

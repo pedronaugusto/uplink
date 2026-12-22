@@ -40,4 +40,5 @@ test {
     _ = @import("server/server_test.zig");
     _ = @import("server/span_test.zig");
     _ = @import("server/readable_test.zig");
+    _ = @import("server/reset_test.zig");
 }

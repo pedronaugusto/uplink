@@ -394,7 +394,15 @@ the lock, and say so where they are declared.
   body gets its `Content-Length` counted. A declared length is held to.
 - **A failure is never a short success.** Before the head, a 500; after it,
   what went out is flushed and the connection closed without a chunked
-  body's last chunk.
+  body's last chunk. A body of no declared length to an HTTP/1.0 client has
+  only the connection's end to mark its own, so a cut one ends with a reset
+  (`reactor.net.reset`), with TLS or without: the client's read fails, and
+  the end it would take for the body's never comes. What was not yet sent is
+  dropped with it. Three ends stay a FIN there, which such a client over a
+  plain socket cannot tell from a whole body's: a write past
+  `timeouts.activity` and the end of `timeouts.shutdown`, which shut the
+  socket down under the task that waits on it, and a Unix socket's, whose
+  protocol has no reset.
 - **A connection ends with a FIN, then a short read** (RFC 9112 §9.6). The
   server shuts its sending side and reads and drops what the client still
   sends until the client ends its side or `timeouts.linger` runs out: closed

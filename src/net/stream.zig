@@ -97,6 +97,23 @@ pub const Endpoint = union(enum) {
 /// holder that closes what its endpoint names.
 pub const Owned = aegis.own.OwnedIo(Endpoint, close);
 
+/// Close what `owned` holds so that its peer knows the connection was cut:
+/// a TCP connection ends with a reset, and a pipe is disconnected, so the
+/// peer's reads fail and never find the end. A Unix socket has no reset,
+/// nor has a hooked `Io`'s socket: there the peer reads the end. This is
+/// `owned`'s release, in place of its `deinit`.
+pub fn reset(owned: *Owned, io: Io) void {
+    var endpoint: Endpoint = undefined;
+    owned.take(&endpoint);
+    switch (endpoint) {
+        .socket => |s| reactor.net.reset(io, s.get().socket),
+        .pipe => |f| {
+            reactor.net.pipe.disconnect(io, f.get());
+            f.get().close(io);
+        },
+    }
+}
+
 fn close(e: *Endpoint, io: Io) void {
     switch (e.*) {
         .socket => |s| s.get().close(io),
