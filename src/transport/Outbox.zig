@@ -12,8 +12,8 @@
 //!
 //! Frames a task adds while another holds the role go out with that
 //! task's next round. Streams wait for room past `high_water`; the
-//! reading task never waits: what it adds is bounded by the peer's frames,
-//! which the protocol state's limits bound.
+//! reading task never waits, and a peer that keeps asking for answers it
+//! does not take is ended once what waits for it is past `most`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -29,6 +29,11 @@ busy: bool = false,
 /// Past this many bytes not yet taken by a sender, a stream waits before
 /// it adds data: four frames of the default size.
 pub const high_water = 64 << 10;
+
+/// The most bytes that may wait for a peer: far past what a peer that reads
+/// is ever owed, since a stream adds a frame of at most `high_water` bytes,
+/// or a head, only once there is room.
+pub const most = 1 << 20;
 
 pub fn init(gpa: Allocator) Outbox {
     return .{ .pending = .init(gpa) };
@@ -47,6 +52,12 @@ pub fn writer(o: *Outbox) *Io.Writer {
 /// The bytes encoded and not yet taken by a sender.
 pub fn backlog(o: *const Outbox) usize {
     return o.pending.writer.end;
+}
+
+/// Whether more waits than a peer may leave unread: the connection is to
+/// end.
+pub fn over(o: *const Outbox) bool {
+    return o.backlog() > most;
 }
 
 /// Whether frames wait and no task is sending them: the caller may send.
@@ -160,6 +171,15 @@ test "a sender writes what was encoded in order, the lock released while it writ
     try expect.equal(@as(usize, 0), held.value().outbox.backlog());
     try testing.expectEqualStrings("first second third", sink.recorder.got.items);
     try expect.equal(@as(u32, 2), sink.rounds);
+}
+
+test "what waits for a peer is over the most it may once it is past it" {
+    var outbox: Outbox = .init(testing.allocator);
+    defer outbox.deinit();
+    try outbox.writer().splatByteAll('x', most);
+    try testing.expect(!outbox.over());
+    try outbox.writer().writeByte('x');
+    try testing.expect(outbox.over());
 }
 
 test "a failed write drops what was pending and gives the role back" {

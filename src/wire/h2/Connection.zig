@@ -16,8 +16,9 @@
 //! gets that stream reset and an event saying so. The limits (RFC 9113
 //! §10.5 and the attacks since): the streams open at once, a header block's
 //! bytes across its CONTINUATION frames (VU#421644), the decoded header
-//! list (the HPACK bomb), resets per window (Rapid Reset, CVE-2023-44487),
-//! and SETTINGS, PING and empty frames per window.
+//! list (the HPACK bomb), resets per window, the peer's and those its errors
+//! draw (Rapid Reset, CVE-2023-44487), and SETTINGS, PING and empty frames
+//! per window.
 //!
 //! All memory is the caller's, given at `init`.
 
@@ -79,8 +80,16 @@ resets: u32 = 0,
 settings_seen: u32 = 0,
 pings: u32 = 0,
 empty: u32 = 0,
+/// Private: the streams this end reset last, each new one over the oldest:
+/// what the peer sent them before it heard is taken and dropped.
+reset_ids: [remembered_resets]u31 = @splat(0),
+reset_at: usize = 0,
 /// The code a `ConnectionError` sent.
 closed_with: ErrorCode = .no_error,
+
+/// How many streams this end reset it remembers: as many as a peer usually
+/// may have open at once, so as many as may have frames under way.
+const remembered_resets = 128;
 
 /// What a peer may spend.
 pub const Limits = struct {
@@ -92,7 +101,8 @@ pub const Limits = struct {
     max_header_list: Bytes = .literal("64KiB"),
     /// The frames over which the counts below are kept.
     window: u32 = 1000,
-    /// Streams the peer may reset per window.
+    /// Streams reset per window: by the peer, and by this end for the
+    /// peer's errors. A stream refused for this end's own limits is not one.
     max_resets: u32 = 200,
     /// SETTINGS and PING frames per window.
     max_settings: u32 = 100,
@@ -318,18 +328,34 @@ fn connectionError(c: *Connection, w: *Io.Writer, code: ErrorCode) Error {
     return error.ConnectionError;
 }
 
-/// Reset stream `id` for the peer's error with `code`, as an event.
+/// Reset stream `id` for the peer's error with `code`, as an event. A peer
+/// that keeps making them ends the connection: each costs this end a frame,
+/// and on the server the work the stream had started.
 fn streamError(c: *Connection, w: *Io.Writer, id: u31, code: ErrorCode) Error!?Event {
+    if (code != .refused_stream) {
+        c.resets += 1;
+        if (c.resets > c.limits.max_resets) return c.connectionError(w, .enhance_your_calm);
+    }
     try c.rstWrite(w, id, code);
     if (c.stream(id)) |s| if (s.state != .closed) move(s, .reset);
     return .{ .reset_sent = .{ .stream = id, .code = code } };
 }
 
 fn rstWrite(c: *Connection, w: *Io.Writer, id: u31, code: ErrorCode) Error!void {
-    _ = c;
     var b: [4]u8 = undefined;
     std.mem.writeInt(u32, &b, @backingInt(code), .big);
     h2.writeFrame(w, .{ .len = 4, .type = .rst_stream, .flags = 0, .stream = id }, &.{&b}) catch return error.WriteFailed;
+    // A stream no one has opened may still be.
+    if (c.idle(id) or c.resetHere(id)) return;
+    c.reset_ids[c.reset_at] = id;
+    c.reset_at = (c.reset_at + 1) % c.reset_ids.len;
+}
+
+/// Whether this end reset stream `id`, as far back as it remembers. The
+/// peer may have sent it frames before it heard, which are no error of its
+/// own (RFC 9113 §5.1).
+fn resetHere(c: *const Connection, id: u31) bool {
+    return std.mem.findScalar(u31, &c.reset_ids, id) != null;
 }
 
 fn goawayWrite(c: *Connection, w: *Io.Writer, code: ErrorCode, debug: []const u8) Io.Writer.Error!void {
@@ -437,8 +463,8 @@ fn windowUpdateFrame(c: *Connection, w: *Io.Writer, h: Head, payload: []const u8
     }
     if (c.idle(h.stream)) return c.connectionError(w, .protocol_error);
     const s = c.stream(h.stream) orelse return null;
-    if (inc == 0) return c.streamError(w, h.stream, .protocol_error);
     if (s.state == .closed) return null;
+    if (inc == 0) return c.streamError(w, h.stream, .protocol_error);
     s.send_window += inc;
     if (s.send_window > std.math.maxInt(u31)) return c.streamError(w, h.stream, .flow_control_error);
     return .{ .window = h.stream };
@@ -483,6 +509,10 @@ fn data(c: *Connection, w: *Io.Writer, h: Head, payload: []const u8) Error!?Even
     });
     // The padding is given back at once.
     c.recv_unacked += payload.len - body.len;
+    if (c.resetHere(h.stream)) {
+        try c.giveBack(w, null, body.len);
+        return null;
+    }
     const s = c.stream(h.stream) orelse return c.dataError(w, h.stream, .stream_closed, body.len);
     if (!receives(s.state)) return c.dataError(w, h.stream, .stream_closed, body.len);
     if (!s.headers_received) return c.dataError(w, h.stream, .protocol_error, body.len);
@@ -561,6 +591,7 @@ fn headerBlock(c: *Connection, w: *Io.Writer, id: u31) Error!?Event {
         // Too large to keep: the stream is refused, the connection kept.
         error.HeaderListTooLarge, error.TooManyFields => null,
     };
+    if (c.resetHere(id)) return null;
     if (c.stream(id)) |s| {
         // Trailers, or a response after its interim ones.
         if (!receives(s.state)) return if (s.state == .closed) c.streamError(w, id, .stream_closed) else c.connectionError(w, .stream_closed);
@@ -887,6 +918,68 @@ test "data no stream takes is given back to the connection's window, its padding
     server.release(1);
     _ = try feedOne(&server, &out, .{ .len = 0, .type = .data, .flags = Flags.padded, .stream = 1 }, padded);
     try expect.equal(total, server.recv_window + @as(i64, @intCast(server.recv_unacked)));
+}
+
+test "resets drawn by the peer's errors count against its limit, on streams open or not" {
+    var out_buf: [8 << 10]u8 = undefined;
+    var out: Io.Writer = .fixed(&out_buf);
+    // A PRIORITY of the wrong length, on a stream no one has opened.
+    var sm: TestMemory = .{};
+    var server: Connection = .init(.server, .{}, .{ .max_resets = 20 }, sm.memory());
+    var drawn: usize = 0;
+    while (drawn < 100) : (drawn += 1) _ = feedOne(&server, &out, .{ .len = 0, .type = .priority, .flags = 0, .stream = 1 }, "four") catch |err| {
+        try expect.equal(error.ConnectionError, err);
+        break;
+    };
+    try expect.equal(@as(usize, 20), drawn);
+    try expect.equal(ErrorCode.enhance_your_calm, server.closed_with);
+    // A window opened by nothing, on a stream just opened, each time.
+    var sm2: TestMemory = .{};
+    var s2: Connection = .init(.server, .{}, .{ .max_resets = 20 }, sm2.memory());
+    drawn = 0;
+    while (drawn < 100) : (drawn += 1) {
+        const id: u31 = @intCast(2 * drawn + 1);
+        _ = try feedOne(&s2, &out, .{ .len = 0, .type = .headers, .flags = Flags.end_headers, .stream = id }, "\x82");
+        _ = feedOne(&s2, &out, .{ .len = 0, .type = .window_update, .flags = 0, .stream = id }, &.{ 0, 0, 0, 0 }) catch |err| {
+            try expect.equal(error.ConnectionError, err);
+            break;
+        };
+    }
+    try expect.equal(@as(usize, 20), drawn);
+    try expect.equal(ErrorCode.enhance_your_calm, s2.closed_with);
+}
+
+test "frames under way to a stream this end reset are dropped, their data given back and their fields decoded" {
+    var cm: TestMemory = .{};
+    var sm: TestMemory = .{};
+    var client: Connection = .init(.client, .{}, .{}, cm.memory());
+    var server: Connection = .init(.server, .{}, .{}, sm.memory());
+    var out_buf: [512]u8 = undefined;
+    var out: Io.Writer = .fixed(&out_buf);
+    var sent_buf: [8 << 10]u8 = undefined;
+    var sent: Io.Writer = .fixed(&sent_buf);
+    var scratch: [128]u8 = undefined;
+    var events: [512]?Event = undefined;
+    const id = try client.open();
+    try client.writeHeaders(&sent, id, &.{.{ .name = ":method", .value = "POST" }}, false, &scratch);
+    _ = try feed(&server, &out, sent.buffered(), &events);
+    try server.reset(&out, id, .no_error);
+    out.end = 0;
+    sent.end = 0;
+    const total = server.recv_window;
+    // More frames than the peer may reset streams, then a trailer section
+    // whose field the next request's names again.
+    for (0..300) |_| _ = try client.writeData(&sent, id, "body", false);
+    const again = [_]hpack.Field{.{ .name = "x-sum", .value = "1" }};
+    try client.writeHeaders(&sent, id, &again, true, &scratch);
+    const dropped = try feed(&server, &out, sent.buffered(), &events);
+    for (events[0..dropped]) |event| try testing.expect(event == null);
+    try expect.equal(@as(usize, 0), out.end);
+    try expect.equal(total, server.recv_window + @as(i64, @intCast(server.recv_unacked)));
+    sent.end = 0;
+    try client.writeHeaders(&sent, try client.open(), &again, true, &scratch);
+    _ = try feed(&server, &out, sent.buffered(), &events);
+    try testing.expectEqualStrings("x-sum", events[0].?.headers.fields[0].name);
 }
 
 test "a stream's data is as long as its head declared when a trailer section ends it" {

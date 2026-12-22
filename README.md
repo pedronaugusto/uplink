@@ -358,8 +358,9 @@ own through the same `Request` and `Response` as HTTP/1.1. Flow control
 goes both ways, a stream's received data waits in a buffer no larger than
 the window it was given, and a peer is held to limits on streams, header
 blocks across CONTINUATION frames (VU#421644), decoded header lists (the
-HPACK bomb), resets per window (Rapid Reset, CVE-2023-44487) and SETTINGS,
-PING and empty-frame floods. h2spec passes every case it runs, strict mode
+HPACK bomb), resets per window, its own and those its errors draw (Rapid
+Reset, CVE-2023-44487), SETTINGS, PING and empty-frame floods, and answers it
+leaves unread. h2spec passes every case it runs, strict mode
 included.
 
 The client speaks HTTP/2 when `Options.http2` allows it: by ALPN over TLS,

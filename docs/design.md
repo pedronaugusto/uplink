@@ -514,7 +514,8 @@ the lock, and say so where they are declared.
   stream and no other.
 - **Every limit is a test of the attack it stops.** Streams at once,
   header-block bytes across CONTINUATION frames, the decoded header list,
-  resets, SETTINGS, PINGs and empty frames per window of frames.
+  resets (the peer's and those its errors draw), SETTINGS, PINGs and empty
+  frames per window of frames, and the answers a peer leaves unread.
 - **One lock, one condition, no write under the lock.** Frames are encoded
   into an outbox under the session's lock, the protocol state behind it, and
   one task at a time writes the outbox to the socket with the lock let go:

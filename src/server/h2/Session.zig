@@ -362,7 +362,10 @@ pub const Stream = struct {
             try s.awaitRoom(st, io, &held);
             const shared = held.value();
             if (st.reset_code != null or shared.closed) return error.StreamClosed;
-            const n = shared.conn.writeData(out(shared), st.id, rest, end_stream) catch |err| return switch (err) {
+            // A frame no larger than the room a stream waits for, whatever
+            // size the client takes.
+            const piece = rest[0..@min(rest.len, Outbox.high_water)];
+            const n = shared.conn.writeData(out(shared), st.id, piece, end_stream and piece.len == rest.len) catch |err| return switch (err) {
                 error.WriteFailed => error.WriteFailed,
                 else => error.StreamClosed,
             };

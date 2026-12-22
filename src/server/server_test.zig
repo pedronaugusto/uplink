@@ -2683,3 +2683,30 @@ test "a request that declares data and ends short of it is reset" {
         }
     }.inSim, .{});
 }
+
+/// A handler that answers only once its client is gone.
+fn waitsForever(io: Io, request: *Request, _: *Response) anyerror!void {
+    while (!try request.gone(io, .none)) {}
+}
+
+test "a client that reads no answer to what it sends has its connection ended, however fast it sends" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const running = try Running.start(testing.allocator, .{ .h2c = .only }, .of(waitsForever));
+            defer running.stop();
+            var client: RawClient = undefined;
+            try client.connect(running, .{});
+            defer client.close();
+            // Once every stream it may have is open, each request more is
+            // refused, which is a frame for the client to read.
+            const get = "\x82\x84\x86\x41\x01a";
+            const h2 = RawClient.h2;
+            const w = &client.writer.interface;
+            var sent: u31 = 0;
+            const ended = while (sent < 300_000) : (sent += 1) {
+                h2.writeFrame(w, .{ .len = get.len, .type = .headers, .flags = h2.Flags.end_headers | h2.Flags.end_stream, .stream = 2 * sent + 1 }, &.{get}) catch break true;
+            } else false;
+            try testing.expect(ended);
+        }
+    }.inSim, .{});
+}

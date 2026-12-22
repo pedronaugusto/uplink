@@ -470,7 +470,10 @@ pub fn send(h: *H2, io: Io, st: *Stream, bytes: []const u8, end_stream: bool, de
             continue;
         }
         const shared = held.value();
-        const n = shared.proto.writeData(shared.outbox.writer(), st.id, rest, end_stream) catch {
+        // A frame no larger than the room a stream waits for, whatever size
+        // the server takes.
+        const piece = rest[0..@min(rest.len, Outbox.high_water)];
+        const n = shared.proto.writeData(shared.outbox.writer(), st.id, piece, end_stream and piece.len == rest.len) catch {
             return error.ConnectionFailed;
         };
         rest = rest[n..];
@@ -569,6 +572,8 @@ fn handleFrame(h: *H2, io: Io, shared: *Shared, read: Error!struct { h2.Head, []
     if (event) |e| h.dispatch(io, shared, e) catch {
         shared.failure = .{ .io = error.ConnectionFailed };
     };
+    // A server that does not read what it asks for: nothing more goes to it.
+    if (shared.outbox.over() and shared.failure == null) shared.failure = .protocol;
 }
 
 /// Read one whole frame, waiting no longer than `deadline` for it to

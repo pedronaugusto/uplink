@@ -200,6 +200,13 @@ fn readFrames(session: *Session, handler: *Handler, tasks: *Io.Group, concurrent
                 session.post(shared);
                 break :blk false;
             };
+            // A client that does not read what it asks for gets no more:
+            // nothing the server could still say would reach it.
+            if (shared.outbox.over()) {
+                shared.closed = true;
+                socket.cut();
+                break :blk false;
+            }
             session.post(shared);
             break :blk !shared.closed;
         };
