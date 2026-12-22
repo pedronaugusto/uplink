@@ -31,7 +31,7 @@ pub fn main(init: std.process.Init) !void {
     try router.add("/echo", .of(echoFields));
     try router.add("/cookie", .of(echoCookies));
     try router.add("/", .of(answer));
-    var server: uplink.Server = .init(gpa, .{}, router.handler());
+    var server: uplink.Server = .init(gpa, router.handler(), .{});
     defer server.deinit(io);
     var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);

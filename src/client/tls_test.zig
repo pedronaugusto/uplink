@@ -362,7 +362,7 @@ const H2Proxy = struct {
         fn startOn(r: *Running, gpa: Allocator, io: Io, options: serving.Server.Options, handler: *serving.Server.Handler) !void {
             r.listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
             r.port = r.listener.socket.address.getPort();
-            r.server = .init(gpa, options, handler);
+            r.server = .init(gpa, handler, options);
             r.task = io.concurrent(serving.Server.serve, .{ &r.server, io, &r.listener }) catch return error.SkipZigTest;
         }
 

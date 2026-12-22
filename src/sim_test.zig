@@ -159,7 +159,7 @@ const Exchange = struct {
         defer listener.deinit(server_io);
         var server_options = e.speech.server();
         if (e.pki) |p| server_options.tls = .{ .credentials = &p.credentials };
-        var server: Server = .init(testing.allocator, server_options, e.handler);
+        var server: Server = .init(testing.allocator, e.handler, server_options);
         defer server.deinit(server_io);
         e.server = &server;
         defer e.server = null;
@@ -581,7 +581,7 @@ const SteadyServer = struct {
         errdefer s.listener.deinit(io);
         var options: Server.Options = .{};
         if (pki) |p| options.tls = .{ .credentials = &p.credentials };
-        s.server = .init(testing.allocator, options, .of(hello));
+        s.server = .init(testing.allocator, .of(hello), options);
         s.serving = try io.concurrent(Exchange.serve, .{ &s.server, io, &s.listener });
     }
 
@@ -734,7 +734,7 @@ const ServerSweep = struct {
         defer listener.deinit(s.steady.io());
         var options: Server.Options = .{};
         if (s.pki) |p| options.tls = .{ .credentials = &p.credentials };
-        var server: Server = .init(try s.fio.allocator(testing.allocator), options, .of(hello));
+        var server: Server = .init(try s.fio.allocator(testing.allocator), .of(hello), options);
         defer server.deinit(io);
         s.served = {};
         var serving = try io.concurrent(serve, .{ &server, io, &listener, &s.served });
@@ -949,7 +949,7 @@ const CanceledHandshake = struct {
         const io = server_seam.io();
         var listener = try nodes.address.listen(io, .{});
         defer listener.deinit(io);
-        var server: Server = .init(testing.allocator, .{ .tls = .{ .credentials = &pki.credentials, .tickets = .none } }, .of(hello));
+        var server: Server = .init(testing.allocator, .of(hello), .{ .tls = .{ .credentials = &pki.credentials, .tickets = .none } });
         defer server.deinit(io);
         var serving = try io.concurrent(Exchange.serve, .{ &server, io, &listener });
         {

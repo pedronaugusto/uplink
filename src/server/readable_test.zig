@@ -76,7 +76,7 @@ test "a wait for something to read ends after a span, at a deadline, or with non
                 at_server = null;
                 var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
                 defer listener.deinit(io);
-                var server: Server = .init(gpa, .{ .h2c = .alongside_http1 }, .of(echoLate));
+                var server: Server = .init(gpa, .of(echoLate), .{ .h2c = .alongside_http1 });
                 defer server.deinit(io);
                 var task = io.concurrent(Server.serve, .{ &server, io, &listener }) catch return error.SkipZigTest;
                 defer {

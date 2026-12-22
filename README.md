@@ -82,7 +82,7 @@ const app: App = .{ .greeting = "from" };
 var router: uplink.server.Router = .init(gpa);
 defer router.deinit();
 try router.addFor("POST /echo/{name}", &app, App.echo);
-var server: uplink.Server = .init(gpa, .{ .compression = .{ .codecs = uplink.Server.offer(&.{ .zstd, .gzip }) } }, router.handler());
+var server: uplink.Server = .init(gpa, router.handler(), .{ .compression = .{ .codecs = uplink.Server.offer(&.{ .zstd, .gzip }) } });
 defer server.deinit(io);
 var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
 defer listener.deinit(io);
@@ -361,7 +361,7 @@ changes where each request goes and what it carries.
 ```zig
 var through: uplink.Client = .init(gpa, .{});
 var proxy: uplink.ReverseProxy = try .init(gpa, &through, .{ .upstream = "http://127.0.0.1:9000/api" });
-var server: uplink.Server = .init(gpa, .{}, &proxy.handler);
+var server: uplink.Server = .init(gpa, &proxy.handler, .{});
 ```
 
 **HTTP/2.** The server speaks HTTP/2 by ALPN over TLS, and over plain TCP by

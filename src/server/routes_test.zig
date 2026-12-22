@@ -50,7 +50,7 @@ fn answers(handler: *Handler, path: []const u8, want: []const u8) !void {
     const io = test_io.io();
     var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
-    var server: Server = .init(gpa, .{}, handler);
+    var server: Server = .init(gpa, handler, .{});
     defer server.deinit(io);
     var task = io.concurrent(Server.serve, .{ &server, io, &listener }) catch return error.SkipZigTest;
     defer {

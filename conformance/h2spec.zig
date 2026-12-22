@@ -50,7 +50,7 @@ pub fn main(init: std.process.Init) !void {
         credentials = .{.{ .identity = identity.? }};
     }
     const options: uplink.Server.Options = if (tls_files != null) .{ .tls = .{ .credentials = &credentials } } else .{ .h2c = .only };
-    var server: uplink.Server = .init(gpa, options, .of(answer));
+    var server: uplink.Server = .init(gpa, .of(answer), options);
     defer server.deinit(io);
     var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);

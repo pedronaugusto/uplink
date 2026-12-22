@@ -76,8 +76,9 @@ accepting_ended: aegis.Condition = .initLimit(std.math.maxInt(usize)),
 /// two tasks at once.
 acceptor_taken: sync.Latch = .init(.clear),
 
-/// A server answering every request with `handler`.
-pub fn init(gpa: Allocator, options: Options, handler: *Handler) Server {
+/// A server answering every request with `handler`. `gpa`, `handler` and
+/// what `options` points to outlive the server.
+pub fn init(gpa: Allocator, handler: *Handler, options: Options) Server {
     return .{ .context = .init(gpa, options), .handler = handler };
 }
 

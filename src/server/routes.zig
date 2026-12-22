@@ -16,7 +16,7 @@
 //!     ... captures.id ...
 //! }
 //! var api: Api = .init(&app);
-//! var server: uplink.Server = .init(gpa, .{}, api.handler());
+//! var server: uplink.Server = .init(gpa, api.handler(), .{});
 //! ```
 //!
 //! The patterns are ordered at compile time, the more specific before the

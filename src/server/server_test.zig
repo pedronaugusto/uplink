@@ -26,7 +26,7 @@ const Running = struct {
         r.listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
         errdefer r.listener.deinit(io);
         r.port = r.listener.socket.address.getPort();
-        r.server = .init(gpa, options, handler);
+        r.server = .init(gpa, handler, options);
         r.task = io.concurrent(Server.serve, .{ &r.server, io, &r.listener }) catch return error.SkipZigTest;
         return r;
     }
@@ -141,7 +141,7 @@ test "a connection served on an Io with no task to spare is read under its timeo
     const client = try listener.socket.address.connect(base, .{ .mode = .stream });
     defer client.close(base);
     const accepted = try listener.accept(base);
-    var server: Server = .init(gpa, .{}, .of(served));
+    var server: Server = .init(gpa, .of(served), .{});
     defer server.deinit(base);
     var serving = try base.concurrent(Server.serveConnection, .{ &server, serial.io(), accepted });
     defer serving.await(base);
@@ -1139,7 +1139,7 @@ test "a HEAD for a file is answered with its length, the file not read" {
             r.listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(base, .{ .reuse_address = true });
             defer r.listener.deinit(base);
             r.port = r.listener.socket.address.getPort();
-            r.server = .init(gpa, .{}, files.handler());
+            r.server = .init(gpa, files.handler(), .{});
             defer r.server.deinit(base);
             var seamed: test_io.Seamed = .{};
             r.task = base.concurrent(Server.serve, .{ &r.server, seamed.over(reads.io()), &r.listener }) catch return error.SkipZigTest;
@@ -1239,7 +1239,7 @@ test "a file request whose task is canceled at its stat ends with no answer, not
             r.listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(base, .{ .reuse_address = true });
             defer r.listener.deinit(base);
             r.port = r.listener.socket.address.getPort();
-            r.server = .init(gpa, .{}, files.handler());
+            r.server = .init(gpa, files.handler(), .{});
             defer r.server.deinit(base);
             var seamed: test_io.Seamed = .{};
             r.task = base.concurrent(Server.serve, .{ &r.server, seamed.over(fio.io()), &r.listener }) catch return error.SkipZigTest;
@@ -1532,7 +1532,7 @@ test "a server the system has no descriptor for waits longer between accepts, an
             r.listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(base, .{ .reuse_address = true });
             defer r.listener.deinit(base);
             r.port = r.listener.socket.address.getPort();
-            r.server = .init(gpa, .{}, .of(hello));
+            r.server = .init(gpa, .of(hello), .{});
             defer r.server.deinit(base);
             const started = Io.Clock.awake.now(base);
             var seamed: test_io.Seamed = .{};
@@ -2047,7 +2047,7 @@ test "a query goes as an HTTP POST and its answer comes back with the query's id
                     try response.send(hio, out[0 .. m.answers_at + record.len]);
                 }
             };
-            var server: Server = .init(testing.allocator, .{}, .of(Answer.handle));
+            var server: Server = .init(testing.allocator, .of(Answer.handle), .{});
             defer server.deinit(io);
             var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
             defer listener.deinit(io);
@@ -3111,7 +3111,7 @@ test "with no task to spare an HTTP/2 stream's handler reads its body and writes
     var client: RawClient = undefined;
     try client.over(stream, .{});
     const accepted = try listener.accept(base);
-    var server: Server = .init(gpa, .{ .h2c = .only }, .of(h2Echo));
+    var server: Server = .init(gpa, .of(h2Echo), .{ .h2c = .only });
     defer server.deinit(base);
     var serving = try base.concurrent(Server.serveConnection, .{ &server, serial.io(), accepted });
     defer serving.await(base);
@@ -3157,7 +3157,7 @@ test "a stream there is no task left to answer is refused, and those that have o
             var client: RawClient = undefined;
             try client.over(try listener.socket.address.connect(base, .{ .mode = .stream }), .{});
             const accepted = try listener.accept(base);
-            var server: Server = .init(testing.allocator, .{ .h2c = .only }, .of(h2Echo));
+            var server: Server = .init(testing.allocator, .of(h2Echo), .{ .h2c = .only });
             defer server.deinit(base);
             var serving = try base.concurrent(Server.serveConnection, .{ &server, seamed.over(sparing.io()), accepted });
             defer serving.await(base);

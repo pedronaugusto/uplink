@@ -27,7 +27,7 @@ const Running = struct {
         r.listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
         errdefer r.listener.deinit(io);
         r.port = r.listener.socket.address.getPort();
-        r.server = .init(gpa, options, handler);
+        r.server = .init(gpa, handler, options);
         r.task = io.concurrent(Server.serve, .{ &r.server, io, &r.listener }) catch return error.SkipZigTest;
         return r;
     }
@@ -434,7 +434,7 @@ test "a proxy whose task is canceled while it reaches the upstream ends with no 
             r.listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(base, .{ .reuse_address = true });
             defer r.listener.deinit(base);
             r.port = r.listener.socket.address.getPort();
-            r.server = .init(gpa, .{}, &proxy.handler);
+            r.server = .init(gpa, &proxy.handler, .{});
             defer r.server.deinit(base);
             var seamed: test_io.Seamed = .{};
             r.task = base.concurrent(Server.serve, .{ &r.server, seamed.over(fio.io()), &r.listener }) catch return error.SkipZigTest;
@@ -543,7 +543,7 @@ test "a tunnel whose read is canceled ends its exchange as canceled, both sides 
             r.listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(base, .{ .reuse_address = true });
             defer r.listener.deinit(base);
             r.port = r.listener.socket.address.getPort();
-            r.server = .init(gpa, .{ .observer = &seen.observing }, &proxy.handler);
+            r.server = .init(gpa, &proxy.handler, .{ .observer = &seen.observing });
             defer r.server.deinit(base);
             var seamed: test_io.Seamed = .{};
             r.task = base.concurrent(Server.serve, .{ &r.server, seamed.over(fio.io()), &r.listener }) catch return error.SkipZigTest;

@@ -32,7 +32,7 @@ const Running = struct {
         r.listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
         errdefer r.listener.deinit(io);
         r.port = r.listener.socket.address.getPort();
-        r.server = .init(gpa, options, handler);
+        r.server = .init(gpa, handler, options);
         r.task = io.concurrent(Server.serve, .{ &r.server, io, &r.listener }) catch return error.SkipZigTest;
         return r;
     }

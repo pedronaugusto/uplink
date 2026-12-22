@@ -39,7 +39,7 @@ test "a client and a server speak HTTP over a named pipe, the connection kept" {
     const name = try std.mem.print(&name_buffer, "\\\\.\\pipe\\uplink-test-{x}", .{&random});
     var listener = try reactor.net.listenPipe(io, name, .{ .security = .{ .sddl = "D:P(A;;GA;;;OW)(A;;GA;;;SY)" } });
     defer listener.deinit(io);
-    var server: Server = .init(gpa, .{}, .of(named));
+    var server: Server = .init(gpa, .of(named), .{});
     defer server.deinit(io);
     var serving = io.concurrent(Server.servePipe, .{ &server, io, &listener }) catch return error.SkipZigTest;
     defer {
@@ -79,7 +79,7 @@ test "an HTTP/2 answer over a named pipe may take longer than the activity timeo
     const name = try std.mem.print(&name_buffer, "\\\\.\\pipe\\uplink-test-{x}", .{&random});
     var listener = try reactor.net.listenPipe(io, name, .{ .security = .{ .sddl = "D:P(A;;GA;;;OW)(A;;GA;;;SY)" } });
     defer listener.deinit(io);
-    var server: Server = .init(gpa, .{ .h2c = .only, .timeouts = .{ .activity = .fromMilliseconds(100) } }, .of(patient));
+    var server: Server = .init(gpa, .of(patient), .{ .h2c = .only, .timeouts = .{ .activity = .fromMilliseconds(100) } });
     defer server.deinit(io);
     var serving = io.concurrent(Server.servePipe, .{ &server, io, &listener }) catch return error.SkipZigTest;
     defer {

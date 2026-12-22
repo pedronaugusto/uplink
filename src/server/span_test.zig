@@ -40,13 +40,13 @@ test "a server with Duration.max for each timeout serves" {
                 errdefer std.debug.print("TLS: {}, HTTP/2: {}\n", .{ secure, http2 });
                 var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
                 defer listener.deinit(io);
-                var server: Server = .init(gpa, .{
+                var server: Server = .init(gpa, .of(echo), .{
                     .timeouts = .{ .head = .max, .idle = .max, .activity = .max, .handshake = .max, .shutdown = .max, .linger = .max },
                     .drain = .{ .time = .max },
                     .tls = if (secure) .{ .credentials = &pki.credentials } else null,
                     .http2 = http2,
                     .h2c = if (http2 and !secure) .only else .off,
-                }, .of(echo));
+                });
                 defer server.deinit(io);
                 var task = io.concurrent(Server.serve, .{ &server, io, &listener }) catch return error.SkipZigTest;
                 defer {
