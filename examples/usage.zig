@@ -18,7 +18,6 @@ pub fn main(init: std.process.Init) !void {
     var runtime: reactor.Runtime = undefined;
     try runtime.init(gpa, .{ .environ = init.minimal.environ });
     defer runtime.deinit();
-    try runtime.start();
 
     // --- README:usage ---
     // Any `std.Io`: here a reactor runtime's, the evented one.

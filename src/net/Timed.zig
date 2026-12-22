@@ -115,10 +115,11 @@ pub fn awaitReadable(io: Io, endpoint: Endpoint, r: *Io.Reader, timeout: Io.Dura
     if (r.seek != r.end) return .ready;
     r.seek = 0;
     r.end = 0;
+    const bound: Io.Timeout = .{ .duration = .{ .raw = timeout, .clock = .awake } };
     const handle = switch (endpoint) {
         .socket => |s| s.get().socket.handle,
         .pipe => |f| {
-            const found = reactor.net.pipe.readPipeWithin(io, f.get(), r.buffer, timeout) catch |err| switch (err) {
+            const found = reactor.net.pipe.readPipe(io, f.get(), r.buffer, bound) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
                 // A failure is for the reader to find and name.
                 else => return .ready,
@@ -134,9 +135,7 @@ pub fn awaitReadable(io: Io, endpoint: Endpoint, r: *Io.Reader, timeout: Io.Dura
         },
     };
     var data: [1][]u8 = .{r.buffer};
-    const result = io.operateTimeout(.{ .net_read = .{ .socket_handle = handle, .data = &data } }, .{
-        .duration = .{ .raw = timeout, .clock = .awake },
-    }) catch |err| return switch (err) {
+    const result = io.operateTimeout(.{ .net_read = .{ .socket_handle = handle, .data = &data } }, bound) catch |err| return switch (err) {
         error.Timeout => .timed_out,
         error.ConcurrencyUnavailable => .unbounded,
         error.Canceled => error.Canceled,
@@ -195,9 +194,8 @@ pub fn readWithin(io: Io, endpoint: Endpoint, data: [][]u8, until: ?Io.Timestamp
     const handle = switch (endpoint) {
         .socket => |s| s.get().socket.handle,
         .pipe => |f| {
-            const left = Io.Clock.awake.now(io).durationTo(at);
-            if (span.spent(left)) return .timed_out;
-            const got = reactor.net.pipe.readPipeWithin(io, f.get(), data[0], left) catch |err| return switch (err) {
+            if (!span.before(Io.Clock.awake.now(io), at)) return .timed_out;
+            const got = reactor.net.pipe.readPipe(io, f.get(), data[0], bound) catch |err| return switch (err) {
                 error.Canceled => error.Canceled,
                 else => .failed,
             };

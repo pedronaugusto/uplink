@@ -64,7 +64,6 @@ fn start(_: void, out: **reactor.Runtime) void {
         // uplink's a test proves.
         .report_after = null,
     }) catch |err| std.debug.panic("the evented test runtime on {t}: {t}", .{ backend.?, err });
-    runtime.start() catch |err| std.debug.panic("the evented test runtime on {t}: {t}", .{ backend.?, err });
     out.* = &runtime;
 }
 

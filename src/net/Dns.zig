@@ -301,8 +301,7 @@ pub fn https(d: *const Dns, io: Io, gpa: Allocator, host: []const u8) (NameError
             // A target of "." is the record's own name (§2.5.2).
             const target = if (s.target.len == 0) name else s.target;
             @memcpy(targets[n][0..target.len], target);
-            var record: Resolver.Binding.Record = .{ .target = targets[n][0..target.len], .service = s };
-            kept.append(&record) catch aegis.assert.never("fewer than `max_records` were kept, checked above");
+            kept.append(.{ .target = targets[n][0..target.len], .service = s }) catch aegis.assert.never("fewer than `max_records` were kept, checked above");
             n += 1;
             // In order of priority; equal ones in the answer's order.
             const list = kept.items();

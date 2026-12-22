@@ -23,7 +23,6 @@ pub fn main(init: std.process.Init) !void {
     var runtime: reactor.Runtime = undefined;
     try runtime.init(gpa, .{ .environ = init.minimal.environ });
     defer runtime.deinit();
-    try runtime.start();
     const io = runtime.io();
     const cwd: Io.Dir = .cwd();
     try cwd.createDirPath(io, args[2]);
