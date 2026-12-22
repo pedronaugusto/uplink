@@ -39,6 +39,8 @@ pub const Conn = struct {
     w: *Io.Writer,
     /// The script's own: body bytes that came, as it counts them.
     came: usize = 0,
+    /// A response went whole.
+    answered: bool = false,
 
     streams: [8]h2.Connection.Stream = @splat(.{}),
     block: [4096]u8 = undefined,
@@ -57,6 +59,13 @@ pub const Conn = struct {
     pub fn answer(c: *Conn, stream: u31, status: []const u8, end_stream: bool) h2.Connection.WriteError!void {
         var scratch: [256]u8 = undefined;
         try c.proto.writeHeaders(c.w, stream, &.{.{ .name = ":status", .value = status }}, end_stream, &scratch);
+        if (end_stream) c.answered = true;
+    }
+
+    /// Whether the client acknowledged this end's settings: what it writes
+    /// after its request, without being asked.
+    pub fn settled(c: *const Conn) bool {
+        return c.proto.local_pending == null;
     }
 };
 

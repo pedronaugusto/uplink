@@ -1436,7 +1436,8 @@ test "an HTTP/2 answer that comes before the request's body went is the response
             for ([_]@FieldType(H2Server.Script, "on"){ TooLarge.left, TooLarge.stopped }) |on| {
                 const server = try H2Server.start(gpa, io, .{ .on = on });
                 defer server.stop();
-                var client: Client = .init(gpa, .{ .http2 = .prior_knowledge });
+                // A body that waits for a window nobody opens fails here.
+                var client: Client = .init(gpa, .{ .http2 = .prior_knowledge, .timeouts = .{ .activity = .literal("10s") } });
                 defer client.deinit(io);
                 var url_buf: [64]u8 = undefined;
                 const url = server.url(&url_buf, "/");
@@ -1470,14 +1471,14 @@ test "an HTTP/2 answer that comes before the request's body went is the response
 /// before or without; answers the others' requests at their end.
 const Leaving = struct {
     fn on(c: *H2Server.Conn, event: RawH2.h2.Connection.Event, goodbye: bool) anyerror!bool {
-        const stream, const ended = switch (event) {
-            .headers => |hd| .{ hd.stream, hd.end_stream },
-            .data => |d| .{ d.stream, d.end_stream },
-            else => return true,
-        };
-        if (!ended) return true;
-        try c.answer(stream, "200", true);
-        if (c.number != 0) return true;
+        switch (event) {
+            .headers => |hd| if (hd.end_stream) try c.answer(hd.stream, "200", true),
+            .data => |d| if (d.end_stream) try c.answer(d.stream, "200", true),
+            else => {},
+        }
+        // Closed only once the client wrote all it will: bytes still on
+        // their way to a closed socket reset it, and the answer is lost.
+        if (c.number != 0 or !c.answered or !c.settled()) return true;
         if (goodbye) try c.proto.goaway(c.w, .no_error);
         return false;
     }
