@@ -183,10 +183,10 @@ back, until its deadline. Before a kept connection is used its socket is looked
 at once, a `recv` that peeks and does not wait (on Windows, a read through
 the `Io` that does not wait): a plain connection with its end or unexpected
 bytes waiting is closed, and a TLS one leaves its bytes for the session to
-read. A request that still fails on a kept connection
-before a byte of the response arrives is sent again on a new one, once. A
-response released with a little of its body unread, 64 KiB by default, has
-it read so its connection can be kept.
+read. An idempotent request, with no body or one held in memory, that still
+fails on a kept connection before a byte of the response arrives is sent again
+on a new one, once. A response released with a little of its body unread,
+64 KiB by default, has it read so its connection can be kept.
 
 **Timeouts.** `connect` covers the name's lookup and the connection,
 `handshake` each TLS handshake, `CONNECT` exchange and SOCKS negotiation,

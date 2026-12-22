@@ -189,7 +189,9 @@ the lock, and say so where they are declared.
   the `Io` that does not wait. The old way, noticing a stale connection at the
   write and sending again, misses the streaming `begin`, and costs a failed
   write; the look is the fast path and a single resend stays for the race
-  between the look and the write, allowed only when no response byte arrived.
+  between the look and the write, allowed only when no response byte arrived and
+  the request is idempotent, its body none or in memory: the server may have
+  acted on one it did not answer.
 - **A route may be limited**, and past its limit a request waits first come
   first served, until a connection comes back or closes, its deadline passes or
   its task is canceled. A connection given back goes straight to the first
