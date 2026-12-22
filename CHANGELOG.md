@@ -11,6 +11,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Files` on Windows answers a path with a colon in it with a 404: no file under the root has such a name.
 - With `max_per_route`, requests waiting for a route go on its connection when it turns out to speak HTTP/2, as many as it has room for, and the next each time a stream on it ends. They waited until it closed. The room on a shared connection counts the requests about to open their stream too.
 - A handler may answer on an `Io` of its own (a layer over the one it was given): the connection goes back to the server's as soon as the handler returns.
+- A body sent to an HTTP/1.0 client without its length, and cut short, ends its TLS connection without a close_notify, and is reset on Windows, so the client can tell it from a whole one.
 
 ## [0.11.3] - 2026-12-20
 

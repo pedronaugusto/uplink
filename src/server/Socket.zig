@@ -322,6 +322,18 @@ pub fn close(c: *Socket) void {
     for ([_]BufferPool.Buffer{ c.input.reclaim(), c.output.reclaim() }) |b| if (b.len != 0) pool.release(io, b);
 }
 
+/// Break the connection off, its last body cut short: `close` then neither
+/// says TLS's close_notify nor lingers, as after a whole one, so a TLS client
+/// sees a truncation. Without TLS the end is a reset on Windows alone;
+/// elsewhere it is the FIN a shutdown sends.
+pub fn cut(c: *Socket) void {
+    c.noteBroken();
+    switch (c.stream.borrow().*) {
+        .socket => |stream| reactor.net.abort(c.io, stream.get().socket.handle),
+        .pipe => |file| reactor.net.pipe.disconnect(c.io, file.get()),
+    }
+}
+
 /// End the sending side, then read and drop what the client still sends
 /// until it ends its side too, or for `Timeouts.linger` (RFC 9112 §9.6):
 /// a socket closed with bytes unread is reset, and the reset can reach the

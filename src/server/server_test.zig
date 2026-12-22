@@ -558,6 +558,7 @@ test "a server offering Brotli writes it and a client reads it back, whole and s
 }
 
 const cloak = @import("cloak");
+const tls = @import("../tls.zig");
 const Diagnostics = @import("../transport/Diagnostics.zig");
 const openssl = @import("../testing/openssl.zig");
 
@@ -1830,6 +1831,50 @@ fn fetchEach(gpa: std.mem.Allocator, client: *Client, url: []const u8, n: usize)
         defer gpa.free(body);
         try testing.expectEqualStrings("secure", body);
     }
+}
+
+fn untilClose(io: Io, request: *Request, response: *Response) anyerror!void {
+    const w = try response.writer(io);
+    try w.splatByteAll('x', 10_000);
+    if (std.mem.eql(u8, request.path, "/cut")) return error.Broken;
+}
+
+/// The answer to an HTTP/1.0 request for `path` over TLS, whose body ends
+/// where the server's close_notify does.
+fn overTls10(gpa: std.mem.Allocator, running: *const Running, t: *const ServerTls, path: []const u8) ![]u8 {
+    const io = test_io.io();
+    const stream = try dialRaw(running);
+    defer stream.close(io);
+    var buffers: [4][tls.record_buffer_len]u8 = undefined;
+    var in = stream.reader(io, &buffers[0]);
+    var out = stream.writer(io, &buffers[1]);
+    var session: cloak.tls.Session = undefined;
+    try session.open(gpa, io, .fromStream(&in), .fromStream(&out), &buffers[2], &buffers[3], .{
+        .identity = tls.reference("127.0.0.1"),
+        .trust = .{ .snapshot = t.servers },
+    });
+    defer session.deinit();
+    try session.writer().print("GET {s} HTTP/1.0\r\n\r\n", .{path});
+    try session.writer().flush();
+    try out.interface.flush();
+    return session.reader().allocRemaining(gpa, .limited(1 << 20));
+}
+
+test "a body cut short to an HTTP/1.0 client over TLS ends without a close_notify, a whole one with it" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const t = try ServerTls.make(gpa);
+            defer t.destroy(gpa);
+            const running = try Running.start(gpa, .{ .http2 = false, .tls = .{ .credentials = &t.credentials } }, .of(untilClose));
+            defer running.stop();
+            const whole = try overTls10(gpa, running, t, "/");
+            defer gpa.free(whole);
+            try testing.expect(std.mem.find(u8, whole, "Connection: close\r\n") != null);
+            try testing.expect(std.mem.endsWith(u8, whole, "\r\n\r\n" ++ repeat("x", 10_000)));
+            try expect.failure(error.ReadFailed, overTls10(gpa, running, t, "/cut"));
+        }
+    }.inSim, .{});
 }
 
 test "a client resumes its sessions from the server's tickets, unless either end is without them" {

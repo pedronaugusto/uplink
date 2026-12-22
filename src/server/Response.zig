@@ -476,6 +476,12 @@ pub fn keepsConnection(r: *const Response) bool {
     return r.state.current() == .ended and !r.closing and !r.broken and r.framing != .close;
 }
 
+/// Whether a body that ends with the connection was cut short: nothing the
+/// client has read says so, so the connection's end must (`Socket.cut`).
+pub fn cutShort(r: *const Response) bool {
+    return r.framing == .close and !r.head_only and (r.broken or r.state.current() == .streaming);
+}
+
 /// Give back the response's buffers and its encoder.
 pub fn release(r: *Response, io: Io) void {
     const pool = &r.socket.context.buffers;
