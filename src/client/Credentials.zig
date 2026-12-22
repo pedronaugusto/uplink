@@ -15,8 +15,9 @@ const auth = wire.auth;
 const Credentials = @This();
 
 /// The secret for `query`, or null to answer nothing: the 401 is then the
-/// caller's. The slices returned need only last until this returns; the
-/// client copies them.
+/// caller's. The client copies the slices once this has returned, so they
+/// point into what outlives the call: the store's own memory, or the
+/// query's `buffer` for what is made for this answer.
 fillFn: *const fn (io: Io, c: *Credentials, query: Query) FillError!?Secret,
 /// Whether the secret filled for `query` was taken (a response that is not
 /// 401) or refused. Called once per filled secret; null when the store
@@ -37,6 +38,10 @@ pub const Query = struct {
     /// The strongest scheme the server offered that a secret can answer:
     /// `digest` or `basic` for a password, `bearer` for a token.
     scheme: auth.Scheme,
+    /// Room a store may make its answer in, the secret's slices pointing
+    /// into it: the client gives 1 KiB, and wipes it once it has copied
+    /// the secret. Empty when a store is told how its secret went.
+    buffer: []u8 = &.{},
 };
 
 /// A secret. One the answer's field cannot carry is refused (`done`), and
@@ -70,7 +75,9 @@ pub fn done(c: *Credentials, io: Io, query: Query, secret: Secret, accepted: boo
 
 /// Secrets from a `.netrc`'s text, which the caller reads and keeps: the
 /// entry for the host that asks, or the file's `default`, answers with its
-/// login and password; an entry without both answers nothing.
+/// login and password; an entry without both answers nothing. A quoted
+/// value is unescaped into the query's `buffer`, and one it has no room for
+/// is `CredentialsUnavailable`.
 pub const Netrc = struct {
     text: []const u8,
     /// Private: the store's functions.
@@ -84,10 +91,7 @@ pub const Netrc = struct {
     fn fillNetrc(_: Io, c: *Credentials, query: Query) FillError!?Secret {
         const n: *Netrc = @alignCast(@fieldParentPtr("filling", c));
         if (query.scheme == .bearer) return null;
-        // The client copies the secret before this returns, so a quoted
-        // value may be unescaped into a buffer on the stack.
-        var buffer: [1024]u8 = undefined;
-        const entry = wire.netrc.find(n.text, query.host, &buffer) catch return error.CredentialsUnavailable;
+        const entry = wire.netrc.find(n.text, query.host, query.buffer) catch return error.CredentialsUnavailable;
         const e = entry orelse return null;
         return .{ .password = .{ .user = e.login orelse return null, .password = e.password orelse return null } };
     }
@@ -97,11 +101,17 @@ test "a .netrc answers for its machine, and for no other without a default" {
     var netrc: Netrc = .{ .text = "machine example.com login alice password \"pa ss\"\n" };
     const c = netrc.credentials();
     const io = std.testing.io;
-    const asked: Query = .{ .url = "https://example.com/", .secure = true, .host = "EXAMPLE.com", .port = 443, .realm = null, .scheme = .basic };
+    var buffer: [16]u8 = undefined;
+    const asked: Query = .{ .url = "https://example.com/", .secure = true, .host = "EXAMPLE.com", .port = 443, .realm = null, .scheme = .basic, .buffer = &buffer };
     const secret = (try c.fill(io, asked)).?;
     try std.testing.expectEqualStrings("alice", secret.password.user);
     try std.testing.expectEqualStrings("pa ss", secret.password.password);
+    // The quoted value is where the query said to make it.
+    try std.testing.expect(@as([*]const u8, &buffer) == secret.password.password.ptr);
     var other = asked;
     other.host = "example.org";
     try expect.equal(null, try c.fill(io, other));
+    var roomless = asked;
+    roomless.buffer = buffer[0..2];
+    try expect.failure(error.CredentialsUnavailable, c.fill(io, roomless));
 }

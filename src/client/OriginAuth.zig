@@ -127,6 +127,9 @@ pub const AnswerError = error{
 /// `credentials`, and is `CredentialsUnavailable`.
 pub fn answer(oa: *OriginAuth, io: Io, credentials: *Credentials, url: url_mod.Url, url_text: []const u8, challenges: []const auth.Challenge) AnswerError!bool {
     const best = strongest(challenges) orelse return false;
+    // What the store makes its answer in, until the answer is copied.
+    var buffer: [1024]u8 = undefined;
+    defer aegis.secret.wipe(&buffer);
     const query: Credentials.Query = .{
         .url = url_text,
         .secure = url.secure,
@@ -134,6 +137,7 @@ pub fn answer(oa: *OriginAuth, io: Io, credentials: *Credentials, url: url_mod.U
         .port = url.port,
         .realm = best.param("realm"),
         .scheme = best.scheme,
+        .buffer = &buffer,
     };
     const filled = try credentials.fill(io, query) orelse return false;
     const e = try oa.copy(query, filled);
@@ -475,6 +479,27 @@ test "a secret that cannot be sent in a field is refused, told so, and never kep
         // A fresh nonce that takes the name itself is not answered.
         if (e.digest != null) try testing.expect(!try oa.refreshNonce(io, e, try challengesOf(arena.allocator(), "Digest realm=\"r\", nonce=\"m\", stale=true")));
     }
+}
+
+test "a quoted .netrc login and password are sent as they were written" {
+    const io = test_io.io();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var oa: OriginAuth = .init(testing.allocator);
+    defer oa.deinit(io);
+    var netrc: Credentials.Netrc = .{ .text = "machine git.test login \"Muf asa\" password \"Circle \\\"of\\\" Life\"\n" };
+    const url = try url_mod.parse("https://git.test/repo");
+    try testing.expect(try oa.answer(io, netrc.credentials(), url, "https://git.test/repo", try challengesOf(arena.allocator(), "Basic realm=\"git\"")));
+    var want_buf: [256]u8 = undefined;
+    var want: Io.Writer = .fixed(&want_buf);
+    try want.writeAll("Authorization: ");
+    try auth.writeBasic(&want, "Muf asa", "Circle \"of\" Life");
+    try want.writeAll("\r\n");
+    var buf: [256]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    const e = (try oa.writeField(io, &w, url, "GET", "/repo")).?;
+    defer oa.release(io, e);
+    try testing.expectEqualStrings(want.buffered(), w.buffered());
 }
 
 test "a forgotten answer is wiped before it is freed" {
