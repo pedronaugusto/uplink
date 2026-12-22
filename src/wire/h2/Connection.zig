@@ -660,14 +660,22 @@ pub const WriteError = error{
     StreamClosed,
     /// No stream slot is free, or the peer allows no more.
     TooManyStreams,
-    /// The peer is going away: no new stream.
+    /// The peer is going away, or no stream identifier is left: no new
+    /// stream on this connection.
     GoingAway,
     WriteFailed,
 };
 
+/// Whether this end may still open streams on the connection: the peer is
+/// not going away, and a stream identifier is left. One is never used twice,
+/// so a connection that has spent them is replaced (RFC 9113 §5.1.1).
+pub fn opens(c: *const Connection) bool {
+    return c.goaway_received == null and c.next_stream <= std.math.maxInt(u31) - 2;
+}
+
 /// Open a stream for a request (a client's); its id.
 pub fn open(c: *Connection) WriteError!u31 {
-    if (c.goaway_received != null) return error.GoingAway;
+    if (!c.opens()) return error.GoingAway;
     if (c.remote.max_concurrent_streams) |max| if (c.openCount(false) >= max) return error.TooManyStreams;
     const s = c.freeSlot() orelse return error.TooManyStreams;
     const id = c.next_stream;
@@ -980,6 +988,16 @@ test "frames under way to a stream this end reset are dropped, their data given 
     try client.writeHeaders(&sent, try client.open(), &again, true, &scratch);
     _ = try feed(&server, &out, sent.buffered(), &events);
     try testing.expectEqualStrings("x-sum", events[0].?.headers.fields[0].name);
+}
+
+test "a connection opens no stream once its identifiers are spent" {
+    var cm: TestMemory = .{};
+    var client: Connection = .init(.client, .{}, .{}, cm.memory());
+    client.next_stream = std.math.maxInt(u31) - 2;
+    try testing.expect(client.opens());
+    try expect.equal(@as(u31, std.math.maxInt(u31) - 2), try client.open());
+    try testing.expect(!client.opens());
+    try expect.failure(error.GoingAway, client.open());
 }
 
 test "a stream's data is as long as its head declared when a trailer section ends it" {

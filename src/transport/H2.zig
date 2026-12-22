@@ -254,7 +254,7 @@ pub fn canOpen(h: *H2, io: Io) bool {
     var held = h.shared.acquireUncancelable(io);
     defer held.deinit(io);
     const shared = held.value();
-    if (shared.failure != null or shared.proto.goaway_received != null) return false;
+    if (shared.failure != null or !shared.proto.opens()) return false;
     const max = shared.proto.remote.max_concurrent_streams orelse Layout.streams;
     return h.users.load(.acquire).raw() < @min(max, Layout.streams);
 }
@@ -264,7 +264,7 @@ pub fn usable(h: *H2, io: Io) bool {
     var held = h.shared.acquireUncancelable(io);
     defer held.deinit(io);
     const shared = held.value();
-    return shared.failure == null and shared.proto.goaway_received == null;
+    return shared.failure == null and shared.proto.opens();
 }
 
 /// Why an exchange's stream failed.
