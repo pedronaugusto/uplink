@@ -227,7 +227,7 @@ pub const ConnectError = Client.SendError || error{
     HandshakeRefused,
     /// A 101 that is not a WebSocket's: a wrong `Sec-WebSocket-Accept`,
     /// an `Upgrade` or `Connection` missing, a subprotocol or extension
-    /// never offered.
+    /// never offered, or one asked with a window this end cannot keep to.
     InvalidHandshake,
 };
 
@@ -326,7 +326,9 @@ fn open(out: *Opened, client: *Client, gpa: Allocator, io: Io, http_url: []const
         const answer = ws.Deflate.parse(ext[semi..]) catch return error.InvalidHandshake;
         if (answer.client_bits_offered) return error.InvalidHandshake;
         const c = options.compression.?;
-        if (answer.client_max_window_bits) |bits| if (bits > c.window_bits) return error.InvalidHandshake;
+        // More than was offered, or a window below 9, which warp's encoder
+        // cannot keep to.
+        if (answer.client_max_window_bits) |bits| if (bits > c.window_bits or bits < 9) return error.InvalidHandshake;
         var d = answer;
         // This end compresses with what it offered, or what the server
         // asked for, whichever is fewer bits; with a fresh history when

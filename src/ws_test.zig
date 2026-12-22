@@ -136,6 +136,31 @@ test "every field given for the handshake goes with it" {
     }.inSim, .{});
 }
 
+/// The handshake's answer by hand, asking the client for a window of 2^8.
+fn narrow(io: Io, request: *Request, response: *Response) anyerror!void {
+    const key = std.mem.trim(u8, request.headers.get("sec-websocket-key") orelse return error.TestUnexpectedResult, " \t");
+    response.status = .switching_protocols;
+    try response.header("Upgrade", "websocket");
+    try response.header("Connection", "Upgrade");
+    try response.header("Sec-WebSocket-Accept", &wire.ws.acceptKey(key));
+    try response.header("Sec-WebSocket-Extensions", "permessage-deflate; client_max_window_bits=8");
+    _ = try response.hijack(io);
+}
+
+test "an answer that asks the client for a window its encoder cannot keep to is refused" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const running = try Running.start(gpa, .of(narrow));
+            defer running.stop();
+            var client: Client = .init(gpa, .{});
+            defer client.deinit(test_io.io());
+            var opened: ws.Opened = undefined;
+            try expect.failure(error.InvalidHandshake, open(running, &client, &opened, .{}));
+        }
+    }.inSim, .{});
+}
+
 test "messages of every kind and size come back whole, compressed or not" {
     try test_io.simulated(struct {
         fn inSim() !void {
