@@ -309,12 +309,12 @@ pub fn end(r: *Response, io: Io) Error!void {
             r.interface.flush() catch return r.fail();
         },
     }
-    return r.endBody(io);
+    return r.endBody();
 }
 
 /// End a body written through its framing: what its encoder still holds, the
 /// trailer, and the end.
-fn endBody(r: *Response, io: Io) Error!void {
+fn endBody(r: *Response) Error!void {
     if (r.encoder) |e| {
         e.finish() catch return r.fail();
         r.framed.flush() catch return r.fail();
@@ -384,7 +384,7 @@ fn sendWhole(r: *Response, body: []const u8) Error!void {
         r.declared = body.len;
         try r.sendHead(.chunked, null);
         try r.bodyBytes(&.{body}, 1);
-        return r.endBody(r.socket.io);
+        return r.endBody();
     }
     if (r.coding(body.len)) |c| compressed: {
         const pool = &r.socket.context.buffers;
