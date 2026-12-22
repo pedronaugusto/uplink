@@ -205,7 +205,10 @@ fn serveOne(c: *Connection) bool {
     if (!keep_alive) response.closeAfter();
     sync.bump(&s.counters.requests);
 
-    c.handler.handle(io, &request, &response) catch |err| {
+    const handled = c.handler.handle(io, &request, &response);
+    // The `Io` the handler answered with may have been its own, gone with it.
+    c.socket.adopt(io);
+    handled catch |err| {
         if (options.observer) |o| o.emit(.{ .failed = .{ .method = rh.method.name, .path = target.path, .error_name = @errorName(err), .head_sent = response.headSent() } });
         // A canceled task answers nothing more.
         if (err == error.Canceled) {

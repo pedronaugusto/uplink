@@ -155,7 +155,8 @@ pub fn multiplex(c: *Socket) void {
     c.multiplexed = true;
 }
 
-/// Run the connection's adapters on `io` from here on. A no-op on a
+/// Run the connection's adapters on `io` from here on: the handler's while
+/// it answers, the server's own again once it has returned. A no-op on a
 /// multiplexed connection, whose tasks share the `Io` it started on.
 pub fn adopt(c: *Socket, io: Io) void {
     if (!c.multiplexed) c.io = io;

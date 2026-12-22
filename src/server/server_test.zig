@@ -1074,6 +1074,58 @@ test "a handler takes the connection over after a 101, and speaks its own protoc
     }.inSim, .{});
 }
 
+/// Answers on an `Io` of its own, which ends as the handler returns; what is
+/// asked of it after that is counted.
+const OwnIo = struct {
+    const L = @import("shakedown").Layer(struct { returned: bool = false, after: u32 = 0 }, .{ .now = now, .netShutdown = netShutdown });
+    var layer: L = undefined;
+    var seamed: test_io.Seamed = .{};
+
+    fn now(userdata: ?*anyopaque, clock: Io.Clock) Io.Timestamp {
+        const l = L.of(userdata);
+        if (l.state.returned) l.state.after += 1;
+        return l.base.vtable.now(l.base.userdata, clock);
+    }
+
+    fn netShutdown(userdata: ?*anyopaque, handle: Io.net.Socket.Handle, how: Io.net.ShutdownHow) Io.net.ShutdownError!void {
+        const l = L.of(userdata);
+        if (l.state.returned) l.state.after += 1;
+        return l.base.vtable.netShutdown(l.base.userdata, handle, how);
+    }
+
+    fn answer(io: Io, request: *Request, response: *Response) anyerror!void {
+        layer = .init(io, .{});
+        const own = seamed.over(layer.io());
+        defer layer.state.returned = true;
+        if (std.mem.eql(u8, request.path, "/taken")) {
+            const taken = try response.hijack(own);
+            try taken.writer.writeAll("taken");
+            return taken.flush();
+        }
+        const w = try response.writer(own);
+        try w.splatByteAll('x', 5000);
+        return error.Broken;
+    }
+};
+
+test "a connection asks nothing more of a handler's own Io once the handler has returned" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const running = try Running.start(gpa, .{}, .of(OwnIo.answer));
+            defer running.stop();
+            for ([_][]const u8{ "/taken", "/broken" }) |path| {
+                var request_buf: [64]u8 = undefined;
+                // The answer ends with the connection, which the server closed.
+                const got = try running.raw(gpa, try std.mem.print(&request_buf, "GET {s} HTTP/1.1\r\nHost: x\r\n\r\n", .{path}));
+                defer gpa.free(got);
+                try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 200 OK\r\n"));
+                try expect.equal(@as(u32, 0), OwnIo.layer.state.after);
+            }
+        }
+    }.inSim, .{});
+}
+
 fn trailing(io: Io, request: *Request, response: *Response) anyerror!void {
     const body = try request.collect(testing.allocator, io, .limited(1 << 20));
     defer testing.allocator.free(body);
