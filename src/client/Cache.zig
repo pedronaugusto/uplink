@@ -57,16 +57,18 @@ pub const Disk = @import("CacheDisk.zig");
 
 /// The request's values of the fields `vary` names, as a store keeps them
 /// to tell variants apart: a line `name:value` per field, the name in
-/// lower case, `name!` for one the request does not send. Null for
-/// `Vary: *`, which no stored response answers (§4.1). `value` gives the
-/// request's value of a field.
+/// lower case, `name!` for one the request does not send. A name is a token,
+/// which has no colon, so the first one in a line ends the name whatever the
+/// value holds. Null for `Vary: *`, which no stored response answers (§4.1),
+/// and for a member that is no field's name. `value` gives the request's
+/// value of a field.
 pub fn varyOf(gpa: Allocator, vary_field: ?[]const u8, context: anytype, comptime value: fn (@TypeOf(context), []const u8) ?[]const u8) Allocator.Error!?[]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     const list = vary_field orelse return try out.toOwnedSlice(gpa);
     var it: wire.fields.ListIterator = .{ .text = list };
     while (it.next()) |name| {
-        if (std.mem.eql(u8, name, "*")) {
+        if (std.mem.eql(u8, name, "*") or !wire.fields.isToken(name)) {
             out.deinit(gpa);
             return null;
         }
@@ -85,11 +87,11 @@ pub fn varyMatches(stored: []const u8, context: anytype, comptime value: fn (@Ty
     var lines = std.mem.splitScalar(u8, stored, '\n');
     while (lines.next()) |line| {
         if (line.len == 0) continue;
-        if (line[line.len - 1] == '!') {
-            if (value(context, line[0 .. line.len - 1]) != null) return false;
+        const colon = std.mem.findScalar(u8, line, ':') orelse {
+            // No value: a field the stored request did not send.
+            if (line[line.len - 1] != '!' or value(context, line[0 .. line.len - 1]) != null) return false;
             continue;
-        }
-        const colon = std.mem.findScalar(u8, line, ':') orelse return false;
+        };
         const now = value(context, line[0..colon]) orelse return false;
         if (!std.mem.eql(u8, std.mem.trim(u8, now, " \t"), line[colon + 1 ..])) return false;
     }

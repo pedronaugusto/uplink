@@ -207,6 +207,43 @@ fn varyVariants(kind: Kind) !void {
     try expect.equal(@as(u64, 3), server.requests.load(.monotonic).raw());
 }
 
+test "a variant answers only the values it was stored for, whatever bytes they end in" {
+    const Sent = struct {
+        value: ?[]const u8,
+
+        fn of(sent: *const @This(), name: []const u8) ?[]const u8 {
+            return if (std.ascii.eqlIgnoreCase(name, "accept-language")) sent.value else null;
+        }
+    };
+    const values = [_]?[]const u8{ null, "", "!", "x!", "x", "x:!", ":" };
+    for (values) |stored| {
+        const vary = (try Cache.varyOf(testing.allocator, "Accept-Language, Origin", &Sent{ .value = stored }, Sent.of)).?;
+        defer testing.allocator.free(vary);
+        for (values) |asked| {
+            const same = if (stored) |s| asked != null and std.mem.eql(u8, s, asked.?) else asked == null;
+            try expect.equal(same, Cache.varyMatches(vary, &Sent{ .value = asked }, Sent.of));
+        }
+    }
+    // A member that is no field's name selects nothing: not stored.
+    try testing.expect(try Cache.varyOf(testing.allocator, "Accept-Language, a:b", &Sent{ .value = null }, Sent.of) == null);
+    for (kinds) |kind| try variantEndsAsAbsent(kind);
+}
+
+fn variantEndsAsAbsent(kind: Kind) !void {
+    const io = test_io.io();
+    const server = try Server.start(testing.allocator, io, .{ .answer = Varying.answer });
+    defer server.stop();
+    var f: Fixture = undefined;
+    try f.init(io, kind);
+    defer f.deinit(io);
+    var buf: [64]u8 = undefined;
+    const url = server.url(&buf, "/lang");
+    try expectGot(try get(&f, io, url, &.{.{ .name = "Accept-Language", .value = "x!" }}), 200, .miss, "hello");
+    try expectGot(try get(&f, io, url, &.{.{ .name = "Accept-Language", .value = "fr" }}), 200, .miss, "bonjour");
+    try expectGot(try get(&f, io, url, &.{}), 200, .miss, "hello");
+    try expectGot(try get(&f, io, url, &.{.{ .name = "Accept-Language", .value = "x!" }}), 200, .hit, "hello");
+}
+
 test "an unsafe method's success removes what is stored for its URL" {
     for (kinds) |kind| try unsafeRemoves(kind);
 }
