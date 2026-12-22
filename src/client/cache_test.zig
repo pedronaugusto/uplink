@@ -245,6 +245,42 @@ fn conditionAnswered(kind: Kind) !void {
     try expectGot(try get(&f, io, url, &.{}), 200, .hit, "one");
 }
 
+/// An origin whose representation is `A` at first and `B` from its second
+/// request on, revalidated at every use.
+fn changing(_: ?*anyopaque, request: Server.Request) Server.Answer {
+    if (request.number == 0) return .{ .bytes = "HTTP/1.1 200 OK\r\nETag: \"A\"\r\nCache-Control: max-age=0\r\nContent-Length: 3\r\n\r\none" };
+    if (Server.headerValue(request.head, "if-none-match")) |tag| if (std.mem.eql(u8, tag, "\"B\"")) return .{ .bytes = "HTTP/1.1 304 Not Modified\r\nETag: \"B\"\r\nCache-Control: max-age=60\r\n\r\n" };
+    return .{ .bytes = "HTTP/1.1 200 OK\r\nETag: \"B\"\r\nCache-Control: max-age=0\r\nContent-Length: 3\r\n\r\ntwo" };
+}
+
+test "a caller's condition goes alone, and its 304 brings up to date only the variant it names" {
+    for (kinds) |kind| try conditionAlone(kind);
+}
+
+fn conditionAlone(kind: Kind) !void {
+    const io = test_io.io();
+    const server = try Server.start(testing.allocator, io, .{ .answer = changing });
+    defer server.stop();
+    var f: Fixture = undefined;
+    try f.init(io, kind);
+    defer f.deinit(io);
+    var buf: [64]u8 = undefined;
+    const url = server.url(&buf, "/");
+    const holding: []const std.http.Header = &.{.{ .name = "If-None-Match", .value = "\"B\"" }};
+    try expectGot(try get(&f, io, url, &.{}), 200, .miss, "one");
+    // The caller holds `B`, the store `A`: the 304 is about the caller's.
+    try expectGot(try get(&f, io, url, holding), 304, .miss, "");
+    try expectGot(try get(&f, io, url, &.{}), 200, .miss, "two");
+    // Now both hold `B`: the 304 gives the variant its minute too.
+    try expectGot(try get(&f, io, url, holding), 304, .miss, "");
+    try expectGot(try get(&f, io, url, &.{}), 200, .hit, "two");
+    // The variant's own tag was sent when the caller named none, never with it.
+    const seen = try server.received(testing.allocator);
+    defer testing.allocator.free(seen);
+    try expect.equal(@as(usize, 1), std.mem.count(u8, seen, "If-None-Match: \"A\"\r\n"));
+    try expect.equal(@as(usize, 2), std.mem.count(u8, seen, "If-None-Match: \"B\"\r\n"));
+}
+
 /// An origin whose answer varies by language.
 const Varying = struct {
     fn answer(_: ?*anyopaque, request: Server.Request) Server.Answer {

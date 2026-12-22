@@ -756,10 +756,12 @@ fn writeFields(run: *Run, io: Io, w: *Io.Writer, r: Context.Route, absolute_form
     };
     for (run.headers) |h| try h1.writeField(w, h);
     if (run.has_prepared) for (run.prepared.addedHeaders()) |h| try h1.writeField(w, h);
-    if (run.revalidating) |*v| {
-        if (v.etag) |etag| if (!named(run.headers, "if-none-match")) try h1.writeField(w, .{ .name = "If-None-Match", .value = etag });
-        if (v.modified) |modified| if (!named(run.headers, "if-modified-since")) try h1.writeField(w, .{ .name = "If-Modified-Since", .value = modified });
-    }
+    // The caller's own conditions go alone: with the variant's beside them
+    // a 304 would not say which of the two still holds.
+    if (run.revalidating) |*v| if (!run.conditional()) {
+        if (v.etag) |etag| try h1.writeField(w, .{ .name = "If-None-Match", .value = etag });
+        if (v.modified) |modified| try h1.writeField(w, .{ .name = "If-Modified-Since", .value = modified });
+    };
     if (expect) try w.writeAll("Expect: 100-continue\r\n");
     switch (framing) {
         .none, .until_close => {},
@@ -1185,6 +1187,11 @@ fn parseStored(run: *Run, head: []const u8) ?Parsed {
     return .{ .bytes = bytes, .fields = storage, .status = @backingInt(parsed.head.status), .headers = parsed.head.headers };
 }
 
+/// Whether a 304's fields name the stored variant by its `ETag` (§4.3.4).
+fn answersFor(v: *const Revalidating, answered: *const fields.Headers) bool {
+    return std.mem.eql(u8, v.etag orelse return false, answered.get("etag") orelse return false);
+}
+
 fn endRevalidating(run: *Run, io: Io) void {
     var v = run.revalidating orelse return;
     run.revalidating = null;
@@ -1214,6 +1221,11 @@ fn fieldValue(run: *Run, name: []const u8) ?[]const u8 {
     if (std.ascii.eqlIgnoreCase(name, "user-agent")) return run.shared.options.user_agent;
     if (std.ascii.eqlIgnoreCase(name, "accept-encoding") and run.decodes()) return accepted_codings;
     return null;
+}
+
+/// Whether the caller asks about a response of its own (§4.3.2).
+fn conditional(run: *const Run) bool {
+    return named(run.headers, "if-none-match") or named(run.headers, "if-modified-since");
 }
 
 /// A response the cache gives for the current URL without going to the
@@ -1306,7 +1318,8 @@ fn synthesized(run: *Run, io: Io, cache: *Cache) Error!Response {
 
 /// A response from the network, through the cache: a 304 answering a
 /// revalidation becomes the stored variant with its head brought up to
-/// date (§4.3.4); a 5xx answering one, the stale variant where
+/// date (§4.3.4); one answering the caller's own condition is the caller's,
+/// and brings the variant up to date when it names its `ETag`; a 5xx answering one, the stale variant where
 /// `stale-if-error` allows (RFC 5861); an unsafe method's success removes
 /// what it changed (§4.4); and a response that may be stored goes into
 /// the store as it is read (§3).
@@ -1323,6 +1336,11 @@ fn throughCache(run: *Run, io: Io, response: Response) Error!Response {
     r.cache = .miss;
     if (run.revalidating) |*v| {
         const now = span.calendar(io);
+        if (status == 304 and run.conditional() and !answersFor(v, &r.headers)) {
+            run.endRevalidating(io);
+            run.cacheSaid(.miss);
+            return r;
+        }
         if (status == 304) {
             const merged = mergeHead(c.context.gpa, &v.parsed, &r.headers) catch {
                 run.cacheFailed(error.OutOfMemory);
@@ -1331,6 +1349,11 @@ fn throughCache(run: *Run, io: Io, response: Response) Error!Response {
             defer c.context.gpa.free(merged);
             const meta: Cache.Meta = .{ .requested = run.requested_at, .received = now, .vary = v.entry.meta.vary };
             cache.store.update(io, &v.entry, meta, merged) catch |err| run.cacheFailed(err);
+            if (run.conditional()) {
+                run.endRevalidating(io);
+                run.cacheSaid(.miss);
+                return r;
+            }
             const entry = v.entry;
             v.parsed.deinit(c.context.gpa);
             run.revalidating = null;
