@@ -112,6 +112,30 @@ test "a ping interval the Io cannot keep refuses the connection at setup, never 
     }.inSim, .{});
 }
 
+/// Echo for a request that came with its last field.
+fn echoLast(io: Io, request: *Request, response: *Response) anyerror!void {
+    if (request.headers.get("x-last") != null) return echo(io, request, response);
+    response.status = .unauthorized;
+    try response.send(io, "");
+}
+
+test "every field given for the handshake goes with it" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const running = try Running.start(gpa, .of(echoLast));
+            defer running.stop();
+            var client: Client = .init(gpa, .{});
+            defer client.deinit(test_io.io());
+            const pads: [50]std.http.Header = @splat(.{ .name = "X-Pad", .value = "1" });
+            const headers = pads ++ [_]std.http.Header{.{ .name = "X-Last", .value = "1" }};
+            var opened: ws.Opened = undefined;
+            try open(running, &client, &opened, .{ .headers = &headers });
+            opened.deinit(test_io.io());
+        }
+    }.inSim, .{});
+}
+
 test "messages of every kind and size come back whole, compressed or not" {
     try test_io.simulated(struct {
         fn inSim() !void {

@@ -44,6 +44,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A secret from `Credentials` that its field cannot carry as it is, an empty token or a token or Digest user name with a control character, is refused to the store and the request fails with `CredentialsUnavailable`; an HTTP proxy whose user has a control character is `InvalidProxy`.
 - `ReverseProxy` sends the cookies an HTTP/2 client split over several fields upstream as one `Cookie`.
 - `ReverseProxy` answers a `HEAD` whose upstream declares no length without one, no longer with `Content-Length: 0`.
+- `ws.connect` sends every field of `ConnectOptions.headers`, however many.
 - A request whose method is not idempotent is sent once on a kept connection that fails without an answer, with a body or without one.
 - The success of an unsafe method whose body went through `Client.begin` removes what the cache stores for its URL, as one from `Client.send` does.
 - The cookies of a response the cache gives are not stored in the jar again: they were when it came from the server, and a later one stands.

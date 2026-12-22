@@ -290,14 +290,12 @@ fn open(out: *Opened, client: *Client, gpa: Allocator, io: Io, http_url: []const
         headers[n] = .{ .name = "Sec-WebSocket-Extensions", .value = w.buffered() };
         n += 1;
     }
-    var all: [44]std.http.Header = undefined;
-    @memcpy(all[0..n], headers[0..n]);
-    const extra = @min(options.headers.len, all.len - n);
-    @memcpy(all[n..][0..extra], options.headers[0..extra]);
+    const all = try std.mem.concat(gpa, std.http.Header, &.{ headers[0..n], options.headers });
+    defer gpa.free(all);
     var response = try client.send(io, .{
         .method = if (over_h2) .connect else .get,
         .url = http_url,
-        .headers = all[0 .. n + extra],
+        .headers = all,
         .protocol = if (over_h2) "websocket" else null,
     });
     defer response.deinit(io);
