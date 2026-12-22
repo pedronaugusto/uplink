@@ -1451,6 +1451,69 @@ test "a request whose HTTP/2 response came malformed is not sent again" {
     }.inSim, .{});
 }
 
+/// Answers `/`, says of the first request for any other path that it was not
+/// processed, by a reset or with `leaving` by a GOAWAY, and answers the next.
+const Unprocessed = struct {
+    var asked: u32 = 0;
+
+    fn on(c: *H2Server.Conn, event: RawH2.h2.Connection.Event, leaving: bool) anyerror!bool {
+        if (event != .headers) return true;
+        const id = event.headers.stream;
+        const root = for (event.headers.fields) |f| {
+            if (std.mem.eql(u8, f.name, ":path")) break std.mem.eql(u8, f.value, "/");
+        } else false;
+        if (!root) asked += 1;
+        if (root or asked != 1) {
+            try c.answer(id, "200", true);
+        } else if (leaving) {
+            // The last stream it processed is the one before.
+            var said: [8]u8 = @splat(0);
+            std.mem.writeInt(u32, said[0..4], id -| 2, .big);
+            try RawH2.h2.writeFrame(c.w, .{ .len = said.len, .type = .goaway, .flags = 0, .stream = 0 }, &.{&said});
+        } else try c.proto.reset(c.w, id, .refused_stream);
+        return true;
+    }
+
+    fn refuses(c: *H2Server.Conn, event: RawH2.h2.Connection.Event) anyerror!bool {
+        return on(c, event, false);
+    }
+
+    fn leaves(c: *H2Server.Conn, event: RawH2.h2.Connection.Event) anyerror!bool {
+        return on(c, event, true);
+    }
+};
+
+test "a request an HTTP/2 server says it did not process goes again, whatever its method" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            const Request = @import("Request.zig");
+            const Case = struct { method: @FieldType(Request, "method"), body: Request.Body = .none };
+            for ([_]@FieldType(H2Server.Script, "on"){ Unprocessed.refuses, Unprocessed.leaves }) |on| for ([_]Case{
+                .{ .method = .get },
+                .{ .method = .put, .body = .{ .bytes = "whole" } },
+                .{ .method = .post, .body = .{ .bytes = "whole" } },
+            }) |case| for ([_]bool{ false, true }) |kept| {
+                const server = try H2Server.start(testing.allocator, io, .{ .on = on });
+                defer server.stop();
+                Unprocessed.asked = 0;
+                // Not the retries': the server's word is enough.
+                var client: Client = .init(testing.allocator, .{ .http2 = .prior_knowledge, .retries = .none });
+                defer client.deinit(io);
+                var url_buf: [64]u8 = undefined;
+                if (kept) {
+                    var response = try client.send(io, .{ .url = server.url(&url_buf, "/") });
+                    response.deinit(io);
+                }
+                var response = try client.send(io, .{ .method = case.method, .url = server.url(&url_buf, "/x"), .body = case.body });
+                defer response.deinit(io);
+                try expect.equal(.ok, response.status);
+                try expect.equal(@as(u32, 2), Unprocessed.asked);
+            };
+        }
+    }.inSim, .{});
+}
+
 /// Answers a request with a 413 at its head and takes no more of its body
 /// than the window the stream began with.
 const TooLarge = struct {
