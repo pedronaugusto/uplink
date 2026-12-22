@@ -27,12 +27,13 @@ interface: ?*Interface = null,
 /// it from the interface it is given, by `@fieldParentPtr`.
 pub const Interface = struct {
     /// Answer `host`, a name, with up to `out.len` addresses on `port`, of
-    /// `family` when one is given.
+    /// `family` when one is given. The caller's timeout is `lookup`'s to
+    /// keep: it cancels the task this runs on.
     lookupFn: *const fn (io: Io, interface: *Interface, host: []const u8, port: u16, family: ?IpAddress.Family, out: []IpAddress) LookupError![]IpAddress,
     /// Answer the HTTPS records of `name`, the DNS name asked (a port's prefix
     /// included), owned by `gpa`; null when it has none or they could not be
     /// had. Null for a resolver that reads none.
-    serviceFn: ?*const fn (io: Io, interface: *Interface, gpa: Allocator, name: []const u8) ServiceError!?Binding = null,
+    serviceFn: ?*const fn (gpa: Allocator, io: Io, interface: *Interface, name: []const u8) ServiceError!?Binding = null,
     /// Whether `host` has other addresses on one port than on another. Null
     /// for a resolver whose answers never differ by port, as DNS's do not:
     /// a `Cache` over it then keeps one answer for every port.
@@ -52,7 +53,15 @@ pub fn readsServices(r: Resolver) bool {
     return i.serviceFn != null;
 }
 
-pub const LookupError = reactor.net.ResolveError;
+/// Why `lookup` gave no address: a failure named as reactor's
+/// `net.resolve` names it, or the timeout.
+pub const LookupError = reactor.net.ResolveError || error{
+    /// `timeout` ran out first.
+    TimedOut,
+    /// No task to spare for the lookup or for its timeout: nothing was
+    /// asked.
+    ConcurrencyUnavailable,
+};
 
 /// Why `service` could not answer. A DNS outcome is no error: a name whose
 /// records DNS does not give (no answer, a server failure) has none, and a
@@ -131,43 +140,31 @@ pub fn serviceName(host: []const u8, port: u16, out: *[dns.max_name]u8) error{In
 /// The HTTPS service binding of the `https` origin `host` on `port`, owned
 /// by `gpa`; null when it has none, when `host` is an address, or when the
 /// resolver reads no such records.
-pub fn service(r: Resolver, io: Io, gpa: Allocator, host: []const u8, port: u16) ServiceError!?Binding {
+pub fn service(r: Resolver, gpa: Allocator, io: Io, host: []const u8, port: u16) ServiceError!?Binding {
     const i = r.interface orelse return null;
     const answer = i.serviceFn orelse return null;
     if (reactor.net.literal(host, port) != null) return null;
     var name_buf: [dns.max_name]u8 = undefined;
     const name = serviceName(host, port, &name_buf) catch return null;
-    return answer(io, i, gpa, name);
+    return answer(gpa, io, i, name);
 }
 
 /// `host`'s addresses on `port`: the address itself when `host` is one,
 /// else the resolver's answer.
-pub fn lookup(r: Resolver, io: Io, host: []const u8, port: u16, family: ?IpAddress.Family, out: []IpAddress) LookupError![]IpAddress {
+///
+/// With `.none` the lookup runs on this task, for as long as it takes. A
+/// timeout runs it in a task of its own, raced against one that sleeps the
+/// timeout out: with no task to spare for either it is refused with
+/// `ConcurrencyUnavailable` before it starts, and never runs unbounded. A
+/// name that is an address needs no lookup, and no task.
+pub fn lookup(r: Resolver, io: Io, host: []const u8, port: u16, family: ?IpAddress.Family, out: []IpAddress, timeout: Io.Timeout) LookupError![]IpAddress {
     aegis.assert.invariant(out.len != 0, "out.len != 0");
     if (reactor.net.literal(host, port)) |address| {
         if (family) |f| if (address != f) return error.NoAddressReturned;
         out[0] = address;
         return out[0..1];
     }
-    const i = r.interface orelse return reactor.net.resolve(io, host, port, .{ .family = family }, out);
-    return i.lookupFn(io, i, host, port, family, out);
-}
-
-/// Errors from `lookupWithin`: `lookup`'s, which name a failure as
-/// reactor's `net.resolve` does, and the timeout.
-pub const LookupWithinError = LookupError || error{
-    /// `timeout` ran out first.
-    TimedOut,
-};
-
-/// `lookup`, abandoned once `timeout` runs out: the lookup runs in a task
-/// of its own, raced against a task that sleeps out the timeout. With no
-/// task to spare for either it is refused with `ConcurrencyUnavailable`
-/// before it starts, and never runs unbounded. A name that is an address
-/// needs no lookup.
-pub fn lookupWithin(r: Resolver, io: Io, host: []const u8, port: u16, family: ?IpAddress.Family, out: []IpAddress, timeout: ?Io.Duration) LookupWithinError![]IpAddress {
-    const limit = timeout orelse return r.lookupMapped(io, host, port, family, out);
-    if (reactor.net.literal(host, port) != null) return r.lookupMapped(io, host, port, family, out);
+    if (timeout == .none) return r.ask(io, host, port, family, out);
     const Race = union(enum) {
         found: LookupError![]IpAddress,
         expired: Io.Cancelable!void,
@@ -176,16 +173,18 @@ pub fn lookupWithin(r: Resolver, io: Io, host: []const u8, port: u16, family: ?I
     var race: Io.Select(Race) = .init(io, &buffer);
     defer while (race.cancel()) |_| {};
     // The timer first: a lookup is started only once its bound is kept.
-    race.concurrent(.expired, Io.sleep, .{ io, aegis.units.clampSpan(limit), .awake }) catch return error.ConcurrencyUnavailable;
-    race.concurrent(.found, lookup, .{ r, io, host, port, family, out }) catch return error.ConcurrencyUnavailable;
+    race.concurrent(.expired, Io.Timeout.sleep, .{ aegis.units.clampTimeout(timeout), io }) catch return error.ConcurrencyUnavailable;
+    race.concurrent(.found, ask, .{ r, io, host, port, family, out }) catch return error.ConcurrencyUnavailable;
     return switch (try race.await()) {
         .found => |result| result,
         .expired => |result| if (result) |_| error.TimedOut else |err| err,
     };
 }
 
-fn lookupMapped(r: Resolver, io: Io, host: []const u8, port: u16, family: ?IpAddress.Family, out: []IpAddress) LookupWithinError![]IpAddress {
-    return r.lookup(io, host, port, family, out);
+/// The resolver's answer for `host`, a name, on this task.
+fn ask(r: Resolver, io: Io, host: []const u8, port: u16, family: ?IpAddress.Family, out: []IpAddress) LookupError![]IpAddress {
+    const i = r.interface orelse return reactor.net.resolve(io, host, port, .{ .family = family }, out);
+    return i.lookupFn(io, i, host, port, family, out);
 }
 
 /// The system's lookup, by reactor's `net.resolve`: bounded, and waiting on
@@ -223,11 +222,11 @@ pub const Static = struct {
 
     /// A name listed is reached at the addresses given, so it has no
     /// binding to send it elsewhere; the rest are the fallback's.
-    fn staticService(io: Io, interface: *Interface, gpa: Allocator, name: []const u8) ServiceError!?Binding {
+    fn staticService(gpa: Allocator, io: Io, interface: *Interface, name: []const u8) ServiceError!?Binding {
         const s: *Static = @alignCast(@fieldParentPtr("resolving", interface));
         for (s.entries) |e| if (std.ascii.eqlIgnoreCase(e.host, originOf(name)) and (e.port orelse portOf(name)) == portOf(name)) return null;
         const fallback = s.fallback.interface.?;
-        return fallback.serviceFn.?(io, fallback, gpa, name);
+        return fallback.serviceFn.?(gpa, io, fallback, name);
     }
 
     /// A name with an entry for one port has another answer on the rest, up
@@ -254,7 +253,7 @@ pub const Static = struct {
             if (n == 0) return error.NoAddressReturned;
             return out[0..n];
         }
-        return s.fallback.lookup(io, host, port, family, out);
+        return s.fallback.lookup(io, host, port, family, out, .none);
     }
 
     /// Why an entry cannot be read.
@@ -397,7 +396,7 @@ pub const Cache = struct {
         if (e.binding) |*b| b.deinit(c.gpa);
     }
 
-    fn cacheService(io: Io, interface: *Interface, gpa: Allocator, name: []const u8) ServiceError!?Binding {
+    fn cacheService(gpa: Allocator, io: Io, interface: *Interface, name: []const u8) ServiceError!?Binding {
         const c: *Cache = @alignCast(@fieldParentPtr("resolving", interface));
         var key_buf: [dns.max_name]u8 = undefined;
         if (name.len > key_buf.len) return null;
@@ -412,7 +411,7 @@ pub const Cache = struct {
             };
         }
         const inner = c.inner.interface.?;
-        const fresh = try inner.serviceFn.?(io, inner, gpa, name);
+        const fresh = try inner.serviceFn.?(gpa, io, inner, name);
         c.keepService(io, key, now, fresh);
         return fresh;
     }
@@ -485,7 +484,7 @@ pub const Cache = struct {
         // Every family is asked for, so a later lookup of either finds it.
         var fresh: [max_kept]IpAddress = undefined;
         // Resolver.lookup's contract returns the part of `out` it wrote; the inner resolver is any implementor's, behind a function pointer
-        const got = try c.inner.lookup(io, host, port, null, &fresh);
+        const got = try c.inner.lookup(io, host, port, null, &fresh, .none);
         c.keep(io, key, now, got);
         return pick(got, port, family, out) orelse error.NoAddressReturned;
     }
@@ -617,9 +616,41 @@ test "a lookup with no task for its limit is refused, and never runs unbounded" 
         defer fio.deinit();
         var out: [4]IpAddress = undefined;
         var slow: Slow = .{};
-        try expect.failure(error.ConcurrencyUnavailable, slow.resolver().lookupWithin(fio.io(), "slow.example", 80, null, &out, .fromSeconds(5)));
+        try expect.failure(error.ConcurrencyUnavailable, slow.resolver().lookup(fio.io(), "slow.example", 80, null, &out, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }));
         try expect.equal(@as(u32, 0), slow.started);
     }
+}
+
+test "a lookup ends at its timeout, a span or a deadline, and one with none waits for its answer" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            var out: [4]IpAddress = undefined;
+            var slow: Slow = .{};
+            const r = slow.resolver();
+            const started = Io.Clock.awake.now(io);
+            const soon: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(5), .clock = .awake } };
+            try expect.failure(error.TimedOut, r.lookup(io, "slow.example", 80, null, &out, soon));
+            try expect.equal(Io.Duration.fromMilliseconds(5), started.durationTo(Io.Clock.awake.now(io)));
+            try expect.failure(error.TimedOut, r.lookup(io, "slow.example", 80, null, &out, soon.toDeadline(io)));
+            try expect.equal(Io.Duration.fromMilliseconds(10), started.durationTo(Io.Clock.awake.now(io)));
+            try expect.equal(@as(u32, 2), slow.started);
+            // Longer than any clock counts, and none at all.
+            const forever: Io.Timeout = .{ .duration = .{ .raw = .max, .clock = .awake } };
+            for ([_]Io.Timeout{ forever, .none }) |timeout| {
+                try expect.equal(@as(usize, 1), (try r.lookup(io, "slow.example", 80, null, &out, timeout)).len);
+            }
+        }
+    }.inSim, .{});
+}
+
+test "a lookup with no timeout runs on its caller's task" {
+    const plan = [_]shakedown.IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .groupConcurrent, .n = 1 } }, .fault = .{ .fail = error.ConcurrencyUnavailable } }};
+    const fio = try shakedown.FaultIo.init(testing.allocator, test_io.io(), .{ .plan = &plan });
+    defer fio.deinit();
+    var out: [4]IpAddress = undefined;
+    var slow: Slow = .{};
+    try expect.equal(@as(usize, 1), (try slow.resolver().lookup(fio.io(), "slow.example", 80, null, &out, .none)).len);
 }
 
 test "static entries answer their names on their ports, and pass the rest on" {
@@ -632,16 +663,16 @@ test "static entries answer their names on their ports, and pass the rest on" {
     var s: Static = .init(&entries, counting.resolver());
     var out: [4]IpAddress = undefined;
     const r = s.resolver();
-    const git = try r.lookup(io, "GIT.example", 443, null, &out);
+    const git = try r.lookup(io, "GIT.example", 443, null, &out, .none);
     try expect.equal(@as(usize, 1), git.len);
     try expect.equal(@as(u16, 443), git[0].getPort());
     try expect.equal(@as(u32, 0), counting.calls);
-    _ = try r.lookup(io, "git.example", 80, null, &out);
+    _ = try r.lookup(io, "git.example", 80, null, &out, .none);
     try expect.equal(@as(u32, 1), counting.calls);
-    const four = try r.lookup(io, "any.example", 1, .ip4, &out);
+    const four = try r.lookup(io, "any.example", 1, .ip4, &out, .none);
     try expect.equal(@as(usize, 1), four.len);
     try expect.equal(@as(u16, 1), four[0].getPort());
-    try expect.equal(@as(u16, 9), (try r.lookup(io, "[::1]", 9, null, &out))[0].getPort());
+    try expect.equal(@as(u16, 9), (try r.lookup(io, "[::1]", 9, null, &out, .none))[0].getPort());
 }
 
 test "entries in host:port:address form are read, with bracketed IPv6 and any port" {
@@ -679,22 +710,22 @@ test "a cached answer is kept for its time, for either family and any port" {
     defer cache.deinit(io);
     const r = cache.resolver();
     var out: [4]IpAddress = undefined;
-    try expect.equal(@as(usize, 2), (try r.lookup(io, "a.example", 80, null, &out)).len);
-    const v6 = try r.lookup(io, "A.EXAMPLE", 443, .ip6, &out);
+    try expect.equal(@as(usize, 2), (try r.lookup(io, "a.example", 80, null, &out, .none)).len);
+    const v6 = try r.lookup(io, "A.EXAMPLE", 443, .ip6, &out, .none);
     try expect.equal(@as(usize, 1), v6.len);
     try expect.equal(@as(u16, 443), v6[0].getPort());
     try expect.equal(@as(u32, 1), counting.calls);
     // Full: an expired answer goes first, else the one expiring soonest.
     clock.advance(.fromSeconds(10));
-    _ = try r.lookup(io, "b.example", 80, null, &out);
+    _ = try r.lookup(io, "b.example", 80, null, &out, .none);
     clock.advance(.fromSeconds(1));
-    _ = try r.lookup(io, "c.example", 80, null, &out);
+    _ = try r.lookup(io, "c.example", 80, null, &out, .none);
     try expect.equal(@as(u32, 3), counting.calls);
     try expect.equal(@as(u32, 2), keptNames(&cache, io));
     try testing.expect(!kept(&cache, io, "a.example"));
     // Past its time an answer is asked for again.
     clock.advance(.fromSeconds(61));
-    _ = try r.lookup(io, "b.example", 80, null, &out);
+    _ = try r.lookup(io, "b.example", 80, null, &out, .none);
     try expect.equal(@as(u32, 4), counting.calls);
     cache.clear(io);
     try expect.equal(@as(u32, 0), keptNames(&cache, io));
@@ -719,15 +750,15 @@ test "a cache over static entries keeps an answer for the port it is for" {
         const r = cache.resolver();
         var out: [4]IpAddress = undefined;
         for (0..2) |_| for (ports) |port| {
-            const got = try r.lookup(io, "GIT.example", port, .ip4, &out);
+            const got = try r.lookup(io, "GIT.example", port, .ip4, &out, .none);
             try expect.equal(1, got.len);
             try expect.equalSlices(u8, if (port == 443) &listed else &passed_on, &got[0].ip4.bytes);
             try expect.equal(port, got[0].getPort());
         };
         try expect.equal(@as(u32, 1), counting.calls);
         // A name whose answer is the same on every port has one for them all.
-        for (ports) |port| _ = try r.lookup(io, "any.example", port, .ip4, &out);
-        for (ports) |port| _ = try r.lookup(io, "other.example", port, .ip4, &out);
+        for (ports) |port| _ = try r.lookup(io, "any.example", port, .ip4, &out, .none);
+        for (ports) |port| _ = try r.lookup(io, "other.example", port, .ip4, &out, .none);
         try expect.equal(@as(u32, 2), counting.calls);
         try expect.equal(@as(u32, 4), keptNames(&cache, io));
     }
@@ -742,7 +773,7 @@ test "a static entry for one port leaves the other ports' service bindings" {
             return error.NoAddressReturned;
         }
 
-        fn answer(_: Io, interface: *Interface, _: Allocator, _: []const u8) ServiceError!?Binding {
+        fn answer(_: Allocator, _: Io, interface: *Interface, _: []const u8) ServiceError!?Binding {
             const self: *@This() = @alignCast(@fieldParentPtr("resolving", interface));
             self.asked += 1;
             return null;
@@ -753,9 +784,9 @@ test "a static entry for one port leaves the other ports' service bindings" {
     const entries = [_]Static.Entry{.{ .host = "git.example", .port = 443, .addresses = &.{.{ .ip4 = .loopback(0) }} }};
     var static: Static = .init(&entries, .{ .interface = &bound.resolving });
     const r = static.resolver();
-    try expect.equal(null, try r.service(io, testing.allocator, "git.example", 443));
+    try expect.equal(null, try r.service(testing.allocator, io, "git.example", 443));
     try expect.equal(@as(u32, 0), bound.asked);
-    try expect.equal(null, try r.service(io, testing.allocator, "git.example", 8443));
+    try expect.equal(null, try r.service(testing.allocator, io, "git.example", 8443));
     try expect.equal(@as(u32, 1), bound.asked);
 }
 
@@ -765,8 +796,8 @@ test "a cache that cannot allocate still answers" {
     var cache: Cache = .init(testing.failing_allocator, counting.resolver(), .{});
     defer cache.deinit(io);
     var out: [4]IpAddress = undefined;
-    try expect.equal(@as(usize, 2), (try cache.resolver().lookup(test_io.io(), "a.example", 80, null, &out)).len);
-    try expect.equal(@as(usize, 2), (try cache.resolver().lookup(test_io.io(), "a.example", 80, null, &out)).len);
+    try expect.equal(@as(usize, 2), (try cache.resolver().lookup(test_io.io(), "a.example", 80, null, &out, .none)).len);
+    try expect.equal(@as(usize, 2), (try cache.resolver().lookup(test_io.io(), "a.example", 80, null, &out, .none)).len);
     try expect.equal(@as(u32, 2), counting.calls);
 }
 

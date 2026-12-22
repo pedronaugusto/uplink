@@ -255,11 +255,15 @@ fn collect(bytes: []const u8, m: *const dns.Message, name: []const u8, kind: dns
     return 0;
 }
 
+/// Why `https` could not read a name's records: the question failed, by
+/// why, or there was no memory for its answer.
+pub const HttpsError = NameError || Allocator.Error;
+
 /// A name's HTTPS records (RFC 9460): the ServiceMode records a client can
 /// use, the most preferred first, each target the name it is for when it
 /// names none, AliasMode records followed; owned by `gpa`. Null when the
 /// name has none.
-pub fn https(d: *const Dns, io: Io, gpa: Allocator, host: []const u8) (NameError || Allocator.Error)!?Resolver.Binding {
+pub fn https(d: *const Dns, gpa: Allocator, io: Io, host: []const u8) HttpsError!?Resolver.Binding {
     var name_buf: [dns.max_name]u8 = undefined;
     const trimmed = if (host.len != 0 and host[host.len - 1] == '.') host[0 .. host.len - 1] else host;
     if (trimmed.len > name_buf.len) return error.InvalidName;
@@ -318,9 +322,9 @@ pub fn https(d: *const Dns, io: Io, gpa: Allocator, host: []const u8) (NameError
     return null;
 }
 
-fn serviceFn(io: Io, interface: *Resolver.Interface, gpa: Allocator, name: []const u8) Resolver.ServiceError!?Resolver.Binding {
+fn serviceFn(gpa: Allocator, io: Io, interface: *Resolver.Interface, name: []const u8) Resolver.ServiceError!?Resolver.Binding {
     const d: *Dns = @alignCast(@fieldParentPtr("resolving", interface));
-    return d.https(io, gpa, name) catch |err| switch (err) {
+    return d.https(gpa, io, name) catch |err| switch (err) {
         error.Canceled => error.Canceled,
         error.OutOfMemory => error.OutOfMemory,
         // RFC 9460 §3: records DNS does not give are none, whatever kept
@@ -606,7 +610,7 @@ test "a stub asks a server over UDP, and over TCP when the answer is truncated" 
     var d: Dns = .{ .transport = stub.transport() };
     const r = d.resolver();
     var out: [8]IpAddress = undefined;
-    const got = try r.lookup(io, "small.test", 443, null, &out);
+    const got = try r.lookup(io, "small.test", 443, null, &out, .none);
     try expect.equal(2, got.len);
     try testing.expect(got[0] == .ip6);
     try expect.equal(443, got[1].getPort());
@@ -639,13 +643,13 @@ test "a lookup's failure is named by what the server said" {
     const r = d.resolver();
     var out: [8]IpAddress = undefined;
     // NXDOMAIN.
-    try expect.failure(error.UnknownHostName, r.lookup(io, "missing.test", 80, null, &out));
+    try expect.failure(error.UnknownHostName, r.lookup(io, "missing.test", 80, null, &out, .none));
     // NOERROR, and no record of the family asked for.
-    try expect.equal(1, (try r.lookup(io, "four.test", 80, .ip4, &out)).len);
-    try expect.failure(error.NoAddressReturned, r.lookup(io, "four.test", 80, .ip6, &out));
+    try expect.equal(1, (try r.lookup(io, "four.test", 80, .ip4, &out, .none)).len);
+    try expect.failure(error.NoAddressReturned, r.lookup(io, "four.test", 80, .ip6, &out, .none));
     // SERVFAIL and REFUSED.
-    try expect.failure(error.NameServerFailure, r.lookup(io, "servfail.test", 80, null, &out));
-    try expect.failure(error.NameServerFailure, r.lookup(io, "refused.test", 80, null, &out));
+    try expect.failure(error.NameServerFailure, r.lookup(io, "servfail.test", 80, null, &out, .none));
+    try expect.failure(error.NameServerFailure, r.lookup(io, "refused.test", 80, null, &out, .none));
 }
 
 test "one family's failure leaves the other's addresses, and is the answer when it has none" {
@@ -659,14 +663,14 @@ test "one family's failure leaves the other's addresses, and is the answer when 
     const r = d.resolver();
     var out: [8]IpAddress = undefined;
     // SERVFAIL for one, an address for the other.
-    const six = try r.lookup(io, "six.test", 80, null, &out);
+    const six = try r.lookup(io, "six.test", 80, null, &out, .none);
     try expect.equal(1, six.len);
     try std.testing.expect(six[0] == .ip6);
-    const four = try r.lookup(io, "fourfail.test", 80, null, &out);
+    const four = try r.lookup(io, "fourfail.test", 80, null, &out, .none);
     try expect.equal(1, four.len);
     try std.testing.expect(four[0] == .ip4);
     // SERVFAIL for one, no record of the other.
-    try expect.failure(error.NameServerFailure, r.lookup(io, "halffail.test", 80, null, &out));
+    try expect.failure(error.NameServerFailure, r.lookup(io, "halffail.test", 80, null, &out, .none));
 }
 
 test "a server that never answers fails the lookup at the stub's timeout" {
@@ -678,7 +682,7 @@ test "a server that never answers fails the lookup at the stub's timeout" {
     var stub: Stub = .init(&servers, .{ .timeout = .fromMilliseconds(200), .attempts = 1 });
     var d: Dns = .{ .transport = stub.transport() };
     var out: [8]IpAddress = undefined;
-    try expect.failure(error.NameServerFailure, d.resolver().lookup(io, "silent.test", 80, .ip4, &out));
+    try expect.failure(error.NameServerFailure, d.resolver().lookup(io, "silent.test", 80, .ip4, &out, .none));
     // The stub says why.
     var query_buf: [dns.max_name + 64]u8 = undefined;
     const query = try dns.writeQuery(&query_buf, 7, "silent.test", .a);
@@ -720,7 +724,7 @@ test "a service lookup on an Io with no task to spare and no bound of its own is
     // reactor bounds the stub's datagram receive on the calling thread.
     // `Dns.https` is the lookup `service` makes, and names why it found
     // nothing, which `service` reads as no records.
-    var binding = (try d.https(layer.io(), testing.allocator, "small.test")) orelse return error.NoServiceBinding;
+    var binding = (try d.https(testing.allocator, layer.io(), "small.test")) orelse return error.NoServiceBinding;
     defer binding.deinit(testing.allocator);
     try testing.expect(binding.records.len != 0);
 }
@@ -757,7 +761,7 @@ test "search domains are tried as resolv.conf orders them" {
     var stub: Stub = .init(&servers, .{ .timeout = .fromSeconds(2), .attempts = 1 });
     var d: Dns = .{ .transport = stub.transport(), .config = .parse("search nowhere.test test\n") };
     var out: [8]IpAddress = undefined;
-    const got = try d.resolver().lookup(io, "small", 80, .ip4, &out);
+    const got = try d.resolver().lookup(io, "small", 80, .ip4, &out, .none);
     try expect.equal(1, got.len);
 }
 
@@ -771,7 +775,7 @@ test "a search domain where the name has no address, or whose server fails, leav
     var out: [8]IpAddress = undefined;
     for ([_][]const u8{ "search empty.test test\n", "search broken.test test\n" }) |config| {
         var d: Dns = .{ .transport = stub.transport(), .config = .parse(config) };
-        const got = try d.resolver().lookup(io, "small", 80, .ip4, &out);
+        const got = try d.resolver().lookup(io, "small", 80, .ip4, &out, .none);
         try expect.equal(1, got.len);
         try expect.equalSlices(u8, &.{ 192, 0, 2, 1 }, &got[0].ip4.bytes);
     }
@@ -784,7 +788,7 @@ test "a search domain where the name has no address, or whose server fails, leav
         .{ "search nowhere.test\n", error.UnknownHostName },
     }) |case| {
         var d: Dns = .{ .transport = stub.transport(), .config = .parse(case[0]) };
-        try expect.failure(case[1], d.resolver().lookup(io, "small", 80, .ip4, &out));
+        try expect.failure(case[1], d.resolver().lookup(io, "small", 80, .ip4, &out, .none));
     }
 }
 
@@ -799,8 +803,8 @@ test "with the root as the search domain a name is asked as it is, and an unknow
     for ([_][]const u8{ "search .\n", "search .\noptions ndots:2\n" }) |conf| {
         var d: Dns = .{ .transport = stub.transport(), .config = .parse(conf) };
         var out: [8]IpAddress = undefined;
-        try expect.equal(1, (try d.resolver().lookup(io, "small.test", 80, .ip4, &out)).len);
-        try expect.failure(error.UnknownHostName, d.resolver().lookup(io, "missing.test", 80, .ip4, &out));
+        try expect.equal(1, (try d.resolver().lookup(io, "small.test", 80, .ip4, &out, .none)).len);
+        try expect.failure(error.UnknownHostName, d.resolver().lookup(io, "missing.test", 80, .ip4, &out, .none));
     }
 }
 
@@ -1012,24 +1016,24 @@ test "service answers are kept for their time, none included, and a static name 
     defer cache.deinit(io);
     const r = cache.resolver();
     for (0..2) |_| {
-        var b = (try r.service(io, gpa, "svc.example", 443)).?;
+        var b = (try r.service(gpa, io, "svc.example", 443)).?;
         defer b.deinit(gpa);
         // The most preferred first; "." is the record's own name.
         try expect.equal(2, b.records.len);
         try testing.expectEqualStrings("svc.example", b.records[0].target);
         try testing.expectEqualStrings("b.example", b.records[1].target);
-        try expect.equal(null, try r.service(io, gpa, "none.example", 443));
+        try expect.equal(null, try r.service(gpa, io, "none.example", 443));
     }
     // One question each for the two names, the second round from the cache.
     try expect.equal(@as(u64, 2), z.asked.load(.monotonic).raw());
     clock.advance(.fromSeconds(61));
-    var again = (try r.service(io, gpa, "svc.example", 443)).?;
+    var again = (try r.service(gpa, io, "svc.example", 443)).?;
     again.deinit(gpa);
     try expect.equal(@as(u64, 3), z.asked.load(.monotonic).raw());
     // A name a static entry answers is reached at its addresses alone.
     const pinned = [_]Static.Entry{.{ .host = "svc.example", .addresses = &.{.{ .ip4 = .loopback(0) }} }};
     var s: Static = .init(&pinned, d.resolver());
-    try expect.equal(null, try s.resolver().service(io, gpa, "svc.example", 8443));
+    try expect.equal(null, try s.resolver().service(gpa, io, "svc.example", 8443));
     try testing.expect(s.resolver().readsServices());
-    try expect.equal(null, try Resolver.system.service(io, gpa, "svc.example", 443));
+    try expect.equal(null, try Resolver.system.service(gpa, io, "svc.example", 443));
 }

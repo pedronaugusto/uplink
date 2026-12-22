@@ -281,8 +281,10 @@ the lock, and say so where they are declared.
   elsewhere, and with no task to spare a libc target calls `getaddrinfo` on the
   caller's task into a bounded slice while any other target returns
   `ConcurrencyUnavailable` for a name (an address needs no lookup). It does not
-  hang. The limit on a lookup is uplink's: it races the lookup against a sleep
-  within the `connect` budget.
+  hang. The limit on a lookup is uplink's, an `Io.Timeout` that
+  `Resolver.lookup` takes: it races the lookup against a sleep, and a dial
+  gives it the one deadline its attempts end at. With `.none` the lookup runs
+  on the caller's task.
 - **Happy Eyeballs is uplink's own** (RFC 8305): the addresses are ordered
   with the families alternating from the first the resolver gave, attempts
   start one at a time, each `attempt_delay` (250 ms) after the last or at once

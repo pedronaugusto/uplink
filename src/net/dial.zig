@@ -69,9 +69,9 @@ pub const Dialed = struct {
 };
 
 /// Why no connection was made: the lookup's failure as
-/// `Resolver.lookupWithin` names it (`UnknownHostName`, `NoAddressReturned`,
+/// `Resolver.lookup` names it (`UnknownHostName`, `NoAddressReturned`,
 /// `NameServerFailure`, ...), or the connection's.
-pub const DialError = Resolver.LookupWithinError || error{
+pub const DialError = Resolver.LookupError || error{
     /// A Unix socket's or a named pipe's path names no file: no server has
     /// made it there. A path, not a host name, so no lookup failed.
     FileNotFound,
@@ -90,26 +90,23 @@ pub const DialError = Resolver.LookupWithinError || error{
 
 /// Connect to `host` on `port`.
 pub fn dial(io: Io, host: []const u8, port: u16, options: Options) DialError!Dialed {
-    return dialBy(io, host, port, &.{}, options, Io.Clock.awake.now(io));
+    return dialBy(io, host, port, &.{}, options, endOf(options.timeout, Io.Clock.awake.now(io)));
 }
 
-/// Connect to `host` on `port`, within what is left of `options.timeout`
-/// counted from `started`; `hints` are tried when the name has no address.
-fn dialBy(io: Io, host: []const u8, port: u16, hints: []const IpAddress, options: Options, started: Io.Timestamp) DialError!Dialed {
+/// Connect to `host` on `port`, the lookup and every attempt ending at
+/// `deadline`; `hints` are tried when the name has no address.
+fn dialBy(io: Io, host: []const u8, port: u16, hints: []const IpAddress, options: Options, deadline: Io.Timeout) DialError!Dialed {
     var storage: [max_addresses]IpAddress = undefined;
     const literal = reactor.net.literal(host, port) != null;
     const looking = Io.Clock.awake.now(io);
-    // Resolver.lookupWithin's contract returns the part of `out` it wrote; a resolver is any implementor's, behind a function pointer
-    const addresses = options.resolver.lookupWithin(io, host, port, null, &storage, remaining(io, options.timeout, started)) catch |err| switch (err) {
+    // Resolver.lookup's contract returns the part of `out` it wrote; a resolver is any implementor's, behind a function pointer
+    const addresses = options.resolver.lookup(io, host, port, null, &storage, deadline) catch |err| switch (err) {
         // The name has no address: the service's hints stand in. Every
         // other failure, a cancel first, is the dial's.
         error.UnknownHostName, error.NoAddressReturned => if (hints.len != 0) hints else return err,
         else => |e| return e,
     };
     const lookup: Io.Duration = if (literal) .zero else span.since(io, looking);
-    // The lookup took its share of the one limit; the attempts end at what
-    // is left.
-    const deadline: Io.Timeout = if (options.timeout) |t| .{ .deadline = .{ .raw = span.after(started, t), .clock = .awake } } else .none;
     var same: [max_addresses]IpAddress = undefined;
     const usable = if (options.local_address) |local| ofFamily(addresses, local, &same) else addresses;
     if (usable.len == 0) return error.AddressFamilyMismatch;
@@ -123,10 +120,11 @@ fn dialBy(io: Io, host: []const u8, port: u16, hints: []const IpAddress, options
     };
 }
 
-/// What is left of `timeout` counted from `started`; null for no limit.
-fn remaining(io: Io, timeout: ?Io.Duration, started: Io.Timestamp) ?Io.Duration {
-    const t = timeout orelse return null;
-    return aegis.units.clampSpan(Io.Clock.awake.now(io).durationTo(span.after(started, t)));
+/// Where `timeout`, counted from `started`, ends: the one deadline a
+/// dial's steps share. `.none` for no limit.
+fn endOf(timeout: ?Io.Duration, started: Io.Timestamp) Io.Timeout {
+    const t = timeout orelse return .none;
+    return .{ .deadline = .{ .raw = span.after(started, t), .clock = .awake } };
 }
 
 /// What an `https` origin's dial needs to know of the connection.
@@ -157,9 +155,10 @@ pub const DialedHttps = struct {
 /// addresses or else its hints; then, when every one failed and none of
 /// them publishes ECH, the origin as it is. The records' lookup and every
 /// attempt share `options.timeout`.
-pub fn dialHttps(io: Io, gpa: Allocator, host: []const u8, port: u16, https: Https, options: Options) HttpsError!DialedHttps {
+pub fn dialHttps(gpa: Allocator, io: Io, host: []const u8, port: u16, https: Https, options: Options) HttpsError!DialedHttps {
     const started = Io.Clock.awake.now(io);
-    var binding = try serviceWithin(options.resolver, io, gpa, host, port, options.timeout);
+    const deadline = endOf(options.timeout, started);
+    var binding = try serviceWithin(options.resolver, gpa, io, host, port, deadline);
     errdefer if (binding) |*b| b.deinit(gpa);
     const looked: Io.Duration = span.since(io, started);
     var reliant = false;
@@ -169,7 +168,7 @@ pub fn dialHttps(io: Io, gpa: Allocator, host: []const u8, port: u16, https: Htt
         if (https.ech and record.service.ech() != null) reliant = true;
         var hints: [max_addresses]IpAddress = undefined;
         const target_port = record.service.port() orelse port;
-        var dialed = dialBy(io, record.target, target_port, hintsOf(record.service, target_port, &hints), options, started) catch |err| switch (err) {
+        var dialed = dialBy(io, record.target, target_port, hintsOf(record.service, target_port, &hints), options, deadline) catch |err| switch (err) {
             error.Canceled, error.TimedOut => return err,
             else => {
                 last = err;
@@ -180,7 +179,7 @@ pub fn dialHttps(io: Io, gpa: Allocator, host: []const u8, port: u16, https: Htt
         return .{ .dialed = dialed, .binding = binding, .record = record };
     };
     if (reliant) return last;
-    var dialed = try dialBy(io, host, port, &.{}, options, started);
+    var dialed = try dialBy(io, host, port, &.{}, options, deadline);
     dialed.lookup = span.sum(looked, dialed.lookup);
     if (binding) |*b| b.deinit(gpa);
     return .{ .dialed = dialed, .binding = null, .record = null };
@@ -212,14 +211,12 @@ fn hintsOf(s: @import("uplink.wire").dns.Service, port: u16, out: *[max_addresse
     return out[0..n];
 }
 
-/// `resolver.service`, given up once `timeout` runs out, as
-/// `Resolver.lookupWithin` is.
-/// The service binding's lookup, abandoned once `timeout` runs out, as
-/// `Resolver.lookupWithin` bounds a lookup: refused with
+/// The service binding's lookup, given up at `deadline` as
+/// `Resolver.lookup` gives up an address's: refused with
 /// `ConcurrencyUnavailable` when no task can be had, never run unbounded.
-fn serviceWithin(r: Resolver, io: Io, gpa: Allocator, host: []const u8, port: u16, timeout: ?Io.Duration) HttpsError!?Resolver.Binding {
+fn serviceWithin(r: Resolver, gpa: Allocator, io: Io, host: []const u8, port: u16, deadline: Io.Timeout) HttpsError!?Resolver.Binding {
     if (!r.readsServices()) return null;
-    const limit = timeout orelse return serviceNow(r, io, gpa, host, port);
+    if (deadline == .none) return serviceNow(r, gpa, io, host, port);
     const Race = union(enum) {
         found: HttpsError!?Resolver.Binding,
         expired: Io.Cancelable!void,
@@ -234,16 +231,16 @@ fn serviceWithin(r: Resolver, io: Io, gpa: Allocator, host: []const u8, port: u1
         .expired => {},
     };
     // The timer first: a lookup is started only once its bound is kept.
-    race.concurrent(.expired, Io.sleep, .{ io, aegis.units.clampSpan(limit), .awake }) catch return error.ConcurrencyUnavailable;
-    race.concurrent(.found, serviceNow, .{ r, io, gpa, host, port }) catch return error.ConcurrencyUnavailable;
+    race.concurrent(.expired, Io.Timeout.sleep, .{ deadline, io }) catch return error.ConcurrencyUnavailable;
+    race.concurrent(.found, serviceNow, .{ r, gpa, io, host, port }) catch return error.ConcurrencyUnavailable;
     return switch (try race.await()) {
         .found => |result| result,
         .expired => |result| if (result) |_| error.TimedOut else |err| err,
     };
 }
 
-fn serviceNow(r: Resolver, io: Io, gpa: Allocator, host: []const u8, port: u16) HttpsError!?Resolver.Binding {
-    return r.service(io, gpa, host, port);
+fn serviceNow(r: Resolver, gpa: Allocator, io: Io, host: []const u8, port: u16) HttpsError!?Resolver.Binding {
+    return r.service(gpa, io, host, port);
 }
 
 /// Connect to the Unix socket at `path`, within `options.timeout`; the

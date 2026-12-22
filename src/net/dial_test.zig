@@ -335,11 +335,11 @@ test "an origin is dialed as it is when its endpoints fail, unless one publishes
             var d: Dns = .{ .transport = z.transport() };
             const options: Options = .{ .resolver = d.resolver(), .timeout = .fromSeconds(5) };
             const protocols: []const []const u8 = &.{"http/1.1"};
-            var plain = try dialHttps(io, gpa, "origin.test", port, .{ .protocols = protocols, .ech = false }, options);
+            var plain = try dialHttps(gpa, io, "origin.test", port, .{ .protocols = protocols, .ech = false }, options);
             plain.dialed.stream.deinit(io);
             try expect.equal(null, plain.binding);
             try expect.equal(null, plain.record);
-            try expect.failure(error.UnknownHostName, dialHttps(io, gpa, "origin.test", port, .{ .protocols = protocols, .ech = true }, options));
+            try expect.failure(error.UnknownHostName, dialHttps(gpa, io, "origin.test", port, .{ .protocols = protocols, .ech = true }, options));
         }
     }.inSim, .{});
 }
@@ -360,7 +360,7 @@ test "an endpoint's hints are dialed when its name has no address" {
             } }} }};
             var z: zone.Zone = .{ .entries = &entries };
             var d: Dns = .{ .transport = z.transport() };
-            var got = try dialHttps(io, gpa, "hinted.test", 443, .{ .protocols = &.{"http/1.1"}, .ech = false }, .{ .resolver = d.resolver(), .timeout = .fromSeconds(5) });
+            var got = try dialHttps(gpa, io, "hinted.test", 443, .{ .protocols = &.{"http/1.1"}, .ech = false }, .{ .resolver = d.resolver(), .timeout = .fromSeconds(5) });
             defer got.binding.?.deinit(gpa);
             got.dialed.stream.deinit(io);
             try testing.expectEqualStrings("nameless.test", got.record.?.target);
@@ -379,13 +379,13 @@ test "a cancel in an endpoint's lookup is the dial's, never a turn to its hints"
             fn lookup(io: Io, interface: *Resolver.Interface, host: []const u8, port: u16, family: ?IpAddress.Family, out: []IpAddress) Resolver.LookupError![]IpAddress {
                 const c: *Canceling = @alignCast(@fieldParentPtr("resolving", interface));
                 if (std.mem.eql(u8, host, "nameless.test")) return error.Canceled;
-                return c.inner.lookup(io, host, port, family, out);
+                return c.inner.lookup(io, host, port, family, out, .none);
             }
 
-            fn service(io: Io, interface: *Resolver.Interface, gpa: std.mem.Allocator, name: []const u8) Resolver.ServiceError!?Resolver.Binding {
+            fn service(gpa: std.mem.Allocator, io: Io, interface: *Resolver.Interface, name: []const u8) Resolver.ServiceError!?Resolver.Binding {
                 const c: *Canceling = @alignCast(@fieldParentPtr("resolving", interface));
                 const inner = c.inner.interface.?;
-                return inner.serviceFn.?(io, inner, gpa, name);
+                return inner.serviceFn.?(gpa, io, inner, name);
             }
         };
 
@@ -404,7 +404,7 @@ test "a cancel in an endpoint's lookup is the dial's, never a turn to its hints"
             var z: zone.Zone = .{ .entries = &entries };
             var d: Dns = .{ .transport = z.transport() };
             var canceling: Canceling = .{ .inner = d.resolver() };
-            try expect.failure(error.Canceled, dialHttps(io, gpa, "hinted.test", 443, .{ .protocols = &.{"http/1.1"}, .ech = false }, .{ .resolver = .{ .interface = &canceling.resolving }, .timeout = .fromSeconds(5) }));
+            try expect.failure(error.Canceled, dialHttps(gpa, io, "hinted.test", 443, .{ .protocols = &.{"http/1.1"}, .ech = false }, .{ .resolver = .{ .interface = &canceling.resolving }, .timeout = .fromSeconds(5) }));
         }
     }.inSim, .{});
 }

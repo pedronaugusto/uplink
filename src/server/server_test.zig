@@ -2037,7 +2037,7 @@ test "a query goes as an HTTP POST and its answer comes back with the query's id
             var doh: Doh = .{ .client = &client, .url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/dns-query", .{listener.socket.address.getPort()}) };
             var d: Dns = .{ .transport = doh.transport() };
             var out: [4]Io.net.IpAddress = undefined;
-            const got = try d.resolver().lookup(io, "doh.test", 443, .ip4, &out);
+            const got = try d.resolver().lookup(io, "doh.test", 443, .ip4, &out, .none);
             try expect.equal(1, got.len);
             try expect.equalSlices(u8, &.{ 198, 51, 100, 7 }, &got[0].ip4.bytes);
         }

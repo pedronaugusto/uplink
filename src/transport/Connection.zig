@@ -292,7 +292,7 @@ fn openOnce(ctx: *Context, io: Io, route: Context.Route, options: OpenOptions, a
     else if (ctx.dial.unix_socket) |path|
         dial.dialUnix(io, path, dial_options)
     else if (route.secure and proxy == null) found: {
-        const d = try dial.dialHttps(io, ctx.gpa, first_host, first_port, .{ .protocols = protocols, .ech = ctx.tls.ech != .off and ech == .published }, dial_options);
+        const d = try dial.dialHttps(ctx.gpa, io, first_host, first_port, .{ .protocols = protocols, .ech = ctx.tls.ech != .off and ech == .published }, dial_options);
         binding = d.binding;
         record = d.record;
         break :found d.dialed;
@@ -1373,10 +1373,10 @@ fn socksTunnel(conn: *Connection, proxy: Proxy, started: Io.Timestamp) OpenError
 fn socksLookup(conn: *Connection, ipv4: bool, until: ?Io.Timestamp) OpenError!Io.net.IpAddress {
     const io = conn.io;
     var storage: [reactor.net.max_addresses]Io.net.IpAddress = undefined;
-    const timeout: ?Io.Duration = if (until) |u| Io.Clock.awake.now(io).durationTo(u) else null;
-    if (timeout) |t| if (span.spent(t)) return conn.timedOutOpen();
-    // Resolver.lookupWithin's contract returns the part of `out` it wrote; a resolver is any implementor's, behind a function pointer
-    const addresses = conn.ctx.resolve().lookupWithin(io, conn.route.host(), conn.route.port, if (ipv4) .ip4 else null, &storage, timeout) catch |err| return switch (err) {
+    if (until) |u| if (span.spent(Io.Clock.awake.now(io).durationTo(u))) return conn.timedOutOpen();
+    const timeout: Io.Timeout = if (until) |u| .{ .deadline = .{ .raw = u, .clock = .awake } } else .none;
+    // Resolver.lookup's contract returns the part of `out` it wrote; a resolver is any implementor's, behind a function pointer
+    const addresses = conn.ctx.resolve().lookup(io, conn.route.host(), conn.route.port, if (ipv4) .ip4 else null, &storage, timeout) catch |err| return switch (err) {
         error.Canceled => error.Canceled,
         error.ConcurrencyUnavailable => error.ConcurrencyUnavailable,
         error.TimedOut => conn.timedOutOpen(),
