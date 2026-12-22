@@ -208,7 +208,7 @@ fn write(carrier: *Connection.Carrier, io: Io, header: []const u8, data: []const
     return n;
 }
 
-fn awaitReadable(carrier: *Connection.Carrier, io: Io, timeout: Io.Duration) Io.Cancelable!Timed.Readiness {
+fn awaitReadable(carrier: *Connection.Carrier, io: Io, timeout: Io.Timeout) Io.Cancelable!Timed.Readiness {
     return of(carrier).stream.awaitReadable(io, timeout);
 }
 

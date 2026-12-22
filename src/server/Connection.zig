@@ -86,7 +86,7 @@ fn awaitRequest(c: *Connection, first: bool) bool {
     // An idle connection past its time is closed cleanly where the `Io`
     // can wait without a deadline that aborts the socket: a FIN, not a
     // reset that could take the last response's bytes with it.
-    if (s.options.timeouts.idle) |idle| switch (c.socket.awaitReadable(io, idle) catch |err| switch (err) {
+    if (s.options.timeouts.idle) |idle| switch (c.socket.awaitReadable(io, span.within(idle)) catch |err| switch (err) {
         // The task serving the connection was canceled: it ends here.
         error.Canceled => {
             _ = s.setIdle(io, &c.socket.entry, false);

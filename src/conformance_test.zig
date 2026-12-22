@@ -218,10 +218,10 @@ fn wsEcho(io: Io, request: *Request, response: *Response) anyerror!void {
     ws.accept(&accepted, testing.allocator, io, request, response, .{}) catch return;
     defer accepted.deinit();
     while (true) {
-        const message = accepted.conn.readMessage(io, testing.allocator, .limited(1 << 20)) catch return;
-        const kind, const bytes = message orelse return;
-        defer testing.allocator.free(bytes);
-        try accepted.conn.send(io, kind, bytes);
+        const next = accepted.conn.readMessage(testing.allocator, io, .limited(1 << 20)) catch return;
+        const message = next orelse return;
+        defer testing.allocator.free(message.bytes);
+        try accepted.conn.send(io, message.kind, message.bytes);
     }
 }
 
@@ -241,9 +241,9 @@ test "WebSocket by an HTTP/1.1 Upgrade and by an HTTP/2 extended CONNECT: a mess
         defer opened.deinit(io);
         try testing.expect((opened.stream.carrier == .stream) == (http2 != .off));
         try opened.conn.send(io, .text, "hello");
-        _, const back = (try opened.conn.readMessage(io, gpa, .limited(1 << 10))).?;
-        defer gpa.free(back);
-        try testing.expectEqualStrings("hello", back);
+        const back = (try opened.conn.readMessage(gpa, io, .limited(1 << 10))).?;
+        defer gpa.free(back.bytes);
+        try testing.expectEqualStrings("hello", back.bytes);
     }
 }
 
@@ -453,7 +453,7 @@ test "a reverse proxy passes a request on, and an upgrade's bytes both ways" {
     try ws.connect(&opened, &client, gpa, io, front.url(&buf, "ws", "/ws"), .{});
     defer opened.deinit(io);
     try opened.conn.send(io, .text, "both ways");
-    _, const back = (try opened.conn.readMessage(io, gpa, .limited(1 << 10))).?;
-    defer gpa.free(back);
-    try testing.expectEqualStrings("both ways", back);
+    const back = (try opened.conn.readMessage(gpa, io, .limited(1 << 10))).?;
+    defer gpa.free(back.bytes);
+    try testing.expectEqualStrings("both ways", back.bytes);
 }

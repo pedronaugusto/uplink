@@ -111,9 +111,9 @@ pub const Transport = struct {
     writer: *Io.Writer,
     /// Push what was written to the peer.
     flushFn: *const fn (t: *Transport, io: Io) Io.Writer.Error!void,
-    /// Wait up to the duration for something to read, without ending the
-    /// stream when nothing comes.
-    readableFn: *const fn (t: *Transport, io: Io, timeout: Io.Duration) Io.Cancelable!Timed.Readiness,
+    /// Wait up to `timeout`, or with `.none` for as long as it takes, for
+    /// something to read, without ending the stream when nothing comes.
+    readableFn: *const fn (t: *Transport, io: Io, timeout: Io.Timeout) Io.Cancelable!Timed.Readiness,
     /// Whether the stream's read or write failed for a cancelation, after
     /// the reader or writer reported a failure.
     canceledFn: *const fn (t: *Transport) bool,
@@ -205,7 +205,7 @@ pub fn init(gpa: Allocator, role: Role, transport: Transport, options: Options, 
 /// to a reader that just reads.
 pub fn keepsPingInterval(c: *Conn, io: Io) error{ ConcurrencyUnavailable, Canceled }!void {
     if (c.options.ping_interval == null) return;
-    if (try c.transport.readableFn(&c.transport, io, .zero) == .unbounded) return error.ConcurrencyUnavailable;
+    if (try c.transport.readableFn(&c.transport, io, span.within(.zero)) == .unbounded) return error.ConcurrencyUnavailable;
 }
 
 /// Free what the connection holds. The stream under it is its owner's to
@@ -282,16 +282,30 @@ pub fn next(c: *Conn, io: Io, buffer: []u8) ReadError!?*Message {
     }
 }
 
-/// The next message whole, at most `limit` bytes, in `gpa`; null once the
-/// peer closed.
-pub fn readMessage(c: *Conn, io: Io, gpa: Allocator, limit: Io.Limit) (ReadError || error{StreamTooLong})!?struct { Kind, []u8 } {
+/// A message read whole.
+pub const WholeMessage = struct {
+    kind: Kind,
+    /// Its payload, decompressed: the caller's to free.
+    bytes: []u8,
+};
+
+/// Why `readMessage` failed.
+pub const ReadMessageError = ReadError || error{
+    /// The message is longer than the limit given. The connection goes on:
+    /// what is left of it is skipped by the next read.
+    StreamTooLong,
+};
+
+/// The next message whole, at most `limit` bytes, its bytes in `gpa`; null
+/// once the peer closed.
+pub fn readMessage(c: *Conn, gpa: Allocator, io: Io, limit: Io.Limit) ReadMessageError!?WholeMessage {
     const m = try c.next(io, &c.read_buffer) orelse return null;
     const bytes = m.reader().allocRemaining(gpa, limit) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.StreamTooLong => error.StreamTooLong,
         error.ReadFailed => c.readError(),
     };
-    return .{ m.kind, bytes };
+    return .{ .kind = m.kind, .bytes = bytes };
 }
 
 /// Why the message's reader failed, which says `error.ReadFailed` alone.
@@ -357,9 +371,8 @@ fn bound(c: *Conn, io: Io) void {
 /// has left.
 fn waitForFrame(c: *Conn, io: Io) ReadError!void {
     if (c.close_by) |until| {
-        const left = Io.Clock.awake.now(io).durationTo(until);
-        if (span.spent(left)) return error.TimedOut;
-        return switch (try c.transport.readableFn(&c.transport, io, left)) {
+        if (!span.before(Io.Clock.awake.now(io), until)) return error.TimedOut;
+        return switch (try c.transport.readableFn(&c.transport, io, .{ .deadline = .{ .raw = until, .clock = .awake } })) {
             .ready => {},
             .timed_out => error.TimedOut,
             // Never left to read unbounded.
@@ -370,13 +383,13 @@ fn waitForFrame(c: *Conn, io: Io) ReadError!void {
     // An `Io` that cannot wait a bounded time is refused, never left to
     // just read (`keepsPingInterval` refused it at the start where it could
     // tell).
-    switch (try c.transport.readableFn(&c.transport, io, interval)) {
+    switch (try c.transport.readableFn(&c.transport, io, span.within(interval))) {
         .ready => return,
         .unbounded => return error.ConcurrencyUnavailable,
         .timed_out => {},
     }
     c.ping(io, "") catch |err| return answerFailed(err);
-    switch (try c.transport.readableFn(&c.transport, io, interval)) {
+    switch (try c.transport.readableFn(&c.transport, io, span.within(interval))) {
         .ready => return,
         .unbounded => return error.ConcurrencyUnavailable,
         .timed_out => {},

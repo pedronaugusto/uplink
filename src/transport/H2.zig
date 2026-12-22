@@ -446,11 +446,11 @@ pub const Stream = struct {
     /// Wait up to `timeout` for data, the stream's end or its failure,
     /// which the next read finds; a wait that times out leaves the stream
     /// and the connection as they were.
-    pub fn awaitReadable(st: *Stream, io: Io, timeout: Io.Duration) Io.Cancelable!Timed.Readiness {
+    pub fn awaitReadable(st: *Stream, io: Io, timeout: Io.Timeout) Io.Cancelable!Timed.Readiness {
         const h = st.h2;
         var held = h.shared.acquire(io) catch return error.Canceled;
         defer held.deinit(io);
-        const until: Wait = .by(span.after(Io.Clock.awake.now(io), timeout));
+        const until: Wait = .by(span.ending(io, timeout));
         while (st.recv_len == 0 and !st.recv_end) {
             h.failed(st, held.value()) catch return .ready;
             h.pump(io, &held, until) catch |err| switch (err) {
@@ -734,9 +734,9 @@ fn readFrame(h: *H2, io: Io, wait: Wait) Error!struct { h2.Head, []const u8 } {
     // cancelation or time: either leaves the connection whole for the
     // other streams.
     while (r.bufferedLen() < h2.head_len) {
-        const left: Io.Duration = if (wait.end) |t| Io.Clock.awake.now(io).durationTo(t) else idle_wait;
-        if (span.spent(left)) return error.TimedOut;
-        switch (conn.awaitReadable(io, left) catch return error.Canceled) {
+        if (wait.end) |t| if (!span.before(Io.Clock.awake.now(io), t)) return error.TimedOut;
+        const quiet: Io.Timeout = if (wait.end) |t| .{ .deadline = .{ .raw = t, .clock = .awake } } else span.within(idle_wait);
+        switch (conn.awaitReadable(io, quiet) catch return error.Canceled) {
             .ready, .unbounded => break,
             .timed_out => if (wait.end != null) return error.TimedOut,
         }

@@ -108,14 +108,15 @@ pub const Readiness = enum {
     unbounded,
 };
 
-/// Wait up to `timeout` for `endpoint` to have something to read, reading
-/// it into `r`'s empty buffer, without a deadline that ends the socket
-/// when nothing comes: a wait that times out leaves the socket as it was.
-pub fn awaitReadable(io: Io, endpoint: Endpoint, r: *Io.Reader, timeout: Io.Duration) Io.Cancelable!Readiness {
+/// Wait up to `timeout`, or with `.none` for as long as it takes, for
+/// `endpoint` to have something to read, reading it into `r`'s empty buffer,
+/// without a deadline that ends the socket when nothing comes: a wait that
+/// times out leaves the socket as it was.
+pub fn awaitReadable(io: Io, endpoint: Endpoint, r: *Io.Reader, timeout: Io.Timeout) Io.Cancelable!Readiness {
     if (r.seek != r.end) return .ready;
     r.seek = 0;
     r.end = 0;
-    const bound = aegis.units.clampTimeout(.{ .duration = .{ .raw = timeout, .clock = .awake } });
+    const bound = aegis.units.clampTimeout(timeout);
     const handle = switch (endpoint) {
         .socket => |s| s.get().socket.handle,
         .pipe => |f| {
@@ -154,13 +155,13 @@ pub fn awaitReadable(io: Io, endpoint: Endpoint, r: *Io.Reader, timeout: Io.Dura
 /// finds it. `unbounded` is left for what nothing can look at so, a named
 /// pipe outside a runtime.
 pub fn look(io: Io, endpoint: Endpoint, r: *Io.Reader) Io.Cancelable!Readiness {
-    const found = try awaitReadable(io, endpoint, r, .zero);
+    const found = try awaitReadable(io, endpoint, r, span.within(.zero));
     if (found != .unbounded) return found;
     const handle = switch (endpoint) {
         .socket => |s| s.get().socket.handle,
         .pipe => return .unbounded,
     };
-    reactor.wait(io, .{ .readable = handle }, .{ .duration = .{ .raw = .zero, .clock = .awake } }) catch |err| return switch (err) {
+    reactor.wait(io, .{ .readable = handle }, span.within(.zero)) catch |err| return switch (err) {
         error.Timeout => .timed_out,
         error.Canceled => error.Canceled,
         error.Unsupported, error.Unexpected => .unbounded,
@@ -368,7 +369,7 @@ test "a look finds what came, and the end, on an Io that cannot bound a read" {
     r.end = 0;
     try expect.equal(Readiness.timed_out, try look(io, endpoint, &r));
     // A wait is refused still: only a look needs no time kept.
-    try expect.equal(Readiness.unbounded, try awaitReadable(io, endpoint, &r, .zero));
+    try expect.equal(Readiness.unbounded, try awaitReadable(io, endpoint, &r, span.within(.zero)));
 
     const wrote = try base.operate(Endpoint.ofSocket(server).writeOp("", &.{"later"}, 1));
     try expect.equal(@as(usize, 5), try Endpoint.writeCount(wrote));

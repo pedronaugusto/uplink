@@ -247,7 +247,7 @@ pub fn remote(c: *Socket) ?Io.net.IpAddress {
 
 /// Wait up to `timeout` for the peer to send something; the wait ends
 /// nothing when nothing comes.
-pub fn awaitReadable(c: *Socket, io: Io, timeout: Io.Duration) Io.Cancelable!Timed.Readiness {
+pub fn awaitReadable(c: *Socket, io: Io, timeout: Io.Timeout) Io.Cancelable!Timed.Readiness {
     c.adopt(io);
     if (c.reader().bufferedLen() != 0) return .ready;
     return Timed.awaitReadable(io, c.stream.borrow().*, &c.input.interface, timeout);

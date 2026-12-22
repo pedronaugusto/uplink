@@ -14,6 +14,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `gpa` stands before `io` in `net.Resolver.service`, `net.Resolver.Interface.serviceFn`, `net.Dns.https` (`Dns.https`) and `net.dial.dialHttps`. What `net.Dns.https` fails with is `net.Dns.HttpsError`.
 - `server.Routes` takes the type of its handlers' context before the table, and each handler takes a context first: `Routes(*App, table)`, or `Routes(void, table)` for handlers that need none, which keep their parameters. It is a value, made with `init(context)`, whose `handler` the server is given; `server.Routes.handler` takes that value and `server.Routes.serve` does not exist.
 - `Response.fromStored`, `Response.storeInto`, `Response.releaseHead`, `Response.release`, `Response.releaseShared`, `Response.fromStream`, `Response.StoredOptions` and `Response.StreamOptions` are not declared: they were the client's own. `Response.deinit` releases a response.
+- `Upgraded.awaitReadable`, `server.Response.Hijacked.awaitReadable` and `ws.Conn.Transport.readableFn` take an `Io.Timeout` in place of an `Io.Duration`: write `.{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } }` for `.fromSeconds(1)`. A deadline is one too, and `.none` waits until something comes.
+- `ws.Conn.readMessage` takes `gpa` before `io`, and what it returns has a name: `ws.Conn.WholeMessage`, with the fields `kind` and `bytes`. What it fails with is `ws.Conn.ReadMessageError`.
 
 ### Added
 

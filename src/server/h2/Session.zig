@@ -734,11 +734,11 @@ pub const Stream = struct {
 
     /// Wait up to `timeout` for data, the stream's end or its reset; the
     /// wait ends nothing when nothing comes.
-    pub fn awaitReadable(st: *Stream, io: Io, timeout: Io.Duration) Io.Cancelable!Timed.Readiness {
+    pub fn awaitReadable(st: *Stream, io: Io, timeout: Io.Timeout) Io.Cancelable!Timed.Readiness {
         const s = st.session;
         var held = try s.shared.acquire(io);
         defer held.deinit(io);
-        const until: Io.Timeout = .{ .deadline = .{ .raw = span.after(Io.Clock.awake.now(io), timeout), .clock = .awake } };
+        const until = aegis.units.clampTimeout(timeout).toDeadline(io);
         while (st.recv_len == 0 and !st.recv_end and st.reset_code == null and !held.value().closed) {
             s.awaitChange(io, &held, until) catch |err| switch (err) {
                 error.TimedOut => return .timed_out,

@@ -2799,7 +2799,7 @@ test "a client that reads no answer to what it sends has its connection ended, h
 /// its body unread, once some of it has come.
 fn echoOrNotFound(io: Io, request: *Request, response: *Response) anyerror!void {
     if (std.mem.eql(u8, request.path, "/echo")) return h2Echo(io, request, response);
-    _ = try request.stream.?.awaitReadable(io, .fromSeconds(1));
+    _ = try request.stream.?.awaitReadable(io, .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } });
     try io.sleep(.fromMilliseconds(5), .awake);
     response.status = .not_found;
     try response.send(io, "");

@@ -279,7 +279,7 @@ pub fn dialUnix(io: Io, path: []const u8, options: Options) DialError!Dialed {
 /// waiting for a free instance of a busy one within `options.timeout`;
 /// the socket options do not apply. Elsewhere `NamedPipeUnsupported`.
 pub fn dialPipe(io: Io, path: []const u8, options: Options) DialError!Dialed {
-    const timeout: Io.Timeout = if (options.timeout) |t| aegis.units.clampTimeout(.{ .duration = .{ .raw = t, .clock = .awake } }) else .none;
+    const timeout: Io.Timeout = if (options.timeout) |t| span.within(t) else .none;
     var file = reactor.net.connectPipe(io, path, .{ .timeout = timeout }) catch |err| return switch (err) {
         error.Canceled => error.Canceled,
         error.NamedPipeUnsupported => error.NamedPipeUnsupported,

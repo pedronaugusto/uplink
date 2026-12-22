@@ -25,6 +25,21 @@ pub fn after(from: Io.Timestamp, d: Io.Duration) Io.Timestamp {
     return from.addDuration(aegis.units.clampSpan(d));
 }
 
+/// A wait of `d`, on the awake clock.
+pub fn within(d: Io.Duration) Io.Timeout {
+    return aegis.units.clampTimeout(.{ .duration = .{ .raw = d, .clock = .awake } });
+}
+
+/// When a wait of `timeout` that starts now ends, on the awake clock; null
+/// for one with no end.
+pub fn ending(io: Io, timeout: Io.Timeout) ?Io.Timestamp {
+    return switch (timeout) {
+        .none => null,
+        .duration => |d| after(Io.Clock.awake.now(io), d.raw),
+        .deadline => |d| if (d.clock == .awake) d.raw else after(Io.Clock.awake.now(io), d.durationFromNow(io).raw),
+    };
+}
+
 /// How long ago `from` was, on the awake clock it was read from: zero when
 /// the clock stepped back since.
 pub fn since(io: Io, from: Io.Timestamp) Io.Duration {
@@ -71,6 +86,21 @@ test "a moment after any span is no earlier than its start, and never overflows"
     try expect.equal(now, after(now, .fromNanoseconds(std.math.minInt(i96))));
     try expect.equal(Io.Timestamp.fromNanoseconds(now.nanoseconds + 250 * std.time.ns_per_ms), after(now, .fromMilliseconds(250)));
     try expect.equal(longest, after(now, .max));
+}
+
+test "a wait ends its span from now, at its deadline whatever its clock, or never" {
+    const shakedown = @import("shakedown");
+    var clock: shakedown.Clock = .init(std.testing.io, .{});
+    const io = clock.io();
+    const now = Io.Clock.awake.now(io);
+    try expect.equal(null, ending(io, .none));
+    try expect.equal(after(now, .fromSeconds(2)), ending(io, within(.fromSeconds(2))).?);
+    try expect.equal(after(now, .max), ending(io, within(.max)).?);
+    try expect.equal(now, ending(io, within(.fromSeconds(-1))).?);
+    for ([_]Io.Clock{ .awake, .real, .boot }) |which| {
+        const at: Io.Timeout = .{ .deadline = .{ .raw = after(which.now(io), .fromSeconds(3)), .clock = which } };
+        try expect.equal(after(now, .fromSeconds(3)), ending(io, at).?);
+    }
 }
 
 test "spans compare and add as they are, a sum held to what one span may be" {

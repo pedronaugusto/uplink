@@ -691,7 +691,7 @@ fn fromStream(run: *const Run, io: Io, h: *H2, st: *H2.Stream) error{OutOfMemory
 /// else the server's final answer, sent before the body, which then is
 /// never sent and the connection never reused.
 pub fn awaitContinue(run: *Run, io: Io, conn: *Connection) Error!?Response {
-    if (!try conn.readable(io, run.shared.options.expect_continue_timeout)) return null;
+    if (!try conn.readable(io, span.within(run.shared.options.expect_continue_timeout))) return null;
     var interim = try run.receive(io, conn, true);
     if (interim.status == .@"continue") {
         // The head is given back and nothing else: the connection stays with

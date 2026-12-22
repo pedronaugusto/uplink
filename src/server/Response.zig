@@ -428,8 +428,8 @@ fn sendWhole(r: *Response, body: []const u8) Error!void {
 /// A connection taken over by the handler, after a `101` or a `2xx` to a
 /// `CONNECT`: the head goes out as set, and the handler speaks the new
 /// protocol on the reader and writer until it returns, when the server
-/// closes the connection. No server timeout bounds it any more: the
-/// protocol keeps its own.
+/// closes the connection. No server timeout bounds it: the protocol keeps
+/// its own.
 pub const Hijacked = struct {
     reader: *Io.Reader,
     writer: *Io.Writer,
@@ -445,9 +445,9 @@ pub const Hijacked = struct {
         return h.socket.flush();
     }
 
-    /// Wait up to `timeout` for the peer to send something; the wait ends
-    /// nothing when nothing comes.
-    pub fn awaitReadable(h: Hijacked, io: Io, timeout: Io.Duration) Io.Cancelable!Timed.Readiness {
+    /// Wait up to `timeout`, or with `.none` for as long as it takes, for
+    /// the peer to send something; the wait ends nothing when nothing comes.
+    pub fn awaitReadable(h: Hijacked, io: Io, timeout: Io.Timeout) Io.Cancelable!Timed.Readiness {
         if (h.stream) |st| return st.awaitReadable(io, timeout);
         return h.socket.awaitReadable(io, timeout);
     }

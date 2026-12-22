@@ -59,10 +59,10 @@ fn echo(io: Io, request: *Request, response: *Response) anyerror!void {
     ws.accept(&accepted, testing.allocator, io, request, response, options) catch return;
     defer accepted.deinit();
     while (true) {
-        const message = accepted.conn.readMessage(io, testing.allocator, .limited(1 << 24)) catch return;
-        const kind, const bytes = message orelse return;
-        defer testing.allocator.free(bytes);
-        try accepted.conn.send(io, kind, bytes);
+        const next = accepted.conn.readMessage(testing.allocator, io, .limited(1 << 24)) catch return;
+        const message = next orelse return;
+        defer testing.allocator.free(message.bytes);
+        try accepted.conn.send(io, message.kind, message.bytes);
     }
 }
 
@@ -75,12 +75,12 @@ fn pinged(io: Io, request: *Request, response: *Response) anyerror!void {
     try ws.accept(&accepted, testing.allocator, io, request, response, .{ .conn = .{ .ping_interval = .fromSeconds(1) } });
     defer accepted.deinit();
     while (true) {
-        const message = accepted.conn.readMessage(io, testing.allocator, .limited(1 << 16)) catch |err| {
+        const next = accepted.conn.readMessage(testing.allocator, io, .limited(1 << 16)) catch |err| {
             pinged_end = err;
             return;
         };
-        _, const bytes = message orelse return;
-        testing.allocator.free(bytes);
+        const message = next orelse return;
+        testing.allocator.free(message.bytes);
     }
 }
 
@@ -292,10 +292,10 @@ test "messages of every kind and size come back whole, compressed or not" {
                 for (big, 0..) |*b, i| b.* = @truncate(i % 251);
                 for ([_]struct { ws.Conn.Kind, []const u8 }{ .{ .text, "hello, κόσμε" }, .{ .binary, big }, .{ .text, "" }, .{ .binary, big[0..126] }, .{ .binary, big[0..65536] } }) |case| {
                     try opened.conn.send(io, case[0], case[1]);
-                    const kind, const back = (try opened.conn.readMessage(io, gpa, .limited(1 << 24))).?;
-                    defer gpa.free(back);
-                    try expect.equal(case[0], kind);
-                    try expect.equalSlices(u8, case[1], back);
+                    const back = (try opened.conn.readMessage(gpa, io, .limited(1 << 24))).?;
+                    defer gpa.free(back.bytes);
+                    try expect.equal(case[0], back.kind);
+                    try expect.equalSlices(u8, case[1], back.bytes);
                 }
                 // In pieces, a ping between them.
                 var piece_buf: [64]u8 = undefined;
@@ -303,11 +303,11 @@ test "messages of every kind and size come back whole, compressed or not" {
                 for (0..50) |i| try mw.interface.print("piece {d}; ", .{i});
                 try opened.conn.ping(io, "between");
                 try mw.end();
-                const kind, const back = (try opened.conn.readMessage(io, gpa, .limited(1 << 24))).?;
-                defer gpa.free(back);
-                try expect.equal(ws.Conn.Kind.text, kind);
-                try testing.expect(std.mem.startsWith(u8, back, "piece 0; piece 1; "));
-                try testing.expect(std.mem.endsWith(u8, back, "piece 49; "));
+                const back = (try opened.conn.readMessage(gpa, io, .limited(1 << 24))).?;
+                defer gpa.free(back.bytes);
+                try expect.equal(ws.Conn.Kind.text, back.kind);
+                try testing.expect(std.mem.startsWith(u8, back.bytes, "piece 0; piece 1; "));
+                try testing.expect(std.mem.endsWith(u8, back.bytes, "piece 49; "));
                 try opened.conn.close(io, wire.ws.Close.normal, "done");
                 try expect.equal(wire.ws.Close.normal, opened.conn.peer_close.?.code);
             }
@@ -559,7 +559,7 @@ const Failed = struct {
         return error.WriteFailed;
     }
 
-    fn readable(_: *ws.Conn.Transport, _: Io, _: Io.Duration) Io.Cancelable!@import("net/Timed.zig").Readiness {
+    fn readable(_: *ws.Conn.Transport, _: Io, _: Io.Timeout) Io.Cancelable!@import("net/Timed.zig").Readiness {
         return .ready;
     }
 
@@ -598,9 +598,9 @@ test "the client opens a WebSocket over HTTP/2 when the server takes an extended
             for ([_]*ws.Opened{ &first, &second }) |o| {
                 for ([_][]const u8{ "hello over h2", big }) |payload| {
                     try o.conn.send(io, .binary, payload);
-                    _, const back = (try o.conn.readMessage(io, gpa, .limited(1 << 24))).?;
-                    defer gpa.free(back);
-                    try expect.equalSlices(u8, payload, back);
+                    const back = (try o.conn.readMessage(gpa, io, .limited(1 << 24))).?;
+                    defer gpa.free(back.bytes);
+                    try expect.equalSlices(u8, payload, back.bytes);
                 }
             }
             try first.conn.close(io, wire.ws.Close.normal, "done");
@@ -615,9 +615,9 @@ test "the client opens a WebSocket over HTTP/2 when the server takes an extended
             defer upgraded.deinit(io);
             try testing.expect(upgraded.stream.carrier == .conn);
             try upgraded.conn.send(io, .text, "hello over 1.1");
-            _, const back = (try upgraded.conn.readMessage(io, gpa, .limited(1 << 10))).?;
-            defer gpa.free(back);
-            try testing.expectEqualStrings("hello over 1.1", back);
+            const back = (try upgraded.conn.readMessage(gpa, io, .limited(1 << 10))).?;
+            defer gpa.free(back.bytes);
+            try testing.expectEqualStrings("hello over 1.1", back.bytes);
         }
     }.inSim, .{});
 }
@@ -700,9 +700,9 @@ test "a message that runs out of memory sends nothing, and the next is read whol
         to.role = .server;
         to.deflate = deflate;
         for ([_][]const u8{ "before", content[0..200] }) |want| {
-            _, const got = (try to.readMessage(io, gpa, .limited(1 << 10))).?;
-            defer gpa.free(got);
-            try expect.equalSlices(u8, want, got);
+            const got = (try to.readMessage(gpa, io, .limited(1 << 10))).?;
+            defer gpa.free(got.bytes);
+            try expect.equalSlices(u8, want, got.bytes);
         }
     }
 }
@@ -763,11 +763,11 @@ test "a whole message too long for its limit leaves the connection reading the n
     var frames: Frames = .{ .reader = undefined };
     const conn = frames.open(&bytes);
     defer conn.deinit();
-    try expect.failure(error.StreamTooLong, conn.readMessage(io, testing.allocator, .limited(10)));
-    const kind, const payload = (try conn.readMessage(io, testing.allocator, .limited(10))).?;
-    defer testing.allocator.free(payload);
-    try expect.equal(ws.Conn.Kind.text, kind);
-    try testing.expectEqualStrings("hi", payload);
+    try expect.failure(error.StreamTooLong, conn.readMessage(testing.allocator, io, .limited(10)));
+    const message = (try conn.readMessage(testing.allocator, io, .limited(10))).?;
+    defer testing.allocator.free(message.bytes);
+    try expect.equal(ws.Conn.Kind.text, message.kind);
+    try testing.expectEqualStrings("hi", message.bytes);
 }
 
 test "a compressed message may hold final blocks, at its end or before it, and the next keeps their history" {
@@ -786,9 +786,9 @@ test "a compressed message may hold final blocks, at its end or before it, and t
     defer conn.deinit();
     conn.deflate = .{};
     for (want) |text| {
-        _, const got = (try conn.readMessage(io, gpa, .limited(64))).?;
-        defer gpa.free(got);
-        try testing.expectEqualStrings(text, got);
+        const got = (try conn.readMessage(gpa, io, .limited(64))).?;
+        defer gpa.free(got.bytes);
+        try testing.expectEqualStrings(text, got.bytes);
     }
     // The same a byte at a time, the decoder's output full at every one.
     var single: Frames = .{ .reader = undefined };

@@ -144,7 +144,7 @@ fn flushAccepted(t: *Conn.Transport, _: Io) Io.Writer.Error!void {
     return acceptedOf(t).stream.flush();
 }
 
-fn readableAccepted(t: *Conn.Transport, io: Io, timeout: Io.Duration) Io.Cancelable!Timed.Readiness {
+fn readableAccepted(t: *Conn.Transport, io: Io, timeout: Io.Timeout) Io.Cancelable!Timed.Readiness {
     return acceptedOf(t).stream.awaitReadable(io, timeout);
 }
 
@@ -371,7 +371,7 @@ fn flushOpened(t: *Conn.Transport, io: Io) Io.Writer.Error!void {
     openedOf(t).stream.flush(io) catch return error.WriteFailed;
 }
 
-fn readableOpened(t: *Conn.Transport, io: Io, timeout: Io.Duration) Io.Cancelable!Timed.Readiness {
+fn readableOpened(t: *Conn.Transport, io: Io, timeout: Io.Timeout) Io.Cancelable!Timed.Readiness {
     return openedOf(t).stream.awaitReadable(io, timeout);
 }
 

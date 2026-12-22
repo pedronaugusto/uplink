@@ -191,7 +191,7 @@ pub const Carrier = struct {
         /// `header`, every slice of `data` but the last, and the last
         /// `splat` times, whole: the bytes moved.
         write: *const fn (c: *Carrier, io: Io, header: []const u8, data: []const []const u8, splat: usize, deadline: ?Io.Timestamp) Error!usize,
-        awaitReadable: *const fn (c: *Carrier, io: Io, timeout: Io.Duration) Io.Cancelable!Timed.Readiness,
+        awaitReadable: *const fn (c: *Carrier, io: Io, timeout: Io.Timeout) Io.Cancelable!Timed.Readiness,
         /// As `Connection.look`: what came for the stream while nobody read it.
         look: *const fn (c: *Carrier, io: Io) Io.Cancelable!Look,
         close: *const fn (c: *Carrier, io: Io) void,
@@ -617,13 +617,13 @@ pub fn look(conn: *Connection, io: Io) Io.Cancelable!Look {
 /// sends for the reader: whether something came, or the connection ended.
 /// False when the time ran out, or when the `Io` cannot wait for a bounded
 /// time, which `Expect: 100-continue` then reads as the time run out.
-pub fn readable(conn: *Connection, io: Io, timeout: Io.Duration) Io.Cancelable!bool {
+pub fn readable(conn: *Connection, io: Io, timeout: Io.Timeout) Io.Cancelable!bool {
     return try conn.awaitReadable(io, timeout) == .ready;
 }
 
 /// Wait up to `timeout` for the peer to send something, keeping it for
 /// the reader, and say what the wait found; it ends nothing.
-pub fn awaitReadable(conn: *Connection, io: Io, timeout: Io.Duration) Io.Cancelable!Timed.Readiness {
+pub fn awaitReadable(conn: *Connection, io: Io, timeout: Io.Timeout) Io.Cancelable!Timed.Readiness {
     if (!conn.shared) conn.io = io;
     if (conn.reader().bufferedLen() != 0) return .ready;
     return switch (conn.bottom) {

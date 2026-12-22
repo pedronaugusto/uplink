@@ -111,17 +111,17 @@ fn isCancel(failure: ?H2.Error) bool {
     return err == error.Canceled;
 }
 
-/// Wait up to `timeout` for the peer to send something; the wait ends
-/// nothing when nothing comes.
-pub fn awaitReadable(u: *Upgraded, io: Io, timeout: Io.Duration) Io.Cancelable!Timed.Readiness {
+/// Wait up to `timeout`, or with `.none` for as long as it takes, for the
+/// peer to send something; the wait ends nothing when nothing comes.
+pub fn awaitReadable(u: *Upgraded, io: Io, timeout: Io.Timeout) Io.Cancelable!Timed.Readiness {
     return switch (u.carrier) {
         .conn => |conn| conn.awaitReadable(io, timeout),
         .stream => |s| s.stream.awaitReadable(io, timeout),
     };
 }
 
-/// Bound no read or write by the client's timeouts any more: the protocol
-/// the stream carries keeps its own, as WebSocket does.
+/// Private: bound no read or write by the client's timeouts from here on:
+/// the protocol the stream carries keeps its own, as WebSocket does.
 pub fn unbind(u: *Upgraded) void {
     switch (u.carrier) {
         .conn => |conn| conn.unbind(),

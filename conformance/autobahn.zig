@@ -55,9 +55,9 @@ fn echo(io: Io, request: *uplink.server.Request, response: *uplink.server.Respon
 /// its report judges.
 fn pump(io: Io, conn: *ws.Conn) !void {
     while (true) {
-        const kind, const bytes = try conn.readMessage(io, std.heap.smp_allocator, .limited(64 << 20)) orelse return;
-        defer std.heap.smp_allocator.free(bytes);
-        try conn.send(io, kind, bytes);
+        const message = try conn.readMessage(std.heap.smp_allocator, io, .limited(64 << 20)) orelse return;
+        defer std.heap.smp_allocator.free(message.bytes);
+        try conn.send(io, message.kind, message.bytes);
     }
 }
 
@@ -124,10 +124,9 @@ fn caseCount(client: *uplink.Client, gpa: std.mem.Allocator, io: Io, url: []cons
     var opened: ws.Opened = undefined;
     try ws.connect(&opened, client, gpa, io, url, .{ .compression = null });
     defer opened.deinit(io);
-    const kind, const bytes = (try opened.conn.readMessage(io, gpa, .limited(64))) orelse return error.NoCount;
-    defer gpa.free(bytes);
-    _ = kind;
-    return std.fmt.parseUnsigned(usize, bytes, 10);
+    const count = (try opened.conn.readMessage(gpa, io, .limited(64))) orelse return error.NoCount;
+    defer gpa.free(count.bytes);
+    return std.fmt.parseUnsigned(usize, count.bytes, 10);
 }
 
 /// Sum the report's cases by behaviour and name the failures.
