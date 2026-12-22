@@ -2828,3 +2828,49 @@ test "a stream that moves nothing for the activity timeout is reset, and one tak
         }
     }.inSim, .{});
 }
+
+/// Handlers under way at once, and the most there were.
+const Crowd = struct {
+    var now: u32 = 0;
+    var most: u32 = 0;
+
+    fn handle(io: Io, _: *Request, response: *Response) anyerror!void {
+        now += 1;
+        defer now -= 1;
+        most = @max(most, now);
+        try io.sleep(.fromSeconds(1), .awake);
+        try response.send(io, "");
+    }
+};
+
+test "no more handlers run for a connection than the streams it may have, whatever became of their streams" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            Crowd.now = 0;
+            Crowd.most = 0;
+            const running = try Running.start(testing.allocator, .{ .h2c = .only }, .of(Crowd.handle));
+            defer running.stop();
+            var client: RawClient = undefined;
+            try client.connect(running, .{});
+            defer client.close();
+            // The client leaves each stream as soon as it has asked.
+            const get = "\x82\x84\x86\x41\x01a";
+            const h2 = RawClient.h2;
+            var id: u31 = 1;
+            for (0..150) |_| {
+                try client.frame(.headers, h2.Flags.end_headers | h2.Flags.end_stream, id, get);
+                try client.frame(.rst_stream, 0, id, "\x00\x00\x00\x08");
+                id += 2;
+            }
+            try io.sleep(.fromMilliseconds(500), .awake);
+            try expect.equal(@as(u32, 100), Crowd.now);
+            // Once they return the connection answers as before.
+            try io.sleep(.fromSeconds(1), .awake);
+            try client.frame(.headers, h2.Flags.end_headers | h2.Flags.end_stream, id, get);
+            try io.sleep(.fromMilliseconds(500), .awake);
+            try expect.equal(@as(u32, 1), Crowd.now);
+            try expect.equal(@as(u32, 100), Crowd.most);
+        }
+    }.inSim, .{});
+}

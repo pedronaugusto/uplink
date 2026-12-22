@@ -36,6 +36,8 @@ const Session = @This();
 
 socket: *Socket,
 context: *Context,
+/// The most streams answered at once, which the client is told.
+max_streams: u32,
 /// Private: the protocol state and the streams, behind the write lock.
 shared: aegis.BlockingGuarded(Shared),
 /// Private: woken when anything a stream may wait for changes.
@@ -134,6 +136,7 @@ pub fn init(context: *Context, socket: *Socket, max_concurrent: u32) Allocator.E
     return .{
         .socket = socket,
         .context = context,
+        .max_streams = max,
         .shared = .init(.{ .conn = conn, .outbox = .init(context.gpa), .scratch = scratch }),
         .memory = memory,
     };
@@ -153,6 +156,17 @@ pub fn deinit(s: *Session) void {
 pub fn find(shared: *Shared, id: u31) ?*Stream {
     for (shared.streams.items) |st| if (st.id == id) return st;
     return null;
+}
+
+/// Whether another request may be answered, under the lock: a stream counts
+/// from its head until its answer ends or its handler returns, whatever
+/// became of it with the client.
+pub fn hasRoom(s: *const Session, shared: *const Shared) bool {
+    var answering: usize = 0;
+    for (shared.streams.items) |st| if (!st.ended) {
+        answering += 1;
+    };
+    return answering < s.max_streams;
 }
 
 /// Where frames are encoded, under the lock.

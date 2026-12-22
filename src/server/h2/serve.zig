@@ -280,9 +280,10 @@ fn startStream(session: *Session, shared: *Session.Shared, id: u31, fields: []co
     const gpa = session.context.gpa;
     const pool = &session.context.buffers;
     const io = session.socket.io;
-    const class = BufferPool.Class.fitting(h2.message.copySize(fields) + 1024) orelse {
-        // A head too large to keep is refused, and the connection goes on;
-        // a refusal the outbox cannot take ends it.
+    // A stream past those answered at once is refused, and so is a head too
+    // large to keep; the connection goes on.
+    const class = (if (session.hasRoom(shared)) BufferPool.Class.fitting(h2.message.copySize(fields) + 1024) else null) orelse {
+        // A refusal the outbox cannot take ends the connection.
         shared.conn.reset(Session.out(shared), id, .refused_stream) catch {
             shared.closed = true;
         };
