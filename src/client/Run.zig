@@ -50,11 +50,17 @@ const Run = @This();
 shared: *Shared,
 /// The request as the caller gave it.
 request: Request,
-/// What the next attempt sends: a redirect may change all three.
+/// What the next attempt sends: a redirect may change all of it.
 method: Method,
+/// The caller's fields that still go: past a redirect off the first origin
+/// none that carry its credentials, and past one that turned the request
+/// into a GET none that describe a body.
+headers: []const std.http.Header,
 body: Request.Body,
 url: url_mod.Url,
 url_text: []const u8,
+/// Private: where `headers` lives once a redirect dropped some of them.
+kept_headers: []std.http.Header = &.{},
 /// Private: where `url_text` lives once a redirect was followed.
 url_buffer: BufferPool.Buffer = &.{},
 /// On the awake clock.
@@ -66,13 +72,9 @@ attempts: u8 = 0,
 /// Attempts made at the current URL, for `retries.max_attempts`.
 tries: u8 = 1,
 hops: u8 = 0,
-/// Set once a redirect left the first origin: the caller's credentials,
-/// its own `Authorization`, `Cookie` and `Proxy-Authorization` and
-/// `request.auth`, are no longer sent.
+/// Set once a redirect left the first origin: `request.auth` is no longer
+/// sent.
 left_origin: bool = false,
-/// Set once a redirect turned the request into a GET: the caller's fields
-/// that describe a body are no longer sent.
-body_dropped: bool = false,
 /// Whether a byte of the current attempt may have reached the server.
 sent: bool = false,
 /// Whether the current attempt saw a byte of a response.
@@ -131,6 +133,7 @@ pub fn init(c: *Shared, io: Io, request: Request) Error!Run {
         .shared = c,
         .request = request,
         .method = request.method,
+        .headers = request.headers,
         .body = request.body,
         .url = ascii.url,
         .url_text = ascii.text,
@@ -145,6 +148,7 @@ pub fn init(c: *Shared, io: Io, request: Request) Error!Run {
 pub fn deinit(run: *Run, io: Io) void {
     run.releaseEntry(io);
     if (run.url_buffer.len != 0) run.shared.context.buffers.release(io, run.url_buffer);
+    run.shared.context.gpa.free(run.kept_headers);
     run.* = undefined;
 }
 
@@ -207,7 +211,7 @@ fn protocolFor(run: *const Run, r: Context.Route) Context.Route.Protocol {
     // An extended `CONNECT` is HTTP/2's alone: it goes as any request
     // that may, and a connection in HTTP/1.1 refuses it.
     const extended = run.request.protocol != null;
-    if (choice == .off or (run.method.eql(.connect) and !extended) or named(run.request.headers, "upgrade") or absoluteForm(r)) return .http1;
+    if (choice == .off or (run.method.eql(.connect) and !extended) or named(run.headers, "upgrade") or absoluteForm(r)) return .http1;
     if (r.secure) return .negotiate;
     return switch (choice) {
         .prior_knowledge => .h2_prior_knowledge,
@@ -668,7 +672,7 @@ pub fn prepareAttempt(run: *Run, io: Io) Error!void {
     run.prepared = .{
         .method = run.method,
         .url = run.url_text,
-        .headers = run.request.headers,
+        .headers = run.headers,
         .body = switch (run.body) {
             .bytes => |b| b,
             .none, .reader, .streamed => null,
@@ -743,22 +747,18 @@ fn writeFields(run: *Run, io: Io, w: *Io.Writer, r: Context.Route, absolute_form
         const slot = r.proxy.?;
         run.proxy_given = try slot.auth.writeField(io, w, slot.proxy.credential, run.method.name, path);
     }
-    if (c.options.user_agent) |ua| if (!named(run.request.headers, "user-agent")) try h1.writeField(w, .{ .name = "User-Agent", .value = ua });
+    if (c.options.user_agent) |ua| if (!named(run.headers, "user-agent")) try h1.writeField(w, .{ .name = "User-Agent", .value = ua });
     if (run.decodes()) try w.writeAll("Accept-Encoding: " ++ accepted_codings ++ "\r\n");
     try run.writeAuthorization(io, w);
     // The jar's cookies, unless the caller's own `Cookie` is still sent.
-    if (c.options.cookies) |jar| if (run.left_origin or !named(run.request.headers, "cookie")) {
+    if (c.options.cookies) |jar| if (!named(run.headers, "cookie")) {
         _ = try jar.writeField(io, w, url);
     };
-    for (run.request.headers) |h| {
-        if (run.left_origin and isCredential(h.name)) continue;
-        if (run.body_dropped and describesBody(h.name)) continue;
-        try h1.writeField(w, h);
-    }
+    for (run.headers) |h| try h1.writeField(w, h);
     if (run.has_prepared) for (run.prepared.addedHeaders()) |h| try h1.writeField(w, h);
     if (run.revalidating) |*v| {
-        if (v.etag) |etag| if (!named(run.request.headers, "if-none-match")) try h1.writeField(w, .{ .name = "If-None-Match", .value = etag });
-        if (v.modified) |modified| if (!named(run.request.headers, "if-modified-since")) try h1.writeField(w, .{ .name = "If-Modified-Since", .value = modified });
+        if (v.etag) |etag| if (!named(run.headers, "if-none-match")) try h1.writeField(w, .{ .name = "If-None-Match", .value = etag });
+        if (v.modified) |modified| if (!named(run.headers, "if-modified-since")) try h1.writeField(w, .{ .name = "If-Modified-Since", .value = modified });
     }
     if (expect) try w.writeAll("Expect: 100-continue\r\n");
     switch (framing) {
@@ -773,7 +773,7 @@ fn writeFields(run: *Run, io: Io, w: *Io.Writer, r: Context.Route, absolute_form
 /// caller wrote the field.
 fn writeAuthorization(run: *Run, io: Io, w: *Io.Writer) Io.Writer.Error!void {
     if (run.request.auth == null and run.shared.origin_auth.live.load(.acquire).eql(.fromRaw(0))) return;
-    if (named(run.request.headers, "authorization") and !run.left_origin) return;
+    if (named(run.headers, "authorization")) return;
     if (run.request.auth) |a| if (!run.left_origin) {
         try w.writeAll("Authorization: ");
         switch (a) {
@@ -810,8 +810,7 @@ fn decodes(run: *const Run) bool {
 }
 
 fn offersCodings(run: *const Run) bool {
-    const headers = run.request.headers;
-    return !run.method.eql(.head) and !named(headers, "accept-encoding") and !named(headers, "range");
+    return !run.method.eql(.head) and !named(run.headers, "accept-encoding") and !named(run.headers, "range");
 }
 
 /// Fields that carry the caller's credentials, dropped when a redirect
@@ -905,7 +904,7 @@ fn answerProxy(run: *Run, io: Io, response: *Response) Error!bool {
 fn answerOrigin(run: *Run, io: Io, response: *Response) Error!bool {
     const c = run.shared;
     const credentials = c.options.credentials;
-    if (named(run.request.headers, "authorization") and !run.left_origin) return false;
+    if (named(run.headers, "authorization")) return false;
     if (run.request.auth != null and !run.left_origin) return false;
     if (response.headers.getKnown(.@"www-authenticate") == null) {
         if (run.origin_entry) |e| {
@@ -997,6 +996,7 @@ fn followRedirect(run: *Run, io: Io, response: *Response) Error!bool {
     // A body that cannot go again goes again only when it was empty: as
     // none, which a POST still sends with its zero length.
     const body: Request.Body = if (hop.keep_body and run.body.replayable()) run.body else .none;
+    try run.dropHeaders(!same, !hop.keep_body);
     if (run.shared.context.observer) |o| o.emit(.{ .redirect = .{ .status = code, .url = resolved.text } });
     keep = false;
     if (run.url_buffer.len != 0) run.shared.context.buffers.release(io, run.url_buffer);
@@ -1004,7 +1004,6 @@ fn followRedirect(run: *Run, io: Io, response: *Response) Error!bool {
     run.url_text = resolved.text;
     run.url = next;
     run.left_origin = run.left_origin or !same;
-    if (!hop.keep_body) run.body_dropped = true;
     run.body = body;
     run.method = hop.method;
     run.hops += 1;
@@ -1013,6 +1012,28 @@ fn followRedirect(run: *Run, io: Io, response: *Response) Error!bool {
     run.refreshed = false;
     if (run.diagnostics()) |d| d.redirects = run.hops;
     return true;
+}
+
+/// Leave out of `headers`, for a redirect, those that carry the caller's
+/// credentials and those that describe a body, as asked.
+fn dropHeaders(run: *Run, credentials: bool, body: bool) std.mem.Allocator.Error!void {
+    var n: usize = 0;
+    for (run.headers) |h| n += @intFromBool(!dropped(h.name, credentials, body));
+    if (n == run.headers.len) return;
+    const gpa = run.shared.context.gpa;
+    const kept = try gpa.alloc(std.http.Header, n);
+    var at: usize = 0;
+    for (run.headers) |h| if (!dropped(h.name, credentials, body)) {
+        kept[at] = h;
+        at += 1;
+    };
+    gpa.free(run.kept_headers);
+    run.kept_headers = kept;
+    run.headers = kept;
+}
+
+fn dropped(name: []const u8, credentials: bool, body: bool) bool {
+    return (credentials and isCredential(name)) or (body and describesBody(name));
 }
 
 const Resolved = struct { buffer: BufferPool.Buffer, text: []const u8 };
@@ -1181,15 +1202,15 @@ fn cacheSaid(run: *Run, status: Response.CacheStatus) void {
 
 /// The request's fields as the cache's rules read them.
 fn requestFields(run: *Run, out: []fields.Field) fields.Headers {
-    const n = @min(out.len, run.request.headers.len);
-    for (run.request.headers[0..n], out[0..n]) |h, *f| f.* = .{ .name = h.name, .value = h.value };
+    const n = @min(out.len, run.headers.len);
+    for (run.headers[0..n], out[0..n]) |h, *f| f.* = .{ .name = h.name, .value = h.value };
     return .init(out[0..n]);
 }
 
 /// The value the request sends for a field `Vary` names: the caller's,
 /// else the client's own (`User-Agent`, `Accept-Encoding`).
 fn fieldValue(run: *Run, name: []const u8) ?[]const u8 {
-    for (run.request.headers) |h| if (std.ascii.eqlIgnoreCase(h.name, name)) return h.value;
+    for (run.headers) |h| if (std.ascii.eqlIgnoreCase(h.name, name)) return h.value;
     if (std.ascii.eqlIgnoreCase(name, "user-agent")) return run.shared.options.user_agent;
     if (std.ascii.eqlIgnoreCase(name, "accept-encoding") and run.decodes()) return accepted_codings;
     return null;

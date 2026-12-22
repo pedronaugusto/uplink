@@ -32,7 +32,8 @@ pub const Attempt = struct {
     method: Method,
     /// Where it goes, after any redirect.
     url: []const u8,
-    /// The request's own fields, as they will be written.
+    /// The request's own fields, as they will be written: none a redirect
+    /// dropped.
     headers: []const std.http.Header,
     /// The body's bytes, when the request has them whole; null for none or
     /// a body from a reader or the caller.

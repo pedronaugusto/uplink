@@ -830,6 +830,58 @@ test "the observer sees each step, and the prepare hook every attempt" {
     }.inSim, .{});
 }
 
+/// Notes, per attempt, which fields the hook was shown.
+const Shown = struct {
+    lines: [4][128]u8 = undefined,
+    lens: [4]usize = @splat(0),
+    attempts: usize = 0,
+    preparing: Prepare = .{ .prepareFn = prepare },
+
+    fn prepare(_: Io, p: *Prepare, attempt: *Prepare.Attempt) Prepare.Error!void {
+        const s: *Shown = @alignCast(@fieldParentPtr("preparing", p));
+        var w: Io.Writer = .fixed(&s.lines[s.attempts]);
+        for (attempt.headers) |h| w.print("{s} ", .{h.name}) catch return error.PrepareFailed;
+        s.lens[s.attempts] = w.end;
+        s.attempts += 1;
+    }
+
+    fn at(s: *const Shown, i: usize) []const u8 {
+        return s.lines[i][0..s.lens[i]];
+    }
+};
+
+test "the prepare hook is shown the fields an attempt sends, after a redirect those that still go" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            const target = try Server.start(gpa, io, .{ .answer = redirecting });
+            defer target.stop();
+            const first = try Server.start(gpa, io, .{ .context = &target.port, .answer = elsewhere });
+            defer first.stop();
+            var shown: Shown = .{};
+            var client: Client = .init(gpa, .{ .prepare = &shown.preparing });
+            defer client.deinit(io);
+            var buf: [64]u8 = undefined;
+            const body = try get(&client, io, .{
+                .method = .post,
+                .url = first.url(&buf, "/"),
+                .headers = &.{
+                    .{ .name = "Authorization", .value = "Basic c2VjcmV0" },
+                    .{ .name = "X-Kept", .value = "1" },
+                    .{ .name = "Content-Type", .value = "text/plain" },
+                },
+                .body = .{ .bytes = "x" },
+            });
+            defer gpa.free(body);
+            try testing.expectEqualStrings("GET||-|-|-", body);
+            try expect.equal(@as(usize, 2), shown.attempts);
+            try testing.expectEqualStrings("Authorization X-Kept Content-Type ", shown.at(0));
+            try testing.expectEqualStrings("X-Kept ", shown.at(1));
+        }
+    }.inSim, .{});
+}
+
 test "a proxy is chosen from the environment per request, and no_proxy goes around it" {
     try test_io.simulated(struct {
         fn inSim() !void {
