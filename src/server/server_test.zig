@@ -3059,3 +3059,45 @@ test "a stream there is no task left to answer is refused, and those that have o
         }
     }.inSim, .{});
 }
+
+test "an HTTP/2 request is routed by its host field when it has no authority, and names one host" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const Router = @import("Router.zig");
+            var router: Router = .init(gpa);
+            defer router.deinit();
+            try router.add("GET example.com/", .of(hello));
+            const running = try Running.start(gpa, .{ .h2c = .only }, router.handler());
+            defer running.stop();
+            var client: RawClient = undefined;
+            try client.connect(running, .{});
+            defer client.close();
+            const cases = [_]struct { ?[]const u8, ?[]const u8, u10 }{
+                .{ null, "example.com", 200 },
+                .{ "example.com", null, 200 },
+                .{ "example.com", "Example.com:80", 200 },
+                .{ "other.example", null, 404 },
+                .{ "example.com", "other.example", 400 },
+                .{ "example.com,other.example", null, 400 },
+                .{ null, "example.com/a", 400 },
+            };
+            for (cases) |case| {
+                const authority, const field, const status = case;
+                var head: [5]RawClient.hpack.Field = undefined;
+                head[0..3].* = .{ .{ .name = ":method", .value = "GET" }, .{ .name = ":scheme", .value = "http" }, .{ .name = ":path", .value = "/" } };
+                var n: usize = 3;
+                if (authority) |a| {
+                    head[n] = .{ .name = ":authority", .value = a };
+                    n += 1;
+                }
+                if (field) |f| {
+                    head[n] = .{ .name = "host", .value = f };
+                    n += 1;
+                }
+                const id = try client.requestAs(head[0..n], true);
+                try expect.equal(status, (try client.answer(id)).status);
+            }
+        }
+    }.inSim, .{});
+}

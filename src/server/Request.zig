@@ -35,7 +35,8 @@ query: ?[]const u8,
 version: Version,
 headers: fields.Headers,
 /// The host the request names: its `Host` field, or the authority of an
-/// absolute target, port included when one was given.
+/// absolute target or of an HTTP/2 request, port included when one was
+/// given.
 host: []const u8,
 /// The peer, when the connection is over IP.
 remote: ?Io.net.IpAddress,

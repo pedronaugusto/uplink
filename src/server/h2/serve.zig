@@ -22,6 +22,7 @@ const Socket = @import("../Socket.zig");
 const Request = @import("../Request.zig");
 const Response = @import("../Response.zig");
 const Handler = @import("../Handler.zig");
+const hosts = @import("../host.zig");
 const Session = @import("Session.zig");
 const Stream = Session.Stream;
 
@@ -208,6 +209,7 @@ fn answer(session: *Session, handler: *Handler, st: *Stream) void {
     // Whether the request's data is still to come, as the reading task left
     // it by now; the stream's state is read under the session's lock.
     const body_coming = !st.dataEnded();
+    const host = hosts.ofStream(head.authority, head.scheme, head.fields);
     var request: Request = .{
         .method = head.method,
         .target = target_text,
@@ -216,7 +218,7 @@ fn answer(session: *Session, handler: *Handler, st: *Stream) void {
         .version = .h2,
         .protocol = head.protocol,
         .headers = .init(head.fields),
-        .host = head.authority orelse "",
+        .host = host orelse "",
         .remote = session.socket.remote(),
         .secure = session.socket.secure,
         .peer_certificate = session.socket.peerCertificate(),
@@ -243,6 +245,7 @@ fn answer(session: *Session, handler: *Handler, st: *Stream) void {
     response.stream = st;
     defer response.release(io);
     sync.bump(&context.counters.requests);
+    if (host == null) return refuse(st, io, context, &response, .bad_request, "host");
     if (too_large) return refuse(st, io, context, &response, .payload_too_large, "body too large");
     if (unreadable) |err| return refuse(st, io, context, &response, .unsupported_media_type, codingRefusal(err));
     const arrived = Io.Clock.awake.now(io);

@@ -280,7 +280,8 @@ caller accepted. A request is read strictly, as RFC 9112 asks of a server: a
 bare LF or a folded field is a 400, a request with both `Transfer-Encoding`
 and `Content-Length`, or whose last coding is not `chunked`, is a 400 that
 closes its connection (the request-smuggling class), an HTTP/1.1 request
-without exactly one `Host` is a 400, a head past `max_head` (16 KiB by
+without exactly one `Host` is a 400, and so is an HTTP/2 one whose
+`:authority` and `host` name different hosts, a head past `max_head` (16 KiB by
 default) a 431, a body past `max_body` a 413, an expectation other than
 `100-continue` a 417. Pipelined requests are answered in order. A `Response`
 sends nothing until it must: a body that fits its buffer goes out with its

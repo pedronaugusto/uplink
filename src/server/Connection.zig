@@ -21,6 +21,7 @@ const Socket = @import("Socket.zig");
 const Request = @import("Request.zig");
 const Response = @import("Response.zig");
 const Handler = @import("Handler.zig");
+const hosts = @import("host.zig");
 const h2_serve = @import("h2.zig");
 
 const Connection = @This();
@@ -148,7 +149,7 @@ fn serveOne(c: *Connection) bool {
     // RFC 9112 §3.2: an HTTP/1.1 request has exactly one Host.
     const host_field = rh.headers.getKnown(.host);
     if (rh.version == .http1_1 and (host_field == null or countFields(&rh.headers, "host") != 1)) return c.refuse(.bad_request, "host");
-    if (host_field) |h| if (!validHost(h)) return c.refuse(.bad_request, "host");
+    if (host_field) |h| if (!hosts.valid(h)) return c.refuse(.bad_request, "host");
     const framing = h1.requestFraming(rh) catch return c.refuse(.bad_request, "framing");
     var expects_continue = false;
     if (rh.headers.getKnown(.expect)) |e| {
@@ -336,37 +337,6 @@ fn countFields(headers: *const wire.fields.Headers, name: []const u8) usize {
         if (std.ascii.eqlIgnoreCase(f.name, name)) n += 1;
     }
     return n;
-}
-
-/// A `Host` value a server may take (RFC 9110 §7.2): a host and optional
-/// port, with nothing a path or a list would put there.
-/// Whether `value` is a `Host` as an http or https URI's authority has
-/// it: a host, never empty (RFC 9110 §4.2.1), an IP literal or a name of
-/// the characters a URI's host takes, and a port of digits. A comma, which
-/// a second host could hide behind, is refused too.
-fn validHost(value: []const u8) bool {
-    var host = value;
-    var port: ?[]const u8 = null;
-    if (value.len != 0 and value[0] == '[') {
-        const close = std.mem.findScalar(u8, value, ']') orelse return false;
-        host = value[1..close];
-        if (host.len == 0) return false;
-        for (host) |ch| if (!(std.ascii.isHex(ch) or ch == ':' or ch == '.')) return false;
-        const rest = value[close + 1 ..];
-        if (rest.len != 0) {
-            if (rest[0] != ':') return false;
-            port = rest[1..];
-        }
-    } else {
-        if (std.mem.findScalar(u8, value, ':')) |colon| {
-            host = value[0..colon];
-            port = value[colon + 1 ..];
-        }
-        if (host.len == 0) return false;
-        for (host) |ch| if (!(std.ascii.isAlphanumeric(ch) or std.mem.findScalar(u8, "-._~%!$&'()*+;=", ch) != null)) return false;
-    }
-    if (port) |p| for (p) |ch| if (!std.ascii.isDigit(ch)) return false;
-    return true;
 }
 
 /// Answer a request the server refuses before any handler sees it, and
