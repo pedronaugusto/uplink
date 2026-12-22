@@ -529,6 +529,10 @@ the lock, and say so where they are declared.
   header-block bytes across CONTINUATION frames, the decoded header list,
   resets (the peer's and those its errors draw), SETTINGS, PINGs and empty
   frames per window of frames, and the answers a peer leaves unread.
+- **A stream is reset once.** The peer goes on sending until the reset
+  reaches it, so frames on a stream this end reset are passed over, their
+  data given back to the connection's window. A connection remembers its
+  last resets, more than its streams at once, for that.
 - **One lock, one condition, no write under the lock.** Frames are encoded
   into an outbox under the session's lock, the protocol state behind it, and
   one task at a time writes the outbox to the socket with the lock let go:

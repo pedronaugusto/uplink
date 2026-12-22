@@ -87,9 +87,9 @@ reset_at: usize = 0,
 /// The code a `ConnectionError` sent.
 closed_with: ErrorCode = .no_error,
 
-/// How many streams this end reset it remembers: as many as a peer usually
-/// may have open at once, so as many as may have frames under way.
-const remembered_resets = 128;
+/// How many of the streams it reset a connection remembers: past the
+/// drivers' streams at once, all of which one moment may reset.
+const remembered_resets = 256;
 
 /// What a peer may spend.
 pub const Limits = struct {
@@ -101,8 +101,9 @@ pub const Limits = struct {
     max_header_list: Bytes = .literal("64KiB"),
     /// The frames over which the counts below are kept.
     window: u32 = 1000,
-    /// Streams reset per window: by the peer, and by this end for the
-    /// peer's errors. A stream refused for this end's own limits is not one.
+    /// Streams reset per window: by the peer, those already closed left out,
+    /// and by this end for the peer's errors. A stream refused for this end's
+    /// own limits is not one.
     max_resets: u32 = 200,
     /// SETTINGS and PING frames per window.
     max_settings: u32 = 100,
@@ -328,9 +329,12 @@ fn connectionError(c: *Connection, w: *Io.Writer, code: ErrorCode) Error {
     return error.ConnectionError;
 }
 
-/// Reset stream `id` for the peer's error with `code`, as an event. It counts
+/// Reset stream `id` for the peer's error with `code`, as an event. On a
+/// stream this end reset before, the frame is one the peer sent before it
+/// heard, and is passed over: a stream is reset once. Each reset counts
 /// against `Limits.max_resets`, past which the connection ends.
 fn streamError(c: *Connection, w: *Io.Writer, id: u31, code: ErrorCode) Error!?Event {
+    if (c.resetHere(id)) return null;
     if (code != .refused_stream) {
         c.resets += 1;
         if (c.resets > c.limits.max_resets) return c.connectionError(w, .enhance_your_calm);
@@ -479,10 +483,10 @@ fn rstStream(c: *Connection, w: *Io.Writer, h: Head, payload: []const u8) Error!
     if (h.stream == 0) return c.connectionError(w, .protocol_error);
     const code = h2.rstCode(payload) catch return c.connectionError(w, .frame_size_error);
     if (c.idle(h.stream)) return c.connectionError(w, .protocol_error);
-    c.resets += 1;
-    if (c.resets > c.limits.max_resets) return c.connectionError(w, .enhance_your_calm);
     const s = c.stream(h.stream) orelse return null;
     if (s.state == .closed) return null;
+    c.resets += 1;
+    if (c.resets > c.limits.max_resets) return c.connectionError(w, .enhance_your_calm);
     move(s, .reset);
     return .{ .reset = .{ .stream = h.stream, .code = code } };
 }
@@ -508,10 +512,6 @@ fn data(c: *Connection, w: *Io.Writer, h: Head, payload: []const u8) Error!?Even
     });
     // The padding is given back at once.
     c.recv_unacked += payload.len - body.len;
-    if (c.resetHere(h.stream)) {
-        try c.giveBack(w, null, body.len);
-        return null;
-    }
     const s = c.stream(h.stream) orelse return c.dataError(w, h.stream, .stream_closed, body.len);
     if (!receives(s.state)) return c.dataError(w, h.stream, .stream_closed, body.len);
     if (!s.headers_received) return c.dataError(w, h.stream, .protocol_error, body.len);
@@ -529,8 +529,9 @@ fn data(c: *Connection, w: *Io.Writer, h: Head, payload: []const u8) Error!?Even
     return .{ .data = .{ .stream = h.stream, .bytes = body, .end_stream = end } };
 }
 
-/// Reset stream `id` for an error in its data: no one takes the frame's
-/// `n` bytes, which go back to the connection's window.
+/// Reset stream `id` for an error in its data, or pass over data that comes
+/// after its reset: no one takes the frame's `n` bytes, which go back to the
+/// connection's window.
 fn dataError(c: *Connection, w: *Io.Writer, id: u31, code: ErrorCode, n: usize) Error!?Event {
     try c.giveBack(w, null, n);
     return c.streamError(w, id, code);
@@ -1078,6 +1079,88 @@ test "a head its scratch has no room for is refused with the connection as it wa
     try expect.equal(@as(usize, 1), got.len);
     try testing.expectEqualStrings("x-a", got[0].name);
     try testing.expectEqualStrings("1", got[0].value);
+}
+
+/// Two connections, the client's frames in `sent` for the server and the
+/// server's in `out`.
+const Pair = struct {
+    client_memory: TestMemory = .{},
+    server_memory: TestMemory = .{},
+    client: Connection = undefined,
+    server: Connection = undefined,
+    sent_buffer: [4096]u8 = undefined,
+    out_buffer: [4096]u8 = undefined,
+    sent: Io.Writer = undefined,
+    out: Io.Writer = undefined,
+    scratch: [512]u8 = undefined,
+    events: [32]?Event = undefined,
+
+    fn init(p: *Pair, limits: Limits) void {
+        p.* = .{};
+        p.client = .init(.client, .{}, .{}, p.client_memory.memory());
+        p.server = .init(.server, .{}, limits, p.server_memory.memory());
+        p.sent = .fixed(&p.sent_buffer);
+        p.out = .fixed(&p.out_buffer);
+    }
+
+    /// A request's head on a stream of its own, its data to come.
+    fn request(p: *Pair) !u31 {
+        const id = try p.client.open();
+        try p.client.writeHeaders(&p.sent, id, &.{.{ .name = ":method", .value = "POST" }}, false, &p.scratch);
+        return id;
+    }
+
+    /// What the server makes of what the client sent.
+    fn serve(p: *Pair) ![]?Event {
+        const n = try feed(&p.server, &p.out, p.sent.buffered(), &p.events);
+        p.sent.end = 0;
+        return p.events[0..n];
+    }
+};
+
+test "a stream this end reset is reset once, whatever was still on its way" {
+    // Forgotten with its reset, or still kept.
+    for ([_]bool{ true, false }) |released| {
+        var p: Pair = undefined;
+        p.init(.{});
+        const id = try p.request();
+        _ = try p.serve();
+        try p.server.reset(&p.out, id, .no_error);
+        if (released) p.server.release(id);
+        const written = p.out.end;
+        const total = p.server.recv_window + @as(i64, @intCast(p.server.recv_unacked));
+        for (0..10) |_| _ = try p.client.writeData(&p.sent, id, "late", false);
+        for (try p.serve()) |event| try testing.expect(event == null);
+        try expect.equal(written, p.out.end);
+        try expect.equal(total, p.server.recv_window + @as(i64, @intCast(p.server.recv_unacked)));
+    }
+    // A stream its peer ended is reset for what comes after, once too.
+    var p: Pair = undefined;
+    p.init(.{});
+    const id = try p.request();
+    _ = try p.client.writeData(&p.sent, id, "all", true);
+    for (0..3) |_| try h2.writeFrame(&p.sent, .{ .len = 4, .type = .data, .flags = 0, .stream = id }, &.{"more"});
+    const events = try p.serve();
+    try expect.equal(ErrorCode.stream_closed, events[2].?.reset_sent.code);
+    try testing.expect(events[3] == null and events[4] == null);
+}
+
+test "a peer's resets count against its limit when they close a stream" {
+    var p: Pair = undefined;
+    p.init(.{ .max_resets = 2 });
+    const id = try p.request();
+    _ = try p.serve();
+    // The first closes the stream; the rest find it closed, or forgotten.
+    for (0..3) |_| try p.client.reset(&p.sent, id, .cancel);
+    _ = try p.serve();
+    p.server.release(id);
+    for (0..3) |_| try p.client.reset(&p.sent, id, .cancel);
+    _ = try p.serve();
+    try p.client.reset(&p.sent, try p.request(), .cancel);
+    _ = try p.serve();
+    try p.client.reset(&p.sent, try p.request(), .cancel);
+    try expect.failure(error.ConnectionError, p.serve());
+    try expect.equal(ErrorCode.enhance_your_calm, p.server.closed_with);
 }
 
 test "fuzz: any frames after the preface are taken or end the connection, and nothing more" {
