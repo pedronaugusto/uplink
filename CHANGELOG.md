@@ -6,17 +6,30 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Breaking
+
+- A chunked request's trailer section is read as strictly as its head: each line a field ended by CRLF, with no fold, bare LF or control character, or the body is malformed (a 400). `wire.h1.ChunkedDecoder.State` gains `trailer_name` and `trailer_lf`.
+- A chunk's size line is bounded: at most sixteen hex digits, leading zeros included, and 4 KiB of whitespace after them, on a client's responses and a server's requests alike (`wire.h1.ChunkedDecoder.max_size_digits`).
+- `Response.trailer` is sent after a body of any length, over HTTP/1.1 (chunked) and HTTP/2. Where the head has already gone out in a form with no place for a trailer it is `error.HeadSent`.
+- A request whose method is not idempotent is sent once on a kept connection that fails without an answer, with a body or without one.
+- `ws.Conn.readMessage` and `next` name why a message's read failed: `TimedOut` where the peer fell silent between its frames for twice `ping_interval`, no longer `ProtocolError`.
+- `Dns` answers with the addresses of the family that has some when the other's question fails, A's as AAAA's; when neither has one, a question that failed is `NameServerFailure`, no longer `NoAddressReturned`.
+- `Options.max_body` holds over HTTP/2 as over HTTP/1.1: a body declared longer is a 413 before any handler sees it, and one that turns out longer fails its read with `error.BodyTooLarge`, a 413 when the handler fails on it.
+- An HTTP/2 connection keeps the server's timeouts from its first byte: its preface, and every header block, whatever frames it is in, comes within `Timeouts.head`, and `Timeouts.idle` runs from the end of its last stream, or from the last whole frame since, a frame begun or not. The observer hears of both.
+- `Timeouts.activity` bounds an HTTP/2 stream's waits too: one whose client sends no data the handler waits for, or opens no window for its answer, is reset. A stream a handler took over keeps its own time, as a connection does.
+- An HTTP/2 request that names its host in a `host` field alone has it as `request.host`, and is routed by it. One whose `:authority` or `host` is no valid host, or whose two differ, is a 400, as over HTTP/1.1.
+- A body the server compresses goes out with its `ETag` made weak (`W/"..."`): a range asked for with `If-Range` and that tag gets the whole file, never bytes of the uncompressed one.
+- A secret from `Credentials` goes into a field only where the field can carry it: an empty token, a token with a control character, or such a user name in a Digest answer that does not hash it, is refused to the store and the request fails with `CredentialsUnavailable`. An HTTP proxy whose user has a control character is `InvalidProxy`. `wire.auth.isBearer` and `wire.auth.Digest.names` say what may go, and `wire.auth.writeBearer` and `wire.auth.Digest.writeAnswer` assert it of a direct caller.
+
 ### Fixed
 
 - `Files` on Windows answers a path with a colon in it with a 404: no file under the root has such a name.
 - With `max_per_route`, requests waiting for a route go on its connection when it turns out to speak HTTP/2, as many as it has room for, and the next each time a stream on it ends. The room on a shared connection counts the requests about to open their stream too.
 - A handler may answer on an `Io` of its own (a layer over the one it was given): the connection goes back to the server's as soon as the handler returns.
 - A body sent to an HTTP/1.0 client without its length, and cut short, ends its TLS connection without a close_notify, and is reset on Windows, so the client can tell it from a whole one.
-- A body the server compresses goes out with its `ETag` made weak (`W/"..."`): a range asked for with `If-Range` and that tag gets the whole file, never bytes of the uncompressed one.
 - `Files` answers a `HEAD` from the file's size, without reading the file.
 - `100 Continue` goes out before a response's head or not at all: a handler that starts its answer before it reads the body sends none.
 - A `HEAD` whose handler streams its body is answered with the head alone: no last chunk follows it on a kept connection.
-- `Response.trailer` is sent after a body of any length, over HTTP/1.1 (chunked) and HTTP/2. Where the head has already gone out in a form with no place for a trailer it is `error.HeadSent`.
 - An answer sent in place of one part set (`Response.reset`, as the reverse proxy's 502 after it had begun the upstream's answer) goes out on its request's HTTP/2 stream.
 - `Request.scratchBuffer` gives back every buffer it handed out, however often one request asks for a larger one.
 - A route's captures have a buffer of their own: `Request.param` reads the same after the handler has written to `Request.scratchBuffer`, or handed the request to a router within it.
@@ -28,25 +41,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - HTTP/2 streams an end resets for its peer's errors count against `wire.h2.Connection.Limits.max_resets` with the open ones the peer resets itself, each stream once, and a peer that leaves more than 1 MiB of answers unread has its connection ended.
 - Frames under way to an HTTP/2 stream this end reset or refused, or past the last its GOAWAY takes, trailers among them, are dropped and their data given back; the stream is not reset again, and the connection goes on. A second GOAWAY names the same last stream as the first.
 - A client's HTTP/2 connection that has used its last stream identifier is retired as one its server is leaving, and the next request opens another. `wire.h2.Connection.opens` says whether a connection may still open streams.
-- `Options.max_body` holds over HTTP/2 as over HTTP/1.1: a body declared longer is a 413 before any handler sees it, and one that turns out longer fails its read with `error.BodyTooLarge`, a 413 when the handler fails on it.
-- An HTTP/2 connection keeps the server's timeouts from its first byte: its preface, and every header block, whatever frames it is in, comes within `Timeouts.head`, and `Timeouts.idle` runs from the end of its last stream, or from the last whole frame since, a frame begun or not. The observer hears of both.
 - `shutdown` ends an HTTP/2 connection with no stream open at once, as it does an idle HTTP/1.1 one, and one whose last stream ends meanwhile after its GOAWAY and `Timeouts.linger`.
 - On an `Io` with no task to spare, an HTTP/2 handler reads a body that comes after its head, and writes past its client's window: the one task reads the connection while it waits. On any other, a stream no task is left for is refused with REFUSED_STREAM, which its client may send again, and the rest of its connection goes on.
 - A request whose head is too large for an HTTP/2 header block (64 KiB encoded) is `error.InvalidHeader`, and the others on its connection go on; a response's fails its stream alone. `wire.h2.Connection.writeHeaders` refuses one before it touches the HPACK table, and `wire.hpack.Encoder.fitsIn` says so beforehand.
 - A request's timeout, and its cancelation, end its wait over HTTP/2 within a frame or a TLS record that has begun to arrive as they do between two: what came is kept for the connection's next reader, and its other requests go on.
 - Requests made at once through a proxy that asks for credentials are each answered for: one refused before it carried the answer, or with a nonce replaced since, goes again with the one there is.
-- An HTTP/2 request that names its host in a `host` field alone has it as `request.host`, and is routed by it. One whose `:authority` or `host` is no valid host, or whose two differ, is a 400, as over HTTP/1.1.
 - An HTTP/2 connection has at most as many handlers under way as the streams it may have open (100), counting those whose stream the client has left: a request past them is refused with REFUSED_STREAM, which a client may send again.
-- `Timeouts.activity` bounds an HTTP/2 stream's waits too: one whose client sends no data the handler waits for, or opens no window for its answer, is reset. A stream a handler took over keeps its own time, as a connection does.
 - An HTTP/2 message is as long as its `content-length` however it ends, with a trailer section or with its head alone, or its stream is reset.
 - A cached variant answers only a request whose values of the fields its `Vary` names are the ones it was stored for. A response whose `Vary` has a member that is no field's name is not stored.
 - A 304, 412 or 416 is not stored: it answers the condition or the range of the request that made it, and goes to that caller alone.
-- A secret from `Credentials` goes into a field only where the field can carry it: an empty token, a token with a control character, or such a user name in a Digest answer that does not hash it, is refused to the store and the request fails with `CredentialsUnavailable`. An HTTP proxy whose user has a control character is `InvalidProxy`. `wire.auth.isBearer` and `wire.auth.Digest.names` say what may go, and `wire.auth.writeBearer` and `wire.auth.Digest.writeAnswer` assert it of a direct caller.
 - The cookies an HTTP/2 client splits over several fields reach a handler, and the upstream of a `ReverseProxy`, as one `Cookie`. `wire.h2.message.copyRequest`, new, joins them.
 - `ReverseProxy` answers a `HEAD` whose upstream declares no length without one.
 - `ws.connect` sends every field of `ConnectOptions.headers`, however many.
 - `ws.connect` refuses, with `InvalidHandshake`, an answer that asks for a compression window below 2^9, which its encoder cannot keep to.
-- A request whose method is not idempotent is sent once on a kept connection that fails without an answer, with a body or without one.
 - The success of an unsafe method whose body went through `Client.begin` removes what the cache stores for its URL, as one from `Client.send` does.
 - The cookies of a response the cache gives are not stored in the jar again: the jar has had them since it came from the server, and a later one stands.
 - A `CookieJar` forgets a domain with its last cookie, however the cookie went: past a cap, expired or with the session.
@@ -61,11 +68,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Response.deinit` reads the rest of a body through the response's own buffer: one given to `Response.readerBuffered` is the caller's again after its last read.
 - An HTTP/2 connection over plain TCP that the server closed or sent a GOAWAY on between requests is not used again: the next request goes on a new connection, one whose body is streamed among them. Over TLS that holds only where the connection ended with nothing sent before its end.
 - `Resolver.Cache` keeps an answer for its port alone where the resolver under it answers by port, as `Resolver.Static` does for an entry with one; a resolver of one's own says so with `Resolver.Interface.byPortFn`. A `Static` entry for one port leaves the HTTPS records of the name's other ports to the fallback.
-- `Dns` answers with the addresses of the family that has some when the other's question fails, A's as AAAA's; when neither has one, a question that failed is `NameServerFailure`, no longer `NoAddressReturned`.
 - `Dns` goes on to the next search domain where the name has no address in one, or its server fails, as the C library does, and says so only when none has an address.
 - A request sent with `Upgrade: h2c` whose response fails after the 101 leaves no stream behind on the HTTP/2 connection.
-- A chunked request's trailer section is read as strictly as its head: each line a field ended by CRLF, with no fold, bare LF or control character, or the body is malformed (a 400). `wire.h1.ChunkedDecoder.State` gains `trailer_name` and `trailer_lf`.
-- A chunk's size line is bounded: at most sixteen hex digits, leading zeros included, and 4 KiB of whitespace after them, on a client's responses and a server's requests alike (`wire.h1.ChunkedDecoder.max_size_digits`).
 - A response's folded field is unfolded in time proportional to its bytes, however many continuation lines it has.
 - `wire.multipart.Reader`: a part's data starts at its own first byte. `next` drops what the last part's reader still held, also when a `peek` or `take` had met that part's end.
 - `wire.multipart.contentType` quotes a boundary that is not a token, as RFC 2046 asks.
@@ -75,7 +79,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Credentials.Netrc` answers with a quoted login or password as the file has it. A store that makes its answer as it is asked makes it in `Credentials.Query.buffer`, new, which lasts until the client has copied the secret and is wiped then.
 - A `.netrc` line or line end commented out with `#` is passed over, as curl passes it; a value keeps its `#` (`wire.netrc.find`, `Credentials.Netrc`).
 - A `.netrc` entry is found however many quoted values come before it, the buffer holding its own alone, and a macro in a file with CRLF line ends stops at its blank line (`wire.netrc.find`, `Credentials.Netrc`).
-- `ws.Conn.readMessage` and `next` name why a message's read failed: `TimedOut` where the peer fell silent between its frames for twice `ping_interval`, no longer `ProtocolError`.
 - `ws.Conn`: `ping_interval` and `close_timeout` bound every wait for the peer, one within a frame too, over HTTP/1.1, TLS and HTTP/2, on a socket or a named pipe. `ws.Conn.Transport.readByFn`, `client.Upgraded.readBy` and `server.Response.Hijacked.readBy`, new, set when a stream's reads end.
 - A WebSocket message that runs out of memory sends none of itself, and the next is whole; a control frame takes no memory. One written in pieces that fails after its first frame went ends the sending (`ConnectionFailed`), control frames and the close aside.
 - An HTTP/2 request whose `:authority`, `:scheme` or `:protocol` holds a control character, or a space at either end, is malformed, as its path and fields are. So is one whose `:scheme` or `:protocol` is not a token.
