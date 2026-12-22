@@ -2984,6 +2984,8 @@ test "an HTTP/2 connection says its preface and ends what frame it begins in tim
                     var client: RawClient = undefined;
                     try client.over(stream, .{});
                     defer client.close();
+                    // Its answer to the server's settings goes before them, not among them.
+                    while (!client.proto.remote_known) _ = try client.next();
                     try client.writer.interface.writeAll(bytes);
                     try client.writer.interface.flush();
                     try expect.equal(null, try client.ended());
@@ -3123,6 +3125,7 @@ test "a stream there is no task left to answer is refused, and those that have o
             const base = test_io.io();
             // The sending task's and one stream's.
             var sparing: Sparing = .init(base, .init(2));
+            var seamed: test_io.Seamed = .{};
             var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(base, .{ .reuse_address = true });
             defer listener.deinit(base);
             var client: RawClient = undefined;
@@ -3130,7 +3133,7 @@ test "a stream there is no task left to answer is refused, and those that have o
             const accepted = try listener.accept(base);
             var server: Server = .init(testing.allocator, .{ .h2c = .only }, .of(h2Echo));
             defer server.deinit(base);
-            var serving = try base.concurrent(Server.serveConnection, .{ &server, sparing.io(), accepted });
+            var serving = try base.concurrent(Server.serveConnection, .{ &server, seamed.over(sparing.io()), accepted });
             defer serving.await(base);
             defer client.close();
             const first = try client.request("POST", "/echo", &.{}, false);

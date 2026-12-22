@@ -1193,7 +1193,8 @@ test "an HTTP/2 response that declares a body and ends without it fails its requ
             const io = test_io.io();
             var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
             defer listener.deinit(io);
-            var client: Client = .init(testing.allocator, .{ .http2 = .prior_knowledge });
+            // One attempt: what comes of it is what the request reports.
+            var client: Client = .init(testing.allocator, .{ .http2 = .prior_knowledge, .retries = .none });
             defer client.deinit(io);
             var buf: [64]u8 = undefined;
             const url = try std.mem.print(&buf, "http://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
