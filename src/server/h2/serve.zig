@@ -369,7 +369,6 @@ fn answer(session: *Session, handler: *Handler, st: *Stream) void {
         // A canceled task answers nothing more: the stream is reset.
         if (err == error.Canceled) return ended(st, io, err);
         response.reset(io);
-        response.stream = st;
         response.status = request.bodyFault() orelse .internal_server_error;
         // A 500 that cannot be written ends the stream too: it does not stay open with no answer.
         response.send(io, "") catch |e| return ended(st, io, e);

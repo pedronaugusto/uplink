@@ -1629,6 +1629,38 @@ test "the client speaks HTTP/2 by prior knowledge, its requests over one connect
     }.inSim, .{});
 }
 
+/// Sets a part of one answer, then sends another in its place.
+fn instead(io: Io, _: *Request, response: *Response) anyerror!void {
+    try response.header("X-Dropped", "yes");
+    response.reset(io);
+    response.status = .bad_gateway;
+    try response.send(io, "instead");
+}
+
+test "an answer sent in another's place goes on the request's HTTP/2 stream" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            const running = try Running.start(gpa, .{ .h2c = .alongside_http1 }, .of(instead));
+            defer running.stop();
+            var client = h2Client(gpa);
+            defer client.deinit(io);
+            var buf: [64]u8 = undefined;
+            for (0..2) |_| {
+                var response = try client.send(io, .{ .url = running.url(&buf, "/") });
+                defer response.deinit(io);
+                try expect.equal(std.http.Status.bad_gateway, response.status);
+                try testing.expect(response.headers.get("x-dropped") == null);
+                const body = try response.collect(gpa, io, .limited(1 << 10));
+                defer gpa.free(body);
+                try testing.expectEqualStrings("instead", body);
+            }
+            try expect.equal(@as(u64, 1), client.stats().connections_opened);
+        }
+    }.inSim, .{});
+}
+
 test "a request in HTTP/1.1 asks to upgrade, and the connection goes on in HTTP/2, as curl's does" {
     try test_io.simulated(struct {
         fn inSim() !void {

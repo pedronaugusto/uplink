@@ -17,6 +17,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `100 Continue` goes out before a response's head or not at all: a handler that starts its answer before it reads the body sends none.
 - A `HEAD` whose handler streams its body is answered with the head alone: no last chunk follows it on a kept connection.
 - `Response.trailer` is sent after a body of any length, over HTTP/1.1 (chunked) and HTTP/2; it was dropped when the body fitted the response's buffer. Where the head has already gone out in a form with no place for a trailer it is `error.HeadSent`.
+- An answer sent in place of one part set (`Response.reset`, as the reverse proxy's 502 after it had begun the upstream's answer) goes out on its request's HTTP/2 stream.
 - `Request.scratchBuffer` gives back every buffer it handed out, however often one request asks for a larger one.
 - A route's captures have a buffer of their own: `Request.param` reads the same after the handler has written to `Request.scratchBuffer`, or handed the request to a router within it.
 - A server the system has no descriptor or memory to accept with waits before it asks again, 5 ms doubled up to a second, or until a connection ends, where it asked again at once.

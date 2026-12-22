@@ -527,6 +527,7 @@ pub fn reset(r: *Response, io: Io) void {
     const kept = r.*;
     r.* = .init(kept.socket, kept.head_only, kept.http1_0, kept.accept_encoding);
     r.closing = kept.closing;
+    r.stream = kept.stream;
 }
 
 fn out(r: *Response) *Io.Writer {
