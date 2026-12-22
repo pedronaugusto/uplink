@@ -546,9 +546,10 @@ the lock, and say so where they are declared.
   end at a deadline that leaves the socket as it was, looked at again as
   streams open and end while it waits: none of its own while one is open,
   since each stream bounds its waits by the activity timeout, and the idle
-  timeout from the last one's end, when `shutdown` may end the connection as
-  it may an idle HTTP/1.1 one. The preface and a header block, its
-  CONTINUATIONs included, have the head timeout.
+  timeout from the last one's end or the last whole frame since, when
+  `shutdown` may end the connection as it may an idle HTTP/1.1 one. The
+  preface and a header block, its CONTINUATIONs included, have the head
+  timeout.
 - **The client has no reading task.** A connection shared by requests that
   each run on their caller's task is read by whichever of them waits: it
   takes a token, reads one frame with the lock let go, hands the frame to the

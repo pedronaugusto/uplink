@@ -371,11 +371,13 @@ fn resetHere(c: *const Connection, id: u31) bool {
 }
 
 fn goawayWrite(c: *Connection, w: *Io.Writer, code: ErrorCode, debug: []const u8) Io.Writer.Error!void {
+    // One GOAWAY after another never names a later stream (RFC 9113 §6.8).
+    const last = c.goaway_sent orelse c.last_peer_stream;
     var b: [8]u8 = undefined;
-    std.mem.writeInt(u32, b[0..4], c.last_peer_stream, .big);
+    std.mem.writeInt(u32, b[0..4], last, .big);
     std.mem.writeInt(u32, b[4..8], @backingInt(code), .big);
     try h2.writeFrame(w, .{ .len = @intCast(8 + debug.len), .type = .goaway, .flags = 0, .stream = 0 }, &.{ &b, debug });
-    c.goaway_sent = c.last_peer_stream;
+    c.goaway_sent = last;
 }
 
 /// Count a frame against the abuse limits' window.
@@ -1184,6 +1186,19 @@ test "trailers on a stream this end did not take, or reset, end nothing, and its
         const events = try p.serve();
         try testing.expectEqualStrings("sixteen", events[events.len - 1].?.headers.fields[0].value);
     }
+}
+
+test "a GOAWAY after another names the same last stream, whatever the peer opened between" {
+    var p: Pair = undefined;
+    p.init(.{});
+    const last = try p.request();
+    _ = try p.serve();
+    try p.server.goaway(&p.out, .no_error);
+    _ = try p.request();
+    _ = try p.serve();
+    p.out.end = 0;
+    try p.server.goaway(&p.out, .protocol_error);
+    try expect.equal(last, (try h2.Goaway.parse(p.out.buffered()[h2.head_len..])).last_stream);
 }
 
 test "a stream its peer ended takes no more header blocks" {
