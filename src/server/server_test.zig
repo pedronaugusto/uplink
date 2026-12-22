@@ -1480,6 +1480,48 @@ test "past max_connections a connection waits for one to end" {
     }.inSim, .{});
 }
 
+/// Has no descriptor for the first connections asked for.
+const Short = struct {
+    const L = @import("shakedown").Layer(struct { refusals: u32 }, .{ .netAccept = netAccept });
+
+    fn netAccept(userdata: ?*anyopaque, server: Io.net.Socket.Handle, options: Io.net.Server.AcceptOptions) Io.net.Server.AcceptError!Io.net.Socket {
+        const l = L.of(userdata);
+        if (l.state.refusals != 0) {
+            l.state.refusals -= 1;
+            return error.ProcessFdQuotaExceeded;
+        }
+        return l.base.vtable.netAccept(l.base.userdata, server, options);
+    }
+};
+
+test "a server the system has no descriptor for waits longer between accepts, and serves once it has one" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const base = test_io.io();
+            var short: Short.L = .init(base, .{ .refusals = 10 });
+            const r = try gpa.create(Running);
+            defer gpa.destroy(r);
+            r.listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(base, .{ .reuse_address = true });
+            defer r.listener.deinit(base);
+            r.port = r.listener.socket.address.getPort();
+            r.server = .init(gpa, .{}, .of(hello));
+            defer r.server.deinit(base);
+            const started = Io.Clock.awake.now(base);
+            var seamed: test_io.Seamed = .{};
+            r.task = base.concurrent(Server.serve, .{ &r.server, seamed.over(short.io()), &r.listener }) catch return error.SkipZigTest;
+            defer r.halt();
+            const got = try r.raw(gpa, "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+            defer gpa.free(got);
+            try testing.expect(std.mem.endsWith(u8, got, "hello"));
+            // 5 ms doubled to 640 ms, then a second twice.
+            const took = started.durationTo(Io.Clock.awake.now(base));
+            try testing.expect(took.nanoseconds >= Io.Duration.fromMilliseconds(3_275).nanoseconds);
+            try testing.expect(took.nanoseconds < Io.Duration.fromSeconds(5).nanoseconds);
+        }
+    }.inSim, .{});
+}
+
 /// `curl` with `args` against the running server; its output, or null
 /// without curl, which only a hosted runner must have. Never through a proxy
 /// the environment names (`--noproxy '*'`): the server is on this machine, and

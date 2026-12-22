@@ -7,7 +7,9 @@
 //! started with `io.concurrent`. On an `Io` with no task to spare it
 //! serves one connection at a time, to its end, and then the next: it never
 //! deadlocks, and says so here because it is slower. `serveConnection`
-//! serves one connection a caller accepted itself.
+//! serves one connection a caller accepted itself. While the system has no
+//! descriptor or memory for another connection, the next accept waits: 5 ms,
+//! doubled each time up to a second, or until a connection ends.
 //!
 //! Every wait has a limit (`Timeouts`): the whole of a request's head
 //! (slowloris), the time between requests, each read and write while a
@@ -179,8 +181,27 @@ fn acceptingStopped(s: *Server, io: Io) void {
     s.accepting_ended.broadcast(io);
 }
 
+/// The first and the longest wait after the system had nothing to accept a
+/// connection with.
+const shortest_retry: Io.Duration = .fromMilliseconds(5);
+const longest_retry: Io.Duration = .fromSeconds(1);
+
+/// The system has no descriptor or memory for a connection, and says so at
+/// once while one is queued: wait `delay` before asking again, or until a
+/// connection ends and gives some back, and double it for the next time.
+/// False when the loop is to stop, `result` said.
+fn waitToRetry(s: *Server, io: Io, delay: *Io.Duration, result: *ServeError!void) bool {
+    s.context.waitForEnd(io, delay.*) catch |err| {
+        if (!s.context.isStopping()) result.* = err;
+        return false;
+    };
+    delay.* = .fromNanoseconds(@min(delay.nanoseconds * 2, longest_retry.nanoseconds));
+    return true;
+}
+
 fn acceptLoop(s: *Server, io: Io, listener: Listener, result: *ServeError!void) void {
     defer s.acceptingStopped(io);
+    var delay = shortest_retry;
     while (!s.context.isStopping()) {
         if (s.context.options.max_connections) |max| s.context.waitForRoom(io, max) catch |err| {
             result.* = err;
@@ -193,9 +214,12 @@ fn acceptLoop(s: *Server, io: Io, listener: Listener, result: *ServeError!void) 
                         if (!s.context.isStopping()) result.* = error.Canceled;
                         return;
                     },
-                    // A peer gone before its accept, or a resource short for a
-                    // moment: the next accept may succeed.
-                    error.ConnectionAborted, error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded, error.SystemResources => continue,
+                    // A peer gone before its accept: the next is asked for.
+                    error.ConnectionAborted => continue,
+                    error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded, error.SystemResources => {
+                        if (s.waitToRetry(io, &delay, result)) continue;
+                        return;
+                    },
                     else => {
                         result.* = error.AcceptFailed;
                         return;
@@ -209,7 +233,10 @@ fn acceptLoop(s: *Server, io: Io, listener: Listener, result: *ServeError!void) 
                             if (!s.context.isStopping()) result.* = error.Canceled;
                             return;
                         },
-                        error.SystemResources => continue,
+                        error.SystemResources => {
+                            if (s.waitToRetry(io, &delay, result)) continue;
+                            return;
+                        },
                         // A hooked `Io` has no named pipes to accept on: as
                         // the system's refusal, the listener has failed.
                         error.NamedPipeUnsupported, error.Unexpected => {
@@ -224,6 +251,7 @@ fn acceptLoop(s: *Server, io: Io, listener: Listener, result: *ServeError!void) 
                 },
             ),
         };
+        delay = shortest_retry;
         if (s.context.isStopping()) {
             var owned: OwnedEndpoint = .init(endpoint);
             owned.deinit(io);

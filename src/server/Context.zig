@@ -324,6 +324,17 @@ pub fn waitForRoom(c: *Context, io: Io, max: u32) Io.Cancelable!void {
     };
 }
 
+/// Wait up to `time`, or until a connection ends.
+pub fn waitForEnd(c: *Context, io: Io, time: Io.Duration) Io.Cancelable!void {
+    var held = try c.live.acquire(io);
+    defer held.deinit(io);
+    held.wait(&c.changed, io, .{ .duration = .{ .raw = time, .clock = .awake } }) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        error.Timeout => {},
+        error.WaiterLimit => unreachable, // unreachable: no limit on the waiters
+    };
+}
+
 /// Put `entry` on the live list.
 pub fn enter(c: *Context, io: Io, entry: *Entry) void {
     var held = c.live.acquireUncancelable(io);
