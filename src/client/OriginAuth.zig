@@ -17,7 +17,6 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const wire = @import("uplink.wire");
 const auth = wire.auth;
-const fields = wire.fields;
 const url_mod = wire.url;
 const Credentials = @import("Credentials.zig");
 
@@ -156,20 +155,21 @@ pub fn answer(oa: *OriginAuth, io: Io, credentials: *Credentials, url: url_mod.U
         oa.free(e);
         return false;
     };
-    // A token goes as it is, and so does a Digest answer's user name.
-    const carried = switch (e.secret) {
-        .token => |t| t.len != 0 and fields.isFieldValue(t),
-        .password => |p| ch.scheme != .digest or !fields.hasControl(p.user),
-    };
-    if (!carried) {
-        credentials.done(io, e.query(), e.secret, false);
-        return error.CredentialsUnavailable;
-    }
     if (ch.scheme == .digest) {
         var raw: [16]u8 = undefined;
         io.random(&raw);
         const hex = std.fmt.bytesToHex(raw, .lower);
         e.digest = try .init(oa.gpa, ch, &hex);
+    }
+    // A token goes as it is, and so does the user a Digest answer names.
+    const sendable = switch (e.secret) {
+        .token => |t| auth.isBearer(t),
+        // Basic sends both in base64, whatever they hold.
+        .password => |p| if (e.digest) |*d| d.names(p.user) else true,
+    };
+    if (!sendable) {
+        credentials.done(io, e.query(), e.secret, false);
+        return error.CredentialsUnavailable;
     }
     try oa.list(io, e);
     return true;
@@ -296,7 +296,11 @@ pub fn refreshNonce(oa: *OriginAuth, io: Io, e: *Entry, challenges: []const auth
     var next: auth.Digest = try .init(oa.gpa, fresh, &hex);
     var held = oa.entries.acquireUncancelable(io);
     defer held.deinit(io);
-    if (e.digest == null) {
+    const usable = e.digest != null and switch (e.secret) {
+        .token => false,
+        .password => |p| next.names(p.user),
+    };
+    if (!usable) {
         next.deinit();
         return false;
     }
@@ -432,6 +436,44 @@ test "a secret its field cannot carry is refused, and no request sends it" {
         var w: Io.Writer = .fixed(&buf);
         try expect.equal(null, try oa.writeField(io, &w, url, "GET", "/"));
         try testing.expectEqualStrings("", w.buffered());
+    }
+}
+
+test "a secret that cannot be sent in a field is refused, told so, and never kept" {
+    const io = test_io.io();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const url = try url_mod.parse("https://api.test/");
+    const Case = struct { secret: Credentials.Secret, challenge: []const u8 };
+    for ([_]Case{
+        .{ .secret = .{ .token = "t0k3n\n" }, .challenge = "Bearer realm=\"api\"" },
+        .{ .secret = .{ .token = "t\r\nX-Other: 1" }, .challenge = "Bearer realm=\"api\"" },
+        .{ .secret = .{ .token = "" }, .challenge = "Bearer realm=\"api\"" },
+        .{ .secret = .{ .password = .{ .user = "a\r\nX-Other: 1", .password = "p" } }, .challenge = "Digest realm=\"r\", nonce=\"n\"" },
+    }) |case| {
+        var oa: OriginAuth = .init(testing.allocator);
+        defer oa.deinit(io);
+        var store: Store = .{ .secret = case.secret };
+        try expect.failure(error.CredentialsUnavailable, oa.answer(io, store.credentials(), url, "https://api.test/", try challengesOf(arena.allocator(), case.challenge)));
+        try expect.equal(@as(u32, 1), store.refused);
+        var buf: [512]u8 = undefined;
+        var w: Io.Writer = .fixed(&buf);
+        try expect.equal(null, try oa.writeField(io, &w, url, "GET", "/"));
+        try expect.equal(0, w.end);
+    }
+    // The same name goes where it is not written: hashed, or in base64.
+    for ([_][]const u8{ "Digest realm=\"r\", nonce=\"n\", userhash=true", "Basic realm=\"r\"" }) |challenge| {
+        var oa: OriginAuth = .init(testing.allocator);
+        defer oa.deinit(io);
+        var store: Store = .{ .secret = .{ .password = .{ .user = "a\nb", .password = "p" } } };
+        try testing.expect(try oa.answer(io, store.credentials(), url, "https://api.test/", try challengesOf(arena.allocator(), challenge)));
+        var buf: [512]u8 = undefined;
+        var w: Io.Writer = .fixed(&buf);
+        const e = (try oa.writeField(io, &w, url, "GET", "/")).?;
+        defer oa.release(io, e);
+        try expect.equal(1, std.mem.count(u8, w.buffered(), "\n"));
+        // A fresh nonce that takes the name itself is not answered.
+        if (e.digest != null) try testing.expect(!try oa.refreshNonce(io, e, try challengesOf(arena.allocator(), "Digest realm=\"r\", nonce=\"m\", stale=true")));
     }
 }
 

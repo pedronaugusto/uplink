@@ -133,7 +133,7 @@ pub fn init(c: *Shared, io: Io, request: Request) Error!Run {
     if (c.options.user_agent) |ua| if (!fields.isFieldValue(ua)) return error.InvalidHeader;
     if (request.auth) |a| switch (a) {
         .basic => {},
-        .bearer => |t| if (!fields.isFieldValue(t) or t.len == 0) return error.InvalidHeader,
+        .bearer => |t| if (!wire.auth.isBearer(t)) return error.InvalidHeader,
     };
     var deadline: ?Io.Timestamp = null;
     if (request.timeout.toTimestamp(io)) |t| deadline = t.toClock(io, .awake).raw;

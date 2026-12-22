@@ -43,7 +43,8 @@ pub const Query = struct {
 /// the request fails with `CredentialsUnavailable`.
 pub const Secret = union(enum) {
     /// Answered by Digest when the server offers it, else Basic. Digest
-    /// carries the user as it is: no control character in it.
+    /// writes the user as it is unless the server takes its hash: then it
+    /// holds no control character.
     password: struct { user: []const u8, password: []const u8 },
     /// Answered by Bearer, which carries it as it is: not empty, with no
     /// control character, a line's end among them, and no space at either end.

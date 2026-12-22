@@ -42,7 +42,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A cached variant answers only a request whose values of the fields its `Vary` names are the ones it was stored for, whatever bytes a value ends in. A response whose `Vary` has a member that is no field's name is not stored.
 - A cached variant answers only a request whose values of the fields its `Vary` names are the ones it was stored for. A response whose `Vary` has a member that is no field's name is not stored.
 - A 304, 412 or 416 is not stored: it answers the condition or the range of the request that made it, and goes to that caller alone.
-- A secret from `Credentials` that its field cannot carry as it is, an empty token or a token or Digest user name with a control character, is refused to the store and the request fails with `CredentialsUnavailable`; an HTTP proxy whose user has a control character is `InvalidProxy`.
+- A secret from `Credentials` goes into a field only where the field can carry it: an empty token, a token with a control character, or such a user name in a Digest answer that does not hash it, is refused to the store and the request fails with `CredentialsUnavailable`. An HTTP proxy whose user has a control character is `InvalidProxy`. `wire.auth.isBearer` and `wire.auth.Digest.names` say what may go, and `wire.auth.writeBearer` and `wire.auth.Digest.writeAnswer` assert it of a direct caller.
 - `ReverseProxy` sends the cookies an HTTP/2 client split over several fields upstream as one `Cookie`.
 - `ReverseProxy` answers a `HEAD` whose upstream declares no length without one, no longer with `Content-Length: 0`.
 - `ws.connect` sends every field of `ConnectOptions.headers`, however many.

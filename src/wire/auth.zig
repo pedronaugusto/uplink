@@ -201,11 +201,16 @@ pub fn writeBasic(w: *Writer, user: []const u8, password: []const u8) Writer.Err
     }
 }
 
-/// Write `Bearer <token>`. The token must be a field value; a caller's
-/// token is checked before it gets here.
+/// Write `Bearer <token>`. The token must be one `isBearer` accepts.
 pub fn writeBearer(w: *Writer, token: []const u8) Writer.Error!void {
+    aegis.assert.invariant(isBearer(token), "isBearer(token)");
     try w.writeAll("Bearer ");
     try w.writeAll(token);
+}
+
+/// Whether `token` can be sent as a Bearer token: a field value, not empty.
+pub fn isBearer(token: []const u8) bool {
+    return token.len != 0 and fields.isFieldValue(token);
 }
 
 /// A Digest answer's state, across the requests that use one nonce.
@@ -303,10 +308,17 @@ pub const Digest = struct {
         d.* = undefined;
     }
 
+    /// Whether an answer can name `user`: its hash when the server asks for
+    /// that, else the name itself, which then holds no control character.
+    pub fn names(d: *const Digest, user: []const u8) bool {
+        return d.userhash or !fields.hasControl(user);
+    }
+
     /// Write the answer for one request, `method` to `uri` — the request
-    /// target, `host:port` for a `CONNECT` — counting it. Nothing is
-    /// allocated.
+    /// target, `host:port` for a `CONNECT` — counting it. `user` must be one
+    /// `names` accepts. Nothing is allocated.
     pub fn writeAnswer(d: *Digest, w: *Writer, user: []const u8, password: []const u8, method: []const u8, uri: []const u8) Writer.Error!void {
+        aegis.assert.invariant(d.names(user), "d.names(user)");
         d.nc += 1;
         // A u32 is at most eight hex digits.
         var nc_buf: [8]u8 = undefined;
@@ -471,6 +483,33 @@ test "a Bearer challenge is named, and answered with the token as it is" {
     var w: Writer = .fixed(&buf);
     try writeBearer(&w, "mF_9.B5f-4.1JqM");
     try testing.expectEqualStrings("Bearer mF_9.B5f-4.1JqM", w.buffered());
+    try testing.expect(isBearer("mF_9.B5f-4.1JqM"));
+    for ([_][]const u8{ "", "t\n", "t\r\nu", " t", "t\x00" }) |token| try testing.expect(!isBearer(token));
+}
+
+test "a Digest answer is one field value, its user quoted as it is or hashed" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const list = try parse(arena.allocator(), "Digest realm=\"r\", nonce=\"n\", Digest realm=\"r\", nonce=\"n\", userhash=true");
+    var named: Digest = try .init(testing.allocator, list[0], "c");
+    defer named.deinit();
+    var hashed: Digest = try .init(testing.allocator, list[1], "c");
+    defer hashed.deinit();
+    for ([_][]const u8{ "a\nb", "a\r\nb: c", "a\x00", "a\x7f" }) |user| {
+        try testing.expect(!named.names(user));
+        try testing.expect(hashed.names(user));
+        var buf: [512]u8 = undefined;
+        var w: Writer = .fixed(&buf);
+        try hashed.writeAnswer(&w, user, "p", "GET", "/");
+        try testing.expect(fields.isFieldValue(w.buffered()));
+    }
+    for ([_][]const u8{ "", "a \"b\" \\c", "J\xc3\xa4s\xc3\xb8n" }) |user| {
+        try testing.expect(named.names(user));
+        var buf: [512]u8 = undefined;
+        var w: Writer = .fixed(&buf);
+        try named.writeAnswer(&w, user, "p", "GET", "/");
+        try testing.expect(fields.isFieldValue(w.buffered()));
+    }
 }
 
 test "Digest state releases what it copied when allocation stops" {
