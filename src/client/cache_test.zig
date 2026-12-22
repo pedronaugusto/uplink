@@ -9,7 +9,12 @@ const expect = shakedown.expect;
 const test_io = @import("../testing/io.zig");
 const Client = @import("Client.zig");
 const Cache = @import("Cache.zig");
+const CookieJar = @import("CookieJar.zig");
+const Credentials = @import("Credentials.zig");
+const Prepare = @import("Prepare.zig");
+const Request = @import("Request.zig");
 const Response = @import("Response.zig");
+const url_mod = @import("uplink.wire").url;
 const Server = @import("../testing/Server.zig");
 
 /// The stores every exchange below runs over.
@@ -59,7 +64,11 @@ const Got = struct {
 
 /// A whole exchange: the body read to its end.
 fn get(f: *Fixture, io: Io, url: []const u8, headers: []const std.http.Header) !Got {
-    var response = try f.client.send(io, .{ .url = url, .headers = headers });
+    return ask(&f.client, io, .{ .url = url, .headers = headers });
+}
+
+fn ask(client: *Client, io: Io, request: Request) !Got {
+    var response = try client.send(io, request);
     defer response.deinit(io);
     const body = try response.collect(testing.allocator, io, .limited(1 << 20));
     return .{ .status = @backingInt(response.status), .cache = response.cache, .body = body };
@@ -348,6 +357,147 @@ fn variantEndsAsAbsent(kind: Kind) !void {
     try expectGot(try get(&f, io, url, &.{.{ .name = "Accept-Language", .value = "fr" }}), 200, .miss, "bonjour");
     try expectGot(try get(&f, io, url, &.{}), 200, .miss, "hello");
     try expectGot(try get(&f, io, url, &.{.{ .name = "Accept-Language", .value = "x!" }}), 200, .hit, "hello");
+}
+
+/// An origin whose answer varies by who asks, whose pages say who that is.
+const Personal = struct {
+    fn answer(_: ?*anyopaque, request: Server.Request) Server.Answer {
+        const cookie = Server.headerValue(request.head, "cookie") orelse "";
+        const authorization = Server.headerValue(request.head, "authorization") orelse "";
+        if (std.mem.eql(u8, cookie, "s=1") or std.mem.eql(u8, authorization, "Bearer one")) return page("one");
+        if (std.mem.eql(u8, cookie, "s=2") or std.mem.eql(u8, authorization, "Bearer two")) return page("two");
+        return page("who");
+    }
+
+    fn page(comptime name: []const u8) Server.Answer {
+        return .{ .bytes = "HTTP/1.1 200 OK\r\nVary: Accept\r\nVary: Authorization, Cookie\r\nCache-Control: max-age=60\r\nContent-Length: 3\r\n\r\n" ++ name };
+    }
+};
+
+test "Vary tells apart the credentials and the cookies the client adds, and no store is given them" {
+    for (kinds) |kind| try personalVariants(kind);
+}
+
+fn personalVariants(kind: Kind) !void {
+    const io = test_io.io();
+    const server = try Server.start(testing.allocator, io, .{ .answer = Personal.answer });
+    defer server.stop();
+    var f: Fixture = undefined;
+    try f.init(io, kind);
+    defer f.deinit(io);
+    var jar: CookieJar = .init(testing.allocator, .{});
+    defer jar.deinit(io);
+    var client: Client = .init(testing.allocator, .{ .cache = &f.cache, .cookies = &jar, .decompress = false });
+    defer client.deinit(io);
+    var buf: [64]u8 = undefined;
+    const url = server.url(&buf, "/me");
+    const one: Request = .{ .url = url, .auth = .{ .bearer = "one" } };
+    const two: Request = .{ .url = url, .auth = .{ .bearer = "two" } };
+    try expectGot(try ask(&client, io, one), 200, .miss, "one");
+    try expectGot(try ask(&client, io, two), 200, .miss, "two");
+    try expectGot(try ask(&client, io, one), 200, .hit, "one");
+    try expectGot(try ask(&client, io, .{ .url = url }), 200, .miss, "who");
+    const parsed = try url_mod.parse(url);
+    try jar.store(io, parsed, "s=1");
+    try expectGot(try ask(&client, io, .{ .url = url }), 200, .miss, "one");
+    try expectGot(try ask(&client, io, .{ .url = url }), 200, .hit, "one");
+    try jar.store(io, parsed, "s=2");
+    try expectGot(try ask(&client, io, .{ .url = url }), 200, .miss, "two");
+    // What a store holds of a variant names no secret.
+    var found: [Cache.max_variants]Cache.Entry = undefined;
+    const n = try f.cache.store.lookup(io, url, &found);
+    try testing.expect(n != 0);
+    for (found[0..n]) |*e| {
+        defer f.cache.store.release(io, e);
+        for ([_][]const u8{ "one", "two", "s=1", "s=2" }) |secret| try expect.equal(null, std.mem.find(u8, e.meta.vary, secret));
+    }
+}
+
+test "a shared cache keeps no answer to credentials the client added, unless the answer allows it" {
+    const io = test_io.io();
+    const server = try Server.start(testing.allocator, io, .{ .answer = struct {
+        fn answer(_: ?*anyopaque, request: Server.Request) Server.Answer {
+            if (Server.headerValue(request.head, "authorization") == null) return .{ .bytes = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"r\"\r\nCache-Control: no-store\r\nContent-Length: 0\r\n\r\n" };
+            return .{ .bytes = "HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\nContent-Length: 3\r\n\r\none" };
+        }
+    }.answer });
+    defer server.stop();
+    var f: Fixture = undefined;
+    try f.init(io, .memory);
+    defer f.deinit(io);
+    f.cache.options.kind = .shared;
+    var buf: [64]u8 = undefined;
+    const url = server.url(&buf, "/");
+    try expectGot(try ask(&f.client, io, .{ .url = url, .auth = .{ .basic = .{ .user = "u", .password = "p" } } }), 200, .miss, "one");
+    try expectGot(try ask(&f.client, io, .{ .url = url }), 401, .miss, "");
+    // The same for an answer the client keeps for the origin.
+    var store: struct {
+        filling: Credentials = .{ .fillFn = fill },
+
+        fn fill(_: Io, _: *Credentials, _: Credentials.Query) Credentials.FillError!?Credentials.Secret {
+            return .{ .password = .{ .user = "u", .password = "p" } };
+        }
+    } = .{};
+    {
+        var answering: Client = .init(testing.allocator, .{ .cache = &f.cache, .credentials = &store.filling });
+        defer answering.deinit(io);
+        for (0..2) |_| try expectGot(try ask(&answering, io, .{ .url = url }), 200, .miss, "one");
+    }
+    try expectGot(try ask(&f.client, io, .{ .url = url }), 401, .miss, "");
+}
+
+test "a field a prepare hook adds, or might, answers no lookup, which comes before the hook" {
+    const io = test_io.io();
+    const server = try Server.start(testing.allocator, io, .{ .answer = Personal.answer });
+    defer server.stop();
+    var f: Fixture = undefined;
+    try f.init(io, .memory);
+    defer f.deinit(io);
+    var signer: struct {
+        value: ?[]const u8 = null,
+        preparing: Prepare = .{ .prepareFn = prepare },
+
+        fn prepare(_: Io, p: *Prepare, attempt: *Prepare.Attempt) Prepare.Error!void {
+            const s: *@This() = @alignCast(@fieldParentPtr("preparing", p));
+            const value = s.value orelse return;
+            attempt.add(.{ .name = "Authorization", .value = value }) catch return error.PrepareFailed;
+        }
+    } = .{};
+    var client: Client = .init(testing.allocator, .{ .cache = &f.cache, .prepare = &signer.preparing, .decompress = false });
+    defer client.deinit(io);
+    var buf: [64]u8 = undefined;
+    const url = server.url(&buf, "/me");
+    try expectGot(try ask(&client, io, .{ .url = url }), 200, .miss, "who");
+    signer.value = "Bearer one";
+    try expectGot(try ask(&client, io, .{ .url = url }), 200, .miss, "one");
+    signer.value = "Bearer two";
+    try expectGot(try ask(&client, io, .{ .url = url }), 200, .miss, "two");
+}
+
+test "every line of a field counts, and every field of a request" {
+    for (kinds) |kind| try everyField(kind);
+}
+
+fn everyField(kind: Kind) !void {
+    const io = test_io.io();
+    const server = try Server.start(testing.allocator, io, .{ .answer = Varying.answer });
+    defer server.stop();
+    var f: Fixture = undefined;
+    try f.init(io, kind);
+    defer f.deinit(io);
+    var buf: [64]u8 = undefined;
+    const url = server.url(&buf, "/lang");
+    const both: []const std.http.Header = &.{ .{ .name = "Accept-Language", .value = "en" }, .{ .name = "accept-language", .value = "fr" } };
+    try expectGot(try get(&f, io, url, both), 200, .miss, "hello");
+    try expectGot(try get(&f, io, url, both[0..1]), 200, .miss, "hello");
+    try expectGot(try get(&f, io, url, both), 200, .hit, "hello");
+    // One line of the same values is the same request.
+    try expectGot(try get(&f, io, url, &.{.{ .name = "Accept-Language", .value = "en, fr" }}), 200, .hit, "hello");
+    // A directive after many other fields is read as one before them is.
+    const many: [70]std.http.Header = @splat(.{ .name = "X-Pad", .value = "1" });
+    const last = many ++ [_]std.http.Header{.{ .name = "Cache-Control", .value = "no-store" }};
+    var other: [64]u8 = undefined;
+    for (0..2) |_| try expectGot(try get(&f, io, server.url(&other, "/many"), &last), 200, .miss, "hello");
 }
 
 test "an unsafe method's success removes what is stored for its URL" {

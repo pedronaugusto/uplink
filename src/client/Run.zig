@@ -39,11 +39,13 @@ const Request = @import("Request.zig");
 const Response = @import("Response.zig");
 const receiving = @import("receiving.zig");
 const OriginAuth = @import("OriginAuth.zig");
+const Credentials = @import("Credentials.zig");
 const Prepare = @import("Prepare.zig");
 const Cache = @import("Cache.zig");
 const policy = @import("policy.zig");
 const rules = wire.cache;
 const xenoglyph = @import("xenoglyph");
+const Sha256 = std.crypto.hash.sha2.Sha256;
 
 const Run = @This();
 
@@ -98,6 +100,10 @@ has_prepared: bool = false,
 /// When the current attempt was asked for, by the real clock, in seconds:
 /// a stored response's age counts from it.
 requested_at: wire.date.Second = .fromRaw(0),
+/// With a cache and a jar, the `Cookie` line the current attempt sends, empty
+/// for none: read from the jar before the store is asked, so that what the
+/// cache judged the request by is what goes.
+jar_cookie: ?[]u8 = null,
 /// A stale stored variant the current attempt asks the origin about (its
 /// validators sent), held until the answer.
 revalidating: ?Revalidating = null,
@@ -149,6 +155,7 @@ pub fn deinit(run: *Run, io: Io) void {
     run.releaseEntry(io);
     if (run.url_buffer.len != 0) run.shared.context.buffers.release(io, run.url_buffer);
     run.shared.context.gpa.free(run.kept_headers);
+    run.dropCookie();
     run.* = undefined;
 }
 
@@ -751,7 +758,7 @@ fn writeFields(run: *Run, io: Io, w: *Io.Writer, r: Context.Route, absolute_form
     if (run.decodes()) try w.writeAll("Accept-Encoding: " ++ accepted_codings ++ "\r\n");
     try run.writeAuthorization(io, w);
     // The jar's cookies, unless the caller's own `Cookie` is still sent.
-    if (c.options.cookies) |jar| if (!named(run.headers, "cookie")) {
+    if (run.jar_cookie) |line| try w.writeAll(line) else if (c.options.cookies) |jar| if (!named(run.headers, "cookie")) {
         _ = try jar.writeField(io, w, url);
     };
     for (run.headers) |h| try h1.writeField(w, h);
@@ -1207,20 +1214,124 @@ fn cacheSaid(run: *Run, status: Response.CacheStatus) void {
     if (run.shared.context.observer) |o| o.emit(.{ .cache = .{ .url = run.url_text, .status = @tagName(status) } });
 }
 
-/// The request's fields as the cache's rules read them.
-fn requestFields(run: *Run, out: []fields.Field) fields.Headers {
-    const n = @min(out.len, run.headers.len);
-    for (run.headers[0..n], out[0..n]) |h, *f| f.* = .{ .name = h.name, .value = h.value };
-    return .init(out[0..n]);
+/// The request as the cache's rules read it: every field it sends, the
+/// caller's and the client's own, each name once with its lines joined, and
+/// a digest for the value of one that carries credentials.
+const Asking = struct {
+    headers: fields.Headers,
+    /// A prepare hook runs after the lookup, and may add a field.
+    hooked: bool,
+
+    /// Equal to no stored value, each of which is a line.
+    const unforeseen = "\n";
+
+    /// The value the request sends for a field `Vary` names.
+    fn value(a: *const Asking, name: []const u8) ?[]const u8 {
+        return a.headers.get(name) orelse if (a.hooked) unforeseen else null;
+    }
+};
+
+/// The request as it is about to be sent (`asked`), or as the attempt that
+/// was answered sent it (`sent`), the prepare hook's fields among it.
+fn asking(run: *Run, io: Io, arena: std.mem.Allocator, when: enum { asked, sent }) std.mem.Allocator.Error!Asking {
+    const c = run.shared;
+    var list: std.ArrayList(fields.Field) = .empty;
+    if (c.options.user_agent) |ua| if (!named(run.headers, "user-agent")) try list.append(arena, .{ .name = "User-Agent", .value = ua });
+    if (run.decodes()) try list.append(arena, .{ .name = "Accept-Encoding", .value = accepted_codings });
+    const entry = switch (when) {
+        .asked => c.origin_auth.hold(io, run.url),
+        .sent => run.origin_entry,
+    };
+    defer if (when == .asked) if (entry) |e| c.origin_auth.release(io, e);
+    if (!named(run.headers, "authorization")) {
+        const own: ?Credentials.Secret = if (run.request.auth != null and !run.left_origin) switch (run.request.auth.?) {
+            .basic => |b| .{ .password = .{ .user = b.user, .password = b.password } },
+            .bearer => |t| .{ .token = t },
+        } else if (entry) |e| e.secret else null;
+        if (own) |secret| try list.append(arena, .{ .name = "Authorization", .value = switch (secret) {
+            .password => |p| try fingerprint(arena, &.{ "password", p.user, p.password }),
+            .token => |t| try fingerprint(arena, &.{ "token", t }),
+        } });
+    }
+    if (run.jar_cookie) |line| if (line.len != 0) try list.append(arena, .{ .name = "Cookie", .value = line });
+    for (run.headers) |h| try list.append(arena, .{ .name = h.name, .value = h.value });
+    if (when == .sent and run.has_prepared) for (run.prepared.addedHeaders()) |h| try list.append(arena, .{ .name = h.name, .value = h.value });
+
+    const once = try arena.alloc(fields.Field, list.items.len);
+    var n: usize = 0;
+    each: for (list.items) |f| {
+        for (once[0..n]) |o| if (std.ascii.eqlIgnoreCase(o.name, f.name)) continue :each;
+        const value = (try together(arena, list.items, f.name)).?;
+        // No store is given a secret to keep among a variant's `Vary` values.
+        once[n] = .{ .name = f.name, .value = if (isCredential(f.name)) try fingerprint(arena, &.{value}) else value };
+        n += 1;
+    }
+    return .{ .headers = .init(once[0..n]), .hooked = c.options.prepare != null };
 }
 
-/// The value the request sends for a field `Vary` names: the caller's,
-/// else the client's own (`User-Agent`, `Accept-Encoding`).
-fn fieldValue(run: *Run, name: []const u8) ?[]const u8 {
-    for (run.headers) |h| if (std.ascii.eqlIgnoreCase(h.name, name)) return h.value;
-    if (std.ascii.eqlIgnoreCase(name, "user-agent")) return run.shared.options.user_agent;
-    if (std.ascii.eqlIgnoreCase(name, "accept-encoding") and run.decodes()) return accepted_codings;
-    return null;
+/// The values of every line of `name` in `list` as one value, `, ` between
+/// them (RFC 9110 §5.3), `; ` for `Cookie` (RFC 9113 §8.2.3); null with no
+/// such line.
+fn together(arena: std.mem.Allocator, list: []const fields.Field, name: []const u8) std.mem.Allocator.Error!?[]const u8 {
+    const separator = if (std.ascii.eqlIgnoreCase(name, "cookie")) "; " else ", ";
+    var first: ?[]const u8 = null;
+    var text: std.ArrayList(u8) = .empty;
+    for (list) |f| {
+        if (!std.ascii.eqlIgnoreCase(f.name, name)) continue;
+        const one = first orelse {
+            first = f.value;
+            continue;
+        };
+        if (text.items.len == 0) try text.appendSlice(arena, one);
+        try text.appendSlice(arena, separator);
+        try text.appendSlice(arena, f.value);
+    }
+    return if (text.items.len != 0) text.items else first;
+}
+
+/// What stands for a credential made of `parts`: their digest, in hex.
+fn fingerprint(arena: std.mem.Allocator, parts: []const []const u8) std.mem.Allocator.Error![]const u8 {
+    // The hash state holds the credential: wiped.
+    var state: aegis.Secret(Sha256) = .init(.init(.{}));
+    defer state.deinit();
+    const h = state.exposeMut();
+    for (parts) |p| {
+        var len: [8]u8 = undefined;
+        std.mem.writeInt(u64, &len, p.len, .little);
+        h.update(&len);
+        h.update(p);
+    }
+    const hex = std.fmt.bytesToHex(h.finalResult(), .lower);
+    return arena.dupe(u8, &hex);
+}
+
+/// Whether a lookup, which comes before the prepare hook, can tell what a
+/// request sends for every field `vary` names: not one the hook added, nor
+/// one it did not but might.
+fn foreseen(run: *const Run, sent: *const Asking, vary: []const u8) bool {
+    if (!sent.hooked) return true;
+    var it: fields.ListIterator = .{ .text = vary };
+    while (it.next()) |name| {
+        if (sent.headers.get(name) == null) return false;
+        if (run.has_prepared and named(run.prepared.addedHeaders(), name)) return false;
+    }
+    return true;
+}
+
+/// Read the jar's cookies for the attempt to come, which sends them so.
+fn takeCookie(run: *Run, io: Io) std.mem.Allocator.Error!void {
+    const jar = run.shared.options.cookies orelse return;
+    if (named(run.headers, "cookie")) return;
+    var out: Io.Writer.Allocating = .init(run.shared.context.gpa);
+    errdefer out.deinit();
+    // An allocating writer fails only for want of memory.
+    _ = jar.writeField(io, &out.writer, run.url) catch return error.OutOfMemory;
+    run.jar_cookie = try out.toOwnedSlice();
+}
+
+fn dropCookie(run: *Run) void {
+    if (run.jar_cookie) |line| run.shared.context.gpa.free(line);
+    run.jar_cookie = null;
 }
 
 /// Whether the caller asks about a response of its own (§4.3.2).
@@ -1234,11 +1345,14 @@ fn conditional(run: *const Run) bool {
 fn fromCache(run: *Run, io: Io) Error!?Response {
     const c = run.shared;
     const cache = c.options.cache orelse return null;
+    run.dropCookie();
     if (!run.method.eql(.get)) return null;
     run.endRevalidating(io);
-    var field_buf: [64]fields.Field = undefined;
-    const request_fields = run.requestFields(&field_buf);
-    const asked = rules.readRequest(&request_fields);
+    try run.takeCookie(io);
+    var arena: std.heap.ArenaAllocator = .init(c.context.gpa);
+    defer arena.deinit();
+    const request = try run.asking(io, arena.allocator(), .asked);
+    const asked = rules.readRequest(&request.headers);
     if (asked.no_store and !asked.only_if_cached) return null;
     var found: [Cache.max_variants]Cache.Entry = undefined;
     // Store.lookup's contract (CacheStore.zig) writes out[0..n] it counts; a store is any implementor's, behind a function pointer
@@ -1248,7 +1362,7 @@ fn fromCache(run: *Run, io: Io) Error!?Response {
     };
     var chosen: ?Cache.Entry = null;
     for (found[0..n]) |*e| {
-        if (chosen == null and Cache.varyMatches(e.meta.vary, run, fieldValue)) chosen = e.* else cache.store.release(io, e);
+        if (chosen == null and Cache.varyMatches(e.meta.vary, &request, Asking.value)) chosen = e.* else cache.store.release(io, e);
     }
     const entry = chosen orelse {
         if (asked.only_if_cached) return try run.synthesized(io, cache);
@@ -1378,9 +1492,17 @@ fn throughCache(run: *Run, io: Io, response: Response) Error!Response {
         }
         run.endRevalidating(io);
     }
-    var field_buf: [64]fields.Field = undefined;
-    const request_fields = run.requestFields(&field_buf);
-    if (!rules.storable(cache.options.kind, true, status, &request_fields, &r.headers)) {
+    var arena: std.heap.ArenaAllocator = .init(c.context.gpa);
+    defer arena.deinit();
+    const request = run.asking(io, arena.allocator(), .sent) catch {
+        run.cacheFailed(error.OutOfMemory);
+        return r;
+    };
+    const vary_field = together(arena.allocator(), r.headers.fields, "vary") catch {
+        run.cacheFailed(error.OutOfMemory);
+        return r;
+    };
+    if (!rules.storable(cache.options.kind, true, status, &request.headers, &r.headers) or !run.foreseen(&request, vary_field orelse "")) {
         run.cacheSaid(.miss);
         return r;
     }
@@ -1388,14 +1510,13 @@ fn throughCache(run: *Run, io: Io, response: Response) Error!Response {
         run.cacheSaid(.miss);
         return r;
     };
-    const vary = (Cache.varyOf(c.context.gpa, r.headers.get("vary"), run, fieldValue) catch {
+    const vary = (Cache.varyOf(arena.allocator(), vary_field, &request, Asking.value) catch {
         run.cacheFailed(error.OutOfMemory);
         return r;
     }) orelse {
         run.cacheSaid(.miss);
         return r;
     };
-    defer c.context.gpa.free(vary);
     const head = storedHead(c.context.gpa, &r) catch {
         run.cacheFailed(error.OutOfMemory);
         return r;

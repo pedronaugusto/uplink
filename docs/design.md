@@ -688,7 +688,11 @@ point. The shape is in the README; what the design depends on is:
   decoder for the network and the store), and is kept only when its body ended
   whole. A store that fails costs the cache, never the request
   (`cache_failed`). No ranges: a 206 is not stored, nor a 304, 412 or 416,
-  which answer the condition or range of one request.
+  which answer the condition or range of one request. What `Vary` names, and
+  whether a shared cache may keep an answer to credentials, is judged by the
+  request as sent: the caller's fields, and the client's own (the origin's
+  answer, the jar's cookies, a `Prepare` hook's). A store keeps a digest where
+  the value is a credential.
 - **A store on disk is one file per variant** (`client/CacheDisk.zig`): named by
   the key's hash and the `Vary` values' hash, a header with the times and
   lengths, the key, the values, the head, the body as it came and a trailer

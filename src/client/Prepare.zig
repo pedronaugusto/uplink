@@ -4,6 +4,10 @@
 //! signature that covers the URL or a date (AWS SigV4, HTTP Message
 //! Signatures) is made here, so it is made again for each redirect and
 //! retry rather than once and then stale.
+//!
+//! A cache is asked before the hook runs, so a response whose `Vary` names a
+//! field the hook added, or one the request does not send and the hook might
+//! add, is not stored.
 
 const std = @import("std");
 const expect = @import("shakedown").expect;

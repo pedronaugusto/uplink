@@ -102,6 +102,17 @@ pub fn writeField(oa: *OriginAuth, io: Io, w: *Io.Writer, url: url_mod.Url, meth
     return e;
 }
 
+/// The answer a request to `url` would be given, held until `release`; null
+/// for none. Its secret is as it was filled for as long as it is held.
+pub fn hold(oa: *OriginAuth, io: Io, url: url_mod.Url) ?*Entry {
+    if (oa.live.load(.acquire).eql(.fromRaw(0))) return null;
+    var held = oa.entries.acquireUncancelable(io);
+    defer held.deinit(io);
+    const e = find(held.value(), url) orelse return null;
+    e.refs += 1;
+    return e;
+}
+
 /// Why a challenge could not be answered.
 pub const AnswerError = error{
     OutOfMemory,
