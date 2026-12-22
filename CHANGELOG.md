@@ -9,6 +9,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - `Files` on Windows answers a path with a colon in it with a 404: no file under the root has such a name.
+- With `max_per_route`, requests waiting for a route go on its connection when it turns out to speak HTTP/2, as many as it has room for, and the next each time a stream on it ends. They waited until it closed. The room on a shared connection counts the requests about to open their stream too.
 
 ## [0.11.3] - 2026-12-20
 

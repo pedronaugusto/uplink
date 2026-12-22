@@ -193,7 +193,8 @@ the lock, and say so where they are declared.
 - **A route may be limited**, and past its limit a request waits first come
   first served, until a connection comes back or closes, its deadline passes or
   its task is canceled. A connection given back goes straight to the first
-  waiter.
+  waiter; an HTTP/2 one goes to as many as it has room for, when it is first
+  shared and as each stream on it ends.
 - **A response released with a little of its body unread reads it**, within
   one budget, `drain` (64 KiB, all of it by 100 ms from the drain's start), so
   the connection can be kept instead of closed. A body that does not end within

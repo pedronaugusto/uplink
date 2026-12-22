@@ -247,14 +247,16 @@ pub fn close(h: *H2, io: Io) void {
     h.ctx.gpa.destroy(h);
 }
 
-/// Whether a new exchange can go on the connection now.
+/// Whether a new exchange can go on the connection now: every one using it
+/// has a stream or is about to open one, so its users are what is counted
+/// against the streams the server allows.
 pub fn canOpen(h: *H2, io: Io) bool {
     var held = h.shared.acquireUncancelable(io);
     defer held.deinit(io);
     const shared = held.value();
     if (shared.failure != null or shared.proto.goaway_received != null) return false;
     const max = shared.proto.remote.max_concurrent_streams orelse Layout.streams;
-    return shared.streams.items.len < @min(max, Layout.streams);
+    return h.users.load(.acquire).raw() < @min(max, Layout.streams);
 }
 
 /// Whether the connection can carry exchanges still.

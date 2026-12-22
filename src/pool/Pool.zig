@@ -13,7 +13,8 @@
 //! With `max_per_route` set, an exchange that finds its route full waits,
 //! first come first served, for a connection to come back or close; the
 //! wait ends at the exchange's deadline or when its task is canceled. A
-//! connection given back is handed straight to the first waiter.
+//! connection given back is handed straight to the first waiter, and an
+//! HTTP/2 one with room for more streams to as many as it has room for.
 
 const std = @import("std");
 const span = @import("../span.zig");
@@ -111,7 +112,7 @@ const Waiter = struct {
     node: std.DoublyLinkedList.Node = .{},
     granted: Grant = .none,
 
-    const Grant = union(enum) { none, open, idle: Kind };
+    const Grant = union(enum) { none, open, idle: Kind, shared: *H2 };
 };
 
 /// An empty pool.
@@ -215,6 +216,7 @@ pub fn acquire(p: *Pool, io: Io, route: *const Route, deadline: ?Io.Timestamp, w
         .none => unreachable, // unreachable: the wait ends granted, or returned above
         .open => .open,
         .idle => |k| .{ .idle = k },
+        .shared => |h| .{ .shared = h },
     };
 }
 
@@ -314,29 +316,47 @@ pub fn keep(p: *Pool, io: Io, k: Kind) Kept {
 }
 
 /// Share `h`, just opened by an exchange that uses it, with every exchange
-/// on its route.
+/// on its route, those waiting for the route first.
 pub fn share(p: *Pool, io: Io, h: *H2) Allocator.Error!void {
     var held = p.state.acquireUncancelable(io);
     defer held.deinit(io);
-    try held.value().multiplexed.append(p.gpa, .{ .h = h });
+    const s = held.value();
+    try s.multiplexed.append(p.gpa, .{ .h = h });
+    p.lend(io, s, &s.multiplexed.items[s.multiplexed.items.len - 1]);
 }
 
-/// An exchange is done with `h`: kept for the next while it can carry one,
-/// closed by the last user once it cannot.
+/// Hand a shared connection to the exchanges waiting for its route, first
+/// come first served, while it has room for another; under the lock.
+fn lend(p: *Pool, io: Io, s: *State, m: *Shared) void {
+    const state = findState(s, &m.h.conn.route) orelse return;
+    var granted = false;
+    while (state.waiters.first != null and m.h.canOpen(io)) {
+        const w: *Waiter = @fieldParentPtr("node", state.waiters.popFirst().?);
+        _ = m.h.users.fetchAddWrapping(.fromRaw(1), .monotonic);
+        m.since = null;
+        w.granted = .{ .shared = m.h };
+        granted = true;
+    }
+    if (granted) p.grants.broadcast(io);
+}
+
+/// An exchange is done with `h`: its place goes to the first exchange
+/// waiting for the route, `h` is kept for the next while it can carry one,
+/// and the last user closes it once it cannot.
 pub fn unshare(p: *Pool, io: Io, h: *H2) void {
     const close_it = blk: {
         var held = p.state.acquireUncancelable(io);
         defer held.deinit(io);
         const s = held.value();
         const last = h.users.fetchSubWrapping(.fromRaw(1), .acq_rel).eql(.fromRaw(1));
-        if (!last) break :blk false;
         for (s.multiplexed.items, 0..) |*m, i| if (m.h == h) {
-            if (h.usable(io)) {
-                if (p.options.idle_timeout != null) m.since = awake.now(io);
-                break :blk false;
+            if (last and !h.usable(io)) {
+                _ = s.multiplexed.swapRemove(i);
+                break :blk true;
             }
-            _ = s.multiplexed.swapRemove(i);
-            break :blk true;
+            p.lend(io, s, m);
+            if (p.options.idle_timeout != null and h.users.load(.acquire).eql(.fromRaw(0))) m.since = awake.now(io);
+            break :blk false;
         };
         break :blk false;
     };

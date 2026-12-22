@@ -1453,6 +1453,43 @@ test "requests at once share one HTTP/2 connection" {
     }.inSim, .{});
 }
 
+test "requests waiting for a full route go on its HTTP/2 connection as it has room for them" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            const running = try Running.start(gpa, .{ .h2c = .alongside_http1 }, .of(slow));
+            defer running.stop();
+            var client: Client = .init(gpa, .{ .http2 = .prior_knowledge, .pool = .{ .max_per_route = 1 } });
+            defer client.deinit(io);
+            var buf: [64]u8 = undefined;
+            const url = running.url(&buf, "/");
+            const One = struct {
+                fn run(c: *Client, u: []const u8, ok: *std.atomic.Value(u32)) Io.Cancelable!void {
+                    const tio = test_io.io();
+                    var response = c.send(tio, .{ .url = u, .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } } }) catch return;
+                    defer response.deinit(tio);
+                    const body = response.collect(testing.allocator, tio, .limited(1 << 10)) catch return;
+                    defer testing.allocator.free(body);
+                    if (std.mem.eql(u8, body, "late but whole")) _ = ok.fetchAdd(1, .monotonic);
+                }
+            };
+            // The first of a few opens the connection the others wait for; then
+            // there are more at once than the 100 streams the server allows, and
+            // the rest wait for one to end.
+            for ([_]u32{ 4, 110 }) |n| {
+                var ok: std.atomic.Value(u32) = .init(0);
+                var group: Io.Group = .init;
+                defer group.cancel(io);
+                for (0..n) |_| group.concurrent(io, One.run, .{ &client, url, &ok }) catch return error.SkipZigTest;
+                try group.await(io);
+                try expect.equal(n, ok.load(.monotonic));
+            }
+            try expect.equal(@as(u64, 1), client.stats().connections_opened);
+        }
+    }.inSim, .{});
+}
+
 test "an HTTP/2 connection idle past the pool's idle timeout is closed, and the next request opens another" {
     try test_io.simulated(struct {
         fn inSim() !void {
