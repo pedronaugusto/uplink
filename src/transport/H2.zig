@@ -314,6 +314,14 @@ pub const Stream = struct {
     /// its own time.
     unbound: bool = false,
 
+    /// Whether the server answered and has no use for the rest of the
+    /// request's body: its whole response came, or a head that is no
+    /// success. A success still coming may be made of the body as it goes.
+    fn answered(st: *const Stream) bool {
+        const status = st.status orelse return false;
+        return st.recv_end or status >= 300;
+    }
+
     /// The response's data, as it comes.
     pub fn reader(st: *Stream, io: Io) *Io.Reader {
         st.read_io = io;
@@ -458,14 +466,36 @@ pub fn open(h: *H2, io: Io, fields: []const hpack.Field, end_stream: bool, head:
     return st;
 }
 
-/// Send `bytes` of the request's body, waiting for the windows; the body
-/// ends after them when `end_stream`.
+/// What became of the bytes `sendBody` was given.
+pub const Sent = enum {
+    /// All of them went.
+    whole,
+    /// The server answered without them: the body stops here, its end not
+    /// sent, and the response is there to read.
+    answered,
+};
+
+/// Send `bytes` of a request's body, waiting for the windows; the body ends
+/// after them when `end_stream`. It stops once the server answered and
+/// wants no more of it.
+pub fn sendBody(h: *H2, io: Io, st: *Stream, bytes: []const u8, end_stream: bool, deadline: ?Io.Timestamp) Error!Sent {
+    return h.write(io, st, bytes, end_stream, deadline, .body);
+}
+
+/// Send `bytes` on a stream that carries bytes both ways, waiting for the
+/// windows, whatever the peer sent; this side ends after them when
+/// `end_stream`.
 pub fn send(h: *H2, io: Io, st: *Stream, bytes: []const u8, end_stream: bool, deadline: ?Io.Timestamp) Error!void {
+    _ = try h.write(io, st, bytes, end_stream, deadline, .tunnel);
+}
+
+fn write(h: *H2, io: Io, st: *Stream, bytes: []const u8, end_stream: bool, deadline: ?Io.Timestamp, carries: enum { body, tunnel }) Error!Sent {
     var held = h.shared.acquire(io) catch return error.Canceled;
     defer held.deinit(io);
     var until = h.waitUntil(io, deadline);
     var rest = bytes;
     while (true) {
+        if (carries == .body and st.answered()) return .answered;
         try h.failed(st, held.value());
         if (held.value().outbox.backlog() >= Outbox.high_water) {
             // Room comes as the task writing takes what waits, or as this
@@ -487,7 +517,7 @@ pub fn send(h: *H2, io: Io, st: *Stream, bytes: []const u8, end_stream: bool, de
         if (rest.len == 0 and (n != 0 or !end_stream or bytes.len == 0)) {
             if (end_stream) st.sent_end = true;
             h.post(io, &held);
-            return;
+            return .whole;
         }
         h.post(io, &held);
         if (n == 0) {

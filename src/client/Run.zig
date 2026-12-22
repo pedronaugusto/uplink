@@ -510,7 +510,10 @@ fn exchangeH2(run: *Run, io: Io, h: *H2) H2Error!Response {
     if (expect) if (try run.awaitContinueH2(io, h, st)) |refused| return refused;
     switch (run.body) {
         .none, .streamed => {},
-        .bytes => |b| if (b.len != 0) try run.sendH2(io, h, st, b, true),
+        // Sent whole or answered before that: the response comes next.
+        .bytes => |b| if (b.len != 0) {
+            _ = try run.sendH2(io, h, st, b, true);
+        },
         .reader => |rd| if (has_body) try run.sendReaderH2(io, h, st, rd.reader, rd.length),
     }
     return run.receiveH2(io, h, st);
@@ -579,28 +582,35 @@ pub fn h2Failure(run: *Run, io: Io, err: H2.Error) H2Error {
     };
 }
 
-/// Send `bytes` of the body on `st`.
-pub fn sendH2(run: *Run, io: Io, h: *H2, st: *H2.Stream, bytes: []const u8, end_stream: bool) H2Error!void {
-    h.send(io, st, bytes, end_stream, run.deadline) catch |err| return run.h2Failure(io, err);
+/// Send `bytes` of the body on `st`, unless the server answered without
+/// them.
+pub fn sendH2(run: *Run, io: Io, h: *H2, st: *H2.Stream, bytes: []const u8, end_stream: bool) H2Error!H2.Sent {
+    return h.sendBody(io, st, bytes, end_stream, run.deadline) catch |err| return run.h2Failure(io, err);
 }
 
-/// A body from a reader, as data: exactly `length` bytes, or to its end.
+/// A body from a reader, as data: exactly `length` bytes, or to its end;
+/// less when the server answers without the rest.
 fn sendReaderH2(run: *Run, io: Io, h: *H2, st: *H2.Stream, source: *Io.Reader, length: ?u64) H2Error!void {
     const buffer = try run.shared.context.buffers.acquire(io, .record);
     defer run.shared.context.buffers.release(io, buffer);
     var left = length;
     while (true) {
         const want: usize = if (left) |n| @min(n, buffer.len) else buffer.len;
-        if (want == 0) return run.sendH2(io, h, st, "", true);
+        if (want == 0) return run.endH2(io, h, st);
         const got = source.readSliceShort(buffer[0..want]) catch return error.BodyReadFailed;
         if (got == 0) {
             if (left != null) return error.BodyIncomplete;
-            return run.sendH2(io, h, st, "", true);
+            return run.endH2(io, h, st);
         }
         run.body_taken = true;
         if (left) |*n| n.* -= got;
-        try run.sendH2(io, h, st, buffer[0..got], false);
+        if (try run.sendH2(io, h, st, buffer[0..got], false) == .answered) return;
     }
+}
+
+/// End the body on `st`, unless the server answered before its end.
+pub fn endH2(run: *Run, io: Io, h: *H2, st: *H2.Stream) H2Error!void {
+    _ = try run.sendH2(io, h, st, "", true);
 }
 
 /// After a head that asked `Expect: 100-continue` on `st`: null to send

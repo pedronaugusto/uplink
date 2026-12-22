@@ -54,6 +54,8 @@ pub const DataWriter = struct {
     deadline: ?Io.Timestamp,
     remaining: ?u64,
     overflowed: bool = false,
+    /// The server answered without the rest of the body: it goes nowhere.
+    answered: bool = false,
     failure: ?H2.Error = null,
     interface: Io.Writer,
 
@@ -83,10 +85,12 @@ pub const DataWriter = struct {
             }
             left.* -= bytes.len;
         }
-        dw.h2.send(dw.io, dw.stream, bytes, false, dw.deadline) catch |err| {
+        if (dw.answered) return;
+        const sent = dw.h2.sendBody(dw.io, dw.stream, bytes, false, dw.deadline) catch |err| {
             dw.failure = err;
             return error.WriteFailed;
         };
+        dw.answered = sent == .answered;
     }
 };
 
@@ -228,7 +232,8 @@ pub fn finish(o: *Outgoing, io: Io) FinishError!Response {
     return o.run.complete(io, first);
 }
 
-/// `finish` over HTTP/2: the data ended, the response's head read.
+/// `finish` over HTTP/2: the data ended, or the server answered without the
+/// rest of it, and the response's head read.
 fn finishStream(o: *Outgoing, io: Io) FinishError!Response {
     const h = o.h2.?;
     const st = o.stream.?;
@@ -238,8 +243,10 @@ fn finishStream(o: *Outgoing, io: Io) FinishError!Response {
     dw.interface.flush() catch return if (dw.overflowed) error.BodyTooLong else Run.noRefusal(o.run.h2Failure(io, dw.failure.?));
     // A send that failed left the body short: why it failed is the answer.
     if (dw.failure) |failure| return Run.noRefusal(o.run.h2Failure(io, failure));
-    if (dw.remaining) |n| if (n != 0) return error.BodyIncomplete;
-    if (!st.sent_end) o.run.sendH2(io, h, st, "", true) catch |err| return Run.noRefusal(err);
+    if (!dw.answered) {
+        if (dw.remaining) |n| if (n != 0) return error.BodyIncomplete;
+        if (!st.sent_end) o.run.endH2(io, h, st) catch |err| return Run.noRefusal(err);
+    }
     const first = o.run.receiveH2(io, h, st) catch |err| return Run.noRefusal(err);
     // The response holds the stream now, and the run the response.
     o.stream = null;

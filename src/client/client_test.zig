@@ -1373,3 +1373,63 @@ test "a request an HTTP/2 server refuses goes again while its reader's body is w
         }
     }.inSim, .{});
 }
+
+/// Answers a request with a 413 at its head and takes no more of its body
+/// than the window the stream began with.
+const TooLarge = struct {
+    fn left(c: *H2Server.Conn, event: RawH2.h2.Connection.Event) anyerror!bool {
+        if (event == .headers) try c.answer(event.headers.stream, "413", true);
+        return true;
+    }
+
+    /// As RFC 9113 §8.1 has it: the response whole, then a reset that says
+    /// the rest of the body is not wanted.
+    fn stopped(c: *H2Server.Conn, event: RawH2.h2.Connection.Event) anyerror!bool {
+        if (event == .headers) {
+            try c.answer(event.headers.stream, "413", true);
+            try c.proto.reset(c.w, event.headers.stream, .no_error);
+        }
+        return true;
+    }
+};
+
+test "an HTTP/2 answer that comes before the request's body went is the response" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            const gpa = testing.allocator;
+            const body = try gpa.alloc(u8, 1 << 20);
+            defer gpa.free(body);
+            @memset(body, 'x');
+            for ([_]@FieldType(H2Server.Script, "on"){ TooLarge.left, TooLarge.stopped }) |on| {
+                const server = try H2Server.start(gpa, io, .{ .on = on });
+                defer server.stop();
+                var client: Client = .init(gpa, .{ .http2 = .prior_knowledge });
+                defer client.deinit(io);
+                var url_buf: [64]u8 = undefined;
+                const url = server.url(&url_buf, "/");
+                {
+                    var response = try client.send(io, .{ .method = .post, .url = url, .body = .{ .bytes = body } });
+                    defer response.deinit(io);
+                    try expect.equal(413, @backingInt(response.status));
+                }
+                {
+                    var source: Io.Reader = .fixed(body);
+                    var response = try client.send(io, .{ .method = .post, .url = url, .body = .{ .reader = .{ .reader = &source } } });
+                    defer response.deinit(io);
+                    try expect.equal(413, @backingInt(response.status));
+                }
+                {
+                    var outgoing = try client.begin(io, .{ .method = .post, .url = url, .body = .{ .streamed = .{ .length = body.len } } });
+                    defer outgoing.deinit(io);
+                    try outgoing.writer().writeAll(body);
+                    var response = try outgoing.finish(io);
+                    defer response.deinit(io);
+                    try expect.equal(413, @backingInt(response.status));
+                }
+                // The connection carried all three.
+                try expect.equal(1, client.stats().connections_opened);
+            }
+        }
+    }.inSim, .{});
+}

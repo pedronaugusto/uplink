@@ -58,6 +58,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Cache.Memory` frees the heads a revalidation replaced once nobody reads the variant, and counts them against its bound until then.
 - A `Prepare` hook is shown the fields its attempt sends: after a redirect, not the ones the redirect dropped (the caller's credentials off the origin, the fields of a body turned into a GET).
 - A request an HTTP/2 server refuses goes again only while its body is whole: one whose reader already gave some of it fails with `ConnectionFailed`.
+- An HTTP/2 server's answer that comes before the request's body went is the response, whether or not a reset follows it: the rest of the body is not sent once the whole answer came, or the head of one that is no success.
 
 ## [0.11.3] - 2026-12-20
 
