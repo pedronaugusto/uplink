@@ -18,9 +18,10 @@ handleFn: *const fn (h: *Handler, io: Io, request: *Request, response: *Response
 /// head was sent is answered with a 500; after it, the connection is
 /// closed, an unfinished chunked body cut without its last chunk and a
 /// body that only the connection's end marks ended with a reset, so the
-/// client sees a truncation, never a short success. A handler's own
-/// errors pass through whatever they are: the server needs to know only
-/// that one happened, and the observer is told its name.
+/// client sees a truncation, never a short success; without TLS, a Unix
+/// socket has no reset to show it by. A handler's own errors pass through
+/// whatever they are: the server needs to know only that one happened, and
+/// the observer is told its name.
 pub fn handle(h: *Handler, io: Io, request: *Request, response: *Response) anyerror!void {
     return h.handleFn(h, io, request, response);
 }

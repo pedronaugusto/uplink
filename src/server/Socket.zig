@@ -376,8 +376,9 @@ pub fn close(c: *Socket) void {
 
 /// The last body was cut short, and only the connection's end marks where a
 /// body ends: `close` then says no close_notify, does not linger, and ends
-/// the connection with a reset, so the client's read fails and the body is
-/// never taken for a whole one. The socket itself is untouched until then.
+/// the connection with a reset where it has one (`net/stream.zig`'s `reset`),
+/// so the client's read fails and the body is not taken for a whole one. The
+/// socket itself is untouched until then.
 pub fn resetOnClose(c: *Socket) void {
     c.noteBroken();
     c.reset_on_close = true;
