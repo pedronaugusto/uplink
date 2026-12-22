@@ -329,12 +329,12 @@ fn connectionError(c: *Connection, w: *Io.Writer, code: ErrorCode) Error {
     return error.ConnectionError;
 }
 
-/// Reset stream `id` for the peer's error with `code`, as an event. On a
-/// stream this end reset before, the frame is one the peer sent before it
-/// heard, and is passed over: a stream is reset once. Each reset counts
-/// against `Limits.max_resets`, past which the connection ends.
+/// Reset stream `id` for the peer's error with `code`, as an event, or pass
+/// over the frame where the peer had not heard yet that it goes nowhere
+/// (`passedOver`): a stream is reset once. Each reset counts against
+/// `Limits.max_resets`, past which the connection ends.
 fn streamError(c: *Connection, w: *Io.Writer, id: u31, code: ErrorCode) Error!?Event {
-    if (c.resetHere(id)) return null;
+    if (c.passedOver(id)) return null;
     if (code != .refused_stream) {
         c.resets += 1;
         if (c.resets > c.limits.max_resets) return c.connectionError(w, .enhance_your_calm);
@@ -354,9 +354,16 @@ fn rstWrite(c: *Connection, w: *Io.Writer, id: u31, code: ErrorCode) Error!void 
     c.reset_at = (c.reset_at + 1) % c.reset_ids.len;
 }
 
-/// Whether this end reset stream `id`, as far back as it remembers. The
-/// peer may have sent it frames before it heard, which are no error of its
-/// own (RFC 9113 §5.1).
+/// Whether frames on stream `id` are read for what they do to the
+/// connection and answered by nothing: this end reset the stream, or it is
+/// past the last this end's GOAWAY said it takes. The peer may have sent
+/// them before it heard, which is no error of its own (RFC 9113 §5.1, §6.8).
+fn passedOver(c: *const Connection, id: u31) bool {
+    if (c.goaway_sent) |last| if (c.peers(id) and id > last) return true;
+    return c.resetHere(id);
+}
+
+/// Whether this end reset stream `id`, as far back as it remembers.
 fn resetHere(c: *const Connection, id: u31) bool {
     return std.mem.findScalar(u31, &c.reset_ids, id) != null;
 }
@@ -591,7 +598,10 @@ fn headerBlock(c: *Connection, w: *Io.Writer, id: u31) Error!?Event {
         // Too large to keep: the stream is refused, the connection kept.
         error.HeaderListTooLarge, error.TooManyFields => null,
     };
-    if (c.resetHere(id)) return null;
+    if (c.passedOver(id)) {
+        if (c.peers(id)) c.last_peer_stream = @max(c.last_peer_stream, id);
+        return null;
+    }
     if (c.stream(id)) |s| {
         // Trailers, or a response after its interim ones.
         if (!receives(s.state)) return if (s.state == .closed) c.streamError(w, id, .stream_closed) else c.connectionError(w, .stream_closed);
@@ -611,7 +621,6 @@ fn headerBlock(c: *Connection, w: *Io.Writer, id: u31) Error!?Event {
     }
     if (id <= c.last_peer_stream) return c.connectionError(w, .stream_closed);
     c.last_peer_stream = id;
-    if (c.goaway_sent) |last| if (id > last) return null;
     if (c.openCount(true) >= c.limits.max_concurrent_streams) return c.streamError(w, id, .refused_stream);
     const f = fields orelse return c.streamError(w, id, .refused_stream);
     const s = c.freeSlot() orelse return c.streamError(w, id, .refused_stream);
@@ -1143,6 +1152,49 @@ test "a stream this end reset is reset once, whatever was still on its way" {
     const events = try p.serve();
     try expect.equal(ErrorCode.stream_closed, events[2].?.reset_sent.code);
     try testing.expect(events[3] == null and events[4] == null);
+}
+
+test "trailers on a stream this end did not take, or reset, end nothing, and its table reads them" {
+    const trailers = [_]hpack.Field{.{ .name = "x-sum", .value = "sixteen" }};
+    // Reset and forgotten; refused as one too many; past a GOAWAY.
+    for ([_]enum { reset, refused, going }{ .reset, .refused, .going }) |how| {
+        var p: Pair = undefined;
+        p.init(.{ .max_concurrent_streams = if (how == .refused) 1 else 100 });
+        const first = try p.request();
+        _ = try p.serve();
+        if (how == .going) try p.server.goaway(&p.out, .no_error);
+        const id = if (how == .reset) first else try p.request();
+        _ = try p.serve();
+        if (how == .reset) {
+            try p.server.reset(&p.out, id, .no_error);
+            p.server.release(id);
+        }
+        const written = p.out.end;
+        _ = try p.client.writeData(&p.sent, id, "late", false);
+        try p.client.writeHeaders(&p.sent, id, &trailers, true, &p.scratch);
+        for (try p.serve()) |event| try testing.expect(event == null);
+        try expect.equal(written, p.out.end);
+        try expect.equal(@as(i64, 65535), p.server.recv_window + @as(i64, @intCast(p.server.recv_unacked)));
+        // The same field on a stream that lives, from the table.
+        const living = if (how == .reset) try p.request() else first;
+        try p.client.writeHeaders(&p.sent, living, &trailers, true, &p.scratch);
+        const events = try p.serve();
+        try testing.expectEqualStrings("sixteen", events[events.len - 1].?.headers.fields[0].value);
+    }
+}
+
+test "a stream its peer ended takes no more header blocks" {
+    var p: Pair = undefined;
+    p.init(.{});
+    const id = try p.client.open();
+    const get = [_]hpack.Field{.{ .name = ":method", .value = "GET" }};
+    try p.client.writeHeaders(&p.sent, id, &get, true, &p.scratch);
+    // Its head again, as the frame that carried it.
+    const again = p.sent.end;
+    @memcpy(p.sent_buffer[again..][0..again], p.sent_buffer[0..again]);
+    p.sent.end = 2 * again;
+    try expect.failure(error.ConnectionError, p.serve());
+    try expect.equal(ErrorCode.stream_closed, p.server.closed_with);
 }
 
 test "a peer's resets count against its limit when they close a stream" {
