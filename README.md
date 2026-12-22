@@ -180,8 +180,8 @@ sixty-four in all, the most recently used taken first; one idle ninety seconds
 is closed rather than used. `max_per_route` limits the connections open to a
 route; past it a request waits, first come first served, for one to come back,
 until its deadline. Before a kept connection is used its socket is looked at
-once, a `recv` that peeks and does not wait (on Windows, a read through the
-`Io` that does not wait): a plain connection with its end or unexpected bytes
+once, a `recv` that peeks and does not wait (on Windows, a readiness check that
+does not wait, and a read): a plain connection with its end or unexpected bytes
 waiting is closed. A TLS one takes in the records that came, so a ticket or a
 key update leaves it in use and a server's close behind one is seen. An HTTP/2
 connection no request is reading is looked at too: the frames waiting are

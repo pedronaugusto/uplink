@@ -10,6 +10,7 @@
 const std = @import("std");
 const Io = std.Io;
 const testing = std.testing;
+const reactor = @import("reactor");
 const expect = @import("shakedown").expect;
 const test_io = @import("testing/io.zig");
 const Pki = @import("testing/Pki.zig");
@@ -60,6 +61,24 @@ const Running = struct {
             if (Io.Clock.awake.now(io).nanoseconds > until.nanoseconds) return error.ServerKeptConnection;
             try io.sleep(.fromMilliseconds(5), .awake);
         }
+    }
+
+    /// `untilClosed`, and the close has come to the socket of the connection
+    /// `client` keeps, which the system may hand it a moment later. Nothing
+    /// is taken from it: after an answer only the close is left to come.
+    fn untilClosedAt(r: *Running, client: *Client) !void {
+        try r.untilClosed();
+        const io = test_io.io();
+        const conn = conn: {
+            var held = client.shared.pool.state.acquireUncancelable(io);
+            defer held.deinit(io);
+            const kept = held.value();
+            if (kept.len != 0) break :conn kept.idle[0].kind.h1;
+            if (kept.multiplexed.items.len != 0) break :conn kept.multiplexed.items[0].h.conn;
+            return error.NoConnectionKept;
+        };
+        const stream = conn.endpoint().socketStream().?;
+        try reactor.wait(io, .{ .readable = stream.socket.handle }, .{ .duration = .{ .raw = .fromSeconds(60), .clock = .awake } });
     }
 
     fn url(r: *const Running, buffer: []u8, scheme: []const u8, path: []const u8) []const u8 {
@@ -139,24 +158,32 @@ test "HTTP/2 by prior knowledge and by an h2c upgrade: two requests on one conne
     }
 }
 
-test "a TLS connection the server closed while idle is replaced before a POST goes on it, over HTTP/1.1 and HTTP/2" {
+test "a connection the server closed while idle is replaced before a POST goes on it, plain and TLS, over HTTP/1.1 and HTTP/2" {
     const io = test_io.io();
     var pki: Pki = undefined;
     try pki.init();
     defer pki.deinit();
-    var running: Running = undefined;
-    try running.start(.{ .tls = .{ .credentials = &pki.credentials }, .timeouts = .{ .idle = .literal("50ms") } }, .of(echo));
-    defer running.stop();
-    var buf: [64]u8 = undefined;
-    const url = running.url(&buf, "https", "/");
-    for ([_]Http2{ .off, .negotiate }, [_]Version{ .http1_1, .h2 }) |http2, version| {
-        var client: Client = .init(testing.allocator, .{ .http2 = http2, .tls = .{ .trust = pki.trust } });
-        defer client.deinit(io);
-        try post(&client, io, url, "first", version);
-        try running.untilClosed();
-        try post(&client, io, url, "after the close", version);
-        try expect.equal(@as(u64, 2), client.stats().connections_opened);
-        try expect.equal(@as(u64, 0), client.stats().reused);
+    for ([_][]const u8{ "http", "https" }, [_]Http2{ .prior_knowledge, .negotiate }) |scheme, over_h2| {
+        const secure = over_h2 == .negotiate;
+        var running: Running = undefined;
+        try running.start(.{
+            .tls = if (secure) .{ .credentials = &pki.credentials } else null,
+            .h2c = if (secure) .off else .alongside_http1,
+            .timeouts = .{ .idle = .literal("50ms") },
+        }, .of(echo));
+        defer running.stop();
+        var buf: [64]u8 = undefined;
+        const url = running.url(&buf, scheme, "/");
+        for ([_]Http2{ .off, over_h2 }, [_]Version{ .http1_1, .h2 }) |http2, version| {
+            errdefer std.debug.print("{s}, {t}\n", .{ scheme, version });
+            var client: Client = .init(testing.allocator, .{ .http2 = http2, .tls = .{ .trust = pki.trust } });
+            defer client.deinit(io);
+            try post(&client, io, url, "first", version);
+            try running.untilClosedAt(&client);
+            try post(&client, io, url, "after the close", version);
+            try expect.equal(@as(u64, 2), client.stats().connections_opened);
+            try expect.equal(@as(u64, 0), client.stats().reused);
+        }
     }
 }
 

@@ -12,6 +12,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - A kept TLS connection the server closed while it was idle is seen as closed before a request goes on it, over HTTP/1.1
   and HTTP/2 and through proxies. A `POST` sent on one failed. On cloak 0.25.3.
+- On Windows under `Io.Threaded` a kept connection's close is seen before a request goes on it, plain or TLS: the look at
+  its socket found nothing there, ever.
 
 ## [0.12.1] - 2026-12-22
 

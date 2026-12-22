@@ -513,8 +513,9 @@ pub fn unpark(conn: *Connection, io: Io, diagnostics: ?*Diagnostics, deadline: ?
 /// or bytes nobody asked for is dead. Over TLS the sessions take in what
 /// came (`takeArrived`), so a ticket or a key update leaves it usable and a
 /// close behind one is seen. What this cannot see is a close still on its
-/// way: a request that crosses it fails, and goes again only as a stale
-/// connection's may.
+/// way, which the peer may have made and the system not yet handed on, and
+/// any close of a named pipe outside a runtime: a request that crosses one
+/// fails, and goes again only as a stale connection's may.
 pub fn alive(conn: *Connection, io: Io) Io.Cancelable!bool {
     const found = if (conn.topSession() == null) try conn.look(io) else try conn.takeArrived(io);
     return found == .idle;
@@ -579,7 +580,7 @@ fn fillArrived(conn: *Connection, io: Io) Io.Cancelable!Look {
     const r = &conn.input.interface;
     if (found != .waiting or r.bufferedLen() != 0) return found;
     switch (conn.bottom) {
-        .endpoint => |*owned| return switch (try Timed.awaitReadable(io, owned.borrow().*, r, .zero)) {
+        .endpoint => |*owned| return switch (try Timed.look(io, owned.borrow().*, r)) {
             .timed_out, .unbounded => .idle,
             .ready => if (r.end != 0) .waiting else .ended,
         },
@@ -591,8 +592,8 @@ fn fillArrived(conn: *Connection, io: Io) Io.Cancelable!Look {
 }
 
 /// One look at the socket that neither waits nor takes anything, or where
-/// the system has no such look, one read through the `Io` that does not
-/// wait, which keeps what it read for the reader.
+/// reactor's `peek` has no answer (Windows), a look that keeps what it read
+/// for the reader.
 pub fn look(conn: *Connection, io: Io) Io.Cancelable!Look {
     const r = &conn.input.interface;
     if (r.seek != r.end) return .waiting;
@@ -605,7 +606,7 @@ pub fn look(conn: *Connection, io: Io) Io.Cancelable!Look {
         .readable => .waiting,
         .closed => .ended,
     };
-    return switch (try Timed.awaitReadable(io, stream_end.borrow().*, r, .zero)) {
+    return switch (try Timed.look(io, stream_end.borrow().*, r)) {
         .timed_out, .unbounded => .idle,
         // Nothing read is the stream's end, or its failure.
         .ready => if (r.end != 0) .waiting else .ended,

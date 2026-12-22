@@ -147,6 +147,32 @@ pub fn awaitReadable(io: Io, endpoint: Endpoint, r: *Io.Reader, timeout: Io.Dura
     return .ready;
 }
 
+/// Take what `endpoint` has to read now into `r`'s empty buffer, waiting for
+/// nothing: `timed_out` when there is nothing, `ready` with an empty buffer
+/// at the stream's end or its failure. An `Io` that cannot bound a read of a
+/// socket (std's `Io.Threaded` on Windows) is no reason not to look: reactor
+/// asks the system once whether the socket has something, and the read then
+/// finds it. `unbounded` is left for what nothing can look at so, a named
+/// pipe outside a runtime.
+pub fn look(io: Io, endpoint: Endpoint, r: *Io.Reader) Io.Cancelable!Readiness {
+    const found = try awaitReadable(io, endpoint, r, .zero);
+    if (found != .unbounded) return found;
+    const handle = switch (endpoint) {
+        .socket => |s| s.get().socket.handle,
+        .pipe => return .unbounded,
+    };
+    reactor.wait(io, .{ .readable = handle }, .{ .duration = .{ .raw = .zero, .clock = .awake } }) catch |err| return switch (err) {
+        error.Timeout => .timed_out,
+        error.Canceled => error.Canceled,
+        error.Unsupported, error.Unexpected => .unbounded,
+    };
+    var data: [1][]u8 = .{r.buffer};
+    const result = try io.operate(.{ .net_read = .{ .socket_handle = handle, .data = &data } });
+    // An error or the end is for the reader to find and name.
+    r.end = (result.net_read catch return .ready).data_len;
+    return .ready;
+}
+
 /// What a read within a time came to.
 pub const Found = union(enum) {
     /// How many bytes it brought: 0 at the stream's end.
@@ -324,4 +350,38 @@ test "with no task to spare and no bound of the Io's own, a write is sent and a 
     const soon = Io.Clock.awake.now(base).addDuration(.fromMilliseconds(50));
     try expect.failure(error.TimedOut, peer.perform(io, read, soon));
     try testing.expect(peer.fired());
+}
+
+test "a look finds what came, and the end, on an Io that cannot bound a read" {
+    const base = test_io.io();
+    var layer: Unbounding = .init(base, 0);
+    const io = layer.io();
+    var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(base, .{ .reuse_address = true });
+    defer listener.deinit(base);
+    const client = try listener.socket.address.connect(base, .{ .mode = .stream });
+    defer client.close(base);
+    const server = try listener.accept(base);
+    var open = true;
+    defer if (open) server.close(base);
+    const endpoint: Endpoint = .ofSocket(client);
+    const came: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(60), .clock = .awake } };
+    var buf: [8]u8 = undefined;
+    var r: Io.Reader = .fixed(&buf);
+    r.end = 0;
+    try expect.equal(Readiness.timed_out, try look(io, endpoint, &r));
+    // A wait is refused still: only a look needs no time kept.
+    try expect.equal(Readiness.unbounded, try awaitReadable(io, endpoint, &r, .zero));
+
+    const wrote = try base.operate(Endpoint.ofSocket(server).writeOp("", &.{"later"}, 1));
+    try expect.equal(@as(usize, 5), try Endpoint.writeCount(wrote));
+    try reactor.wait(base, .{ .readable = client.socket.handle }, came);
+    try expect.equal(Readiness.ready, try look(io, endpoint, &r));
+    try testing.expectEqualStrings("later", r.buffered());
+    r.tossBuffered();
+
+    server.close(base);
+    open = false;
+    try reactor.wait(base, .{ .readable = client.socket.handle }, came);
+    try expect.equal(Readiness.ready, try look(io, endpoint, &r));
+    try expect.equal(@as(usize, 0), r.bufferedLen());
 }
