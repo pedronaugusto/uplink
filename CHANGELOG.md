@@ -71,6 +71,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `wire.multipart.Reader`: a part's data starts at its own first byte. `next` drops what the last part's reader still held, also when a `peek` or `take` had met that part's end.
 - `wire.multipart.contentType` quotes a boundary that is not a token, as RFC 2046 asks.
 - `Dns` under `search .` in `resolv.conf`, as systemd-resolved writes it, asks a name as it is and names an unknown one `UnknownHostName`. A search domain that is no name is passed over, as `wire.dns.Config.candidates` says.
+- `ws.accept` takes a `Sec-WebSocket-Key` only when it is sixteen bytes in base64 with its padding, and answers any other with a 400 (`wire.ws.validKey`).
 
 ## [0.11.3] - 2026-12-20
 

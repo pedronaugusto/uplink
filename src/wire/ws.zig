@@ -152,9 +152,11 @@ pub fn keyOf(random: [16]u8) [24]u8 {
 
 /// Whether `key` is a `Sec-WebSocket-Key`: 16 bytes in base64.
 pub fn validKey(key: []const u8) bool {
-    if (key.len != 24) return false;
+    const decoder = std.base64.standard.Decoder;
     var raw: [16]u8 = undefined;
-    std.base64.standard.Decoder.decode(&raw, key) catch return false;
+    // The decoder writes as many bytes as the text says, so that is asked first.
+    if ((decoder.calcSizeForSlice(key) catch return false) != raw.len) return false;
+    decoder.decode(&raw, key) catch return false;
     return true;
 }
 
@@ -355,6 +357,18 @@ test "the accept key is RFC 6455's example" {
     try testing.expectEqualStrings("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", &acceptKey("dGhlIHNhbXBsZSBub25jZQ=="));
     try testing.expect(validKey("dGhlIHNhbXBsZSBub25jZQ=="));
     try testing.expect(!validKey("short"));
+}
+
+test "a key is 16 bytes in base64, padded, and nothing of another length" {
+    var letters: [32]u8 = undefined;
+    for (0..letters.len + 1) |len| for (0..@min(len, 4) + 1) |padding| {
+        @memset(letters[0 .. len - padding], 'A');
+        @memset(letters[len - padding .. len], '=');
+        try expect.equal(len == 24 and padding == 2, validKey(letters[0..len]));
+    };
+    // Bits past the sixteenth byte, and a padding character before the end.
+    try testing.expect(!validKey("AAAAAAAAAAAAAAAAAAAAAB=="));
+    try testing.expect(!validKey("AAAAAAAAAAAAAAAAAAAA=A=="));
 }
 
 test "text is checked in pieces, failing at the first byte that cannot be valid" {
