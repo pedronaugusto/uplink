@@ -2987,3 +2987,75 @@ test "shutdown lets an HTTP/2 stream under way finish, says so, and ends the con
         }
     }.inSim, .{});
 }
+
+test "with no task to spare an HTTP/2 stream's handler reads its body and writes past its window" {
+    // On the system's sockets, as the HTTP/1.1 connection's test above.
+    const base = test_io.io();
+    const gpa = testing.allocator;
+    var serial: Serial = .init(base, 0);
+    var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(base, .{ .reuse_address = true });
+    defer listener.deinit(base);
+    const stream = try listener.socket.address.connect(base, .{ .mode = .stream });
+    var client: RawClient = undefined;
+    try client.over(stream, .{});
+    const accepted = try listener.accept(base);
+    var server: Server = .init(gpa, .{ .h2c = .only }, .of(h2Echo));
+    defer server.deinit(base);
+    var serving = try base.concurrent(Server.serveConnection, .{ &server, serial.io(), accepted });
+    defer serving.await(base);
+    // The client's end is what ends the connection.
+    defer client.close();
+    while (client.proto.send_window == 65535 or !client.proto.remote_known) _ = try client.next();
+    const body = try gpa.alloc(u8, 200 << 10);
+    defer gpa.free(body);
+    @memset(body, 'x');
+    for (0..2) |_| {
+        const id = try client.request("POST", "/echo", &.{}, false);
+        // The handler waits for its body before any of it is sent.
+        try base.sleep(.fromMilliseconds(20), .awake);
+        try client.data(id, body, true);
+        const answer = try client.answer(id);
+        try expect.equal(@as(u10, 200), answer.status);
+        try expect.equal(body.len, answer.len);
+        client.proto.release(id);
+    }
+}
+
+/// An `Io` that has as many tasks to spare for groups as its state says.
+const Sparing = @import("shakedown").Layer(std.atomic.Value(u32), .{
+    .groupConcurrent = struct {
+        fn groupConcurrent(userdata: ?*anyopaque, group: *Io.Group, context: []const u8, alignment: std.mem.Alignment, begin: *const fn (*const anyopaque) void) Io.ConcurrentError!void {
+            const layer = Sparing.of(userdata);
+            if (layer.state.load(.monotonic) == 0) return error.ConcurrencyUnavailable;
+            _ = layer.state.fetchSub(1, .monotonic);
+            return layer.base.vtable.groupConcurrent(layer.base.userdata, group, context, alignment, begin);
+        }
+    }.groupConcurrent,
+});
+
+test "a stream there is no task left to answer is refused, and those that have one go on" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const base = test_io.io();
+            // The sending task's and one stream's.
+            var sparing: Sparing = .init(base, .init(2));
+            var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(base, .{ .reuse_address = true });
+            defer listener.deinit(base);
+            var client: RawClient = undefined;
+            try client.over(try listener.socket.address.connect(base, .{ .mode = .stream }), .{});
+            const accepted = try listener.accept(base);
+            var server: Server = .init(testing.allocator, .{ .h2c = .only }, .of(h2Echo));
+            defer server.deinit(base);
+            var serving = try base.concurrent(Server.serveConnection, .{ &server, sparing.io(), accepted });
+            defer serving.await(base);
+            defer client.close();
+            const first = try client.request("POST", "/echo", &.{}, false);
+            const second = try client.request("POST", "/echo", &.{}, false);
+            try expect.equal(.refused_stream, (try client.answer(second)).reset.?);
+            try client.data(first, "whole", true);
+            const answer = try client.answer(first);
+            try expect.equal(@as(u10, 200), answer.status);
+            try expect.equal(@as(usize, 5), answer.len);
+        }
+    }.inSim, .{});
+}

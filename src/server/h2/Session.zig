@@ -8,13 +8,14 @@
 //! to the socket with the lock released: the reading task never waits
 //! behind a write the client is not taking yet, so the client's frames are
 //! read however long the server's writes wait (`Outbox`). On an `Io` with
-//! no task to spare the one task writes as it goes. A stream that waits for
-//! its send window, for room in the outbox or for its request's data waits
-//! on one condition, which the reading and sending tasks wake when a
-//! WINDOW_UPDATE, data, a reset, a write or the connection's end comes. A
-//! stream's received data waits in a buffer of its own, never more than the
-//! window the server gave it, and its window is given back as the handler
-//! reads it.
+//! no task to spare the one task answers a stream at a time and writes as
+//! it goes, and what a stream waits for it reads itself (`pump`). Elsewhere
+//! a stream that waits for its send window, for room in the outbox or for
+//! its request's data waits on one condition, which the reading and sending
+//! tasks wake when a WINDOW_UPDATE, data, a reset, a write or the
+//! connection's end comes. A stream's received data waits in a buffer of its
+//! own, never more than the window the server gave it, and its window is
+//! given back as the handler reads it.
 
 const std = @import("std");
 const place = @import("../../place.zig");
@@ -49,6 +50,9 @@ memory: []align(64) u8,
 sender: bool = false,
 /// Private: a header block has begun and not ended, for the reading task.
 in_block: bool = false,
+/// There is no task to spare: the reading task answers the streams, one at
+/// a time, and reads the connection where one of them waits.
+alone: bool,
 /// Private: the bytes the sending task is writing, outside the lock.
 sending: std.ArrayList(u8) = .empty,
 
@@ -89,8 +93,9 @@ fn bytesOf(comptime T: type, n: usize) usize {
     return std.mem.alignForward(usize, n * @sizeOf(T), 64);
 }
 
-/// A session on `socket`, its memory from `context`'s allocator.
-pub fn init(context: *Context, socket: *Socket, max_concurrent: u32) Allocator.Error!Session {
+/// A session on `socket`, its memory from `context`'s allocator. With
+/// `alone` its streams are answered one at a time, on the reading task.
+pub fn init(context: *Context, socket: *Socket, alone: bool) Allocator.Error!Session {
     const sizes = [_]usize{
         bytesOf(h2.Connection.Stream, Layout.streams),
         bytesOf(u8, Layout.block),
@@ -123,7 +128,7 @@ pub fn init(context: *Context, socket: *Socket, max_concurrent: u32) Allocator.E
     const eb = take(u8, memory, &at, sizes[6], hpack.Table.bytesFor(Layout.table));
     const ee = take(hpack.Table.Entry, memory, &at, sizes[7], hpack.Table.entriesFor(Layout.table));
     const scratch = take(u8, memory, &at, sizes[8], Layout.scratch);
-    const max = @min(max_concurrent, Layout.streams);
+    const max: u32 = if (alone) 1 else 100;
     const conn: h2.Connection = .init(.server, .{
         .max_concurrent_streams = max,
         .initial_window_size = stream_window.raw(),
@@ -147,6 +152,7 @@ pub fn init(context: *Context, socket: *Socket, max_concurrent: u32) Allocator.E
         .socket = socket,
         .context = context,
         .max_streams = max,
+        .alone = alone,
         .shared = .init(.{ .conn = conn, .outbox = .init(context.gpa), .scratch = scratch }),
         .memory = memory,
     };
@@ -170,8 +176,10 @@ pub fn find(shared: *Shared, id: u31) ?*Stream {
 
 /// Whether another request may be answered, under the lock: a stream counts
 /// from its head until its answer ends or its handler returns, whatever
-/// became of it with the client.
-pub fn hasRoom(s: *const Session, shared: *const Shared) bool {
+/// became of it with the client. Alone, the one task is the handler's until
+/// it returns.
+fn hasRoom(s: *const Session, shared: *const Shared) bool {
+    if (s.alone) return shared.streams.items.len == 0;
     var answering: usize = 0;
     for (shared.streams.items) |st| if (!st.ended) {
         answering += 1;
@@ -242,8 +250,14 @@ pub fn startSending(s: *Session, group: *Io.Group) void {
 }
 
 /// Wait, under the lock, until something a stream waits for may have
-/// changed, no longer than `until`.
+/// changed, no longer than `until`. Alone, no other task changes anything:
+/// this one reads a frame, the lock let go.
 fn awaitChange(s: *Session, io: Io, held: anytype, until: Io.Timeout) (Io.Cancelable || error{ TimedOut, WaiterLimit })!void {
+    if (s.alone) {
+        held.deinit(io);
+        defer held.* = s.shared.acquireUncancelable(io);
+        return s.pump(until);
+    }
     held.wait(&s.changed, io, until) catch |err| return switch (err) {
         error.Timeout => error.TimedOut,
         error.Canceled => error.Canceled,
@@ -306,12 +320,33 @@ pub fn leave(s: *Session, shared: *Shared) void {
     s.post(shared);
 }
 
+/// Read a frame while the stream being answered waits, no longer than
+/// `until`; what came of a frame by then is kept for the next read. The
+/// connection's end is told as to any stream, by `Shared.closed`.
+fn pump(s: *Session, until: Io.Timeout) (Io.Cancelable || error{TimedOut})!void {
+    const socket = s.socket;
+    const io = socket.io;
+    socket.patience = if (until.toDurationFromNow(io)) |left| Io.Clock.awake.now(io).addDuration(left.raw) else null;
+    defer socket.patience = null;
+    const read = s.readFrame();
+    if (read.gave_up) return error.TimedOut;
+    aegis.assert.invariant(read.began == null, "read.began == null");
+    if (!read.ended) return;
+    if (socket.failed() == .canceled) return error.Canceled;
+    var held = s.shared.acquireUncancelable(io);
+    defer held.deinit(io);
+    held.value().closed = true;
+}
+
 /// What reading a frame came to.
 pub const Read = struct {
     /// The stream of a request the frame began, to be answered.
     began: ?*Stream = null,
     /// The connection ended, or is to end.
     ended: bool = false,
+    /// The reader's patience ran out (`Socket.patience`), the connection as
+    /// it was.
+    gave_up: bool = false,
 };
 
 /// Read a frame and hand it to the protocol state: the reading task's work.
@@ -370,9 +405,10 @@ pub fn readFrame(s: *Session) Read {
 /// A read that brought no whole frame, `within` one or between two: the
 /// connection ended or failed, or ran out of time. A connection that ends
 /// between frames ended as it should; any other end marks the socket broken,
-/// unless it said why.
+/// unless it said why. A reader out of patience goes on another time.
 fn unread(s: *Session, err: Io.Reader.Error, within: bool) Read {
     const socket = s.socket;
+    if (err == error.ReadFailed and socket.gaveUp()) return .{ .gave_up = true };
     if (err == error.ReadFailed and socket.failed() == .timed_out and !socket.timed.fired())
         socket.noteTimeout(if (socket.phase.current() == .head) .head else .idle);
     if (within or err == error.ReadFailed) socket.noteBroken();
@@ -680,10 +716,10 @@ pub const Stream = struct {
         const s = st.session;
         var held = try s.shared.acquire(io);
         defer held.deinit(io);
-        const until = Io.Clock.awake.now(io).addDuration(timeout);
+        const until: Io.Timeout = .{ .deadline = .{ .raw = Io.Clock.awake.now(io).addDuration(timeout), .clock = .awake } };
         while (st.recv_len == 0 and !st.recv_end and st.reset_code == null and !held.value().closed) {
-            held.wait(&s.changed, io, .{ .deadline = .{ .raw = until, .clock = .awake } }) catch |err| switch (err) {
-                error.Timeout => return .timed_out,
+            s.awaitChange(io, &held, until) catch |err| switch (err) {
+                error.TimedOut => return .timed_out,
                 error.Canceled => return error.Canceled,
                 error.WaiterLimit => return .unbounded,
             };
@@ -700,8 +736,8 @@ pub const Stream = struct {
         defer held.deinit(io);
         const deadline = timeout.toDeadline(io);
         while (st.reset_code == null and !held.value().closed) {
-            held.wait(&s.changed, io, deadline) catch |err| return switch (err) {
-                error.Timeout, error.WaiterLimit => false,
+            s.awaitChange(io, &held, deadline) catch |err| return switch (err) {
+                error.TimedOut, error.WaiterLimit => false,
                 error.Canceled => error.Canceled,
             };
         }

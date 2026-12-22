@@ -5,7 +5,8 @@
 //! own, as the HTTP/1.1 connection's requests are, through the same
 //! `Request` and `Response`. On an `Io` with no task to spare the streams
 //! are answered one at a time, on the reading task, which writes as it
-//! goes, and the server says so by allowing one stream at once.
+//! goes and reads the connection where a handler waits, and the server says
+//! so by allowing one stream at once.
 
 const std = @import("std");
 const sync = @import("../../sync.zig");
@@ -56,16 +57,14 @@ fn run(context: *Context, handler: *Handler, socket: *Socket, upgrade: ?Upgrade)
     var tasks: Io.Group = .init;
     const concurrent = probeConcurrency(io);
     // A connection with no memory for its session closes, counted.
-    var session = Session.init(context, socket, if (concurrent) 100 else 1) catch return sync.bump(&context.counters.dropped);
+    var session = Session.init(context, socket, !concurrent) catch return sync.bump(&context.counters.dropped);
     defer session.deinit();
     defer tasks.cancel(io);
     if (concurrent) session.startSending(&tasks);
     if (start(&session, upgrade)) {
         // The upgraded request is answered as any stream's is.
-        if (upgrade) |u| if (upgraded(&session, u.fields)) |st| {
-            if (concurrent) tasks.concurrent(io, answer, .{ &session, handler, st }) catch answer(&session, handler, st) else answer(&session, handler, st);
-        };
-        readFrames(&session, handler, &tasks, concurrent);
+        if (upgrade) |u| if (upgraded(&session, u.fields)) |st| dispatch(&session, handler, &tasks, st);
+        readFrames(&session, handler, &tasks);
     }
     {
         var held = session.shared.acquireUncancelable(io);
@@ -148,8 +147,8 @@ fn grow(context: *Context, socket: *Socket) bool {
 }
 
 /// Read the connection's frames until it ends, each request's stream
-/// answered on a task of its own while there is one to be had.
-fn readFrames(session: *Session, handler: *Handler, tasks: *Io.Group, concurrent: bool) void {
+/// answered as it begins.
+fn readFrames(session: *Session, handler: *Handler, tasks: *Io.Group) void {
     const context = session.context;
     const io = session.socket.io;
     while (true) {
@@ -158,6 +157,8 @@ fn readFrames(session: *Session, handler: *Handler, tasks: *Io.Group, concurrent
             defer held.deinit(io);
             const shared = held.value();
             shared.serving = true;
+            // Ended while a stream was answered here.
+            if (shared.closed) return;
             if (context.isStopping()) {
                 // The connection drains its streams and ends.
                 session.leave(shared);
@@ -167,14 +168,23 @@ fn readFrames(session: *Session, handler: *Handler, tasks: *Io.Group, concurrent
         const read = session.readFrame();
         if (read.began) |st| {
             // A request the connection ends under is not answered.
-            if (read.ended) {
-                finish(session, st);
-            } else if (concurrent) {
-                tasks.concurrent(io, answer, .{ session, handler, st }) catch answer(session, handler, st);
-            } else answer(session, handler, st);
+            if (read.ended) finish(session, st) else dispatch(session, handler, tasks, st);
         }
         if (read.ended) return;
     }
+}
+
+/// Answer `st` on a task of its own, or on this one when the connection has
+/// no other. A stream that gets no task on a connection whose others have
+/// theirs is refused, which its client may ask again: this task reads for
+/// them all.
+fn dispatch(session: *Session, handler: *Handler, tasks: *Io.Group, st: *Stream) void {
+    const io = session.socket.io;
+    if (session.alone) return answer(session, handler, st);
+    tasks.concurrent(io, answer, .{ session, handler, st }) catch {
+        st.reset(io, .refused_stream);
+        finish(session, st);
+    };
 }
 
 /// Answer the request on `st` with the handler, then forget the stream.
