@@ -40,6 +40,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Timeouts.activity` bounds an HTTP/2 stream's waits too: one whose client sends no data the handler waits for, or opens no window for its answer, is reset. A stream a handler took over keeps its own time, as a connection does.
 - An HTTP/2 message is as long as its `content-length` however it ends, with a trailer section or with its head alone, or its stream is reset.
 - A cached variant answers only a request whose values of the fields its `Vary` names are the ones it was stored for, whatever bytes a value ends in. A response whose `Vary` has a member that is no field's name is not stored.
+- `Cache.Memory` frees the heads a revalidation replaced once nobody reads the variant, and counts them against its bound until then.
 - A `Prepare` hook is shown the fields its attempt sends: after a redirect, not the ones the redirect dropped (the caller's credentials off the origin, the fields of a body turned into a GET).
 
 ## [0.11.3] - 2026-12-20

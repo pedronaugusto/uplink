@@ -125,8 +125,10 @@ pub const Memory = struct {
         head: []u8,
         body: std.ArrayList(u8),
         /// Heads a 304 replaced, still readable by those who held the
-        /// variant then: freed with it.
+        /// variant then: freed once nobody holds it.
         retired: std.ArrayList([]u8) = .empty,
+        /// The bytes of `retired`, counted with the variant.
+        retired_bytes: u64 = 0,
         requested: wire.date.Second,
         received: wire.date.Second,
         /// The next older variant of the same key.
@@ -139,7 +141,7 @@ pub const Memory = struct {
         writing: bool = true,
 
         fn size(i: *const Item) u64 {
-            return i.key.len + i.vary.len + i.head.len + i.body.items.len + overhead;
+            return i.key.len + i.vary.len + i.head.len + i.retired_bytes + i.body.items.len + overhead;
         }
     };
 
@@ -233,7 +235,12 @@ pub const Memory = struct {
         var held = m.state.acquireUncancelable(io);
         defer held.deinit(io);
         i.holders -= 1;
-        if (i.holders == 0 and i.gone) m.free(i);
+        if (i.holders != 0) return;
+        if (i.gone) return m.free(i);
+        for (i.retired.items) |h| m.gpa.free(h);
+        i.retired.clearRetainingCapacity();
+        held.value().bytes -= i.retired_bytes;
+        i.retired_bytes = 0;
     }
 
     fn begin(iface: *Store, io: Io, key: []const u8, meta: Meta, head: []const u8) Error!?Writing {
@@ -352,10 +359,11 @@ pub const Memory = struct {
             m.gpa.free(fresh);
             return;
         }
-        // The old head stays readable by its holders until the variant is
-        // freed.
+        // The old head stays readable by its holders until the last of them
+        // releases the variant.
         try i.retired.append(m.gpa, i.head);
         s.bytes -= i.size();
+        i.retired_bytes += i.head.len;
         i.head = fresh;
         i.requested = meta.requested;
         i.received = meta.received;

@@ -4,7 +4,8 @@
 const std = @import("std");
 const Io = std.Io;
 const testing = std.testing;
-const expect = @import("shakedown").expect;
+const shakedown = @import("shakedown");
+const expect = shakedown.expect;
 const test_io = @import("../testing/io.zig");
 const Client = @import("Client.zig");
 const Cache = @import("Cache.zig");
@@ -333,4 +334,36 @@ test "a store keeps no more than its bound, the least recently used evicted" {
     try store.remove(io, "c");
     try expect.equal(@as(usize, 200), out[0].body.bytes.len);
     store.release(io, &out[0]);
+}
+
+test "a variant revalidated many times holds one head, and what it replaced is counted while held" {
+    const io = test_io.io();
+    var counting: shakedown.alloc.Counting = .init(testing.allocator);
+    var memory: Cache.Memory = .init(counting.allocator(), .literal("1MiB"));
+    defer memory.deinit(io);
+    const store = memory.store();
+    const meta: Cache.Meta = .{ .requested = .fromRaw(0), .received = .fromRaw(0), .vary = "" };
+    const head = "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\n";
+    const writing = (try store.begin(io, "http://a.test/", meta, head)).?;
+    try testing.expect(try store.append(io, writing, "body"));
+    try store.commit(io, writing);
+    const stored = bytesOf(&memory, io);
+    var live: ?@TypeOf(counting.live_bytes) = null;
+    for (0..100) |_| {
+        var found: [Cache.max_variants]Cache.Entry = undefined;
+        try expect.equal(@as(usize, 1), try store.lookup(io, "http://a.test/", &found));
+        try store.update(io, &found[0], meta, head);
+        // The head its holder read is still there, and counted.
+        try testing.expectEqualStrings(head, found[0].head);
+        try expect.equal(stored + head.len, bytesOf(&memory, io));
+        store.release(io, &found[0]);
+        try expect.equal(stored, bytesOf(&memory, io));
+        if (live) |bytes| try expect.equal(bytes, counting.live_bytes) else live = counting.live_bytes;
+    }
+}
+
+fn bytesOf(memory: *Cache.Memory, io: Io) u64 {
+    var held = memory.state.acquireUncancelable(io);
+    defer held.deinit(io);
+    return held.value().bytes;
 }
