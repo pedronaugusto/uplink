@@ -328,9 +328,8 @@ fn connectionError(c: *Connection, w: *Io.Writer, code: ErrorCode) Error {
     return error.ConnectionError;
 }
 
-/// Reset stream `id` for the peer's error with `code`, as an event. A peer
-/// that keeps making them ends the connection: each costs this end a frame,
-/// and on the server the work the stream had started.
+/// Reset stream `id` for the peer's error with `code`, as an event. It counts
+/// against `Limits.max_resets`, past which the connection ends.
 fn streamError(c: *Connection, w: *Io.Writer, id: u31, code: ErrorCode) Error!?Event {
     if (code != .refused_stream) {
         c.resets += 1;
