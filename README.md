@@ -183,7 +183,9 @@ back, until its deadline. Before a kept connection is used its socket is looked
 at once, a `recv` that peeks and does not wait (on Windows, a read through
 the `Io` that does not wait): a plain connection with its end or unexpected
 bytes waiting is closed, and a TLS one leaves its bytes for the session to
-read. An idempotent request, with no body or one held in memory, that still
+read. An HTTP/2 connection no request is reading is looked at the same way: over
+plain TCP the frames waiting are taken, so one the server said goodbye on is
+left for a new one; over TLS its end alone is seen. An idempotent request, with no body or one held in memory, that still
 fails on a kept connection before a byte of the response arrives is sent again
 on a new one, once. A response released with a little of its body unread,
 64 KiB by default, has it read so its connection can be kept.

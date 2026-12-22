@@ -252,10 +252,79 @@ pub fn close(h: *H2, io: Io) void {
 pub fn canOpen(h: *H2, io: Io) bool {
     var held = h.shared.acquireUncancelable(io);
     defer held.deinit(io);
-    const shared = held.value();
+    return holds(held.value(), @as(usize, h.users.load(.acquire).raw()) + 1);
+}
+
+/// Whether the connection can carry `exchanges` at once, as the server
+/// allows them.
+fn holds(shared: *const Shared, exchanges: usize) bool {
     if (shared.failure != null or !shared.proto.opens()) return false;
     const max = shared.proto.remote.max_concurrent_streams orelse Layout.streams;
-    return h.users.load(.acquire).raw() < @min(max, Layout.streams);
+    return exchanges <= @min(max, Layout.streams);
+}
+
+/// Whether the exchange just given the connection, one of its users already,
+/// can go on it, after a look at what came while no task read it: the whole
+/// frames waiting are taken, a GOAWAY among them, and the connection's end
+/// is found. It waits for nothing more, and leaves the look to a task that
+/// is reading. Over TLS the bytes on the socket stay for the session, which
+/// would wait past a record of its own for data; an end with nothing before
+/// it is found there too.
+pub fn alive(h: *H2, io: Io) Io.Cancelable!bool {
+    var held = try h.shared.acquire(io);
+    defer held.deinit(io);
+    if (!held.value().reading) {
+        held.value().reading = true;
+        defer {
+            held.value().reading = false;
+            h.changed.broadcast(io);
+            h.post(io, &held);
+        }
+        var frames: usize = 0;
+        while (frames < look_frames and held.value().failure == null) : (frames += 1) {
+            held.deinit(io);
+            const found = h.waitingFrame(io);
+            held = h.shared.acquireUncancelable(io);
+            switch (try found) {
+                .none => break,
+                .frame => |frame| h.handleFrame(io, held.value(), frame) catch break,
+                .ended => {
+                    const shared = held.value();
+                    if (shared.failure == null) shared.failure = .{ .io = error.ConnectionFailed };
+                },
+            }
+        }
+    }
+    return holds(held.value(), h.users.load(.acquire).raw());
+}
+
+/// The most frames a look takes: a server that never stops sending holds
+/// no request back.
+const look_frames = 64;
+
+/// The next whole frame that came, left in the reader's buffer, without
+/// waiting for one: `none` for less than one; `ended` when the connection
+/// is over and nothing is left to read. With the reading token.
+fn waitingFrame(h: *H2, io: Io) Io.Cancelable!union(enum) { none, frame: struct { h2.Head, []const u8 }, ended } {
+    const conn = h.conn;
+    const r = conn.reader();
+    if (r.bufferedLen() == 0) switch (try conn.look(io)) {
+        .idle => return .none,
+        .ended => return .ended,
+        // A look that takes nothing leaves the bytes to be read.
+        .waiting => if (conn.topSession() == null) {
+            _ = try conn.awaitReadable(io, .zero);
+        },
+    };
+    const bytes = r.buffered();
+    if (bytes.len < h2.head_len) return .none;
+    const head = h2.Head.parse(bytes[0..h2.head_len]);
+    const whole = h2.head_len + @as(usize, head.len);
+    // Past any frame this end allows: the protocol state refuses it from
+    // its head.
+    if (whole > r.buffer.len) return .{ .frame = .{ head, &.{} } };
+    if (whole > bytes.len) return .none;
+    return .{ .frame = .{ head, bytes[h2.head_len..whole] } };
 }
 
 /// Whether the connection can carry exchanges still.

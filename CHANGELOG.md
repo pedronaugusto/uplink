@@ -60,6 +60,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A request an HTTP/2 server refuses goes again only while its body is whole: one whose reader already gave some of it fails with `ConnectionFailed`.
 - An HTTP/2 server's answer that comes before the request's body went is the response, whether or not a reset follows it: the rest of the body is not sent once the whole answer came, or the head of one that is no success.
 - `Response.deinit` reads the rest of a body through the response's own buffer: one given to `Response.readerBuffered` is the caller's again after its last read.
+- An HTTP/2 connection the server closed between requests is not used again, nor over plain TCP one it sent a GOAWAY on: the next request goes on a new connection, one whose body is streamed among them.
 
 ## [0.11.3] - 2026-12-20
 

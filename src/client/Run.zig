@@ -288,6 +288,15 @@ pub fn acquire(run: *Run, io: Io, r: Context.Route) Error!Lease {
         switch (got) {
             .expired => |k| c.pool.close(io, k),
             .shared => |h| {
+                const alive = h.alive(io) catch {
+                    c.pool.unshare(io, h);
+                    return error.Canceled;
+                };
+                if (!alive) {
+                    // Closed with its last exchange, this one or another.
+                    c.pool.unshare(io, h);
+                    continue;
+                }
                 _ = c.context.counters.in_use.fetchAddWrapping(.fromRaw(1), .monotonic);
                 if (c.context.observer) |o| o.emit(.{ .reused = .{ .host = r.host(), .port = r.port } });
                 return .{ .kind = .{ .h2 = h }, .reused = true };

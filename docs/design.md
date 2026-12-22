@@ -192,6 +192,14 @@ the lock, and say so where they are declared.
   between the look and the write, allowed only when no response byte arrived and
   the request is idempotent, its body none or in memory: the server may have
   acted on one it did not answer.
+- **An HTTP/2 connection is looked at too, by reading it.** Bytes are no fault
+  there: settings, pings and window updates come between requests, and so does
+  the GOAWAY that ends the connection. A request about to share one takes the
+  reading token when it is free, takes the whole frames that came, waiting for
+  none, and goes on another connection when one of them was a GOAWAY or the
+  socket is at its end. Over TLS the bytes on the socket may be a record of the
+  session's own, which a read would wait past, so they stay for the first read
+  that may wait, and the look finds an end with nothing before it alone.
 - **A route may be limited**, and past its limit a request waits first come
   first served, until a connection comes back or closes, its deadline passes or
   its task is canceled. A connection given back goes straight to the first

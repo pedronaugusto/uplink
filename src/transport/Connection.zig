@@ -505,32 +505,49 @@ pub fn unpark(conn: *Connection, io: Io, diagnostics: ?*Diagnostics, deadline: ?
     if (conn.output.pooled.len == 0) conn.output.give(try conn.ctx.buffers.acquire(io, .record));
 }
 
-/// Whether a kept connection still looks usable: one look at its socket
-/// that neither waits nor takes anything, or where the system has no such
-/// look, one read through the `Io` that does not wait. Nothing to read is
-/// alive. The end of the stream, an error, or bytes on a plain connection —
-/// a server that sent something nobody asked for — is dead. Bytes on a TLS
-/// connection are left for the session to read: a ticket or a key update
-/// looks the same as the start of a close. Where the `Io` cannot read
-/// without waiting either, the connection is taken as alive, and a failure
-/// on it is retried as a stale one.
+/// Whether a kept HTTP/1.1 connection still looks usable (`look`). The end
+/// of the stream, an error, or bytes on a plain connection — a server that
+/// sent something nobody asked for — is dead. Bytes on a TLS connection are
+/// left for the session to read: a ticket or a key update looks the same as
+/// the start of a close. A failure on one taken as alive is retried as a
+/// stale one.
 pub fn alive(conn: *Connection, io: Io) Io.Cancelable!bool {
+    return switch (try conn.look(io)) {
+        .idle => true,
+        .waiting => conn.topSession() != null,
+        .ended => false,
+    };
+}
+
+/// What `look` found on a connection nobody reads.
+pub const Look = enum {
+    /// Nothing to read, or an `Io` that cannot say without waiting.
+    idle,
+    /// Bytes, on the socket or in the reader over it.
+    waiting,
+    /// The end of the stream, or its failure.
+    ended,
+};
+
+/// One look at the socket that neither waits nor takes anything, or where
+/// the system has no such look, one read through the `Io` that does not
+/// wait, which keeps what it read for the reader.
+pub fn look(conn: *Connection, io: Io) Io.Cancelable!Look {
     const r = &conn.input.interface;
-    const secure = conn.session_on[0] or conn.session_on[1];
-    if (r.seek != r.end) return secure;
+    if (r.seek != r.end) return .waiting;
     const stream_end = switch (conn.bottom) {
         .endpoint => |*owned| owned,
-        .carrier => |carrier| return carrier.vtable.alive(carrier, io),
+        .carrier => |carrier| return if (carrier.vtable.alive(carrier, io)) .idle else .ended,
     };
     if (stream_end.borrow().socketStream()) |stream| if (reactor.net.peek(io, stream.socket.handle)) |seen| return switch (seen) {
-        .idle => true,
-        .readable => secure,
-        .closed => false,
+        .idle => .idle,
+        .readable => .waiting,
+        .closed => .ended,
     };
     return switch (try Timed.awaitReadable(io, stream_end.borrow().*, r, .zero)) {
-        .timed_out, .unbounded => true,
+        .timed_out, .unbounded => .idle,
         // Nothing read is the stream's end, or its failure.
-        .ready => r.end != 0 and secure,
+        .ready => if (r.end != 0) .waiting else .ended,
     };
 }
 

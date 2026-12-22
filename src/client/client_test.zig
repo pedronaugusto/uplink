@@ -1465,3 +1465,84 @@ test "an HTTP/2 answer that comes before the request's body went is the response
         }
     }.inSim, .{});
 }
+
+/// Answers the first connection's one request and closes it, with a GOAWAY
+/// before or without; answers the others' requests at their end.
+const Leaving = struct {
+    fn on(c: *H2Server.Conn, event: RawH2.h2.Connection.Event, goodbye: bool) anyerror!bool {
+        const stream, const ended = switch (event) {
+            .headers => |hd| .{ hd.stream, hd.end_stream },
+            .data => |d| .{ d.stream, d.end_stream },
+            else => return true,
+        };
+        if (!ended) return true;
+        try c.answer(stream, "200", true);
+        if (c.number != 0) return true;
+        if (goodbye) try c.proto.goaway(c.w, .no_error);
+        return false;
+    }
+
+    fn saying(c: *H2Server.Conn, event: RawH2.h2.Connection.Event) anyerror!bool {
+        return on(c, event, true);
+    }
+
+    fn silently(c: *H2Server.Conn, event: RawH2.h2.Connection.Event) anyerror!bool {
+        return on(c, event, false);
+    }
+};
+
+test "a request goes on a new HTTP/2 connection once the server left the one before" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            for ([_]@FieldType(H2Server.Script, "on"){ Leaving.saying, Leaving.silently }) |on| {
+                const server = try H2Server.start(testing.allocator, io, .{ .on = on });
+                defer server.stop();
+                var client: Client = .init(testing.allocator, .{ .http2 = .prior_knowledge });
+                defer client.deinit(io);
+                var url_buf: [64]u8 = undefined;
+                const url = server.url(&url_buf, "/");
+                var first = try client.send(io, .{ .url = url });
+                first.deinit(io);
+                // What the server sent after its answer is there by now.
+                try io.sleep(.fromMilliseconds(100), .awake);
+                // A body the caller streams cannot go again.
+                var outgoing = try client.begin(io, .{ .method = .post, .url = url, .body = .{ .streamed = .{} } });
+                defer outgoing.deinit(io);
+                try outgoing.writer().writeAll("once");
+                var response = try outgoing.finish(io);
+                defer response.deinit(io);
+                try expect.equal(.ok, response.status);
+                try expect.equal(2, client.stats().connections_opened);
+            }
+        }
+    }.inSim, .{});
+}
+
+test "an HTTP/2 connection with nothing but pings and settings waiting carries the next request" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            const Pinging = struct {
+                fn on(c: *H2Server.Conn, event: RawH2.h2.Connection.Event) anyerror!bool {
+                    if (event != .headers) return true;
+                    try c.answer(event.headers.stream, "200", true);
+                    try RawH2.h2.writeFrame(c.w, .{ .len = 8, .type = .ping, .flags = 0, .stream = 0 }, &.{"are you?"});
+                    return true;
+                }
+            };
+            const server = try H2Server.start(testing.allocator, io, .{ .on = Pinging.on });
+            defer server.stop();
+            var client: Client = .init(testing.allocator, .{ .http2 = .prior_knowledge });
+            defer client.deinit(io);
+            var url_buf: [64]u8 = undefined;
+            for (0..3) |_| {
+                var response = try client.send(io, .{ .url = server.url(&url_buf, "/") });
+                defer response.deinit(io);
+                try expect.equal(.ok, response.status);
+                try io.sleep(.fromMilliseconds(100), .awake);
+            }
+            try expect.equal(1, client.stats().connections_opened);
+        }
+    }.inSim, .{});
+}
