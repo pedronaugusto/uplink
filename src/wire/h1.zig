@@ -269,8 +269,9 @@ fn unfold(bytes: []u8, field: *Field, line_start: usize, line: []const u8) Parse
 
 /// The fields of a chunked body's trailer section (RFC 9112 §7.1.2):
 /// `bytes` is the section as the decoder consumed it, its blank line
-/// included, read leniently as a response head is. Fields go into
-/// `fields`; a folded value is unfolded in `bytes`.
+/// included, read leniently as a response head is; a request's holds only
+/// what the strict decoder let through. Fields go into `fields`; a folded
+/// value is unfolded in `bytes`.
 pub fn parseTrailer(bytes: []u8, fields: []Field) ParseError!Headers {
     if (findHeadEnd(bytes, 0) == null) {
         // Only the blank line: no fields.
@@ -428,7 +429,7 @@ pub const ChunkedDecoder = struct {
 
     /// The states `feed` stops at come last, so one compare per byte tells
     /// it to go on.
-    pub const State = enum { size, size_space, extension, size_lf, data_cr, data_lf, trailer_line, end_lf, data, trailer_start, done };
+    pub const State = enum { size, size_space, extension, size_lf, data_cr, data_lf, trailer_name, trailer_line, trailer_lf, end_lf, data, trailer_start, done };
 
     /// Why a chunked body is malformed.
     pub const Error = error{
@@ -438,6 +439,8 @@ pub const ChunkedDecoder = struct {
         /// A chunk's data not followed by its line end.
         InvalidChunkEnd,
         TrailerTooLarge,
+        /// A trailer section that does not end in CRLF, or holds a NUL; read
+        /// strictly, a line of it that is not a field ended by CRLF.
         InvalidTrailer,
     };
 
@@ -492,7 +495,7 @@ pub const ChunkedDecoder = struct {
     /// any, is being read.
     pub fn inTrailer(d: *const ChunkedDecoder) bool {
         return switch (d.state) {
-            .trailer_start, .trailer_line, .end_lf => true,
+            .trailer_start, .trailer_name, .trailer_line, .trailer_lf, .end_lf => true,
             else => false,
         };
     }
@@ -537,15 +540,35 @@ pub const ChunkedDecoder = struct {
                     d.state = .done;
                 } else return error.InvalidTrailer,
                 else => {
-                    d.state = .trailer_line;
+                    // Strictly, a line starts with a field's name: a folded
+                    // one starts with whitespace.
+                    if (d.lenience == .request and !fields_mod.isTokenChar(c)) return error.InvalidTrailer;
+                    d.state = if (d.lenience == .request) .trailer_name else .trailer_line;
                     try d.trailerByte(c);
                 },
             },
-            .trailer_line => {
-                if (c == '\n') {
-                    d.state = .trailer_start;
-                } else try d.trailerByte(c);
+            .trailer_name => {
+                if (c == ':') {
+                    d.state = .trailer_line;
+                } else if (!fields_mod.isTokenChar(c)) return error.InvalidTrailer;
+                try d.trailerByte(c);
             },
+            .trailer_line => switch (c) {
+                '\n' => if (d.lenience == .response) {
+                    d.state = .trailer_start;
+                } else return error.InvalidTrailer,
+                '\r' => {
+                    if (d.lenience == .request) d.state = .trailer_lf;
+                    try d.trailerByte(c);
+                },
+                else => {
+                    if (d.lenience == .request and fields_mod.hasControl(&.{c})) return error.InvalidTrailer;
+                    try d.trailerByte(c);
+                },
+            },
+            .trailer_lf => if (c == '\n') {
+                d.state = .trailer_start;
+            } else return error.InvalidTrailer,
             .end_lf => if (c == '\n') {
                 d.state = .done;
             } else return error.InvalidTrailer,
@@ -1065,6 +1088,38 @@ test "chunk sizes are hex only and overflow is refused; data must end its line" 
         _ = try decodeAll(&strict, good, &out, 4);
         try testing.expectEqualStrings("x", out.items);
     }
+}
+
+test "a request's trailer section is fields ended by CRLF, a response's is read leniently" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    // What a strict read refuses, a lenient one takes whole.
+    for ([_][]const u8{
+        "0\r\nX: y\n\r\n",
+        "0\r\nX: y\r\nZ: w\n\r\n",
+        "0\r\nX: y\r\n folded\r\n\r\n",
+        "0\r\nX: y\r\n\tfolded\r\n\r\n",
+        "0\r\nno colon\r\n\r\n",
+        "0\r\nno-colon\r\n\r\n",
+        "0\r\nX : y\r\n\r\n",
+        "0\r\n: y\r\n\r\n",
+        "0\r\nX: y\rz\r\n\r\n",
+        "0\r\nX: y\x01\r\n\r\n",
+        "0\r\nX: y\x7f\r\n\r\n",
+    }) |section| for ([_]usize{ 1, 3, section.len }) |piece| {
+        var strict: ChunkedDecoder = .{ .lenience = .request };
+        try expect.failure(error.InvalidTrailer, decodeAll(&strict, section, &out, piece));
+        var lenient: ChunkedDecoder = .{};
+        try expect.equal(section.len, try decodeAll(&lenient, section, &out, piece));
+        try testing.expect(lenient.done());
+    };
+    const good = "0\r\nX: y\r\nEmpty:\r\nTabbed:\ta\tb \xff\r\n\r\nNEXT";
+    for ([_]usize{ 1, 3, good.len }) |piece| {
+        var strict: ChunkedDecoder = .{ .lenience = .request };
+        try expect.equal(good.len - 4, try decodeAll(&strict, good, &out, piece));
+        try testing.expect(strict.done());
+    }
+    try expect.equal(0, out.items.len);
 }
 
 test "a request head is written with its framing, and nothing unchecked reaches the wire" {

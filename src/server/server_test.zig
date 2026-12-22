@@ -321,6 +321,7 @@ test "smuggling patterns, bad heads and limits are refused, each closing its con
                 .{ "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\nhello\r\n0\r\n\r\n", "HTTP/1.1 400 " },
                 .{ "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0x5\r\nhello\r\n0\r\n\r\n", "HTTP/1.1 400 " },
                 .{ "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n" ++ repeat("f", 20) ++ "\r\n", "HTTP/1.1 400 " },
+                .{ "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX: y\n\r\n", "HTTP/1.1 400 " },
             };
             for (cases) |case| {
                 const got = try running.raw(gpa, case[0]);
