@@ -51,6 +51,8 @@ failure: aegis.Atomic(Failure) = .init(.none),
 multiplexed: bool = false,
 /// The handler took the connection over.
 hijacked: bool = false,
+/// The final head of the request being answered went out, on HTTP/1.1.
+responded: bool = false,
 
 pub const Phase = enum {
     handshake,
@@ -185,6 +187,7 @@ pub fn startDrain(c: *Socket, io: Io, time: span.Duration) void {
 pub fn startAnswer(c: *Socket) void {
     c.enter(.answer);
     c.until = null;
+    c.responded = false;
 }
 
 /// The peer's address, when the connection is over IP: none for a Unix

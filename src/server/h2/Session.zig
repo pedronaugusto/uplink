@@ -264,7 +264,7 @@ pub const Stream = struct {
     /// The request's trailer fields, in their own pooled buffer.
     trailer_buffer: BufferPool.Buffer = &.{},
     trailers: ?[]Field = null,
-    /// The response's headers have gone.
+    /// The response's headers have gone, an interim one's aside.
     responded: bool = false,
     /// The response ended.
     ended: bool = false,

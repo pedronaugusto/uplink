@@ -67,7 +67,7 @@ started: bool = false,
 raw: bool = false,
 /// Private: the client waits for `100 Continue` before it sends the body.
 expects_continue: bool,
-/// Private: `100 Continue` was sent, or a final head that makes it moot.
+/// Private: `100 Continue` was sent.
 continued: bool = false,
 /// Private: the trailer's fields, once parsed.
 trailer_fields: ?fields.Headers = null,
@@ -155,7 +155,8 @@ pub fn param(r: *const Request, name: []const u8) ?[]const u8 {
 /// The body, decoded per `Content-Encoding` when the server decompresses
 /// and every coding is gzip, deflate or zstd; under any other it is handed
 /// over as it came. The first call sends `100 Continue` to a client
-/// waiting for it.
+/// waiting for it, unless the response's head went first: an interim answer
+/// comes before the final one or not at all.
 pub fn reader(r: *Request, io: Io) *Io.Reader {
     return r.open(io, true);
 }
@@ -173,7 +174,8 @@ fn open(r: *Request, io: Io, decode: bool) *Io.Reader {
     if (!r.started) {
         r.started = true;
         r.raw = !decode;
-        if (r.expects_continue and !r.continued) {
+        const responded = if (r.stream) |st| st.responded else r.socket.responded;
+        if (r.expects_continue and !responded) {
             r.continued = true;
             if (r.stream) |st| {
                 // A client that cannot hear the 100 sends its body after its

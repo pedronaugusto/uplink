@@ -615,6 +615,7 @@ fn sendHead(r: *Response, want: Framing, coded: ?Encoder.Coding) Error!void {
     if (r.closing and code != 101) w.writeAll("Connection: close\r\n") catch return r.fail();
     w.writeAll(r.fields_buffer[0..r.fields_len]) catch return r.fail();
     w.writeAll("\r\n") catch return r.fail();
+    r.socket.responded = true;
     r.advance(.head);
 }
 
@@ -674,6 +675,7 @@ fn sendHeadH2(r: *Response, st: *Session.Stream, streamed: ?Encoder.Coding, code
     n = wire.h2.message.appendLines(&list, n, r.fields_buffer[0..r.fields_len]) catch return error.HeadTooLarge;
     const end_stream = r.framing == .none or r.head_only or (r.framing == .length and r.declared.? == 0);
     st.writeHeaders(r.socket.io, list[0..n], end_stream) catch |err| return r.failStream(err);
+    st.responded = true;
     r.advance(.head);
 }
 

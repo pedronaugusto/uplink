@@ -267,6 +267,30 @@ test "a client that expects 100 Continue gets it, and its body is echoed" {
     }.inSim, .{});
 }
 
+fn echoLate(io: Io, request: *Request, response: *Response) anyerror!void {
+    try response.flush(io);
+    const body = try request.collect(testing.allocator, io, .limited(1 << 20));
+    defer testing.allocator.free(body);
+    const w = try response.writer(io);
+    try w.writeAll(body);
+    try response.end(io);
+}
+
+test "no 100 Continue follows the response's head" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const running = try Running.start(gpa, .{}, .of(echoLate));
+            defer running.stop();
+            const got = try running.raw(gpa, "POST / HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbody");
+            defer gpa.free(got);
+            try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 200 OK\r\n"));
+            try testing.expect(std.mem.find(u8, got, "100 Continue") == null);
+            try testing.expect(std.mem.endsWith(u8, got, "\r\n\r\n4\r\nbody\r\n0\r\n\r\n"));
+        }
+    }.inSim, .{});
+}
+
 test "smuggling patterns, bad heads and limits are refused, each closing its connection" {
     try test_io.simulated(struct {
         fn inSim() !void {
