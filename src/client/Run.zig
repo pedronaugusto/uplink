@@ -1349,9 +1349,14 @@ fn dropCookie(run: *Run) void {
     run.jar_cookie = null;
 }
 
-/// Whether the caller asks about a response of its own (§4.3.2).
+/// Whether the attempt asks about a response of the caller's own (§4.3.2),
+/// by a field of the request's or one the prepare hook added.
 fn conditional(run: *const Run) bool {
-    return named(run.headers, "if-none-match") or named(run.headers, "if-modified-since");
+    const added: []const std.http.Header = if (run.has_prepared) run.prepared.addedHeaders() else &.{};
+    for ([_][]const std.http.Header{ run.headers, added }) |list| {
+        if (named(list, "if-none-match") or named(list, "if-modified-since")) return true;
+    }
+    return false;
 }
 
 /// A response the cache gives for the current URL without going to the
