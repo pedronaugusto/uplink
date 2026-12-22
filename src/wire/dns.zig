@@ -87,8 +87,7 @@ fn writeName(out: []u8, start: usize, name: []const u8) QueryError!usize {
     var at = start;
     var labels = std.mem.splitScalar(u8, text, '.');
     while (labels.next()) |label| {
-        if (label.len == 0 or label.len > max_label) return error.InvalidName;
-        for (label) |c| if (c <= ' ' or c >= 0x7f) return error.InvalidName;
+        if (!isLabel(label)) return error.InvalidName;
         if (out.len - at < label.len + 1) return error.NoSpaceLeft;
         out[at] = @intCast(label.len); // safe: at most 63
         @memcpy(out[at + 1 ..][0..label.len], label);
@@ -97,6 +96,14 @@ fn writeName(out: []u8, start: usize, name: []const u8) QueryError!usize {
     if (out.len == at) return error.NoSpaceLeft;
     out[at] = 0;
     return at + 1;
+}
+
+/// Whether `text` may be a label of a name asked for: 1 to 63 visible ASCII
+/// characters.
+fn isLabel(text: []const u8) bool {
+    if (text.len == 0 or text.len > max_label) return false;
+    for (text) |c| if (c <= ' ' or c >= 0x7f) return false;
+    return true;
 }
 
 /// Why a response cannot be read.
@@ -577,7 +584,8 @@ pub const Config = struct {
     /// The names to ask for `host`, in order, as the C library tries them:
     /// a name ending in a dot as it is; one with `ndots` dots or more as it
     /// is, then under each search domain; a shorter one under each search
-    /// domain first.
+    /// domain first. A search domain of `.`, the root, stands for the name
+    /// as it is, which is tried once; one that is no name is passed over.
     pub fn candidates(c: *const Config, host: []const u8) Candidates {
         return .{ .config = c, .host = host };
     }
@@ -599,21 +607,37 @@ pub const Candidates = struct {
         const search = it.config.searchList();
         const dots = std.mem.count(u8, host, ".");
         const plain_first = dots >= it.config.ndots;
+        // The plain name's turn: first, where the root is searched, or
+        // after every search domain.
+        const plain_turn: usize = if (plain_first) 0 else for (search, 0..) |d, i| {
+            if (searched(d).len == 0) break i;
+        } else search.len;
         while (it.step <= search.len) {
             const step = it.step;
             it.step += 1;
-            // The plain name's turn: first, or after every search domain.
-            const plain_turn: u8 = if (plain_first) 0 else @intCast(search.len); // safe: at most six domains
             if (step == plain_turn) return host;
             const index = if (plain_first) step - 1 else step;
-            const domain = search[index];
-            if (host.len + 1 + domain.len > max_name - 2) continue;
+            // Past the domains, the plain name had its turn at the root's.
+            if (index == search.len) return null;
+            const domain = searched(search[index]);
+            if (!isDomain(domain) or host.len + 1 + domain.len > max_name - 2) continue;
             @memcpy(buffer[0..host.len], host);
             buffer[host.len] = '.';
             @memcpy(buffer[host.len + 1 ..][0..domain.len], domain);
             return buffer[0 .. host.len + 1 + domain.len];
         }
         return null;
+    }
+
+    /// A search domain without the dots at its ends: empty for the root.
+    fn searched(domain: []const u8) []const u8 {
+        return std.mem.trim(u8, domain, ".");
+    }
+
+    fn isDomain(text: []const u8) bool {
+        var labels = std.mem.splitScalar(u8, text, '.');
+        while (labels.next()) |label| if (!isLabel(label)) return false;
+        return true;
     }
 };
 
@@ -783,6 +807,32 @@ test "resolv.conf is read as the C library reads it, and names are tried in its 
     var absolute = c.candidates("db.");
     try testing.expectEqualStrings("db.", absolute.next(&buf).?);
     try expect.equal(null, absolute.next(&buf));
+}
+
+test "the root as a search domain is the name as it is, asked once, and no name with an empty label is made" {
+    const Case = struct { conf: []const u8, host: []const u8, names: []const []const u8 };
+    for ([_]Case{
+        .{ .conf = "search .\n", .host = "db", .names = &.{"db"} },
+        .{ .conf = "search .\n", .host = "db.example", .names = &.{"db.example"} },
+        .{ .conf = "domain .\n", .host = "db", .names = &.{"db"} },
+        .{ .conf = "search corp.example . lab.example\n", .host = "db", .names = &.{ "db.corp.example", "db", "db.lab.example" } },
+        .{ .conf = "search . corp.example .\n", .host = "db", .names = &.{ "db", "db.corp.example" } },
+        .{ .conf = "search corp.example .\n", .host = "www.example", .names = &.{ "www.example", "www.example.corp.example" } },
+        .{ .conf = "search .corp.example lab.example.\n", .host = "db", .names = &.{ "db.corp.example", "db.lab.example", "db" } },
+        .{ .conf = "search corp..example b\x01d lab.example\n", .host = "db", .names = &.{ "db.lab.example", "db" } },
+        .{ .conf = "", .host = "db", .names = &.{"db"} },
+    }) |case| {
+        const c: Config = .parse(case.conf);
+        var it = c.candidates(case.host);
+        var buf: [max_name]u8 = undefined;
+        var query: [512]u8 = undefined;
+        for (case.names) |want| {
+            const name = it.next(&buf).?;
+            try testing.expectEqualStrings(want, name);
+            _ = try writeQuery(&query, 1, name, .a);
+        }
+        try expect.equal(null, it.next(&buf));
+    }
 }
 
 test "fuzz: any message is read or refused, never past its bytes" {

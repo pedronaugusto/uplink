@@ -789,6 +789,22 @@ test "a search domain where the name has no address, or whose server fails, leav
     }
 }
 
+test "with the root as the search domain a name is asked as it is, and an unknown one is unknown" {
+    const io = @import("../testing/io.zig").io();
+    var fake: FakeServer = undefined;
+    try fake.start(io);
+    defer fake.stop(io);
+    const servers = [_]IpAddress{fake.address};
+    var stub: Stub = .init(&servers, .{ .timeout = .literal("2s"), .attempts = 1 });
+    // `ndots` past the names' dots: the search domains come first.
+    for ([_][]const u8{ "search .\n", "search .\noptions ndots:2\n" }) |conf| {
+        var d: Dns = .{ .transport = stub.transport(), .config = .parse(conf) };
+        var out: [8]IpAddress = undefined;
+        try expect.equal(1, (try d.resolver().lookup(io, "small.test", 80, .ip4, &out)).len);
+        try expect.failure(error.UnknownHostName, d.resolver().lookup(io, "missing.test", 80, .ip4, &out));
+    }
+}
+
 test "the system's configuration is read: its servers, at most three" {
     const io = @import("../testing/io.zig").io();
     var sys: System = undefined;

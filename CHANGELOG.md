@@ -70,6 +70,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A response's folded field is unfolded in time proportional to its bytes, however many continuation lines it has.
 - `wire.multipart.Reader`: a part's data starts at its own first byte. `next` drops what the last part's reader still held, also when a `peek` or `take` had met that part's end.
 - `wire.multipart.contentType` quotes a boundary that is not a token, as RFC 2046 asks.
+- `Dns` under `search .` in `resolv.conf`, as systemd-resolved writes it, asks a name as it is and names an unknown one `UnknownHostName`. A search domain that is no name is passed over, as `wire.dns.Config.candidates` says.
 
 ## [0.11.3] - 2026-12-20
 
