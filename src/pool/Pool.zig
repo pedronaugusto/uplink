@@ -201,9 +201,13 @@ pub fn acquire(p: *Pool, io: Io, route: *const Route, deadline: ?Io.Timestamp, w
     waited.* = true;
     const timeout: Io.Timeout = if (deadline) |d| .{ .deadline = .{ .raw = d, .clock = .awake } } else .none;
     while (w.granted == .none) held.wait(&p.grants, io, timeout) catch |err| {
-        // Granted as the wait gave up: the grant is taken all the same; a
-        // canceled exchange gives it back through the caller's cleanup.
-        if (w.granted != .none) break;
+        // Granted as the wait gave up: the grant is taken all the same. A
+        // cancel stays asked for at the task's next cancelation point, and
+        // the caller's cleanup gives the grant back.
+        if (w.granted != .none) {
+            if (err == error.Canceled) io.recancel();
+            break;
+        }
         state.waiters.remove(&w.node);
         p.forget(held.value(), state);
         return switch (err) {
@@ -572,6 +576,41 @@ test "a wait for a full route ends at its deadline and leaves nothing behind" {
             clock.advance(.fromSeconds(5));
             task.await(test_io.io());
             try expect.failure(error.TimedOut, result);
+            pool.closed(io, &route);
+            try expect.equal(@as(usize, 0), routeCount(&pool));
+        }
+    }.inSim, .{});
+}
+
+test "a cancel that meets a route's grant is still asked for once the grant is taken" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            var pool: Pool = .init(testing.allocator, .{ .max_per_route = 1 });
+            defer pool.deinit(io);
+            const route: Route = try .init(false, "a", 80, null);
+            var waited = false;
+            try expect.equal(Acquired.open, try pool.acquire(io, &route, null, &waited));
+            const Wait = struct {
+                fn run(pl: *Pool, r: Route, out: *AcquireError!Acquired, canceled: *bool) void {
+                    var w = false;
+                    out.* = pl.acquire(test_io.io(), &r, null, &w);
+                    canceled.* = if (test_io.io().checkCancel()) |_| false else |_| true;
+                }
+            };
+            var result: AcquireError!Acquired = undefined;
+            var canceled = false;
+            var task = io.concurrent(Wait.run, .{ &pool, route, &result, &canceled }) catch return error.SkipZigTest;
+            defer task.cancel(io);
+            try waitForWaiters(&pool, &route, 1);
+            // The connection is the waiter's before its task runs again, and so
+            // is the cancel.
+            var conn: Connection = undefined;
+            conn.route = route;
+            try expect.equal(Kept{}, pool.keep(io, .{ .h1 = &conn }));
+            task.cancel(io);
+            try expect.equal(&conn, (try result).idle.h1);
+            try testing.expect(canceled);
             pool.closed(io, &route);
             try expect.equal(@as(usize, 0), routeCount(&pool));
         }
