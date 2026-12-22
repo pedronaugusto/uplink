@@ -537,9 +537,9 @@ the lock, and say so where they are declared.
   each run on their caller's task is read by whichever of them waits: it
   takes a token, reads one frame with the lock let go, hands the frame to the
   protocol state under the lock, and gives the token back, waking the rest.
-  A frame is read only once the socket has something, waited for without a
-  deadline that would end the socket, so a request that gives up gives up its
-  turn and nothing else. A connection costs no task while it sits idle.
+  Its reads end at the request's deadline without ending the socket, and what
+  came of a frame, or of a TLS record, stays for the next reader, so a request
+  that gives up gives up its turn and nothing else. A connection costs no task while it sits idle.
 - **One way to say what HTTP/2 refuses.** `wire.h2.message` checks request,
   response and trailer blocks and turns HTTP/1.1 field lines into fields,
   dropping those of a connection's own; the server and the client both use

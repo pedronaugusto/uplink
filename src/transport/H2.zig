@@ -6,10 +6,9 @@
 //! response's head or data takes the reading token when no one holds it,
 //! reads one frame, hands it to the protocol state, delivers what it
 //! carries to whichever stream it is for, and gives the token back, waking
-//! the others; one that finds the token taken waits to be woken. A frame is
-//! read only once the socket has something, so a reader whose own deadline
-//! passes gives up its turn, and no deadline ends the socket the other
-//! streams share. Frames are encoded into the outbox under one lock, the
+//! the others; one that finds the token taken waits to be woken. No reader's
+//! deadline ends the socket the other streams share: one whose time passes
+//! gives up its turn, and what came of a frame waits for the next. Frames are encoded into the outbox under one lock, the
 //! protocol state behind it, and written by whichever task finds no other
 //! writing, with the lock released (`Outbox`): a reader never waits behind
 //! a write the server is not taking yet.
@@ -338,7 +337,7 @@ pub const Stream = struct {
         const io = st.read_io;
         var held = h.shared.acquire(io) catch return error.Canceled;
         defer held.deinit(io);
-        const until = if (st.unbound) st.read_deadline else h.waitUntil(io, st.read_deadline);
+        const until: Wait = if (st.unbound) .by(st.read_deadline) else h.waitUntil(io, st.read_deadline);
         while (st.recv_len == 0) {
             if (st.recv_end) return error.EndOfStream;
             try h.failed(st, held.value());
@@ -364,7 +363,7 @@ pub const Stream = struct {
         const h = st.h2;
         var held = h.shared.acquire(io) catch return error.Canceled;
         defer held.deinit(io);
-        const until = Io.Clock.awake.now(io).addDuration(timeout);
+        const until: Wait = .by(Io.Clock.awake.now(io).addDuration(timeout));
         while (st.recv_len == 0 and !st.recv_end) {
             h.failed(st, held.value()) catch return .ready;
             h.pump(io, &held, until) catch |err| switch (err) {
@@ -472,7 +471,7 @@ pub fn send(h: *H2, io: Io, st: *Stream, bytes: []const u8, end_stream: bool, de
             // Room comes as the task writing takes what waits, or as this
             // one does when no one is writing.
             h.post(io, &held);
-            if (held.value().outbox.backlog() >= Outbox.high_water) try h.awaitChange(io, &held, until);
+            if (held.value().outbox.backlog() >= Outbox.high_water) try h.awaitChange(io, &held, until.end);
             continue;
         }
         const shared = held.value();
@@ -520,19 +519,35 @@ pub fn awaitInterim(h: *H2, io: Io, st: *Stream, deadline: Io.Timestamp) Error!v
     defer held.deinit(io);
     while (st.status == null and st.interim == 0) {
         try h.failed(st, held.value());
-        h.pump(io, &held, deadline) catch |err| switch (err) {
+        h.pump(io, &held, .by(deadline)) catch |err| switch (err) {
             error.TimedOut => return,
             else => |e| return e,
         };
     }
 }
 
-/// The earlier of `deadline` and the activity timeout from now.
-fn waitUntil(h: *const H2, io: Io, deadline: ?Io.Timestamp) ?Io.Timestamp {
-    const activity = h.ctx.timeouts.activity orelse return deadline;
-    const by_activity = Io.Clock.awake.now(io).addDuration(span.toIo(activity));
-    const d = deadline orelse return by_activity;
-    return if (span.before(by_activity, d)) by_activity else d;
+/// How long an exchange waits for what the frames may bring it.
+const Wait = struct {
+    /// When it ends if nothing comes meanwhile.
+    end: ?Io.Timestamp,
+    /// What bounds the read of a frame that has begun by then.
+    patience: Connection.Patience,
+
+    /// A wait that ends at `t`, a frame under way or not.
+    fn by(t: ?Io.Timestamp) Wait {
+        return .{ .end = t, .patience = .{ .until = t } };
+    }
+};
+
+/// A wait to the earlier of `deadline` and the activity timeout from now; a
+/// frame that has begun has the deadline, and the timeout for each read.
+fn waitUntil(h: *const H2, io: Io, deadline: ?Io.Timestamp) Wait {
+    var wait: Wait = .by(deadline);
+    const activity = h.ctx.timeouts.activity orelse return wait;
+    wait.patience.silence = span.toIo(activity);
+    const quiet = Io.Clock.awake.now(io).addDuration(span.toIo(activity));
+    if (deadline == null or span.before(quiet, deadline.?)) wait.end = quiet;
+    return wait;
 }
 
 /// Wait for a stream's state, the outbox or the reading token to change,
@@ -548,11 +563,11 @@ fn awaitChange(h: *H2, io: Io, held: anytype, deadline: ?Io.Timestamp) Error!voi
 
 /// Take a turn: read one frame if no one is reading, else wait for whoever
 /// is. Called and returns with the lock held.
-fn pump(h: *H2, io: Io, held: anytype, deadline: ?Io.Timestamp) Error!void {
-    if (held.value().reading) return h.awaitChange(io, held, deadline);
+fn pump(h: *H2, io: Io, held: anytype, wait: Wait) Error!void {
+    if (held.value().reading) return h.awaitChange(io, held, wait.end);
     held.value().reading = true;
     held.deinit(io);
-    const read = h.readFrame(io, deadline);
+    const read = h.readFrame(io, wait);
     held.* = h.shared.acquireUncancelable(io);
     const handled = h.handleFrame(io, held.value(), read);
     // The token goes back once the frame is handled and taken off the
@@ -582,20 +597,23 @@ fn handleFrame(h: *H2, io: Io, shared: *Shared, read: Error!struct { h2.Head, []
     if (shared.outbox.over() and shared.failure == null) shared.failure = .protocol;
 }
 
-/// Read one whole frame, waiting no longer than `deadline` for it to
-/// start, and leave it in the reader's buffer.
-fn readFrame(h: *H2, io: Io, deadline: ?Io.Timestamp) Error!struct { h2.Head, []const u8 } {
+/// Read one whole frame, no longer than `wait`, and leave it in the
+/// reader's buffer. What came of one by the wait's end stays there for the
+/// next reader.
+fn readFrame(h: *H2, io: Io, wait: Wait) Error!struct { h2.Head, []const u8 } {
     const conn = h.conn;
     const r = conn.reader();
+    conn.patience = wait.patience;
+    defer conn.patience = .{};
     // Wait for the frame to start without a read that ends the socket on
     // cancelation or time: either leaves the connection whole for the
     // other streams.
     while (r.bufferedLen() < h2.head_len) {
-        const left: Io.Duration = if (deadline) |d| Io.Clock.awake.now(io).durationTo(d) else idle_wait;
+        const left: Io.Duration = if (wait.end) |t| Io.Clock.awake.now(io).durationTo(t) else idle_wait;
         if (span.spent(left)) return error.TimedOut;
         switch (conn.awaitReadable(io, left) catch return error.Canceled) {
             .ready, .unbounded => break,
-            .timed_out => if (deadline != null) return error.TimedOut,
+            .timed_out => if (wait.end != null) return error.TimedOut,
         }
     }
     const head_bytes = r.peek(h2.head_len) catch {
@@ -615,8 +633,10 @@ fn readFrame(h: *H2, io: Io, deadline: ?Io.Timestamp) Error!struct { h2.Head, []
 }
 
 /// A read of the connection failed: it fails for every stream, as the
-/// connection names the failure; a canceled read only for the reader.
+/// connection names the failure; one the reader gave up, only for the
+/// reader.
 fn readFailed(h: *H2, io: Io) Error {
+    if (h.conn.gaveUp()) |why| return why;
     const err = h.conn.readError();
     var held = h.shared.acquireUncancelable(io);
     defer held.deinit(io);

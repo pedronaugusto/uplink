@@ -80,15 +80,36 @@ armed: aegis.Atomic(Diagnostics.Timeout) = .init(.activity),
 /// Why the first operation that failed did; `failed` reads it.
 failure: aegis.Atomic(Failure) = .init(.none),
 /// Private: HTTP/2: exchanges read and write it at once, one reading
-/// while others write. No exchange's deadline bounds it, a write keeps
+/// while others write. No exchange's deadline ends it, a write keeps
 /// the activity timeout alone, and the low-speed window counts what is
 /// read.
 shared: bool = false,
+/// How long the exchange reading a shared connection waits for its reads.
+patience: Patience = .{},
+/// Private: why the last read of a shared connection was given up, the
+/// connection as it was (`gaveUp`).
+gave_up: ?GaveUp = null,
+/// Private: a read was given up before now, which a session keeps as its
+/// first failure.
+given_up: bool = false,
 /// The exchange this connection serves, for its failure details; null
 /// between exchanges.
 diagnostics: ?*Diagnostics = null,
 /// Private: no timeout bounds its operations any more (`unbind`).
 unbound: bool = false,
+
+/// What bounds a shared connection's reads for the exchange that reads it.
+/// Neither ends the connection: what came is there for the next read.
+pub const Patience = struct {
+    /// When the exchange gives up, on the awake clock.
+    until: ?Io.Timestamp = null,
+    /// How long it waits for a read that brings nothing.
+    silence: ?Io.Duration = null,
+};
+
+/// Why a read of a shared connection was given up: its exchange's time ran
+/// out, or its task was canceled.
+pub const GaveUp = error{ TimedOut, Canceled };
 
 /// Why an operation failed.
 pub const Failure = enum(u8) {
@@ -684,6 +705,8 @@ pub fn readError(conn: *Connection) IoError {
         // The socket broke beneath the session, no alert read: the failure
         // the session kept is the transport's, not TLS's.
         if (conn.failed() == .broken and seen.alert_received == null) break;
+        // What it kept is a read given up, and no alert says TLS failed since.
+        if (conn.given_up and seen.alert_received == null and seen.alert_sent == null) break;
         if (conn.diagnostics) |d| {
             d.tls_error = err;
             d.tls_alert = seen.alert_received orelse seen.alert_sent;
@@ -801,6 +824,66 @@ fn perform(conn: *Connection, op: Io.Operation) error{Failed}!Io.Operation.Resul
     };
 }
 
+/// A read of a shared connection, by the one task whose turn it is: how
+/// many bytes came, 0 at the stream's end. It is given up as the exchange's
+/// `patience` says, and by a cancelation, with the connection as it was for
+/// the others; only the low-speed limit, the connection's own, ends it.
+fn readShared(conn: *Connection, data: [][]u8) error{ EndOfStream, Failed }!usize {
+    if (conn.failed() == .canceled) return error.Failed;
+    const io = conn.io;
+    var until = conn.patience.until;
+    if (conn.patience.silence) |silence| {
+        const quiet = Io.Clock.awake.now(io).addDuration(silence);
+        if (until == null or span.before(quiet, until.?)) until = quiet;
+    }
+    if (conn.ctx.timeouts.low_speed) |l| if (!conn.unbound) {
+        const at = conn.speed.deadline(Io.Clock.awake.now(io), l);
+        if (until == null or span.before(at, until.?)) return conn.readOnce(data);
+    };
+    const n = switch (conn.bottom) {
+        .endpoint => |*owned| switch (Timed.readWithin(io, owned.borrow().*, data, until) catch |err| return conn.giveUp(err)) {
+            .read => |n| n,
+            .failed => return conn.fail(.broken),
+            .timed_out => return conn.giveUp(error.TimedOut),
+            // Bounded by a deadline that ends the socket, or by none.
+            .unbounded => return conn.readOnce(data),
+        },
+        .carrier => |carrier| carrier.vtable.read(carrier, io, data[0], until) catch |err| return switch (err) {
+            error.EndOfStream => error.EndOfStream,
+            error.TimedOut => conn.giveUp(error.TimedOut),
+            error.Canceled => conn.giveUp(error.Canceled),
+            error.Broken => conn.fail(.broken),
+        },
+    };
+    return n;
+}
+
+fn giveUp(conn: *Connection, why: GaveUp) error{Failed} {
+    conn.gave_up = why;
+    conn.given_up = true;
+    return error.Failed;
+}
+
+/// Why the read that just failed was given up, when that is all that
+/// happened: the connection is whole, and the next read goes on from what
+/// came. Asked once for a read.
+pub fn gaveUp(conn: *Connection) ?GaveUp {
+    defer conn.gave_up = null;
+    return conn.gave_up;
+}
+
+/// One read of the bottom layer within the connection's deadline, which ends
+/// the connection: how many bytes came, 0 at the stream's end.
+fn readOnce(conn: *Connection, data: [][]u8) error{ EndOfStream, Failed }!usize {
+    switch (conn.bottom) {
+        .endpoint => |*owned| {
+            const result = try conn.perform(owned.borrow().readOp(data));
+            return stream_owner.Endpoint.readCount(result) catch conn.fail(.broken);
+        },
+        .carrier => |carrier| return conn.carried(carrier.vtable.read(carrier, conn.io, data[0], conn.limitAt(true))),
+    }
+}
+
 /// The deadline the next read or write over a carrier ends at, armed as a
 /// socket operation's is.
 fn limitAt(conn: *Connection, reading: bool) ?Io.Timestamp {
@@ -902,18 +985,10 @@ const SocketReader = struct {
         const conn = connection(r);
         var iovecs: [8][]u8 = undefined;
         const dest_n, const data_size = try r.writableVector(&iovecs, data);
-        const n = switch (conn.bottom) {
-            .endpoint => |*owned| counted: {
-                const result = conn.perform(owned.borrow().readOp(iovecs[0..dest_n])) catch return error.ReadFailed;
-                break :counted stream_owner.Endpoint.readCount(result) catch {
-                    conn.note(.broken);
-                    return error.ReadFailed;
-                };
-            },
-            .carrier => |carrier| conn.carried(carrier.vtable.read(carrier, conn.io, iovecs[0], conn.limitAt(true))) catch |err| switch (err) {
-                error.EndOfStream => return error.EndOfStream,
-                error.Failed => return error.ReadFailed,
-            },
+        const read = if (conn.shared) conn.readShared(iovecs[0..dest_n]) else conn.readOnce(iovecs[0..dest_n]);
+        const n = read catch |err| return switch (err) {
+            error.EndOfStream => error.EndOfStream,
+            error.Failed => error.ReadFailed,
         };
         if (n == 0) return error.EndOfStream;
         conn.moved(n, true);

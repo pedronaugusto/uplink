@@ -1252,3 +1252,46 @@ test "a head too large for HTTP/2 fails its request alone, and nothing of it is 
         }
     }.inSim, .{});
 }
+
+test "a request's timeout ends its wait within an HTTP/2 frame too, and leaves the connection whole" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
+            defer listener.deinit(io);
+            var client: Client = .init(testing.allocator, .{ .http2 = .prior_knowledge });
+            defer client.deinit(io);
+            var buf: [64]u8 = undefined;
+            const url = try std.mem.print(&buf, "http://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
+            const started = Io.Clock.awake.now(io);
+            var stalled: Sending = .{};
+            var sending = io.concurrent(Sending.run, .{ &stalled, &client, .{ .url = url, .timeout = .{ .duration = .{ .raw = .fromMilliseconds(200), .clock = .awake } } } }) catch return error.SkipZigTest;
+            defer sending.cancel(io);
+            var server: RawServer = undefined;
+            try server.accept(&listener, .{});
+            defer server.close();
+            const w = &server.writer.interface;
+            const id = try server.request();
+            try expect.equal(@as(u31, 1), id);
+            try server.respond(id, &.{.{ .name = ":status", .value = "200" }}, false);
+            // The head of a DATA frame, and nothing of its five bytes.
+            try w.writeAll("\x00\x00\x05\x00\x00\x00\x00\x00\x01");
+            try w.flush();
+            sending.await(io);
+            try expect.equal(error.TimedOut, stalled.failure.?);
+            const took = started.durationTo(Io.Clock.awake.now(io));
+            try testing.expect(took.nanoseconds < 2 * std.time.ns_per_s);
+            // The next request reads on from there.
+            var next: Sending = .{};
+            var asking = io.concurrent(Sending.run, .{ &next, &client, .{ .url = url } }) catch return error.SkipZigTest;
+            defer asking.cancel(io);
+            const after = try server.request();
+            try io.sleep(.fromMilliseconds(50), .awake);
+            try w.writeAll("later");
+            try server.respond(after, &.{.{ .name = ":status", .value = "204" }}, true);
+            asking.await(io);
+            try expect.equal(std.http.Status.no_content, next.status.?);
+            try expect.equal(@as(u64, 1), client.stats().connections_opened);
+        }
+    }.inSim, .{});
+}
