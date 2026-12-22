@@ -33,10 +33,20 @@ pub fn one(comptime T: type, bytes: anytype, offset: usize) *T {
 /// aligned for a field: their strings first, then the fields, as
 /// `message.Layout` lays them out; null when the buffer is too small.
 pub fn fields(buffer: []align(@alignOf(Field)) u8, decoded: []const wire.hpack.Field) ?[]Field {
+    return laid(message.copy, buffer, decoded);
+}
+
+/// `fields`, of a request, whose `cookie` fields are kept as one
+/// (`message.copyRequest`).
+pub fn requestFields(buffer: []align(@alignOf(Field)) u8, decoded: []const wire.hpack.Field) ?[]Field {
+    return laid(message.copyRequest, buffer, decoded);
+}
+
+fn laid(comptime copy: @TypeOf(message.copy), buffer: []align(@alignOf(Field)) u8, decoded: []const wire.hpack.Field) ?[]Field {
     const layout: message.Layout = .of(decoded);
     if (layout.len(decoded.len) > buffer.len) return null;
     const out = many(Field, buffer, layout.fields_at, decoded.len);
-    return message.copy(buffer[0..layout.strings], out, decoded) catch aegis.assert.never("the layout gives each its room");
+    return copy(buffer[0..layout.strings], out, decoded) catch aegis.assert.never("the layout gives each its room");
 }
 
 /// The alignment a slice of bytes is declared with.

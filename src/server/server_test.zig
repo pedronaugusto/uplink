@@ -1811,6 +1811,29 @@ test "bodies past every window go both ways over HTTP/2, and trailers come after
     }.inSim, .{});
 }
 
+fn cookies(io: Io, request: *Request, response: *Response) anyerror!void {
+    try response.send(io, request.headers.get("cookie") orelse "none");
+}
+
+test "a request's cookies split over HTTP/2 fields reach the handler as one Cookie" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            const running = try Running.start(gpa, .{ .h2c = .alongside_http1 }, .of(cookies));
+            defer running.stop();
+            var client = h2Client(gpa);
+            defer client.deinit(io);
+            var buf: [64]u8 = undefined;
+            var response = try client.send(io, .{ .url = running.url(&buf, "/"), .headers = &.{ .{ .name = "Cookie", .value = "a=1" }, .{ .name = "Cookie", .value = "session=x" } } });
+            defer response.deinit(io);
+            const body = try response.collect(gpa, io, .limited(1 << 10));
+            defer gpa.free(body);
+            try testing.expectEqualStrings("a=1; session=x", body);
+        }
+    }.inSim, .{});
+}
+
 /// What `leaving` and its client leave unread at once: a stream's window on
 /// the server, and on the client.
 const left_up = 256 << 10;

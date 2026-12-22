@@ -474,8 +474,7 @@ the lock, and say so where they are declared.
   `Proxy-Connection`, `TE` (except `trailers`), `Trailer`,
   `Transfer-Encoding`, `Upgrade`, `Proxy-Authenticate` and
   `Proxy-Authorization` (RFC 9110 §7.6.1). `Host` and `Content-Length` are
-  each side's to write. A `Cookie` an HTTP/2 client sent in several fields
-  goes on as one (RFC 9113 §8.2.3). The proxy appends itself to `Forwarded` (RFC 7239:
+  each side's to write. The proxy appends itself to `Forwarded` (RFC 7239:
   `for`, `host`, `proto`), after any element the request carried.
 - **Bytes pass as they came.** The request's body is read with its codings
   on (`Request.rawReader`) and sent with the length the server holds it to
@@ -560,7 +559,8 @@ the lock, and say so where they are declared.
 - **One way to say what HTTP/2 refuses.** `wire.h2.message` checks request,
   response and trailer blocks and turns HTTP/1.1 field lines into fields,
   dropping those of a connection's own; the server and the client both use
-  it.
+  it. A request's `cookie` fields are kept as one (RFC 9113 §8.2.3), so a
+  handler reads them, and `ReverseProxy` sends them on, as over HTTP/1.1.
 - **HTTP/2 over TLS rests on a full-duplex session.** A connection reads in
   one task while others write; cloak's `tls.Session` (0.5.0 on) keeps the two
   halves apart, so both ends offer `h2` first by ALPN.

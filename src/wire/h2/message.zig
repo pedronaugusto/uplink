@@ -182,8 +182,73 @@ pub fn copy(strings: []u8, out: []Field, fields: []const hpack.Field) error{NoSp
     return out[0..fields.len];
 }
 
+/// `copy`, of a request's block: the `cookie` fields a client may split
+/// its cookies over stand as the one field the rest of HTTP reads, where
+/// the first was, joined by "; " (§8.2.3).
+pub fn copyRequest(strings: []u8, out: []Field, fields: []const hpack.Field) error{NoSpaceLeft}![]Field {
+    var at: usize = 0;
+    var count: usize = 0;
+    var joined = false;
+    for (fields, 0..) |f, i| {
+        const joins = isCookie(f);
+        if (joins and joined) continue;
+        if (count == out.len or strings.len - at < f.name.len + f.value.len) return error.NoSpaceLeft;
+        @memcpy(strings[at..][0..f.name.len], f.name);
+        const name = strings[at..][0..f.name.len];
+        at += f.name.len;
+        const start = at;
+        @memcpy(strings[at..][0..f.value.len], f.value);
+        at += f.value.len;
+        if (joins) for (fields[i + 1 ..]) |more| if (isCookie(more) and more.value.len != 0) {
+            const between = if (at == start) "" else "; ";
+            if (strings.len - at < between.len + more.value.len) return error.NoSpaceLeft;
+            @memcpy(strings[at..][0..between.len], between);
+            @memcpy(strings[at + between.len ..][0..more.value.len], more.value);
+            at += between.len + more.value.len;
+        };
+        joined = joined or joins;
+        out[count] = .{ .name = name, .value = strings[start..at] };
+        count += 1;
+    }
+    return out[0..count];
+}
+
+/// Whether `f` is a `cookie` field that joins others: one whose value
+/// `checkRequest` would refuse stands alone, for it to.
+fn isCookie(f: hpack.Field) bool {
+    return std.mem.eql(u8, f.name, "cookie") and fields_mod.isFieldValue(f.value);
+}
+
 const testing = std.testing;
 const expect = @import("shakedown").expect;
+
+test "a request's cookie fields are kept as one, where the first was" {
+    const block: []const hpack.Field = &.{
+        .{ .name = ":method", .value = "GET" },
+        .{ .name = "cookie", .value = "a=1" },
+        .{ .name = "accept", .value = "*/*" },
+        .{ .name = "cookie", .value = "session=x" },
+        .{ .name = "cookie", .value = "b=2" },
+    };
+    // The room `Layout` gives the block holds it joined.
+    var strings: [64]u8 = undefined;
+    var out: [5]Field = undefined;
+    const kept = try copyRequest(strings[0..Layout.of(block).strings], &out, block);
+    try expect.equal(@as(usize, 3), kept.len);
+    try testing.expectEqualStrings("a=1; session=x; b=2", kept[1].value);
+    try testing.expectEqualStrings("cookie", kept[1].name);
+    try testing.expectEqualStrings("*/*", kept[2].value);
+    try expect.failure(error.NoSpaceLeft, copyRequest(strings[0..30], &out, block));
+    try expect.failure(error.NoSpaceLeft, copyRequest(&strings, out[0..2], block));
+    // An empty one adds nothing, first or later.
+    const sparse = try copyRequest(&strings, &out, &.{ .{ .name = "cookie", .value = "" }, .{ .name = "cookie", .value = "a=1" }, .{ .name = "cookie", .value = "" }, .{ .name = "cookie", .value = "b=2" } });
+    try expect.equal(@as(usize, 1), sparse.len);
+    try testing.expectEqualStrings("a=1; b=2", sparse[0].value);
+    // A value no field may hold is not hidden inside the joined one.
+    const bad = try copyRequest(&strings, &out, &.{ .{ .name = "cookie", .value = "a=1" }, .{ .name = "cookie", .value = " b=2" }, .{ .name = "cookie", .value = "c=3" } });
+    try expect.equal(@as(usize, 2), bad.len);
+    try testing.expect(!checkTrailers(bad));
+}
 
 test "a request block is checked as RFC 9113 asks" {
     const ok = [_]Field{

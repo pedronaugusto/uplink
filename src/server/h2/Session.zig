@@ -480,7 +480,7 @@ pub fn startStream(s: *Session, shared: *Shared, id: u31, fields: []const hpack.
     };
     const buffer = try pool.acquire(io, class);
     errdefer pool.release(io, buffer);
-    const kept = place.fields(buffer, fields) orelse aegis.assert.never("the class fits the fields");
+    const kept = place.requestFields(buffer, fields) orelse aegis.assert.never("the class fits the fields");
     // A malformed request is a stream error at once (RFC 9113 §8.1.1), one
     // that declares data and ends without any among them; a declared length
     // is checked against the data as it comes.
