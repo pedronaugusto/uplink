@@ -6,10 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.12.2] - 2026-12-22
+
 ### Fixed
 
 - A kept TLS connection the server closed while it was idle is seen as closed before a request goes on it, over HTTP/1.1
-  and HTTP/2 and through proxies. A `POST` sent on one failed. Needs cloak 0.25.3.
+  and HTTP/2 and through proxies. A `POST` sent on one failed. On cloak 0.25.3.
 
 ## [0.12.1] - 2026-12-22
 
