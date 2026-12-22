@@ -4,8 +4,8 @@
 //! reads it. `machine <name>` starts an entry, `default` the entry for any
 //! machine, which ends the file's search; `login`, `password` and
 //! `account` fill the entry; `macdef <name>` skips its macro, to the next
-//! blank line. A `#` where a keyword may stand starts a comment, to the
-//! line's end; in a value it is the value's.
+//! blank line, whether lines end in LF or CRLF. A `#` where a keyword may
+//! stand starts a comment, to the line's end; in a value it is the value's.
 //!
 //! Nothing here reads a file: the caller hands over the text, and the
 //! result's slices point into it, or into the buffer a quoted value is
@@ -24,42 +24,51 @@ pub const Entry = struct {
 pub const Error = error{
     /// A keyword without its value, or a quoted value without its end.
     InvalidNetrc,
-    /// A quoted value longer than the buffer given for it.
+    /// The quoted values of the host's entry longer, together, than the
+    /// buffer given for them, or a quoted machine longer than it.
     ValueTooLong,
 };
 
 /// The entry for `host`, compared without case, or the `default` entry
 /// when no machine before it names the host; null when neither is there.
-/// Quoted values are unescaped into `buffer`.
+/// The entry's quoted values are unescaped into `buffer`; those of other
+/// entries take no room in it.
 pub fn find(text: []const u8, host: []const u8, buffer: []u8) Error!?Entry {
     var t: Tokens = .{ .text = text, .buffer = buffer };
+    // The host's entry, once its `machine` or `default` was read.
     var current: ?Entry = null;
-    var matching = false;
     while (true) {
         while (t.comment()) {}
-        const word = (try t.next()) orelse break;
-        if (std.mem.eql(u8, word, "machine") or std.mem.eql(u8, word, "default")) {
-            if (matching) return current;
-            const is_default = word[0] == 'd';
-            const name = if (is_default) "" else (try t.next()) orelse return error.InvalidNetrc;
-            matching = is_default or std.ascii.eqlIgnoreCase(name, host);
-            current = if (matching) .{} else null;
-        } else if (std.mem.eql(u8, word, "login") or std.mem.eql(u8, word, "password") or std.mem.eql(u8, word, "account")) {
-            const value = (try t.next()) orelse return error.InvalidNetrc;
-            if (current) |*e| switch (word[0]) {
-                'l' => e.login = value,
-                'p' => e.password = value,
-                else => e.account = value,
-            };
-        } else if (std.mem.eql(u8, word, "macdef")) {
-            _ = (try t.next()) orelse return error.InvalidNetrc;
-            t.skipMacro();
-        }
-        // Any other word is not one of the format's: passed over, as curl
+        // Only the entry's values stay in the buffer: a keyword and a
+        // machine's name are done with once they are compared.
+        const kept = t.used;
+        const word = (try t.next()) orelse return current;
+        t.used = kept;
+        // A word that is not one of the format's is passed over, as curl
         // and ftp pass it.
+        switch (std.meta.stringToEnum(Keyword, word) orelse continue) {
+            .machine => {
+                if (current != null) return current;
+                const name = (try t.next()) orelse return error.InvalidNetrc;
+                t.used = kept;
+                if (std.ascii.eqlIgnoreCase(name, host)) current = .{};
+            },
+            .default => {
+                if (current != null) return current;
+                current = .{};
+            },
+            inline .login, .password, .account => |field| if (current) |*e| {
+                @field(e, @tagName(field)) = (try t.next()) orelse return error.InvalidNetrc;
+            } else try t.skip(),
+            .macdef => {
+                try t.skip();
+                t.skipMacro();
+            },
+        }
     }
-    return if (matching) current else null;
 }
+
+const Keyword = enum { machine, default, login, password, account, macdef };
 
 const Tokens = struct {
     text: []const u8,
@@ -79,7 +88,20 @@ const Tokens = struct {
         while (t.at < t.text.len and isSpace(t.text[t.at])) t.at += 1;
     }
 
+    /// The next token, a quoted one unescaped into the buffer after what it
+    /// holds; null at the text's end.
     fn next(t: *Tokens) Error!?[]const u8 {
+        return t.token(true);
+    }
+
+    /// Pass over the value that comes next, whatever its length.
+    fn skip(t: *Tokens) Error!void {
+        _ = (try t.token(false)) orelse return error.InvalidNetrc;
+    }
+
+    /// The next token; a quoted one goes into the buffer when it is to be
+    /// kept, and is empty otherwise.
+    fn token(t: *Tokens, keep: bool) Error!?[]const u8 {
         t.space();
         if (t.at == t.text.len) return null;
         if (t.text[t.at] != '"') {
@@ -104,6 +126,7 @@ const Tokens = struct {
                 };
                 t.at += 1;
             }
+            if (!keep) continue;
             if (t.used == t.buffer.len) return error.ValueTooLong;
             t.buffer[t.used] = c;
             t.used += 1;
@@ -113,8 +136,12 @@ const Tokens = struct {
 
     /// Past a macro's body: to the first blank line after its own line.
     fn skipMacro(t: *Tokens) void {
-        const end = std.mem.findPos(u8, t.text, t.at, "\n\n") orelse t.text.len;
-        t.at = end;
+        while (std.mem.findScalarPos(u8, t.text, t.at, '\n')) |line_end| {
+            t.at = line_end + 1;
+            const rest = t.text[t.at..];
+            if (std.mem.startsWith(u8, rest, "\n") or std.mem.startsWith(u8, rest, "\r\n")) return;
+        }
+        t.at = t.text.len;
     }
 
     fn isSpace(c: u8) bool {
@@ -156,6 +183,37 @@ test "the entry for a machine, the default after none, and quoted values" {
     try expect.failure(error.InvalidNetrc, find("machine a password \"open", "a", &buf));
     var tiny: [2]u8 = undefined;
     try expect.failure(error.ValueTooLong, find("machine a password \"long\"", "a", &tiny));
+}
+
+test "the buffer holds the values of the host's entry alone, however many come before it" {
+    var text_buf: [4096]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&text_buf);
+    for (0..30) |i| try w.print("machine \"m{d}.example\" login \"user\" password \"0123456789012345678901234567890123456789\"\n", .{i});
+    try w.writeAll("machine example.com login \"alice\" password \"s3 cret\"\n");
+    var buf: [12]u8 = undefined;
+    const e = (try find(w.buffered(), "example.com", &buf)).?;
+    try testing.expectEqualStrings("alice", e.login.?);
+    try testing.expectEqualStrings("s3 cret", e.password.?);
+    try expect.failure(error.ValueTooLong, find(w.buffered(), "example.com", buf[0..11]));
+}
+
+test "a macro ends at a blank line, whichever line ends the file has" {
+    const lines = "macdef init\nmachine example.com password macro\nput a\n\nmachine example.com login alice password new\n";
+    var crlf_buf: [2 * lines.len]u8 = undefined;
+    var crlf: std.Io.Writer = .fixed(&crlf_buf);
+    for (lines) |c| {
+        if (c == '\n') try crlf.writeByte('\r');
+        try crlf.writeByte(c);
+    }
+    for ([_][]const u8{ lines, crlf.buffered() }) |text| {
+        const e = (try find(text, "example.com", &.{})).?;
+        try testing.expectEqualStrings("alice", e.login.?);
+        try testing.expectEqualStrings("new", e.password.?);
+    }
+    // An empty macro, and one the file's end cuts.
+    const empty = (try find("macdef a\n\nmachine h login b", "h", &.{})).?;
+    try testing.expectEqualStrings("b", empty.login.?);
+    try expect.equal(null, try find("macdef a\nmachine h login b\n", "h", &.{}));
 }
 
 test "a comment is passed over where a keyword may stand, and a value keeps its #" {
