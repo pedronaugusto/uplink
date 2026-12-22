@@ -166,23 +166,39 @@ fn releaseEntry(run: *Run, io: Io) void {
 }
 
 /// Carry the run through from `first`, a response already read, or from a
-/// new attempt, to its final response.
+/// new attempt, to its final response. A `first`, to a body the caller
+/// wrote, is not kept by the cache.
 pub fn complete(run: *Run, io: Io, first: ?Response) Error!Response {
     var pending = first;
     defer run.endRevalidating(io);
     while (true) {
-        var response = pending orelse try run.fromCache(io) orelse network: {
+        var response = if (pending) |answered| written: {
+            pending = null;
+            var r = answered;
+            try run.arrived(io, &r);
+            break :written r;
+        } else try run.fromCache(io) orelse network: {
             run.requested_at = span.calendar(io);
-            const answered = run.attempt(io) catch |err| {
+            var r = run.attempt(io) catch |err| {
                 if (try run.retryFailure(io, err)) continue;
                 return err;
             };
-            break :network try run.throughCache(io, answered);
+            try run.arrived(io, &r);
+            break :network try run.throughCache(io, r);
         };
-        pending = null;
         if (try run.decide(io, &response)) continue;
         return run.finish(response);
     }
+}
+
+/// A response came from the network: the jar takes its cookies, which a
+/// response the cache gives set when it came, and the cache drops what an
+/// unsafe method's success made stale (§4.4). Released on an error.
+fn arrived(run: *Run, io: Io, response: *Response) Error!void {
+    const c = run.shared;
+    errdefer response.deinit(io);
+    if (c.options.cookies) |jar| try jar.storeAll(io, run.url, &response.headers);
+    if (c.options.cache) |cache| if (!run.method.safe() and @backingInt(response.status) < 400) run.invalidate(io, cache, response);
 }
 
 /// Hand the run's final URL to `response`.
@@ -872,7 +888,6 @@ const Next = union(enum) {
 /// Decide what follows `response`, which stays the caller's to release.
 fn judge(run: *Run, io: Io, response: *Response) Error!Next {
     const c = run.shared;
-    if (c.options.cookies) |jar| try jar.storeAll(io, run.url, &response.headers);
     const status = response.status;
     if (status == .proxy_auth_required) return if (try run.answerProxy(io, response)) .again else .done;
     if (status == .unauthorized) {
@@ -1433,19 +1448,15 @@ fn synthesized(run: *Run, io: Io, cache: *Cache) Error!Response {
 /// A response from the network, through the cache: a 304 answering a
 /// revalidation becomes the stored variant with its head brought up to
 /// date (§4.3.4); one answering the caller's own condition is the caller's,
-/// and brings the variant up to date when it names its `ETag`; a 5xx answering one, the stale variant where
-/// `stale-if-error` allows (RFC 5861); an unsafe method's success removes
-/// what it changed (§4.4); and a response that may be stored goes into
-/// the store as it is read (§3).
+/// and brings the variant up to date when it names its `ETag`; a 5xx
+/// answering one, the stale variant where `stale-if-error` allows (RFC
+/// 5861); and a response that may be stored goes into the store as it is
+/// read (§3).
 fn throughCache(run: *Run, io: Io, response: Response) Error!Response {
     const c = run.shared;
     const cache = c.options.cache orelse return response;
     var r = response;
     const status = @backingInt(r.status);
-    if (!run.method.safe()) {
-        if (status < 400) run.invalidate(io, cache, &r);
-        return r;
-    }
     if (!run.method.eql(.get)) return r;
     r.cache = .miss;
     if (run.revalidating) |*v| {

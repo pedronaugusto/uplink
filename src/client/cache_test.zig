@@ -523,6 +523,74 @@ fn unsafeRemoves(kind: Kind) !void {
     try expect.equal(@as(u64, 3), server.requests.load(.monotonic).raw());
 }
 
+test "a success to a body the caller wrote removes what is stored for its URL" {
+    for (kinds) |kind| try writtenRemoves(kind);
+}
+
+fn writtenRemoves(kind: Kind) !void {
+    const io = test_io.io();
+    const server = try Server.start(testing.allocator, io, Server.fixed("HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\nContent-Length: 2\r\n\r\nok"));
+    defer server.stop();
+    var f: Fixture = undefined;
+    try f.init(io, kind);
+    defer f.deinit(io);
+    var buf: [64]u8 = undefined;
+    const url = server.url(&buf, "/item");
+    try expectGot(try get(&f, io, url, &.{}), 200, .miss, "ok");
+    try expectGot(try get(&f, io, url, &.{}), 200, .hit, "ok");
+    {
+        var out = try f.client.begin(io, .{ .method = .put, .url = url, .body = .{ .streamed = .{ .length = 3 } } });
+        defer out.deinit(io);
+        try out.writer().writeAll("new");
+        var response = try out.finish(io);
+        response.deinit(io);
+    }
+    try expectGot(try get(&f, io, url, &.{}), 200, .miss, "ok");
+}
+
+test "a response from the store sets no cookie again" {
+    for (kinds) |kind| try cookiesOnce(kind);
+}
+
+fn cookiesOnce(kind: Kind) !void {
+    const io = test_io.io();
+    const server = try Server.start(testing.allocator, io, .{ .answer = struct {
+        fn answer(_: ?*anyopaque, request: Server.Request) Server.Answer {
+            if (std.mem.startsWith(u8, request.head, "GET /kept")) return .{ .bytes = "HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\nSet-Cookie: s=1\r\nContent-Length: 4\r\n\r\nkept" };
+            if (Server.headerValue(request.head, "if-none-match") != null) return .{ .bytes = "HTTP/1.1 304 Not Modified\r\nETag: \"v\"\r\n\r\n" };
+            return .{ .bytes = "HTTP/1.1 200 OK\r\nCache-Control: no-cache\r\nETag: \"v\"\r\nSet-Cookie: s=2\r\nContent-Length: 5\r\n\r\nasked" };
+        }
+    }.answer });
+    defer server.stop();
+    var f: Fixture = undefined;
+    try f.init(io, kind);
+    defer f.deinit(io);
+    var jar: CookieJar = .init(testing.allocator, .{});
+    defer jar.deinit(io);
+    var client: Client = .init(testing.allocator, .{ .cache = &f.cache, .cookies = &jar });
+    defer client.deinit(io);
+    var kept_url: [64]u8 = undefined;
+    const kept = server.url(&kept_url, "/kept");
+    var asked_url: [64]u8 = undefined;
+    const asked = server.url(&asked_url, "/asked");
+    try expectGot(try ask(&client, io, .{ .url = kept }), 200, .miss, "kept");
+    try expectCookie(&jar, io, kept, "Cookie: s=1\r\n");
+    try expectGot(try ask(&client, io, .{ .url = asked }), 200, .miss, "asked");
+    try expectGot(try ask(&client, io, .{ .url = kept }), 200, .hit, "kept");
+    try expectCookie(&jar, io, kept, "Cookie: s=2\r\n");
+    // Nor does one a 304 brought up to date, beyond the 304's own.
+    try jar.store(io, try url_mod.parse(kept), "s=3");
+    try expectGot(try ask(&client, io, .{ .url = asked }), 200, .revalidated, "asked");
+    try expectCookie(&jar, io, kept, "Cookie: s=3\r\n");
+}
+
+fn expectCookie(jar: *CookieJar, io: Io, url: []const u8, line: []const u8) !void {
+    var buf: [128]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    _ = try jar.writeField(io, &w, try url_mod.parse(url));
+    try testing.expectEqualStrings(line, w.buffered());
+}
+
 test "only-if-cached with nothing stored is a 504 the cache makes, and the server is never asked" {
     for (kinds) |kind| try onlyIfCached(kind);
 }
