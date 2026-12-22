@@ -410,8 +410,11 @@ fn redirect(io: Io, request: *const Request, response: *Response, path: []const 
 pub fn capture(io: Io, request: *Request, segments: []const Pattern.Segment, values: []const []const u8) error{OutOfMemory}!void {
     if (values.len == 0) return;
     var need: usize = 0;
-    for (values) |v| need += v.len;
-    const buffer = try request.scratchBuffer(io, need);
+    // A value with no escape is the path's own.
+    for (values) |v| if (std.mem.findScalar(u8, v, '%') != null) {
+        need += v.len;
+    };
+    const buffer = try request.captureBuffer(io, need);
     var at: usize = 0;
     var i: usize = 0;
     for (segments) |seg| {

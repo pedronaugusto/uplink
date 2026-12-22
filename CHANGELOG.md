@@ -18,6 +18,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A `HEAD` whose handler streams its body is answered with the head alone: no last chunk follows it on a kept connection.
 - `Response.trailer` is sent after a body of any length, over HTTP/1.1 (chunked) and HTTP/2; it was dropped when the body fitted the response's buffer. Where the head has already gone out in a form with no place for a trailer it is `error.HeadSent`.
 - `Request.scratchBuffer` gives back every buffer it handed out, however often one request asks for a larger one.
+- A route's captures have a buffer of their own: `Request.param` reads the same after the handler has written to `Request.scratchBuffer`, or handed the request to a router within it.
 
 ## [0.11.3] - 2026-12-20
 

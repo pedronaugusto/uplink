@@ -527,6 +527,44 @@ test "a router serves its patterns, redirects, and answers 405 and 404" {
     }.inSim, .{});
 }
 
+/// Fills the scratch buffer, then hands the request to a router of its own.
+const Within = struct {
+    const Router = @import("Router.zig");
+    var inner: *Router = undefined;
+
+    fn outer(io: Io, request: *Request, response: *Response) anyerror!void {
+        @memset(try request.scratchBuffer(io, 64), 'x');
+        try testing.expectEqualStrings("a b", request.param("user").?);
+        return inner.handler().handle(io, request, response);
+    }
+
+    fn both(io: Io, request: *Request, response: *Response) anyerror!void {
+        @memset(try request.scratchBuffer(io, 64), 'y');
+        var buf: [64]u8 = undefined;
+        try response.send(io, try std.mem.print(&buf, "{s}|{s}", .{ request.param("user").?, request.param("name").? }));
+    }
+};
+
+test "captures stay what the path said, whatever the handler writes to its scratch buffer or a router within it captures" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            var inner: Within.Router = .init(gpa);
+            defer inner.deinit();
+            try inner.add("GET /u/{any}/{name}", .of(Within.both));
+            Within.inner = &inner;
+            var router: Within.Router = .init(gpa);
+            defer router.deinit();
+            try router.add("GET /u/{user}/{rest...}", .of(Within.outer));
+            const running = try Running.start(gpa, .{}, router.handler());
+            defer running.stop();
+            const got = try running.raw(gpa, "GET /u/a%20b/c%20d HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+            defer gpa.free(got);
+            try testing.expect(std.mem.endsWith(u8, got, "\r\n\r\na b|c d"));
+        }
+    }.inSim, .{});
+}
+
 fn page(io: Io, request: *Request, response: *Response) anyerror!void {
     try response.header("Content-Type", if (std.mem.eql(u8, request.path, "/png")) "image/png" else "text/html; charset=utf-8");
     const lines: usize = if (std.mem.eql(u8, request.path, "/small")) 1 else if (std.mem.eql(u8, request.path, "/big")) 5000 else 60;

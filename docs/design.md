@@ -411,7 +411,7 @@ the lock, and say so where they are declared.
   on it. A match tries literal before wildcard before the rest and backs out
   of a branch with no route for the method; conflicts having been refused,
   the first route found is the most specific. A match allocates nothing;
-  captures are unescaped into the request's scratch buffer.
+  captures are unescaped into a buffer the request keeps for them.
 - **Comptime routes are an ordered list.** The patterns are sorted at compile
   time, the more specific first, and matched in that order with every
   literal comparison unrolled; a handler's captures are a struct made from

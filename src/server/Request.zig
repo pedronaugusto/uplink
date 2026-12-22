@@ -74,6 +74,11 @@ trailer_fields: ?fields.Headers = null,
 /// Private: what `scratchBuffer` handed out, given back when the request is
 /// done.
 scratch: Borrowed = .{},
+/// Private: the captures with their escapes undone, one after another, in
+/// buffers no handler is given to write to.
+captured: Borrowed = .{},
+/// Private: how much of the last of them the captures take.
+captured_len: usize = 0,
 
 /// Captures by name, at most `max` of them; a value is the path's segment
 /// with its escapes undone, or for a `{name...}` capture the rest of the
@@ -158,9 +163,21 @@ pub fn scratchBuffer(r: *Request, io: Io, len: usize) error{OutOfMemory}![]u8 {
     return try r.scratch.holding(&r.socket.context.buffers, io, len);
 }
 
+/// Room for `len` bytes of captures, for a router: its own, whatever the
+/// handler does with `scratchBuffer` and whatever a router within this one
+/// captures.
+pub fn captureBuffer(r: *Request, io: Io, len: usize) error{OutOfMemory}![]u8 {
+    const at = r.captured_len;
+    const buffer = try r.captured.holding(&r.socket.context.buffers, io, at + len);
+    r.captured_len = at + len;
+    return buffer[at..][0..len];
+}
+
 /// Give back the request's buffers.
 pub fn release(r: *Request, io: Io) void {
     r.scratch.release(&r.socket.context.buffers, io);
+    r.captured.release(&r.socket.context.buffers, io);
+    r.captured_len = 0;
 }
 
 /// The value captured as `name` by the router.
