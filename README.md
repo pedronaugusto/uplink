@@ -174,22 +174,24 @@ the raw connection after a 101 or a `CONNECT`.
 **Connections.** A connection is a socket and the layers a route needs on it:
 TLS to an `https` proxy, a `CONNECT` tunnel or a SOCKS negotiation, TLS to the
 server. A request to an `http` server through an HTTP proxy goes in absolute
-form instead. The proxy is one, or the one the environment names per
-request, read once per scheme. Idle connections are kept per route,
-two by default and sixty-four in all, the most recently used taken first; one
-idle ninety seconds is closed rather than used. `max_per_route` limits the connections open
-to a route; past it a request waits, first come first served, for one to come
-back, until its deadline. Before a kept connection is used its socket is looked
-at once, a `recv` that peeks and does not wait (on Windows, a read through
-the `Io` that does not wait): a plain connection with its end or unexpected
-bytes waiting is closed, and a TLS one leaves its bytes for the session to
-read. An HTTP/2 connection no request is reading is looked at too: over plain
-TCP the frames waiting are taken, so one the server sent a GOAWAY on is left
-for a new one; over TLS only an end with nothing sent before it is seen. An
+form instead. The proxy is one, or the one the environment names per request,
+read once per scheme. Idle connections are kept per route, two by default and
+sixty-four in all, the most recently used taken first; one idle ninety seconds
+is closed rather than used. `max_per_route` limits the connections open to a
+route; past it a request waits, first come first served, for one to come back,
+until its deadline. Before a kept connection is used its socket is looked at
+once, a `recv` that peeks and does not wait (on Windows, a read through the
+`Io` that does not wait): a plain connection with its end or unexpected bytes
+waiting is closed. A TLS one takes in the records that came, so a ticket or a
+key update leaves it in use and a server's close behind one is seen. An HTTP/2
+connection no request is reading is looked at too: the frames waiting are
+taken, so one the server sent a GOAWAY on is left for a new one. A close still
+on its way when the request goes out cannot be seen, as in every HTTP client:
+a `POST` that crosses it fails, since the server may have acted on it. An
 idempotent request, with no body or one held in memory, that still fails on a
 kept connection before a byte of the response arrives is sent again on a new
-one, once. A response released with a little of its body unread,
-64 KiB by default, has it read so its connection can be kept.
+one, once. A response released with a little of its body unread, 64 KiB by
+default, has it read so its connection can be kept.
 
 **Timeouts.** `connect` covers the name's lookup and the connection,
 `handshake` each TLS handshake, `CONNECT` exchange and SOCKS negotiation,

@@ -15,6 +15,7 @@ const Diagnostics = @import("../transport/Diagnostics.zig");
 const Proxy = @import("../transport/Proxy.zig");
 const openssl = @import("../testing/openssl.zig");
 const tls = @import("../tls.zig");
+const Pki = @import("../testing/Pki.zig");
 const TestProxy = @import("../testing/Proxy.zig");
 const Server = @import("../testing/Server.zig");
 const serving = struct {
@@ -737,6 +738,150 @@ test "a cancel that lands while the key log writes is the handshake's cancel, no
             var releaser = io.concurrent(WaitingLog.releaseLater, .{ &log, io }) catch return error.SkipZigTest;
             defer releaser.await(io);
             try expect.failure(error.Canceled, sending.cancel(io));
+        }
+    }.inSim, .{});
+}
+
+/// Echoes a body, and counts the requests that reached it.
+const Counting = struct {
+    requests: std.atomic.Value(u32) = .init(0),
+    handler: serving.Server.Handler = .{ .handleFn = handle },
+
+    fn handle(handler: *serving.Server.Handler, io: Io, request: *serving.Request, response: *serving.Response) anyerror!void {
+        const c: *Counting = @alignCast(@fieldParentPtr("handler", handler));
+        _ = c.requests.fetchAdd(1, .monotonic);
+        return echoBody(io, request, response);
+    }
+};
+
+/// A POST of `sent` to `url`, answered 200 with the same bytes.
+fn postEcho(client: *Client, io: Io, url: []const u8, sent: []const u8) !void {
+    const gpa = testing.allocator;
+    var response = try client.send(io, .{ .method = .post, .url = url, .body = .{ .bytes = sent } });
+    defer response.deinit(io);
+    try expect.equal(std.http.Status.ok, response.status);
+    const back = try response.collect(gpa, io, .limited(1 << 10));
+    defer gpa.free(back);
+    try testing.expectEqualStrings(sent, back);
+}
+
+test "a TLS connection the server closed while idle is replaced before a POST goes on it: direct, through a TLS proxy, and through an HTTP/2 one" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            var pki: Pki = undefined;
+            try pki.init();
+            defer pki.deinit();
+            const Through = enum { nothing, tls_proxy, http2_proxy };
+            for (std.enums.values(Through)) |through| for ([_]bool{ false, true }) |http2| {
+                errdefer std.debug.print("through {t}, HTTP/2 to the target: {}\n", .{ through, http2 });
+                var counting: Counting = .{};
+                var target: H2Proxy.Running = undefined;
+                try target.startOn(gpa, io, .{ .http2 = http2, .tls = .{ .credentials = &pki.credentials }, .timeouts = .{ .idle = .literal("50ms") } }, &counting.handler);
+                defer target.stop(io);
+                var tunnels: H2Proxy = .{};
+                var proxying: H2Proxy.Running = undefined;
+                try proxying.startOn(gpa, io, .{ .http2 = through == .http2_proxy, .tls = .{ .credentials = &pki.credentials } }, &tunnels.handler);
+                defer proxying.stop(io);
+                var arena_state: std.heap.ArenaAllocator = .init(gpa);
+                defer arena_state.deinit();
+                var proxy_url_buf: [64]u8 = undefined;
+                var proxy = try Proxy.parse(arena_state.allocator(), try std.mem.print(&proxy_url_buf, "https://127.0.0.1:{d}", .{proxying.port}), .lowercase);
+                proxy.http2 = through == .http2_proxy;
+                var options: Client.Options = .{ .tls = .{ .trust = pki.trust } };
+                if (through != .nothing) options.proxy = .{ .fixed = proxy };
+                var client: Client = .init(gpa, options);
+                defer client.deinit(io);
+                var url_buf: [64]u8 = undefined;
+                const url = try std.mem.print(&url_buf, "https://127.0.0.1:{d}/", .{target.port});
+                try postEcho(&client, io, url, "first");
+                const opened = client.stats().connections_opened;
+                try io.sleep(.fromMilliseconds(200), .awake);
+                try postEcho(&client, io, url, "after the close");
+                try expect.equal(2 * opened, client.stats().connections_opened);
+                try expect.equal(@as(u64, 0), client.stats().reused);
+                try expect.equal(@as(u32, 2), counting.requests.load(.monotonic));
+                try expect.equal(@as(u32, if (through == .nothing) 0 else 2), tunnels.connects.load(.monotonic));
+            };
+        }
+    }.inSim, .{});
+}
+
+/// A TLS server whose every answer has a record of TLS's own behind it, sent
+/// once the client has read the answer: new keys, which to a look at the
+/// socket are bytes like any other. Its connection's third answer has
+/// close_notify behind that.
+const Rekeying = struct {
+    listener: Io.net.Server,
+    credentials: []const cloak.tls.Credential,
+    connections: std.atomic.Value(u32) = .init(0),
+    requests: std.atomic.Value(u32) = .init(0),
+    failure: ?anyerror = null,
+
+    fn serve(s: *Rekeying, io: Io) void {
+        for (0..2) |_| {
+            const stream = s.listener.accept(io) catch return;
+            defer stream.close(io);
+            _ = s.connections.fetchAdd(1, .monotonic);
+            s.converse(io, stream) catch |err| {
+                // The client closes the last connection when the test ends.
+                if (s.connections.load(.monotonic) == 1) s.failure = err;
+                return;
+            };
+        }
+    }
+
+    fn converse(s: *Rekeying, io: Io, stream: Io.net.Stream) !void {
+        const gpa = testing.allocator;
+        const n = tls.record_buffer_len;
+        const buffers = try gpa.alloc(u8, 4 * n);
+        defer gpa.free(buffers);
+        var socket_in = stream.reader(io, buffers[0..n]);
+        var socket_out = stream.writer(io, buffers[n..][0..n]);
+        var session: cloak.tls.Session = undefined;
+        try session.accept(gpa, io, .fromStream(&socket_in), .fromStream(&socket_out), buffers[2 * n ..][0..n], buffers[3 * n ..][0..n], .{ .credentials = s.credentials });
+        defer session.deinit();
+        const in = session.reader();
+        for (0..3) |_| {
+            while (std.mem.find(u8, in.buffered(), "\r\n\r\nbody") == null) try in.fillMore();
+            in.tossBuffered();
+            _ = s.requests.fetchAdd(1, .monotonic);
+            try session.writer().writeAll("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbody");
+            try session.writer().flush();
+            try io.sleep(.fromMilliseconds(20), .awake);
+            try session.keyUpdate(false);
+        }
+        try session.finish();
+    }
+};
+
+test "a record of TLS's own leaves a kept connection usable, and a close behind one is seen" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            var pki: Pki = undefined;
+            try pki.init();
+            defer pki.deinit();
+            var server: Rekeying = .{
+                .listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{ .reuse_address = true }),
+                .credentials = &pki.credentials,
+            };
+            defer server.listener.deinit(io);
+            var task = io.concurrent(Rekeying.serve, .{ &server, io }) catch return error.SkipZigTest;
+            defer task.cancel(io);
+            var client: Client = .init(testing.allocator, .{ .tls = .{ .trust = pki.trust } });
+            defer client.deinit(io);
+            var url_buf: [64]u8 = undefined;
+            const url = try std.mem.print(&url_buf, "https://127.0.0.1:{d}/", .{server.listener.socket.address.getPort()});
+            for ([_]u64{ 1, 1, 1, 2 }) |opened| {
+                try postEcho(&client, io, url, "body");
+                try expect.equal(opened, client.stats().connections_opened);
+                try io.sleep(.fromMilliseconds(100), .awake);
+            }
+            try expect.equal(@as(u64, 2), client.stats().reused);
+            try expect.equal(@as(u32, 4), server.requests.load(.monotonic));
+            if (server.failure) |err| return err;
         }
     }.inSim, .{});
 }

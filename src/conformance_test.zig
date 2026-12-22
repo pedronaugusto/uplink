@@ -51,6 +51,17 @@ const Running = struct {
         r.listener.deinit(io);
     }
 
+    /// Wait until the server has closed every connection it had: its side of
+    /// each is over, what it says last included.
+    fn untilClosed(r: *Running) !void {
+        const io = test_io.io();
+        const until = Io.Clock.awake.now(io).addDuration(.fromSeconds(60));
+        while (r.server.stats(io).open != 0) {
+            if (Io.Clock.awake.now(io).nanoseconds > until.nanoseconds) return error.ServerKeptConnection;
+            try io.sleep(.fromMilliseconds(5), .awake);
+        }
+    }
+
     fn url(r: *const Running, buffer: []u8, scheme: []const u8, path: []const u8) []const u8 {
         return std.mem.print(buffer, "{s}://127.0.0.1:{d}{s}", .{ scheme, r.port, path }) catch unreachable; // unreachable: callers pass room for a URL
     }
@@ -125,6 +136,27 @@ test "HTTP/2 by prior knowledge and by an h2c upgrade: two requests on one conne
         testing.allocator.free(try first.collect(testing.allocator, io, .limited(1 << 10)));
         try post(&client, io, url, "on the same connection", .h2);
         try expect.equal(@as(u64, 1), client.stats().connections_opened);
+    }
+}
+
+test "a TLS connection the server closed while idle is replaced before a POST goes on it, over HTTP/1.1 and HTTP/2" {
+    const io = test_io.io();
+    var pki: Pki = undefined;
+    try pki.init();
+    defer pki.deinit();
+    var running: Running = undefined;
+    try running.start(.{ .tls = .{ .credentials = &pki.credentials }, .timeouts = .{ .idle = .literal("50ms") } }, .of(echo));
+    defer running.stop();
+    var buf: [64]u8 = undefined;
+    const url = running.url(&buf, "https", "/");
+    for ([_]Http2{ .off, .negotiate }, [_]Version{ .http1_1, .h2 }) |http2, version| {
+        var client: Client = .init(testing.allocator, .{ .http2 = http2, .tls = .{ .trust = pki.trust } });
+        defer client.deinit(io);
+        try post(&client, io, url, "first", version);
+        try running.untilClosed();
+        try post(&client, io, url, "after the close", version);
+        try expect.equal(@as(u64, 2), client.stats().connections_opened);
+        try expect.equal(@as(u64, 0), client.stats().reused);
     }
 }
 

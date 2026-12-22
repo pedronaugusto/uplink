@@ -192,7 +192,8 @@ pub const Carrier = struct {
         /// `splat` times, whole: the bytes moved.
         write: *const fn (c: *Carrier, io: Io, header: []const u8, data: []const []const u8, splat: usize, deadline: ?Io.Timestamp) Error!usize,
         awaitReadable: *const fn (c: *Carrier, io: Io, timeout: Io.Duration) Io.Cancelable!Timed.Readiness,
-        alive: *const fn (c: *Carrier, io: Io) bool,
+        /// As `Connection.look`: what came for the stream while nobody read it.
+        look: *const fn (c: *Carrier, io: Io) Io.Cancelable!Look,
         close: *const fn (c: *Carrier, io: Io) void,
     };
 };
@@ -508,21 +509,18 @@ pub fn unpark(conn: *Connection, io: Io, diagnostics: ?*Diagnostics, deadline: ?
     if (conn.output.pooled.len == 0) conn.output.give(try conn.ctx.buffers.acquire(io, .record));
 }
 
-/// Whether a kept HTTP/1.1 connection still looks usable (`look`). The end
-/// of the stream, an error, or bytes on a plain connection — a server that
-/// sent something nobody asked for — is dead. Bytes on a TLS connection are
-/// left for the session to read: a ticket or a key update looks the same as
-/// the start of a close. A failure on one taken as alive is retried as a
-/// stale one.
+/// Whether a kept HTTP/1.1 connection still looks usable. Its end, an error
+/// or bytes nobody asked for is dead. Over TLS the sessions take in what
+/// came (`takeArrived`), so a ticket or a key update leaves it usable and a
+/// close behind one is seen. What this cannot see is a close still on its
+/// way: a request that crosses it fails, and goes again only as a stale
+/// connection's may.
 pub fn alive(conn: *Connection, io: Io) Io.Cancelable!bool {
-    return switch (try conn.look(io)) {
-        .idle => true,
-        .waiting => conn.topSession() != null,
-        .ended => false,
-    };
+    const found = if (conn.topSession() == null) try conn.look(io) else try conn.takeArrived(io);
+    return found == .idle;
 }
 
-/// What `look` found on a connection nobody reads.
+/// What a look found on a connection nobody reads.
 pub const Look = enum {
     /// Nothing to read, or an `Io` that cannot say without waiting.
     idle,
@@ -532,6 +530,66 @@ pub const Look = enum {
     ended,
 };
 
+/// The most reads one look makes of the bottom layer: a server that never
+/// stops sending holds no request back.
+const look_reads = 16;
+
+/// Take in what came while nobody read the connection, waiting for nothing:
+/// `idle` when no byte of it is for the top layer's reader, `waiting` with
+/// bytes in that reader's buffer, `ended` when a layer was closed or
+/// failed. With the reading token on a shared connection.
+pub fn takeArrived(conn: *Connection, io: Io) Io.Cancelable!Look {
+    if (!conn.shared) conn.io = io;
+    for (0..look_reads) |_| {
+        // Before the socket: a read may have left something in a session.
+        const above = try conn.takeUp(0);
+        if (above != .idle) return above;
+        const below = try conn.fillArrived(io);
+        if (below != .waiting or conn.topSession() == null) return below;
+    }
+    return conn.takeUp(0);
+}
+
+/// The sessions from `slot` up take in what the layer below holds, each
+/// one's plaintext going to the next.
+fn takeUp(conn: *Connection, slot: usize) Io.Cancelable!Look {
+    if (slot == conn.sessions.len) return .idle;
+    if (!conn.session_on[slot]) return conn.takeUp(slot + 1);
+    const session = &conn.sessions[slot];
+    const r = session.reader();
+    while (true) {
+        const found = try session.takeArrived();
+        switch (found) {
+            .closed, .failed => return .ended,
+            // The session has the plaintext already: this read does not wait.
+            .plaintext => if (r.bufferedLen() == 0) r.fillMore() catch return .ended,
+            .open => {},
+        }
+        if (session == conn.topSession().?) return if (found == .plaintext) .waiting else .idle;
+        const above = try conn.takeUp(slot + 1);
+        if (above != .idle or found == .open) return above;
+        // Not taken, it waits on an answer the next read above asks for.
+        if (r.bufferedLen() != 0) return .idle;
+    }
+}
+
+/// `look`, with what it saw in the bottom reader's buffer.
+fn fillArrived(conn: *Connection, io: Io) Io.Cancelable!Look {
+    const found = try conn.look(io);
+    const r = &conn.input.interface;
+    if (found != .waiting or r.bufferedLen() != 0) return found;
+    switch (conn.bottom) {
+        .endpoint => |*owned| return switch (try Timed.awaitReadable(io, owned.borrow().*, r, .zero)) {
+            .timed_out, .unbounded => .idle,
+            .ready => if (r.end != 0) .waiting else .ended,
+        },
+        .carrier => {
+            r.fillMore() catch return if (conn.failed() == .canceled) error.Canceled else .ended;
+            return .waiting;
+        },
+    }
+}
+
 /// One look at the socket that neither waits nor takes anything, or where
 /// the system has no such look, one read through the `Io` that does not
 /// wait, which keeps what it read for the reader.
@@ -540,7 +598,7 @@ pub fn look(conn: *Connection, io: Io) Io.Cancelable!Look {
     if (r.seek != r.end) return .waiting;
     const stream_end = switch (conn.bottom) {
         .endpoint => |*owned| owned,
-        .carrier => |carrier| return if (carrier.vtable.alive(carrier, io)) .idle else .ended,
+        .carrier => |carrier| return carrier.vtable.look(carrier, io),
     };
     if (stream_end.borrow().socketStream()) |stream| if (reactor.net.peek(io, stream.socket.handle)) |seen| return switch (seen) {
         .idle => .idle,

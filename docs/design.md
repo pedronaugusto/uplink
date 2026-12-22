@@ -184,22 +184,25 @@ the lock, and say so where they are declared.
   keeping and taking a connection allocate nothing after that. One idle longer
   than `idle_timeout` is closed instead of used.
 - **A kept connection is looked at before it is used**: one `recv` that peeks
-  and does not wait, so an end or stray bytes close a plain connection (a TLS
-  one leaves its bytes to the session). On Windows the look is a read through
-  the `Io` that does not wait. The old way, noticing a stale connection at the
-  write and sending again, misses the streaming `begin`, and costs a failed
-  write; the look is the fast path and a single resend stays for the race
-  between the look and the write, allowed only when no response byte arrived and
-  the request is idempotent, its body none or in memory: the server may have
-  acted on one it did not answer.
+  and does not wait, so an end or stray bytes close a plain connection. Over
+  TLS the bytes may be a ticket or a close, and only the session can tell: each
+  session takes in the records that came (`Session.takeArrived`), a proxy's
+  before the target's and a tunnel's stream before both, and the connection is
+  used when none closed and nothing is there to read. On Windows the look is a
+  read through the `Io` that does not wait. The old way, noticing a stale
+  connection at the write and sending again, misses the streaming `begin`, and
+  costs a failed write; the look is the fast path and a single resend stays for
+  the race between the look and the write, which every HTTP client has, allowed
+  only when no response byte arrived and the request is idempotent, its body
+  none or in memory: the server may have acted on one it did not answer.
 - **An HTTP/2 connection is looked at too, by reading it.** Bytes are no fault
   there: settings, pings and window updates come between requests, and so does
   the GOAWAY that ends the connection. A request about to share one takes the
   reading token when it is free, takes the whole frames that came, waiting for
   none, and goes on another connection when one of them was a GOAWAY or the
-  socket is at its end. Over TLS the bytes on the socket may be a record of the
-  session's own, which a read would wait past, so they stay for the first read
-  that may wait, and the look finds an end with nothing before it alone.
+  socket is at its end. Over TLS the sessions take in what came first, as above.
+  With part of a frame already read, the look goes no further: a close behind
+  it is found by the exchange that reads next.
 - **A route may be limited**, and past its limit a request waits first come
   first served, until a connection comes back or closes, its deadline passes or
   its task is canceled. A connection given back goes straight to the first

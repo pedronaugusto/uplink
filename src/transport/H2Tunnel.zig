@@ -32,7 +32,7 @@ carrier: Connection.Carrier = .{ .vtable = &.{
     .read = read,
     .write = write,
     .awaitReadable = awaitReadable,
-    .alive = alive,
+    .look = look,
     .close = close,
 } },
 
@@ -212,8 +212,13 @@ fn awaitReadable(carrier: *Connection.Carrier, io: Io, timeout: Io.Duration) Io.
     return of(carrier).stream.awaitReadable(io, timeout);
 }
 
-fn alive(carrier: *Connection.Carrier, io: Io) bool {
-    return of(carrier).h2.usable(io);
+fn look(carrier: *Connection.Carrier, io: Io) Io.Cancelable!Connection.Look {
+    const t = of(carrier);
+    // The look at the proxy's connection takes the stream's frames too. A
+    // proxy that is leaving takes the tunnel with it.
+    _ = try t.h2.alive(io);
+    if (!t.h2.usable(io)) return .ended;
+    return if (try t.stream.arrived(io)) .waiting else .idle;
 }
 
 fn close(carrier: *Connection.Carrier, io: Io) void {

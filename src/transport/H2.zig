@@ -267,9 +267,8 @@ fn holds(shared: *const Shared, exchanges: usize) bool {
 /// can go on it, after a look at what came while no task read it: the whole
 /// frames waiting are taken, a GOAWAY among them, and the connection's end
 /// is found. It waits for nothing more, and leaves the look to a task that
-/// is reading. Over TLS the bytes on the socket stay for the session, which
-/// would wait past a record of its own for data; an end with nothing before
-/// it is found there too.
+/// is reading. Over TLS the session takes in the records that came, its own
+/// among them, so a close behind one is found too.
 pub fn alive(h: *H2, io: Io) Io.Cancelable!bool {
     var held = try h.shared.acquire(io);
     defer held.deinit(io);
@@ -304,18 +303,16 @@ pub fn alive(h: *H2, io: Io) Io.Cancelable!bool {
 const look_frames = 64;
 
 /// The next whole frame that came, left in the reader's buffer, without
-/// waiting for one: `none` for less than one; `ended` when the connection
-/// is over and nothing is left to read. With the reading token.
+/// waiting for one: `none` for less than one, and with part of one there
+/// what came behind it is not looked at; `ended` when the connection is
+/// over and nothing is left to read. With the reading token.
 fn waitingFrame(h: *H2, io: Io) Io.Cancelable!union(enum) { none, frame: struct { h2.Head, []const u8 }, ended } {
     const conn = h.conn;
     const r = conn.reader();
-    if (r.bufferedLen() == 0) switch (try conn.look(io)) {
+    if (r.bufferedLen() == 0) switch (try conn.takeArrived(io)) {
         .idle => return .none,
         .ended => return .ended,
-        // A look that takes nothing leaves the bytes to be read.
-        .waiting => if (conn.topSession() == null) {
-            _ = try conn.awaitReadable(io, .zero);
-        },
+        .waiting => {},
     };
     const bytes = r.buffered();
     if (bytes.len < h2.head_len) return .none;
@@ -434,6 +431,16 @@ pub const Stream = struct {
         };
         h.post(io, &held);
         return n;
+    }
+
+    /// Whether the next read has something to find: data, the stream's end
+    /// or its failure.
+    pub fn arrived(st: *Stream, io: Io) Io.Cancelable!bool {
+        var held = try st.h2.shared.acquire(io);
+        defer held.deinit(io);
+        if (st.recv_len != 0 or st.recv_end) return true;
+        st.h2.failed(st, held.value()) catch return true;
+        return false;
     }
 
     /// Wait up to `timeout` for data, the stream's end or its failure,
