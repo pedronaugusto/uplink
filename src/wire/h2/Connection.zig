@@ -67,6 +67,8 @@ recv_unacked: u64 = 0,
 /// The highest stream the peer opened, and the next this end opens.
 last_peer_stream: u31 = 0,
 next_stream: u31,
+/// This end opened the last stream there is a number for.
+ids_spent: bool = false,
 /// After a GOAWAY: the last stream the peer will process, and the last
 /// this end will.
 goaway_received: ?u31 = null,
@@ -483,7 +485,7 @@ fn windowUpdateFrame(c: *Connection, w: *Io.Writer, h: Head, payload: []const u8
 /// Whether `id` is a stream no one has opened yet.
 fn idle(c: *const Connection, id: u31) bool {
     if (c.peers(id)) return id > c.last_peer_stream;
-    return id >= c.next_stream;
+    return id >= c.next_stream and !c.ids_spent;
 }
 
 fn rstStream(c: *Connection, w: *Io.Writer, h: Head, payload: []const u8) Error!?Event {
@@ -669,17 +671,16 @@ pub const WriteError = error{
     StreamClosed,
     /// No stream slot is free, or the peer allows no more.
     TooManyStreams,
-    /// The peer is going away, or no stream identifier is left: no new
-    /// stream on this connection.
+    /// The peer is going away, or no number is left for another stream (RFC
+    /// 9113 §5.1.1): no new stream.
     GoingAway,
     WriteFailed,
 };
 
-/// Whether this end may still open streams on the connection: the peer is
-/// not going away, and a stream identifier is left. One is never used twice,
-/// so a connection that has spent them is replaced (RFC 9113 §5.1.1).
+/// Whether the connection may open streams still, as many at once as the
+/// peer allows: not after its GOAWAY, nor past the last number a stream has.
 pub fn opens(c: *const Connection) bool {
-    return c.goaway_received == null and c.next_stream <= std.math.maxInt(u31) - 2;
+    return c.goaway_received == null and !c.ids_spent;
 }
 
 /// Open a stream for a request (a client's); its id.
@@ -688,7 +689,7 @@ pub fn open(c: *Connection) WriteError!u31 {
     if (c.remote.max_concurrent_streams) |max| if (c.openCount(false) >= max) return error.TooManyStreams;
     const s = c.freeSlot() orelse return error.TooManyStreams;
     const id = c.next_stream;
-    c.next_stream += 2;
+    if (std.math.add(u31, id, 2)) |next| c.next_stream = next else |_| c.ids_spent = true;
     s.* = .{ .id = id, .state = .idle, .send_window = c.remote.initial_window_size, .recv_window = c.localSettings().initial_window_size };
     // Open before its headers go, so `stream` finds it.
     move(s, .opened);
@@ -1007,8 +1008,10 @@ test "a connection opens no stream once its identifiers are spent" {
     var cm: TestMemory = .{};
     var client: Connection = .init(.client, .{}, .{}, cm.memory());
     client.next_stream = std.math.maxInt(u31) - 2;
-    try testing.expect(client.opens());
-    try expect.equal(@as(u31, std.math.maxInt(u31) - 2), try client.open());
+    for ([_]u31{ std.math.maxInt(u31) - 2, std.math.maxInt(u31) }) |id| {
+        try testing.expect(client.opens());
+        try expect.equal(id, try client.open());
+    }
     try testing.expect(!client.opens());
     try expect.failure(error.GoingAway, client.open());
 }
@@ -1195,6 +1198,21 @@ test "a stream its peer ended takes no more header blocks" {
     p.sent.end = 2 * again;
     try expect.failure(error.ConnectionError, p.serve());
     try expect.equal(ErrorCode.stream_closed, p.server.closed_with);
+}
+
+test "the last stream number is used, and no stream is opened after it" {
+    var p: Pair = undefined;
+    p.init(.{});
+    p.client.next_stream = std.math.maxInt(u31);
+    const id = try p.request();
+    try expect.equal(@as(u31, std.math.maxInt(u31)), id);
+    try testing.expect(!p.client.opens());
+    try expect.failure(error.GoingAway, p.client.open());
+    // The stream is one it opened: its response is read.
+    _ = try p.serve();
+    try p.server.writeHeaders(&p.out, id, &.{.{ .name = ":status", .value = "200" }}, true, &p.scratch);
+    const n = try feed(&p.client, &p.sent, p.out.buffered(), &p.events);
+    try testing.expect(p.events[n - 1].?.headers.end_stream);
 }
 
 test "a peer's resets count against its limit when they close a stream" {
