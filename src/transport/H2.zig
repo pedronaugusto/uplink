@@ -434,17 +434,23 @@ pub fn awaitSettings(h: *H2, io: Io, deadline: ?Io.Timestamp) Error!h2.Settings 
 }
 
 /// Open a stream with the request's head `fields`; `end_stream` when no
-/// body follows; `head` for a `HEAD`, whose response has no body.
-pub fn open(h: *H2, io: Io, fields: []const hpack.Field, end_stream: bool, head: bool) Error!*Stream {
+/// body follows; `head` for a `HEAD`, whose response has no body. One that
+/// cannot open leaves nothing on the connection, and the other streams as
+/// they were unless the connection failed; `HeadTooLarge` is a head past
+/// what one block may take.
+pub fn open(h: *H2, io: Io, fields: []const hpack.Field, end_stream: bool, head: bool) (Error || error{HeadTooLarge})!*Stream {
     var held = h.shared.acquire(io) catch return error.Canceled;
     defer held.deinit(io);
     const shared = held.value();
     if (shared.failure != null) return error.ConnectionFailed;
+    if (!shared.proto.encoder.fitsIn(fields, shared.scratch.len)) return error.HeadTooLarge;
     const id = shared.proto.open() catch return error.Refused;
+    errdefer shared.proto.release(id);
     const st = try h.ctx.gpa.create(Stream);
     errdefer h.ctx.gpa.destroy(st);
     st.* = .{ .h2 = h, .id = id, .sent_end = end_stream, .expects_body = !head, .interface = .{ .vtable = &.{ .stream = Stream.streamRead }, .buffer = &.{}, .seek = 0, .end = 0 } };
     try shared.streams.append(h.ctx.gpa, st);
+    errdefer forget(shared, st);
     shared.proto.writeHeaders(shared.outbox.writer(), id, fields, end_stream, shared.scratch) catch {
         shared.failure = .{ .io = h.conn.writeError() };
         return error.ConnectionFailed;
@@ -714,6 +720,14 @@ fn find(shared: *Shared, id: u31) ?*Stream {
     return null;
 }
 
+/// Take `st` off the streams frames are handed to.
+fn forget(shared: *Shared, st: *const Stream) void {
+    for (shared.streams.items, 0..) |s, i| if (s == st) {
+        _ = shared.streams.swapRemove(i);
+        return;
+    };
+}
+
 /// End this end's side of `st` when it has not, with an empty DATA frame,
 /// which no window holds back; then `finish` it. A stream this end may no
 /// longer write on is left to `finish`, which resets it; an end the outbox
@@ -757,10 +771,7 @@ pub fn finish(h: *H2, io: Io, st: *Stream) void {
         if (st.recv_len != 0 and shared.failure == null) shared.proto.giveBack(shared.outbox.writer(), null, st.recv_len) catch {
             shared.failure = .{ .io = h.conn.writeError() };
         };
-        for (shared.streams.items, 0..) |s, i| if (s == st) {
-            _ = shared.streams.swapRemove(i);
-            break;
-        };
+        forget(shared, st);
         h.post(io, &held);
     }
     if (st.head_buffer.len != 0) h.ctx.buffers.release(io, st.head_buffer);

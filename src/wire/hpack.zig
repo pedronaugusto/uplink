@@ -179,6 +179,16 @@ fn writeInt(w: *Io.Writer, flags: u8, comptime n: u4, value: u64) Io.Writer.Erro
     try w.writeByte(@intCast(rest));
 }
 
+/// The bytes `writeInt` writes.
+fn intLen(comptime n: u4, value: u64) usize {
+    const mask: u8 = (1 << n) - 1;
+    if (value < mask) return 1;
+    var len: usize = 2;
+    var rest = value - mask;
+    while (rest >= 0x80) : (rest >>= 7) len += 1;
+    return len;
+}
+
 /// The four-bit Huffman decoder: for each state (an inner node of the code
 /// tree) and nibble, the state after it, the symbol it ends if one, and
 /// whether a string may end there (only on padding of all-ones bits,
@@ -472,7 +482,23 @@ pub const Encoder = struct {
         e.pending_size = fits;
     }
 
-    /// Write `fields` as one header block.
+    /// Whether `fields` surely encode within `room` bytes, counting none as
+    /// indexed: asked before `encode`, which leaves the table ahead of the
+    /// peer's when its writer fails halfway.
+    pub fn fitsIn(e: *const Encoder, fields: []const Field, room: usize) bool {
+        const size_update = if (e.pending_size) |size| intLen(5, size) else 0;
+        // A name's index at the longest, the block's own fields in the table.
+        const index = intLen(4, static_table.len + e.table.count + fields.len);
+        var plain: usize = size_update;
+        for (fields) |f| plain += index + stringLen(f.name.len) + stringLen(f.value.len);
+        if (plain <= room) return true;
+        var coded: usize = size_update;
+        for (fields) |f| coded += index + stringLen(@min(f.name.len, huffmanLen(f.name))) + stringLen(@min(f.value.len, huffmanLen(f.value)));
+        return coded <= room;
+    }
+
+    /// Write `fields` as one header block. A writer with no room for them
+    /// fails it halfway (`fitsIn`), and the encoder is not to be used again.
     pub fn encode(e: *Encoder, w: *Io.Writer, fields: []const Field) Io.Writer.Error!void {
         if (e.pending_size) |size| {
             try writeInt(w, 0x20, 5, size);
@@ -508,6 +534,11 @@ pub const Encoder = struct {
         if (index_it) e.table.add(f.name, f.value);
     }
 };
+
+/// The bytes a string of `n` takes, its length with it.
+fn stringLen(n: usize) usize {
+    return intLen(7, n) + n;
+}
 
 fn writeString(w: *Io.Writer, text: []const u8) Io.Writer.Error!void {
     const coded = huffmanLen(text);
@@ -587,6 +618,35 @@ test "what the encoder writes the decoder reads, across blocks, with a small tab
         }
         try expect.equal(e.table.size, d.table.size);
     }
+}
+
+test "fields said to fit a room encode within it" {
+    var eb: [512]u8 = undefined;
+    var ee: [9]Table.Entry = undefined;
+    var block: [512]u8 = undefined;
+    const coded: [200]u8 = @splat('e');
+    const plain: [200]u8 = @splat('`');
+    const cases = [_][]const Field{
+        &.{},
+        &.{.{ .name = "x-a", .value = "1" }},
+        &.{ .{ .name = ":path", .value = &plain }, .{ .name = "x-long", .value = &plain } },
+        &.{ .{ .name = "cookie", .value = &coded, .never_index = true }, .{ .name = &coded, .value = &coded } },
+    };
+    for (cases) |fields| {
+        var least: usize = 0;
+        while (true) : (least += 1) {
+            var e: Encoder = .init(.init(&eb, &ee, 256));
+            e.setLimit(200);
+            if (!e.fitsIn(fields, least)) continue;
+            var w: Io.Writer = .fixed(block[0..least]);
+            try e.encode(&w, fields);
+            break;
+        }
+    }
+    const e: Encoder = .init(.init(&eb, &ee, 256));
+    // Longer as it is than the room, and within it once coded.
+    try testing.expect(e.fitsIn(&.{.{ .name = "x-long", .value = &coded }}, 160));
+    try testing.expect(!e.fitsIn(&.{.{ .name = "x-long", .value = &plain }}, 160));
 }
 
 test "broken blocks are refused, and a block past its buffer is too large" {

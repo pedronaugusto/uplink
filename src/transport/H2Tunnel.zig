@@ -125,7 +125,10 @@ fn connect(ctx: *Context, io: Io, h: *H2, route: Context.Route, slot: *Context.P
         const bound = Io.Clock.awake.now(io).addDuration(span.toIo(limit));
         if (until == null or span.before(bound, until.?)) until = bound;
     }
-    const st = h.open(io, list[0..n], false, false) catch |err| return streamError(err);
+    const st = h.open(io, list[0..n], false, false) catch |err| return switch (err) {
+        error.HeadTooLarge => error.ProxyProtocolError,
+        else => |e| streamError(e),
+    };
     errdefer h.finish(io, st);
     h.awaitHead(io, st, until) catch |err| return streamError(err);
     const status = st.status.?;

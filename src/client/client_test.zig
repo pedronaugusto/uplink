@@ -1219,3 +1219,36 @@ test "responses dropped half read leave an HTTP/2 connection its whole window" {
         }
     }.inSim, .{});
 }
+
+test "a head too large for HTTP/2 fails its request alone, and nothing of it is left on the connection" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
+            defer listener.deinit(io);
+            var client: Client = .init(testing.allocator, .{ .http2 = .prior_knowledge });
+            defer client.deinit(io);
+            var buf: [64]u8 = undefined;
+            const url = try std.mem.print(&buf, "http://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
+            var first: Sending = .{};
+            var sending = io.concurrent(Sending.run, .{ &first, &client, .{ .url = url } }) catch return error.SkipZigTest;
+            defer sending.cancel(io);
+            var server: RawServer = undefined;
+            try server.accept(&listener, .{});
+            defer server.close();
+            const id = try server.request();
+            // The first request waits, reading for the connection; no code of
+            // Huffman's makes this one's value shorter.
+            const token = try testing.allocator.alloc(u8, 66 << 10);
+            defer testing.allocator.free(token);
+            @memset(token, '`');
+            try expect.failure(error.InvalidHeader, client.send(io, .{ .url = url, .headers = &.{.{ .name = "X-Token", .value = token }} }));
+            // A GOAWAY is told to every stream there is.
+            try server.frame(.goaway, 0, 0, "\x7f\xff\xff\xff\x00\x00\x00\x00");
+            try server.respond(id, &.{.{ .name = ":status", .value = "204" }}, true);
+            sending.await(io);
+            try expect.equal(std.http.Status.no_content, first.status.?);
+            try expect.equal(@as(u64, 1), client.stats().connections_opened);
+        }
+    }.inSim, .{});
+}

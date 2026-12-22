@@ -687,10 +687,14 @@ pub fn open(c: *Connection) WriteError!u31 {
 }
 
 /// Write a header block on `id`, split into HEADERS and CONTINUATION frames
-/// as the peer's frame size allows. `scratch` holds the encoded block.
+/// as the peer's frame size allows. `scratch` holds the encoded block: a
+/// block it may be too small for is `error.WriteFailed` with nothing written
+/// and the connection as it was (`hpack.Encoder.fitsIn` says so beforehand);
+/// any other failure is `w`'s, and leaves the connection of no more use.
 pub fn writeHeaders(c: *Connection, w: *Io.Writer, id: u31, fields: []const hpack.Field, end_stream: bool, scratch: []u8) WriteError!void {
     const s = c.stream(id) orelse return error.StreamClosed;
     if (!sends(s.state)) return error.StreamClosed;
+    if (!c.encoder.fitsIn(fields, scratch.len)) return error.WriteFailed;
     var bw: Io.Writer = .fixed(scratch);
     c.encoder.encode(&bw, fields) catch return error.WriteFailed;
     const block = bw.buffered();
@@ -1051,6 +1055,30 @@ test "a header list past the limit refuses its stream, and the next one's fields
     try expect.equal(@as(usize, 1), got.len);
     try testing.expectEqualStrings("x-last", got[0].name);
     try testing.expectEqualStrings("v", got[0].value);
+}
+
+test "a head its scratch has no room for is refused with the connection as it was" {
+    var cm: TestMemory = .{};
+    var sm: TestMemory = .{};
+    var client: Connection = .init(.client, .{}, .{}, cm.memory());
+    var server: Connection = .init(.server, .{}, .{}, sm.memory());
+    var out_buf: [1024]u8 = undefined;
+    var out: Io.Writer = .fixed(&out_buf);
+    var sent_buf: [1024]u8 = undefined;
+    var sent: Io.Writer = .fixed(&sent_buf);
+    var scratch: [128]u8 = undefined;
+    var events: [4]?Event = undefined;
+    const long: [200]u8 = @splat('`');
+    const id = try client.open();
+    // The first field would be in the table by the time the second fails.
+    try expect.failure(error.WriteFailed, client.writeHeaders(&sent, id, &.{ .{ .name = "x-a", .value = "1" }, .{ .name = "x-long", .value = &long } }, true, &scratch));
+    try expect.equal(@as(usize, 0), sent.end);
+    try client.writeHeaders(&sent, id, &.{.{ .name = "x-a", .value = "1" }}, true, &scratch);
+    try expect.equal(@as(usize, 1), try feed(&server, &out, sent.buffered(), &events));
+    const got = events[0].?.headers.fields;
+    try expect.equal(@as(usize, 1), got.len);
+    try testing.expectEqualStrings("x-a", got[0].name);
+    try testing.expectEqualStrings("1", got[0].value);
 }
 
 test "fuzz: any frames after the preface are taken or end the connection, and nothing more" {

@@ -500,7 +500,10 @@ pub fn openStream(run: *Run, io: Io, h: *H2, length: ?u64, end_stream: bool, exp
     run.writeFields(io, &w, r, false, framing, expect) catch return error.InvalidHeader;
     const n = h2_message.appendLines(&list, pseudo, buffer[lines_start..w.end]) catch return error.InvalidHeader;
     for (list[pseudo..n]) |*f| f.never_index = isCredential(f.name);
-    return h.open(io, list[0..n], end_stream, run.method.eql(.head)) catch |err| run.h2Failure(io, err);
+    return h.open(io, list[0..n], end_stream, run.method.eql(.head)) catch |err| switch (err) {
+        error.HeadTooLarge => error.InvalidHeader,
+        else => |e| run.h2Failure(io, e),
+    };
 }
 
 /// A run's error where nothing can go again: a refusal is a failed

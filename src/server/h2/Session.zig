@@ -285,9 +285,11 @@ fn awaitRoom(s: *Session, st: *Stream, io: Io, held: anytype) WriteError!void {
 /// so, and has the linger's time to end (`sendFrames`); with no sending task
 /// to keep that time, the time `shutdown` has.
 pub fn rest(s: *Session, shared: *Shared) void {
-    if (!shared.serving or shared.closed or shared.streams.items.len != 0 or !shared.outbox.drained()) return;
+    if (!shared.serving or shared.streams.items.len != 0) return;
+    // One that has failed is read no longer than the timeout either.
+    if (!shared.closed and !shared.outbox.drained()) return;
     s.socket.startQuiet();
-    if (shared.resting) return;
+    if (shared.closed or shared.resting) return;
     const io = s.socket.io;
     if (s.context.setIdle(io, &s.socket.entry, true)) {
         shared.resting = true;
@@ -500,6 +502,16 @@ pub fn startStream(s: *Session, shared: *Shared, id: u31, fields: []const hpack.
     s.stir(shared);
     return st;
 }
+/// A frame of a stream's was cut short in the outbox for want of memory:
+/// nothing after it could be read as a frame, so the connection ends, under
+/// the lock.
+fn cutShort(s: *Session, shared: *Shared) error{WriteFailed} {
+    shared.closed = true;
+    s.socket.cut();
+    s.changed.broadcast(s.socket.io);
+    return error.WriteFailed;
+}
+
 /// The socket, as the outbox writes to it.
 pub const SocketSink = struct {
     socket: *Socket,
@@ -649,8 +661,12 @@ pub const Stream = struct {
         try s.awaitRoom(st, io, &held);
         const shared = held.value();
         if (st.reset_code != null or shared.closed) return error.StreamClosed;
+        // A head past what one block may take fails its stream alone; one the
+        // outbox cannot take for want of memory is cut short in it, and ends
+        // the connection.
+        if (!shared.conn.encoder.fitsIn(fields, shared.scratch.len)) return error.WriteFailed;
         shared.conn.writeHeaders(out(shared), st.id, fields, end_stream, shared.scratch) catch |err| return switch (err) {
-            error.WriteFailed => error.WriteFailed,
+            error.WriteFailed => s.cutShort(shared),
             else => error.StreamClosed,
         };
         if (end_stream) st.ended = true;
@@ -681,7 +697,7 @@ pub const Stream = struct {
             // size the client takes.
             const piece = rest[0..@min(rest.len, Outbox.high_water)];
             const n = shared.conn.writeData(out(shared), st.id, piece, end_stream and piece.len == rest.len) catch |err| return switch (err) {
-                error.WriteFailed => error.WriteFailed,
+                error.WriteFailed => s.cutShort(shared),
                 else => error.StreamClosed,
             };
             rest = rest[n..];
