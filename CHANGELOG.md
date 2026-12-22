@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- `Files` on Windows answers a path with a colon in it with a 404: no file under the root has such a name.
+
 ## [0.11.3] - 2026-12-20
 
 ### Changed
