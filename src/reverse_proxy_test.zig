@@ -158,6 +158,30 @@ test "a request goes upstream under the upstream's path, its connection's fields
     }.inSim, .{});
 }
 
+test "a proxied request of ordinary size takes nothing from the proxy's allocator" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            var f: Fixture = undefined;
+            try f.start(.of(describe), "/", .{ .upstream = "" });
+            defer f.stop();
+            var counting: @import("shakedown").alloc.Counting = .init(gpa);
+            f.proxy.gpa = counting.allocator();
+            var client: Client = .init(gpa, .{});
+            defer client.deinit(io);
+            var buf: [64]u8 = undefined;
+            for (0..3) |_| {
+                const got = try sent(gpa, &client, io, .{ .url = f.front.url(&buf, "/a?b=c"), .headers = &.{.{ .name = "X-Kept", .value = "yes" }} });
+                defer gpa.free(got);
+                try testing.expect(std.mem.find(u8, got, "X-Kept: yes") != null);
+                try testing.expect(std.mem.find(u8, got, "Forwarded: ") != null);
+            }
+            try expect.equal(@as(u64, 0), counting.allocations);
+        }
+    }.inSim, .{});
+}
+
 test "a Cookie sent in pieces goes upstream as one field, where the first piece was" {
     try test_io.simulated(struct {
         fn inSim() !void {

@@ -17,6 +17,7 @@ const Io = std.Io;
 const wire = @import("uplink.wire");
 const fields = wire.fields;
 const Url = wire.url.Url;
+const Scratch = @import("transport/Scratch.zig");
 const Client = @import("client/Client.zig");
 const ClientRequest = @import("client/Request.zig");
 const ClientResponse = @import("client/Response.zig");
@@ -132,9 +133,10 @@ fn handle(h: *Handler, io: Io, request: *Request, response: *Response) anyerror!
 /// Send `request` upstream and answer it with what came back.
 pub fn forward(p: *const ReverseProxy, io: Io, request: *Request, response: *Response) Error!void {
     if (request.method.eql(.connect)) return answer(io, response, .not_implemented);
-    var arena_state: std.heap.ArenaAllocator = .init(p.gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
+    var scratch: Scratch = undefined;
+    try scratch.init(io, &p.client.shared.context.buffers, .small, p.gpa);
+    defer scratch.deinit(io);
+    const arena = scratch.allocator();
     var out: Outbound = .{ .url = try p.join(arena, request), .headers = .empty, .arena = arena };
     try outboundFields(arena, request, &out.headers);
     if (p.options.rewrite) |r| r.rewrite(io, request, &out) catch |err| switch (err) {
