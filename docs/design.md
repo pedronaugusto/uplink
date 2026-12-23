@@ -560,8 +560,8 @@ the lock, and say so where they are declared.
   could not read while the write waited, and two such ends stop each other
   once the socket buffers between them fill. A stream waits for room past a
   high-water mark; the reading task never waits. A stream waiting for its
-  window, its data or room waits on one condition the reading and sending
-  tasks broadcast.
+  window, its data or room on the server waits on one condition the reading
+  and sending tasks broadcast.
 - **The server's reading task gives up a wait, never the socket.** Its reads
   end at a deadline that leaves the socket as it was, looked at again as
   streams open and end while it waits: none of its own while one is open,
@@ -573,7 +573,10 @@ the lock, and say so where they are declared.
 - **The client has no reading task.** A connection shared by requests that
   each run on their caller's task is read by whichever of them waits: it
   takes a token, reads one frame with the lock let go, hands the frame to the
-  protocol state under the lock, and gives the token back, waking the rest.
+  protocol state under the lock, and goes on until what it waits for came. A
+  frame wakes the tasks that wait for its stream, and a task that lets the
+  lock go with the token free leaves one waiting task awake to take it, so a
+  frame costs a wake or two however many requests share the connection.
   Its reads end at the request's deadline without ending the socket, and what
   came of a frame, or of a TLS record, stays for the next reader, so a request
   that gives up gives up its turn and nothing else. A connection costs no task while it sits idle.

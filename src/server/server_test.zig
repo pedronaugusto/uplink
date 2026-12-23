@@ -2034,6 +2034,63 @@ test "requests at once share one HTTP/2 connection" {
     }.inSim, .{});
 }
 
+/// Counts the tasks an `Io` is asked to wake.
+const Wakes = @import("shakedown").Layer(std.atomic.Value(u32), .{
+    .futexWake = struct {
+        fn futexWake(userdata: ?*anyopaque, ptr: *const u32, max_waiters: u32) void {
+            const layer = Wakes.of(userdata);
+            _ = layer.state.fetchAdd(1, .monotonic);
+            layer.base.vtable.futexWake(layer.base.userdata, ptr, max_waiters);
+        }
+    }.futexWake,
+});
+
+/// Answers as many milliseconds later as the path says.
+fn later(io: Io, request: *Request, response: *Response) anyerror!void {
+    try io.sleep(.fromMilliseconds(try std.fmt.parseInt(i64, request.path[1..], 10)), .awake);
+    try response.send(io, "in its turn");
+}
+
+test "an HTTP/2 answer wakes the request it is for, and not every other on the connection" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const running = try Running.start(gpa, .{ .h2c = .alongside_http1 }, .of(later));
+            defer running.stop();
+            var wakes: Wakes = .init(test_io.io(), .init(0));
+            var seamed: test_io.Seamed = .{};
+            const io = seamed.over(wakes.io());
+            var client = h2Client(gpa);
+            defer client.deinit(io);
+            const One = struct {
+                fn run(tio: Io, c: *Client, r: *const Running, n: usize, ok: *std.atomic.Value(u32)) Io.Cancelable!void {
+                    var path: [16]u8 = undefined;
+                    var buf: [64]u8 = undefined;
+                    const url = r.url(&buf, std.mem.print(&path, "/{d}", .{1000 + 10 * n}) catch return);
+                    var response = c.send(tio, .{ .url = url }) catch return;
+                    defer response.deinit(tio);
+                    var body: [32]u8 = undefined;
+                    const len = response.reader(tio).readSliceShort(&body) catch return;
+                    if (std.mem.eql(u8, body[0..len], "in its turn")) _ = ok.fetchAdd(1, .monotonic);
+                }
+            };
+            var ok: std.atomic.Value(u32) = .init(0);
+            // The first opens the connection the rest share.
+            try One.run(io, &client, running, 0, &ok);
+            wakes.state.store(0, .monotonic);
+            const at_once = 64;
+            var group: Io.Group = .init;
+            for (0..at_once) |n| group.concurrent(io, One.run, .{ io, &client, running, n, &ok }) catch return error.SkipZigTest;
+            try group.await(io);
+            try expect.equal(@as(u32, at_once + 1), ok.load(.monotonic));
+            try expect.equal(@as(u64, 1), client.stats().connections_opened);
+            // One for its answer and one to hand on the reading, with room for
+            // the locks' own; it was one per request still waiting, per frame.
+            try testing.expect(wakes.state.load(.monotonic) <= 8 * at_once);
+        }
+    }.inSim, .{});
+}
+
 test "requests waiting for a full route go on its HTTP/2 connection as it has room for them" {
     try test_io.simulated(struct {
         fn inSim() !void {

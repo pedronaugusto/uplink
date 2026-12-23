@@ -25,6 +25,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - reactor, cloak, warp, xenoglyph and airlock are plain dependencies of the package, where they were lazy ones that `build` asked for every time: Zig downloads them with uplink, and a first build configures once. `dependency.module("uplink")` is the client as before, and a program that imports `uplink.wire` alone still compiles `std` and aegis alone, though the five are downloaded with the package either way.
+- A frame on a shared HTTP/2 connection wakes the client request it is for, and one more to go on reading where the reader is done, in place of every request waiting on the connection.
 
 ### Fixed
 

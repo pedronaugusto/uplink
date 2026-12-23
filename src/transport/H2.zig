@@ -5,8 +5,11 @@
 //! No task reads the connection on its own. A request that waits for its
 //! response's head or data takes the reading token when no one holds it,
 //! reads one frame, hands it to the protocol state, delivers what it
-//! carries to whichever stream it is for, and gives the token back, waking
-//! the others; one that finds the token taken waits to be woken. No reader's
+//! carries to whichever stream it is for, waking who waits for that stream,
+//! and goes on until its own wait is over; one that finds the token taken
+//! waits to be woken. The token goes from task to task: whoever lets the lock
+//! go with the token free sees that one waiting task is awake to take it
+//! (`handOn`). No reader's
 //! deadline ends the socket the other streams share: one whose time passes
 //! gives up its turn, and what came of a frame waits for the next. Frames are encoded into the outbox under one lock, the
 //! protocol state behind it, and written by whichever task finds no other
@@ -36,8 +39,6 @@ conn: *Connection,
 ctx: *Context,
 /// Private: the protocol state and the streams, behind the write lock.
 shared: aegis.BlockingGuarded(Shared),
-/// Private: woken when the token is given back or a stream's state moves.
-changed: aegis.Condition = .init(),
 /// The exchanges using the connection now.
 users: sync.Gauge = .init(.fromRaw(0)),
 /// Private: what `create` allocated besides this value.
@@ -54,8 +55,49 @@ const Shared = struct {
     scratch: []u8,
     /// A task holds the reading token.
     reading: bool = false,
+    /// The tasks waiting for what a frame brings, the longest waiting first.
+    waiting: std.DoublyLinkedList = .{},
+    /// Those that were waiting there, were woken and do not hold the lock
+    /// again yet: while there is one, the token has someone to take it.
+    woken: usize = 0,
+    /// The tasks waiting for room in the outbox.
+    blocked: std.DoublyLinkedList = .{},
     /// Why the connection can carry nothing more.
     failure: ?Failure = null,
+
+    fn listOf(shared: *Shared, waiter: *const Waiter) *std.DoublyLinkedList {
+        return if (waiter.on == .room) &shared.blocked else &shared.waiting;
+    }
+
+    fn list(shared: *Shared, waiter: *Waiter) void {
+        shared.listOf(waiter).append(&waiter.node);
+        if (waiter.stream) |st| st.waiters += 1;
+    }
+
+    fn unlist(shared: *Shared, waiter: *Waiter) void {
+        shared.listOf(waiter).remove(&waiter.node);
+        if (waiter.stream) |st| st.waiters -= 1;
+    }
+};
+
+/// What a task waits for: a frame that moves its stream, a window that lets
+/// it send, or room in the outbox.
+const Awaited = enum { frame, window, room };
+
+/// A task that waits, on its own stack, listed under the lock until it is
+/// woken or gives up.
+const Waiter = struct {
+    node: std.DoublyLinkedList.Node = .{},
+    /// The stream it waits for; null where the connection is what it waits
+    /// for.
+    stream: ?*Stream,
+    on: Awaited,
+    woken: bool = false,
+    wake: aegis.Condition = .init(),
+
+    fn of(node: *std.DoublyLinkedList.Node) *Waiter {
+        return @alignCast(@fieldParentPtr("node", node)); // safe: only a Waiter's node is listed
+    }
 };
 
 pub const Failure = union(enum) {
@@ -271,12 +313,11 @@ fn holds(shared: *const Shared, exchanges: usize) bool {
 /// among them, so a close behind one is found too.
 pub fn alive(h: *H2, io: Io) Io.Cancelable!bool {
     var held = try h.shared.acquire(io);
-    defer held.deinit(io);
+    defer letGo(io, &held);
     if (!held.value().reading) {
         held.value().reading = true;
         defer {
             held.value().reading = false;
-            h.changed.broadcast(io);
             h.post(io, &held);
         }
         var frames: usize = 0;
@@ -382,6 +423,9 @@ pub const Stream = struct {
     /// No activity timeout bounds the reads: a tunnel's protocol keeps
     /// its own time.
     unbound: bool = false,
+    /// The tasks listed as waiting for this stream: its reader, and the
+    /// writer of its request's body.
+    waiters: u8 = 0,
 
     /// Whether the server answered and has no use for the rest of the
     /// request's body: its whole response came, or a head that is no
@@ -413,12 +457,12 @@ pub const Stream = struct {
         const h = st.h2;
         const io = st.read_io;
         var held = h.shared.acquire(io) catch return error.Canceled;
-        defer held.deinit(io);
+        defer letGo(io, &held);
         const until: Wait = if (st.unbound) .by(st.read_deadline) else h.waitUntil(io, st.read_deadline);
         while (st.recv_len == 0) {
             if (st.recv_end) return error.EndOfStream;
             try h.failed(st, held.value());
-            try h.pump(io, &held, until);
+            try h.pump(io, &held, .frame, st, until);
         }
         const first = @min(st.recv_len, st.recv.len - st.recv_start);
         const n = @min(first, limit.toInt() orelse first);
@@ -426,7 +470,7 @@ pub const Stream = struct {
         // the lock is let go while it takes the bytes. They stay as they are,
         // since this reader alone takes any off and new ones go past them.
         const bytes = st.recv[st.recv_start..][0..n];
-        held.deinit(io);
+        letGo(io, &held);
         const written = w.writeAll(bytes);
         held = h.shared.acquireUncancelable(io);
         try written;
@@ -456,11 +500,11 @@ pub const Stream = struct {
     pub fn awaitReadable(st: *Stream, io: Io, timeout: Io.Timeout) Io.Cancelable!Timed.Readiness {
         const h = st.h2;
         var held = h.shared.acquire(io) catch return error.Canceled;
-        defer held.deinit(io);
+        defer letGo(io, &held);
         const until: Wait = .by(span.ending(io, timeout));
         while (st.recv_len == 0 and !st.recv_end) {
             h.failed(st, held.value()) catch return .ready;
-            h.pump(io, &held, until) catch |err| switch (err) {
+            h.pump(io, &held, .frame, st, until) catch |err| switch (err) {
                 error.TimedOut => return .timed_out,
                 error.Canceled => return error.Canceled,
                 else => return .ready,
@@ -476,12 +520,71 @@ pub const Stream = struct {
 /// connection.
 fn post(h: *H2, io: Io, held: anytype) void {
     if (!held.value().outbox.ready()) return;
+    // The write may take its time: another task reads meanwhile.
+    handOn(io, held.value());
     if (!Outbox.send(io, &h.shared, held, &h.sending, ConnSink{ .conn = h.conn })) {
         const shared = held.value();
         if (shared.failure == null) shared.failure = .{ .io = h.conn.writeError() };
     }
     // Room in the outbox for the streams that wait for it.
-    h.changed.broadcast(io);
+    const shared = held.value();
+    while (shared.blocked.first) |node| wake(io, shared, Waiter.of(node));
+}
+
+/// Let the lock go, leaving no one asleep that should not be.
+fn letGo(io: Io, held: anytype) void {
+    handOn(io, held.value());
+    held.deinit(io);
+}
+
+/// Before the lock is let go: a connection that failed wakes every task that
+/// waits on it, and with the reading token free one that waits for a frame is
+/// awake to take it.
+fn handOn(io: Io, shared: *Shared) void {
+    if (shared.failure != null) return wakeAll(io, shared);
+    if (shared.reading or shared.woken != 0) return;
+    if (shared.waiting.first) |node| wake(io, shared, Waiter.of(node));
+}
+
+/// Wake `waiter` under the lock. It is off its list from here on, and it is
+/// there to be signaled until the lock is let go.
+fn wake(io: Io, shared: *Shared, waiter: *Waiter) void {
+    shared.unlist(waiter);
+    waiter.woken = true;
+    if (waiter.on != .room) shared.woken += 1;
+    waiter.wake.signal(io);
+}
+
+/// Wake every task that waits on the connection, under the lock.
+fn wakeAll(io: Io, shared: *Shared) void {
+    while (shared.waiting.first) |node| wake(io, shared, Waiter.of(node));
+    while (shared.blocked.first) |node| wake(io, shared, Waiter.of(node));
+}
+
+/// Wake the tasks that wait for a window, under the lock: the connection's
+/// opened.
+fn wakeSenders(io: Io, shared: *Shared) void {
+    var node = shared.waiting.first;
+    while (node) |n| {
+        node = n.next;
+        const waiter = Waiter.of(n);
+        if (waiter.on == .window) wake(io, shared, waiter);
+    }
+}
+
+/// Wake the tasks that wait for `st`, under the lock: a frame moved it. One
+/// that waits for room is among them, since an answer or a reset may end what
+/// it has to send.
+fn wakeStream(io: Io, shared: *Shared, st: *Stream) void {
+    for ([_]*std.DoublyLinkedList{ &shared.waiting, &shared.blocked }) |list| {
+        var node = list.first;
+        while (node) |n| {
+            if (st.waiters == 0) return;
+            node = n.next;
+            const waiter = Waiter.of(n);
+            if (waiter.stream == st) wake(io, shared, waiter);
+        }
+    }
 }
 
 /// The connection, as the outbox writes to it.
@@ -512,7 +615,7 @@ fn failed(h: *H2, st: *const Stream, shared: *const Shared) Error!void {
 /// activity timeout.
 pub fn awaitSettings(h: *H2, io: Io, deadline: ?Io.Timestamp) Error!h2.Settings {
     var held = h.shared.acquire(io) catch return error.Canceled;
-    defer held.deinit(io);
+    defer letGo(io, &held);
     const until = h.waitUntil(io, deadline);
     while (!held.value().proto.remote_known) {
         const shared = held.value();
@@ -521,7 +624,7 @@ pub fn awaitSettings(h: *H2, io: Io, deadline: ?Io.Timestamp) Error!h2.Settings 
             .protocol => error.ConnectionFailed,
             .io => |err| err,
         };
-        try h.pump(io, &held, until);
+        try h.pump(io, &held, .frame, null, until);
     }
     return held.value().proto.remote;
 }
@@ -533,7 +636,7 @@ pub fn awaitSettings(h: *H2, io: Io, deadline: ?Io.Timestamp) Error!h2.Settings 
 /// what one block may take.
 pub fn open(h: *H2, io: Io, fields: []const hpack.Field, end_stream: bool, head: bool) (Error || error{HeadTooLarge})!*Stream {
     var held = h.shared.acquire(io) catch return error.Canceled;
-    defer held.deinit(io);
+    defer letGo(io, &held);
     const shared = held.value();
     if (shared.failure != null) return error.ConnectionFailed;
     if (!shared.proto.encoder.fitsIn(fields, shared.scratch.len)) return error.HeadTooLarge;
@@ -577,7 +680,7 @@ pub fn send(h: *H2, io: Io, st: *Stream, bytes: []const u8, end_stream: bool, de
 
 fn write(h: *H2, io: Io, st: *Stream, bytes: []const u8, end_stream: bool, deadline: ?Io.Timestamp, carries: enum { body, tunnel }) Error!Sent {
     var held = h.shared.acquire(io) catch return error.Canceled;
-    defer held.deinit(io);
+    defer letGo(io, &held);
     var until = h.waitUntil(io, deadline);
     var rest = bytes;
     while (true) {
@@ -587,7 +690,7 @@ fn write(h: *H2, io: Io, st: *Stream, bytes: []const u8, end_stream: bool, deadl
             // Room comes as the task writing takes what waits, or as this
             // one does when no one is writing.
             h.post(io, &held);
-            if (held.value().outbox.backlog() >= Outbox.high_water) try h.awaitChange(io, &held, until.end);
+            if (held.value().outbox.backlog() >= Outbox.high_water) try awaitChange(io, &held, .room, st, until.end);
             continue;
         }
         const shared = held.value();
@@ -609,7 +712,7 @@ fn write(h: *H2, io: Io, st: *Stream, bytes: []const u8, end_stream: bool, deadl
         if (n == 0) {
             // The window opens when a WINDOW_UPDATE is read: by this task
             // if no one else is reading.
-            try h.pump(io, &held, until);
+            try h.pump(io, &held, .window, st, until);
         } else {
             until = h.waitUntil(io, deadline);
         }
@@ -621,11 +724,11 @@ fn write(h: *H2, io: Io, st: *Stream, bytes: []const u8, end_stream: bool, deadl
 /// activity timeout.
 pub fn awaitHead(h: *H2, io: Io, st: *Stream, deadline: ?Io.Timestamp) Error!void {
     var held = h.shared.acquire(io) catch return error.Canceled;
-    defer held.deinit(io);
+    defer letGo(io, &held);
     const until = h.waitUntil(io, deadline);
     while (st.status == null) {
         try h.failed(st, held.value());
-        try h.pump(io, &held, until);
+        try h.pump(io, &held, .frame, st, until);
     }
 }
 
@@ -642,10 +745,10 @@ pub fn heard(h: *H2, io: Io, st: *const Stream) bool {
 /// is the answer. Nothing coming in time is no error.
 pub fn awaitInterim(h: *H2, io: Io, st: *Stream, deadline: Io.Timestamp) Error!void {
     var held = h.shared.acquire(io) catch return error.Canceled;
-    defer held.deinit(io);
+    defer letGo(io, &held);
     while (st.status == null and st.interim == 0) {
         try h.failed(st, held.value());
-        h.pump(io, &held, .by(deadline)) catch |err| switch (err) {
+        h.pump(io, &held, .frame, st, .by(deadline)) catch |err| switch (err) {
             error.TimedOut => return,
             else => |e| return e,
         };
@@ -676,21 +779,32 @@ fn waitUntil(h: *const H2, io: Io, deadline: ?Io.Timestamp) Wait {
     return wait;
 }
 
-/// Wait for a stream's state, the outbox or the reading token to change,
-/// no longer than `deadline`. Called and returns with the lock held.
-fn awaitChange(h: *H2, io: Io, held: anytype, deadline: ?Io.Timestamp) Error!void {
+/// Wait to be woken, no longer than `deadline`: for what `on` says of `st`,
+/// or of the connection without one, or to take the reading token. Called
+/// and returns with the lock held.
+fn awaitChange(io: Io, held: anytype, on: Awaited, st: ?*Stream, deadline: ?Io.Timestamp) Error!void {
     const timeout: Io.Timeout = if (deadline) |d| .{ .deadline = .{ .raw = d, .clock = .awake } } else .none;
-    held.wait(&h.changed, io, timeout) catch |err| return switch (err) {
+    const shared = held.value();
+    handOn(io, shared);
+    var waiter: Waiter = .{ .stream = st, .on = on };
+    shared.list(&waiter);
+    // However the wait ends the lock is held again. A task that was woken as
+    // it gave up still has the token to see to, which `letGo` does.
+    defer if (!waiter.woken) shared.unlist(&waiter) else if (on != .room) {
+        shared.woken -= 1;
+    };
+    held.wait(&waiter.wake, io, timeout) catch |err| return switch (err) {
         error.Timeout => if (deadline != null and !span.before(Io.Clock.awake.now(io), deadline.?)) error.TimedOut else {},
         error.Canceled => error.Canceled,
         error.WaiterLimit => error.ConnectionFailed,
     };
 }
 
-/// Take a turn: read one frame if no one is reading, else wait for whoever
-/// is. Called and returns with the lock held.
-fn pump(h: *H2, io: Io, held: anytype, wait: Wait) Error!void {
-    if (held.value().reading) return h.awaitChange(io, held, wait.end);
+/// Take a turn for `st`, or for the connection: read one frame if no one is
+/// reading, else wait for whoever is to bring what `on` says. Called and
+/// returns with the lock held, which its caller lets go by `letGo`.
+fn pump(h: *H2, io: Io, held: anytype, on: Awaited, st: ?*Stream, wait: Wait) Error!void {
+    if (held.value().reading) return awaitChange(io, held, on, st, wait.end);
     held.value().reading = true;
     held.deinit(io);
     const read = h.readFrame(io, wait);
@@ -698,9 +812,9 @@ fn pump(h: *H2, io: Io, held: anytype, wait: Wait) Error!void {
     const handled = h.handleFrame(io, held.value(), read);
     // The token goes back once the frame is handled and taken off the
     // stream, so the next reader starts at the next frame; what the frame
-    // asked to be written goes after.
+    // asked to be written goes after. With nothing to write the lock stays
+    // held, and a caller with more to wait for takes the token again.
     held.value().reading = false;
-    h.changed.broadcast(io);
     h.post(io, held);
     return handled;
 }
@@ -777,11 +891,13 @@ fn readFailed(h: *H2, io: Io) Error {
     return err;
 }
 
-/// What a frame's event means for the streams, under the lock.
+/// What a frame's event means for the streams, and who it wakes, under the
+/// lock.
 fn dispatch(h: *H2, io: Io, shared: *Shared, event: h2.Connection.Event) Allocator.Error!void {
     switch (event) {
         .headers => |hd| {
             const st = find(shared, hd.stream) orelse return;
+            defer wakeStream(io, shared, st);
             const class = BufferPool.Class.fitting(h2.message.copySize(hd.fields)) orelse return h.malformed(shared, st);
             const buffer = h.ctx.buffers.acquire(io, class) catch return error.OutOfMemory;
             const kept = place.fields(buffer, hd.fields) orelse aegis.assert.never("the class fits the fields");
@@ -844,22 +960,30 @@ fn dispatch(h: *H2, io: Io, shared: *Shared, event: h2.Connection.Event) Allocat
                 st.recv_len += d.bytes.len;
             }
             if (d.end_stream) st.recv_end = true;
+            wakeStream(io, shared, st);
         },
         .reset => |rs| if (find(shared, rs.stream)) |st| {
             st.reset_code = rs.code;
+            wakeStream(io, shared, st);
         },
         .reset_sent => |rs| if (find(shared, rs.stream)) |st| {
             st.reset_code = rs.code;
+            wakeStream(io, shared, st);
         },
         .goaway => |g| {
             // Streams past the last the server processed may go again on
             // another connection.
             for (shared.streams.items) |st| if (st.id > g.last_stream) {
                 st.refused = true;
+                wakeStream(io, shared, st);
             };
             if (g.code != .no_error) shared.failure = .going_away;
         },
-        .window, .settings, .settings_ack, .ping_ack => {},
+        .window => |id| if (id == 0) wakeSenders(io, shared) else if (find(shared, id)) |st| wakeStream(io, shared, st),
+        // A changed window is every stream's, and a task may wait for the
+        // settings themselves.
+        .settings => wakeAll(io, shared),
+        .settings_ack, .ping_ack => {},
     }
 }
 
@@ -893,7 +1017,7 @@ fn forget(shared: *Shared, st: *const Stream) void {
 pub fn endAndFinish(h: *H2, io: Io, st: *Stream) void {
     {
         var held = h.shared.acquireUncancelable(io);
-        defer held.deinit(io);
+        defer letGo(io, &held);
         const shared = held.value();
         if (shared.failure == null and st.reset_code == null and !st.sent_end) {
             if (shared.proto.writeData(shared.outbox.writer(), st.id, "", true)) |_| {
@@ -915,7 +1039,7 @@ pub fn endAndFinish(h: *H2, io: Io, st: *Stream) void {
 pub fn finish(h: *H2, io: Io, st: *Stream) void {
     {
         var held = h.shared.acquireUncancelable(io);
-        defer held.deinit(io);
+        defer letGo(io, &held);
         const shared = held.value();
         if (shared.failure == null and st.reset_code == null and !(st.recv_end and st.sent_end)) {
             // A reset the outbox cannot take fails the connection, which ends
@@ -937,5 +1061,4 @@ pub fn finish(h: *H2, io: Io, st: *Stream) void {
     if (st.trailer_buffer.len != 0) h.ctx.buffers.release(io, st.trailer_buffer);
     if (st.recv.len != 0) h.ctx.gpa.free(st.recv);
     h.ctx.gpa.destroy(st);
-    h.changed.broadcast(io);
 }
