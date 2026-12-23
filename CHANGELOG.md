@@ -38,6 +38,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Cache.Disk` writes a 304's new head to a small file beside the variant, where it copied the whole stored body and synced it, and evicts without a directory sync per file. Files stored before are read as they were.
 - A body given whole to `Response.send` whose compressed form is longer than 72 KiB goes compressed and chunked, as the same body written through `writer` does. It was compressed up to there, and then sent as it was, with its length. An HTTP/1.0 client is still sent it as it is.
 - `server.Request.collect` and `client.Response.collect` take a body whose length was declared, and that no coding covers, into one allocation of that length, where a buffer grew step by step and was copied at each. A length past 1 MiB claims 1 MiB until the bytes come.
+- A `CookieJar` keeps its cookies in the order they were made in: `save` writes them so without a sort, a full jar finds its oldest at once, and a cookie set over plain HTTP looks for a `Secure` one it would shadow only where the jar has one.
 
 ### Fixed
 

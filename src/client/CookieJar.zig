@@ -17,6 +17,7 @@
 //! of a single label (`com`, `local`) is taken as a suffix.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const span = @import("../span.zig");
 const sync = @import("../sync.zig");
 const aegis = @import("aegis");
@@ -45,6 +46,20 @@ const State = struct {
     next_seq: u64 = 0,
     /// The cookies one request sends, sorted; kept for the next.
     scratch: std.ArrayList(*Cookie) = .empty,
+    /// Every cookie, in the order of `seq`: the oldest is the first.
+    made: std.DoublyLinkedList = .{},
+    /// How many of them are `Secure`.
+    secure: u32 = 0,
+    /// In test builds, the cookies looked at by what goes past one domain's.
+    looked: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
+
+    fn look(s: *State) void {
+        if (builtin.is_test) s.looked += 1;
+    }
+
+    fn cookieOf(node: *std.DoublyLinkedList.Node) *Cookie {
+        return @fieldParentPtr("node", node);
+    }
 };
 
 /// How much a jar keeps, and how it knows a public suffix.
@@ -83,6 +98,8 @@ pub const Cookie = struct {
     /// Private: the order it was made in.
     seq: u64,
     bytes: []u8,
+    /// Private: its place among all the jar's, in the order of `seq`.
+    node: std.DoublyLinkedList.Node = .{},
 
     fn expired(c: *const Cookie, now: i64) bool {
         const e = c.expires orelse return false;
@@ -113,6 +130,22 @@ pub fn deinit(jar: *CookieJar, io: Io) void {
 fn freeCookie(jar: *CookieJar, c: *Cookie) void {
     jar.gpa.free(c.bytes);
     jar.gpa.destroy(c);
+}
+
+/// Count `c`, just put in its domain's list, among the jar's: before `next`
+/// in the order they were made in, or last.
+fn keep(jar: *CookieJar, s: *State, c: *Cookie, next: ?*std.DoublyLinkedList.Node) void {
+    if (next) |n| s.made.insertBefore(n, &c.node) else s.made.append(&c.node);
+    if (c.secure) s.secure += 1;
+    _ = jar.total.fetchAddWrapping(.fromRaw(1), .monotonic);
+}
+
+/// Free `c`, just taken out of its domain's list.
+fn forget(jar: *CookieJar, s: *State, c: *Cookie) void {
+    s.made.remove(&c.node);
+    if (c.secure) s.secure -= 1;
+    jar.freeCookie(c);
+    _ = jar.total.fetchSubWrapping(.fromRaw(1), .monotonic);
 }
 
 /// How many cookies are kept, expired ones not yet met included.
@@ -186,12 +219,13 @@ fn storeAt(jar: *CookieJar, io: Io, url: url_mod.Url, set_cookie: []const u8, no
     // The same name, domain, host-only flag and path: replaced, keeping
     // when it was first made.
     var seq = s.next_seq;
+    var next: ?*std.DoublyLinkedList.Node = null;
     for (list.items, 0..) |old, i| {
         if (old.host_only != host_only or !std.mem.eql(u8, old.name, sc.name) or !std.mem.eql(u8, old.path, path)) continue;
         seq = old.seq;
+        next = old.node.next;
         _ = list.orderedRemove(i);
-        jar.freeCookie(old);
-        _ = jar.total.fetchSubWrapping(.fromRaw(1), .monotonic);
+        jar.forget(s, old);
         break;
     }
     if (expires) |e| if (e <= now) return jar.dropEmpty(s, gop.key_ptr.*);
@@ -202,7 +236,7 @@ fn storeAt(jar: *CookieJar, io: Io, url: url_mod.Url, set_cookie: []const u8, no
     errdefer jar.freeCookie(c);
     try list.append(jar.gpa, c);
     if (seq == s.next_seq) s.next_seq += 1;
-    _ = jar.total.fetchAddWrapping(.fromRaw(1), .monotonic);
+    jar.keep(s, c, next);
     jar.enforceLimits(s, gop.key_ptr.*, now);
 }
 
@@ -237,8 +271,10 @@ fn isPublicSuffix(jar: *const CookieJar, domain: []const u8) bool {
 /// Whether a plain cookie `name` for `host` at `path` would shadow a
 /// `Secure` one (RFC 6265bis §5.7, step 16).
 fn shadowsSecure(s: *State, host: []const u8, name: []const u8, path: []const u8) bool {
+    if (s.secure == 0) return false;
     var it = s.domains.iterator();
     while (it.next()) |kv| for (kv.value_ptr.items) |c| {
+        s.look();
         if (!c.secure or !std.mem.eql(u8, c.name, name)) continue;
         if (!cookie.domainMatch(host, c.domain) and !cookie.domainMatch(c.domain, host)) continue;
         if (cookie.pathMatch(path, c.path)) return true;
@@ -274,39 +310,33 @@ fn make(jar: *CookieJar, sc: cookie.SetCookie, domain: []const u8, path: []const
 fn enforceLimits(jar: *CookieJar, s: *State, domain: []const u8, now: i64) void {
     const list = s.domains.getPtr(domain).?;
     if (list.items.len > jar.options.max_per_domain) {
-        jar.purgeExpired(list, now);
+        jar.purgeExpired(s, list, now);
         while (list.items.len > jar.options.max_per_domain) {
             var oldest: usize = 0;
             for (list.items, 0..) |c, i| if (c.seq < list.items[oldest].seq) {
                 oldest = i;
             };
-            jar.freeCookie(list.orderedRemove(oldest));
-            _ = jar.total.fetchSubWrapping(.fromRaw(1), .monotonic);
+            jar.forget(s, list.orderedRemove(oldest));
         }
         jar.dropEmpty(s, domain);
     }
     while (jar.total.load(.monotonic).compare(.fromRaw(jar.options.max_total)) == .gt) {
-        var oldest: ?struct { list: *std.ArrayList(*Cookie), index: usize } = null;
-        var it = s.domains.valueIterator();
-        while (it.next()) |l| for (l.items, 0..) |c, i| {
-            if (oldest == null or c.seq < oldest.?.list.items[oldest.?.index].seq) oldest = .{ .list = l, .index = i };
-        };
-        const o = oldest orelse break;
-        const c = o.list.orderedRemove(o.index);
+        const c = State.cookieOf(s.made.first orelse break);
+        s.look();
         // The domain's own name, which the cookie does not own.
         const emptied = c.domain;
-        jar.freeCookie(c);
-        _ = jar.total.fetchSubWrapping(.fromRaw(1), .monotonic);
+        const its = s.domains.getPtr(emptied).?;
+        _ = its.orderedRemove(std.mem.findScalar(*Cookie, its.items, c).?);
+        jar.forget(s, c);
         jar.dropEmpty(s, emptied);
     }
 }
 
-fn purgeExpired(jar: *CookieJar, list: *std.ArrayList(*Cookie), now: i64) void {
+fn purgeExpired(jar: *CookieJar, s: *State, list: *std.ArrayList(*Cookie), now: i64) void {
     var i: usize = 0;
     while (i < list.items.len) {
         if (list.items[i].expired(now)) {
-            jar.freeCookie(list.orderedRemove(i));
-            _ = jar.total.fetchSubWrapping(.fromRaw(1), .monotonic);
+            jar.forget(s, list.orderedRemove(i));
         } else i += 1;
     }
 }
@@ -341,7 +371,7 @@ pub fn writeField(jar: *CookieJar, io: Io, w: *Io.Writer, url: url_mod.Url) Io.W
     const address = cookie.isAddress(host);
     while (true) {
         if (s.domains.getPtr(domain)) |list| {
-            jar.purgeExpired(list, now);
+            jar.purgeExpired(s, list, now);
             for (list.items) |c| {
                 if (c.host_only and domain.len != host.len) continue;
                 if (c.secure and !secure) continue;
@@ -355,7 +385,7 @@ pub fn writeField(jar: *CookieJar, io: Io, w: *Io.Writer, url: url_mod.Url) Io.W
         domain = domain[dot + 1 ..];
     }
     if (sharesNoDomain(host)) if (s.domains.getPtr(no_domain)) |list| {
-        jar.purgeExpired(list, now);
+        jar.purgeExpired(s, list, now);
         for (list.items) |c| {
             if (c.secure and !secure) continue;
             if (!cookie.pathMatch(path, c.path)) continue;
@@ -420,6 +450,8 @@ pub fn clear(jar: *CookieJar, io: Io) void {
         jar.gpa.free(kv.key_ptr.*);
     }
     s.domains.clearRetainingCapacity();
+    s.made = .{};
+    s.secure = 0;
     jar.total.store(.fromRaw(0), .monotonic);
 }
 
@@ -434,8 +466,7 @@ pub fn clearSession(jar: *CookieJar, io: Io) void {
         var i: usize = 0;
         while (i < list.items.len) {
             if (list.items[i].expires == null) {
-                jar.freeCookie(list.orderedRemove(i));
-                _ = jar.total.fetchSubWrapping(.fromRaw(1), .monotonic);
+                jar.forget(s, list.orderedRemove(i));
             } else i += 1;
         }
         // Takes out this entry alone: the ones to come stay where they are.
@@ -554,8 +585,7 @@ fn put(jar: *CookieJar, io: Io, sc: cookie.SetCookie, domain: []const u8, path: 
     for (list.items, 0..) |old, i| {
         if (old.host_only != host_only or !std.mem.eql(u8, old.name, sc.name) or !std.mem.eql(u8, old.path, path)) continue;
         _ = list.orderedRemove(i);
-        jar.freeCookie(old);
-        _ = jar.total.fetchSubWrapping(.fromRaw(1), .monotonic);
+        jar.forget(s, old);
         break;
     }
     try s.scratch.ensureTotalCapacity(jar.gpa, (jar.total.load(.monotonic).add(.fromRaw(1)) catch return error.OutOfMemory).raw());
@@ -563,7 +593,7 @@ fn put(jar: *CookieJar, io: Io, sc: cookie.SetCookie, domain: []const u8, path: 
     errdefer jar.freeCookie(c);
     try list.append(jar.gpa, c);
     s.next_seq += 1;
-    _ = jar.total.fetchAddWrapping(.fromRaw(1), .monotonic);
+    jar.keep(s, c, null);
     jar.enforceLimits(s, gop.key_ptr.*, now);
 }
 
@@ -581,15 +611,12 @@ pub fn save(jar: *CookieJar, io: Io, w: *Io.Writer, options: SaveOptions) Io.Wri
     defer held.deinit(io);
     const s = held.value();
     try w.writeAll("# Netscape HTTP Cookie File\n\n");
-    s.scratch.clearRetainingCapacity();
-    var it = s.domains.valueIterator();
-    while (it.next()) |list| for (list.items) |c| {
+    var node = s.made.first;
+    while (node) |n| : (node = n.next) {
+        const c = State.cookieOf(n);
+        s.look();
         // One with no domain is left out, as curl leaves it out.
         if (c.expired(now) or (c.expires == null and !options.session) or c.domain.len == 0) continue;
-        s.scratch.appendAssumeCapacity(c);
-    };
-    std.sort.insertion(*Cookie, s.scratch.items, {}, older);
-    for (s.scratch.items) |c| {
         try w.print("{s}{s}{s}\t{s}\t{s}\t{s}\t{d}\t{s}\t{s}\n", .{
             if (c.http_only) "#HttpOnly_" else "",
             if (c.host_only) "" else ".",
@@ -602,10 +629,6 @@ pub fn save(jar: *CookieJar, io: Io, w: *Io.Writer, options: SaveOptions) Io.Wri
             c.value,
         });
     }
-}
-
-fn older(_: void, a: *Cookie, b: *Cookie) bool {
-    return a.seq < b.seq;
 }
 
 const testing = std.testing;
@@ -704,6 +727,62 @@ fn domainsOf(jar: *CookieJar, io: Io) usize {
     var held = jar.state.acquireUncancelable(io);
     defer held.deinit(io);
     return held.value().domains.count();
+}
+
+fn lookedAt(jar: *CookieJar, io: Io) usize {
+    var held = jar.state.acquireUncancelable(io);
+    defer held.deinit(io);
+    defer held.value().looked = 0;
+    return held.value().looked;
+}
+
+test "a full jar stores a cookie and saves its own without a walk through all of them for each" {
+    var clock: shakedown.Clock = .init(test_io.io(), .{});
+    const io = clock.io();
+    var jar: CookieJar = .init(testing.allocator, .{ .max_total = 300 });
+    defer jar.deinit(io);
+    var buf: [64]u8 = undefined;
+    for (0..300) |i| try jar.store(io, try url_mod.parse(try std.mem.print(&buf, "http://h{d}.test/", .{i})), "a=1; Max-Age=60");
+    // One more over plain HTTP: no Secure cookie to shadow, and the oldest goes.
+    _ = lookedAt(&jar, io);
+    try jar.store(io, try url_mod.parse("http://one-more.test/"), "a=1; Max-Age=60");
+    try testing.expect(lookedAt(&jar, io) <= 1);
+    try expect.equal(@as(u32, 300), jar.count());
+    try testing.expectEqualStrings("", try field(&jar, io, "http://h0.test/"));
+    try testing.expectEqualStrings("Cookie: a=1\r\n", try field(&jar, io, "http://h1.test/"));
+    // Replaced, a cookie keeps its place, and the file is in that order.
+    try jar.store(io, try url_mod.parse("http://h1.test/"), "a=2; Max-Age=60");
+    var out: Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    _ = lookedAt(&jar, io);
+    try jar.save(io, &out.writer, .{});
+    try expect.equal(@as(usize, 300), lookedAt(&jar, io));
+    var lines = std.mem.splitScalar(u8, out.written(), '\n');
+    _ = lines.next();
+    _ = lines.next();
+    for (1..300) |i| try testing.expect(std.mem.startsWith(u8, lines.next().?, try std.mem.print(&buf, "h{d}.test\t", .{i})));
+    try testing.expect(std.mem.startsWith(u8, lines.next().?, "one-more.test\t"));
+    // The next to go is the one replaced, the oldest still.
+    try jar.store(io, try url_mod.parse("http://two-more.test/"), "a=1");
+    try testing.expectEqualStrings("", try field(&jar, io, "http://h1.test/"));
+}
+
+test "a Secure cookie is held from a plain one until it goes" {
+    var clock: shakedown.Clock = .init(test_io.io(), .{});
+    const io = clock.io();
+    var jar: CookieJar = .init(testing.allocator, .{});
+    defer jar.deinit(io);
+    const secure = try url_mod.parse("https://h.test/");
+    const plain = try url_mod.parse("http://h.test/");
+    for (0..2) |_| {
+        try jar.store(io, secure, "a=1; Secure; Max-Age=60");
+        try jar.store(io, plain, "a=2");
+        try testing.expectEqualStrings("Cookie: a=1\r\n", try field(&jar, io, "https://h.test/"));
+        try jar.store(io, secure, "a=1; Secure; Max-Age=0");
+        try jar.store(io, plain, "a=2");
+        try testing.expectEqualStrings("Cookie: a=2\r\n", try field(&jar, io, "https://h.test/"));
+        jar.clear(io);
+    }
 }
 
 test "a domain goes with its last cookie, whatever took it" {
