@@ -9,6 +9,7 @@
 //! code table.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const aegis = @import("aegis");
 const Io = std.Io;
 const huffman_codes = @import("hpack/huffman_codes.zig").codes;
@@ -57,6 +58,54 @@ const static_table = [_]struct { []const u8, []const u8 }{
     .{ "www-authenticate", "" },
 };
 
+/// A static table name: the 0-based entry it is first at, and how many it has,
+/// one after another.
+const StaticName = struct { first: u8, count: u8 };
+
+/// The static table's names by their length, each length's from `starts`.
+const static_names = blk: {
+    @setEvalBranchQuota(20_000);
+    var longest = 0;
+    for (static_table) |entry| longest = @max(longest, entry[0].len);
+    var names: [static_table.len]StaticName = undefined;
+    var starts: [longest + 2]u8 = undefined;
+    var n = 0;
+    for (0..longest + 1) |len| {
+        starts[len] = n;
+        for (static_table, 0..) |entry, i| {
+            if (entry[0].len != len) continue;
+            if (i != 0 and std.mem.eql(u8, static_table[i - 1][0], entry[0])) {
+                names[n - 1].count += 1;
+                continue;
+            }
+            names[n] = .{ .first = i, .count = 1 };
+            n += 1;
+        }
+    }
+    starts[longest + 1] = n;
+    break :blk .{ .names = names[0..n].*, .starts = starts };
+};
+
+/// Where `name` is in the static table; null where it is not.
+fn staticName(name: []const u8) ?StaticName {
+    if (name.len + 1 >= static_names.starts.len) return null;
+    for (static_names.names[static_names.starts[name.len]..static_names.starts[name.len + 1]]) |s| {
+        if (same(static_table[s.first][0], name)) return s;
+    }
+    return null;
+}
+
+/// Test builds only: the strings compared for an encoder on this thread.
+const testing_only = if (builtin.is_test) struct {
+    threadlocal var compared: usize = 0;
+} else struct {};
+
+/// Whether an entry's name or value is the field's.
+fn same(entry: []const u8, text: []const u8) bool {
+    if (builtin.is_test) testing_only.compared += 1;
+    return std.mem.eql(u8, entry, text);
+}
+
 /// The dynamic table: entries in a ring of bytes, the newest last, each
 /// counted as RFC 7541 §4.1 counts it (its name and value and 32).
 pub const Table = struct {
@@ -73,7 +122,19 @@ pub const Table = struct {
     size: usize = 0,
     max_size: usize,
 
-    pub const Entry = struct { at: u32, name_len: u32, value_len: u32 };
+    pub const Entry = struct {
+        at: u32,
+        name_len: u32,
+        value_len: u32,
+        /// Of its name, and of its value: an encoder's to look by. A decoder
+        /// looks by index alone, and leaves them zero.
+        name_hash: u32 = 0,
+        value_hash: u32 = 0,
+    };
+
+    fn hashOf(text: []const u8) u32 {
+        return @truncate(std.hash.Wyhash.hash(0, text));
+    }
 
     /// The memory a table of at most `max_size` needs: bytes, and room for
     /// as many entries as can fit.
@@ -94,7 +155,10 @@ pub const Table = struct {
     /// Entry `i`, 0 the newest.
     pub fn get(t: *const Table, i: usize) ?struct { []const u8, []const u8 } {
         if (i >= t.count) return null;
-        const e = t.entries[(t.first + t.count - 1 - i) % t.entries.len];
+        return t.textOf(t.entries[(t.first + t.count - 1 - i) % t.entries.len]);
+    }
+
+    fn textOf(t: *const Table, e: Entry) struct { []const u8, []const u8 } {
         const start: usize = e.at;
         return .{ t.bytes[start..][0..e.name_len], t.bytes[start + e.name_len ..][0..e.value_len] };
     }
@@ -117,9 +181,17 @@ pub const Table = struct {
     /// Add an entry, evicting the oldest as RFC 7541 §4.4 says; one larger
     /// than the table empties it and is not added.
     pub fn add(t: *Table, name: []const u8, value: []const u8) void {
+        t.addHashed(name, value, hashOf(name), hashOf(value));
+    }
+
+    /// `add` where the hashes are known.
+    fn addHashed(t: *Table, name: []const u8, value: []const u8, name_hash: u32, value_hash: u32) void {
         const entry = t.place(name.len, value.len) orelse return;
         @memcpy(entry[0..name.len], name);
         @memcpy(entry[name.len..], value);
+        const newest = &t.entries[(t.first + t.count - 1) % t.entries.len];
+        newest.name_hash = name_hash;
+        newest.value_hash = value_hash;
     }
 
     /// `add` for a name and a value of these lengths: the entry's bytes, for
@@ -508,19 +580,12 @@ pub const Encoder = struct {
     }
 
     fn field(e: *Encoder, w: *Io.Writer, f: Field) Io.Writer.Error!void {
-        var name_index: ?usize = null;
-        for (static_table, 1..) |entry, i| {
-            if (!std.mem.eql(u8, entry[0], f.name)) continue;
-            if (!f.never_index and std.mem.eql(u8, entry[1], f.value)) return writeInt(w, 0x80, 7, i);
-            if (name_index == null) name_index = i;
-        }
-        for (0..e.table.count) |i| {
-            const name, const value = e.table.get(i).?;
-            if (!std.mem.eql(u8, name, f.name)) continue;
-            const index = static_table.len + 1 + i;
-            if (!f.never_index and std.mem.eql(u8, value, f.value)) return writeInt(w, 0x80, 7, index);
-            if (name_index == null) name_index = index;
-        }
+        const found = e.find(f);
+        const name_index = switch (found.at) {
+            .field => |i| return writeInt(w, 0x80, 7, i),
+            .name => |i| i,
+            .nowhere => null,
+        };
         // Small fields are indexed for the next block; credentials never.
         const index_it = !f.never_index and f.name.len + f.value.len + 32 <= e.table.max_size / 2;
         const flags: u8 = if (f.never_index) 0x10 else if (index_it) 0x40 else 0x00;
@@ -531,7 +596,53 @@ pub const Encoder = struct {
             try writeString(w, f.name);
         }
         try writeString(w, f.value);
-        if (index_it) e.table.add(f.name, f.value);
+        if (index_it) e.table.addHashed(f.name, f.value, found.name_hash orelse Table.hashOf(f.name), found.value_hash orelse Table.hashOf(f.value));
+    }
+
+    const Found = struct {
+        /// The lowest index of the whole field, else of its name.
+        at: union(enum) { field: usize, name: usize, nowhere },
+        /// What was hashed on the way.
+        name_hash: ?u32 = null,
+        value_hash: ?u32 = null,
+    };
+
+    /// Where the tables have `f`, or its name: the static one, then the
+    /// dynamic one from its newest entry. A field never indexed is found by
+    /// its name alone.
+    fn find(e: *const Encoder, f: Field) Found {
+        var found: Found = .{ .at = .nowhere };
+        if (staticName(f.name)) |s| {
+            if (!f.never_index) for (static_table[s.first..][0..s.count], s.first + 1..) |entry, i| {
+                if (same(entry[1], f.value)) return .{ .at = .{ .field = i } };
+            };
+            found.at = .{ .name = s.first + 1 };
+        }
+        const t = &e.table;
+        // One that no table of this size holds is not looked for in it.
+        const may_be_whole = !f.never_index and f.name.len + f.value.len + 32 <= t.max_size;
+        if (t.count == 0 or (!may_be_whole and found.at == .name)) return found;
+        const name_hash = Table.hashOf(f.name);
+        found.name_hash = name_hash;
+        var at = t.first + t.count;
+        for (0..t.count) |i| {
+            at -= 1;
+            const entry = t.entries[if (at >= t.entries.len) at - t.entries.len else at];
+            if (entry.name_hash != name_hash or entry.name_len != f.name.len) continue;
+            const name, const value = t.textOf(entry);
+            if (!same(name, f.name)) continue;
+            const index = static_table.len + 1 + i;
+            if (found.at == .nowhere) found.at = .{ .name = index };
+            if (!may_be_whole) return found;
+            if (entry.value_len != f.value.len) continue;
+            const value_hash = found.value_hash orelse Table.hashOf(f.value);
+            found.value_hash = value_hash;
+            if (entry.value_hash == value_hash and same(value, f.value)) {
+                found.at = .{ .field = index };
+                return found;
+            }
+        }
+        return found;
     }
 };
 
@@ -618,6 +729,72 @@ test "what the encoder writes the decoder reads, across blocks, with a small tab
         }
         try expect.equal(e.table.size, d.table.size);
     }
+}
+
+test "the encoder finds what a look at every entry finds" {
+    var bytes: [1024]u8 = undefined;
+    var entries: [17]Table.Entry = undefined;
+    var e: Encoder = .init(.init(&bytes, &entries, 512));
+    var random: std.Random.DefaultPrng = .init(7541);
+    const r = random.random();
+    var block: [1024]u8 = undefined;
+    for (0..4000) |_| {
+        var buf: [40]u8 = undefined;
+        const f: Field = .{
+            .name = switch (r.uintLessThan(u8, 3)) {
+                0 => static_table[r.uintLessThan(usize, static_table.len)][0],
+                1 => try std.mem.print(buf[0..20], "x-{d}", .{r.uintLessThan(u8, 6)}),
+                else => "server-timing",
+            },
+            .value = switch (r.uintLessThan(u8, 3)) {
+                0 => static_table[r.uintLessThan(usize, static_table.len)][1],
+                1 => try std.mem.print(buf[20..], "{d}", .{r.uintLessThan(u8, 4)}),
+                else => @as(*const [300]u8, &@splat('v'))[0..r.uintAtMost(usize, 300)],
+            },
+            .never_index = r.uintLessThan(u8, 8) == 0,
+        };
+        var name: ?usize = null;
+        const whole: ?usize = for (1..static_table.len + e.table.count + 1) |i| {
+            const entry = if (i <= static_table.len) static_table[i - 1] else e.table.get(i - static_table.len - 1).?;
+            if (!std.mem.eql(u8, entry[0], f.name)) continue;
+            if (name == null) name = i;
+            if (!f.never_index and std.mem.eql(u8, entry[1], f.value)) break i;
+        } else null;
+        switch (e.find(f).at) {
+            .field => |i| try expect.equal(whole, i),
+            .name => |i| {
+                try expect.equal(null, whole);
+                try expect.equal(name, i);
+            },
+            .nowhere => {
+                try expect.equal(null, whole);
+                try expect.equal(null, name);
+            },
+        }
+        var w: Io.Writer = .fixed(&block);
+        try e.encode(&w, &.{f});
+    }
+}
+
+test "a field sent before is found among many without comparing it with each" {
+    var bytes: [8192]u8 = undefined;
+    var entries: [129]Table.Entry = undefined;
+    var e: Encoder = .init(.init(&bytes, &entries, 4096));
+    var block: [1024]u8 = undefined;
+    const repeated: Field = .{ .name = "x-request-id", .value = "a" };
+    var w: Io.Writer = .fixed(&block);
+    try e.encode(&w, &.{repeated});
+    for (0..60) |i| {
+        var name: [16]u8 = undefined;
+        w = .fixed(&block);
+        try e.encode(&w, &.{.{ .name = try std.mem.print(&name, "x-other-{d:0>4}", .{i}), .value = "b" }});
+    }
+    w = .fixed(&block);
+    testing_only.compared = 0;
+    try e.encode(&w, &.{repeated});
+    try expect.equal(@as(usize, 1), w.buffered().len);
+    // The static names as long as it, its own name and its own value.
+    try testing.expect(testing_only.compared <= 8);
 }
 
 test "fields said to fit a room encode within it" {
