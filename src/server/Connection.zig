@@ -132,7 +132,8 @@ fn serveOne(c: *Connection) bool {
         error.OutOfMemory => c.refuse(.service_unavailable, "out of memory"),
     };
     defer head.release(io, &s.buffers);
-    const arrived = Io.Clock.awake.now(io);
+    // For the observer alone.
+    const arrived: Io.Timestamp = if (options.observer != null) Io.Clock.awake.now(io) else .zero;
     c.socket.startAnswer();
     if (c.socket.output.pooled.len == 0) c.socket.output.give(s.buffers.acquire(io, .record) catch return false);
 

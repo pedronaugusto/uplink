@@ -48,6 +48,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A WebSocket client masks a frame in the stream's buffer, or 64 KiB at a time, where it kept a copy as large as the largest message sent; a message written in pieces is not gathered into a second buffer first, but for a client's of several; and a connection gives back what a large message grew.
 - The reverse proxy makes a request's URL and fields in a buffer of its client's pool, where each request allocated and freed an arena.
 - A response served from the cache is copied and parsed once, in a pooled buffer, and one from `Cache.Memory` allocates nothing: its head was copied three times and parsed twice, with at least four allocations.
+- The server reads the clock for a request's time only where an observer is told it.
 
 ### Fixed
 

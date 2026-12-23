@@ -1168,6 +1168,63 @@ const Reads = struct {
     }
 };
 
+/// Serves connections over an `Io` that counts the reads of the awake clock.
+const Asked = struct {
+    const State = struct { clock: u32 = 0 };
+    const L = @import("shakedown").Layer(State, .{ .now = now });
+
+    fn now(userdata: ?*anyopaque, clock: Io.Clock) Io.Timestamp {
+        const l = L.of(userdata);
+        if (clock == .awake) l.state.clock += 1;
+        return l.base.vtable.now(l.base.userdata, clock);
+    }
+
+    /// Serve `requests`, the last of which closes, on one connection: what was
+    /// asked for them, and the answers.
+    fn serve(gpa: std.mem.Allocator, state: State, options: Server.Options, handler: *Server.Handler, requests: []const u8) !struct { State, []u8 } {
+        const base = test_io.io();
+        var layer: L = .init(base, state);
+        var seamed: test_io.Seamed = .{};
+        var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(base, .{ .reuse_address = true });
+        defer listener.deinit(base);
+        const client = try listener.socket.address.connect(base, .{ .mode = .stream });
+        defer client.close(base);
+        const accepted = try listener.accept(base);
+        var server: Server = .init(gpa, handler, options);
+        defer server.deinit(base);
+        var serving = try base.concurrent(Server.serveConnection, .{ &server, seamed.over(layer.io()), accepted });
+        var w = client.writer(base, &.{});
+        try w.interface.writeAll(requests);
+        var rbuf: [4096]u8 = undefined;
+        var r = client.reader(base, &rbuf);
+        const answers = r.interface.allocRemaining(gpa, .limited(1 << 20));
+        serving.await(base);
+        return .{ layer.state, try answers };
+    }
+};
+
+test "a request's time is taken for an observer alone" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const kept = "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+            const last = "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+            var each: [2]u32 = undefined;
+            for (&each, [_]bool{ false, true }) |*reads, observed| {
+                var seen: Seen = .{};
+                const options: Server.Options = .{ .observer = if (observed) &seen.observing else null };
+                const one, const a = try Asked.serve(gpa, .{}, options, .of(hello), last);
+                defer gpa.free(a);
+                const six, const b = try Asked.serve(gpa, .{}, options, .of(hello), kept ++ kept ++ kept ++ kept ++ kept ++ last);
+                defer gpa.free(b);
+                reads.* = six.clock - one.clock;
+            }
+            // Five requests more: for each, when it came and when it was answered.
+            try expect.equal(each[0] + 10, each[1]);
+        }
+    }.inSim, .{});
+}
+
 test "the root is served by its empty name and by a dot, and by a dot without its slash redirected" {
     try test_io.simulated(struct {
         fn inSim() !void {
