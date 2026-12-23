@@ -2327,6 +2327,38 @@ test "an HTTP/2 connection no one asks for again is closed once it is past its t
     }.inSim, .{});
 }
 
+test "a client keeps no more unused HTTP/2 connections than its pool may, the longest unused closed first" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            var servers: [3]*Running = undefined;
+            var started: usize = 0;
+            defer for (servers[0..started]) |s| s.stop();
+            for (&servers) |*s| {
+                s.* = try Running.start(gpa, .{ .h2c = .alongside_http1 }, .of(h2Echo));
+                started += 1;
+            }
+            for ([_]u16{ 0, 2 }) |most| {
+                errdefer std.debug.print("{d} at most\n", .{most});
+                var client: Client = .init(gpa, .{ .http2 = .prior_knowledge, .pool = .{ .max_idle = most, .idle_timeout = null } });
+                defer client.deinit(io);
+                var buf: [64]u8 = undefined;
+                // The first is used again, so the second is unused longest.
+                for ([_]usize{ 0, 1, 0, 2 }) |i| {
+                    var response = try client.send(io, .{ .url = servers[i].url(&buf, "/") });
+                    response.deinit(io);
+                }
+                var held = client.shared.pool.state.acquireUncancelable(io);
+                defer held.deinit(io);
+                const kept = held.value().multiplexed.items;
+                try expect.equal(@as(usize, most), kept.len);
+                for (kept) |m| try testing.expect(m.h.conn.route.port != servers[1].port);
+            }
+        }
+    }.inSim, .{});
+}
+
 /// Counts the writes an `Io`'s sockets are asked for.
 const Writes = @import("shakedown").Layer(std.atomic.Value(u32), .{
     .operate = struct {

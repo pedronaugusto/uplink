@@ -185,7 +185,9 @@ the lock, and say so where they are declared.
 - **The most recently used idle connection is taken first.** It is the one most
   likely still open at the server. An idle list is allocated once, at its cap;
   keeping and taking a connection allocate nothing after that. One idle longer
-  than `idle_timeout` is closed instead of used.
+  than `idle_timeout` is closed instead of used. An HTTP/2 connection no request
+  uses is idle too: it counts against `max_idle`, and the one idle longest,
+  whichever protocol it speaks, is closed for a new one.
 - **One request dials an HTTP/2 route, the others wait for its connection.**
   Many requests at once to a server the client has no connection to yet would
   each open one, where one carries them all. The pool knows a route speaks
