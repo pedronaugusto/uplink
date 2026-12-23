@@ -743,6 +743,34 @@ test "a variant revalidated many times holds one head, and what it replaced is c
     }
 }
 
+test "a variant kept in memory holds the bytes it is counted as" {
+    const io = test_io.io();
+    const body: [10_000]u8 = @splat('x');
+    for ([_]bool{ false, true }) |in_place| {
+        var no_resize: shakedown.alloc.NoResize = .init(testing.allocator);
+        var counting: shakedown.alloc.Counting = .init(if (in_place) testing.allocator else no_resize.allocator());
+        var memory: Cache.Memory = .init(counting.allocator(), .literal("1MiB"));
+        defer memory.deinit(io);
+        const store = memory.store();
+        const meta: Cache.Meta = .{ .requested = .fromRaw(0), .received = .fromRaw(0), .vary = "" };
+        var live: usize = 0;
+        // The second takes the first's place, and no more room than it.
+        for (0..2) |i| {
+            const writing = (try store.begin(io, "a", meta, "HTTP/1.1 200 OK\r\n")).?;
+            for (0..4) |part| try testing.expect(try store.append(io, writing, body[part * 2500 ..][0..2500]));
+            try store.commit(io, writing);
+            if (i == 0) live = counting.live_bytes else try expect.equal(live, counting.live_bytes);
+        }
+        // What is not counted is the index of keys: far less than the room a
+        // body that grew would have left over.
+        try testing.expect(counting.live_bytes < bytesOf(&memory, io) + 1024);
+        var found: [Cache.max_variants]Cache.Entry = undefined;
+        try expect.equal(@as(usize, 1), try store.lookup(io, "a", &found));
+        try testing.expectEqualStrings(&body, found[0].body.bytes);
+        store.release(io, &found[0]);
+    }
+}
+
 fn bytesOf(memory: *Cache.Memory, io: Io) u64 {
     var held = memory.state.acquireUncancelable(io);
     defer held.deinit(io);

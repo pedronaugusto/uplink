@@ -275,6 +275,9 @@ pub const Memory = struct {
     fn commit(iface: *Store, io: Io, writing: Writing) Error!void {
         const m = of(iface);
         const i = m.itemOf(writing.handle);
+        // Kept for as long as the store has it: at the size it is counted as,
+        // the room it grew by given back.
+        i.body.shrinkAndFree(m.gpa, i.body.items.len);
         var held = m.state.acquireUncancelable(io);
         defer held.deinit(io);
         const s = held.value();
