@@ -27,6 +27,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - reactor, cloak, warp, xenoglyph and airlock are plain dependencies of the package, where they were lazy ones that `build` asked for every time: Zig downloads them with uplink, and a first build configures once. `dependency.module("uplink")` is the client as before, and a program that imports `uplink.wire` alone still compiles `std` and aegis alone, though the five are downloaded with the package either way.
 - A frame on a shared HTTP/2 connection wakes the client request it is for, and one more to go on reading where the reader is done, in place of every request waiting on the connection.
 - An HTTP/2 stream holds the data it has not handed over in a pooled buffer that grows as it fills, in place of 1 MiB per response at the client and 256 KiB per request body at the server. A small exchange on a warm HTTP/2 connection allocates nothing at either end.
+- An HTTP/2 upload takes fewer socket writes. A body given as bytes sends up to 64 KiB of frames in one write, where each frame of 16 KiB was a write of its own, and a body from a reader or written by the caller goes in whole frames, where a frame of a few hundred bytes followed nearly every full one.
 
 ### Fixed
 

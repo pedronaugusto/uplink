@@ -604,8 +604,9 @@ pub fn sendH2(run: *Run, io: Io, h: *H2, st: *H2.Stream, bytes: []const u8, end_
 /// A body from a reader, as data: exactly `length` bytes, or to its end;
 /// less when the server answers without the rest.
 fn sendReaderH2(run: *Run, io: Io, h: *H2, st: *H2.Stream, source: *Io.Reader, length: ?u64) H2Error!void {
-    const buffer = try run.shared.context.buffers.acquire(io, .record);
-    defer run.shared.context.buffers.release(io, buffer);
+    const pooled = try run.shared.context.buffers.acquire(io, .record);
+    defer run.shared.context.buffers.release(io, pooled);
+    const buffer = pooled[0..H2.frame_data];
     var left = length;
     while (true) {
         const want: usize = if (left) |n| @min(n, buffer.len) else buffer.len;

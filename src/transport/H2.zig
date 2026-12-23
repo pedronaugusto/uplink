@@ -662,6 +662,10 @@ pub fn open(h: *H2, io: Io, fields: []const hpack.Field, end_stream: bool, head:
     return st;
 }
 
+/// The data every server takes in one frame (RFC 9113 §4.2). A body gathered
+/// in a buffer goes in pieces of it, so that no frame is a small rest.
+pub const frame_data = 16 << 10;
+
 /// What became of the bytes `sendBody` was given.
 pub const Sent = enum {
     /// All of them went.
@@ -700,29 +704,36 @@ fn write(h: *H2, io: Io, st: *Stream, bytes: []const u8, end_stream: bool, deadl
             if (held.value().outbox.backlog() >= Outbox.high_water) try awaitChange(io, &held, .room, st, until.end);
             continue;
         }
+        // As many frames as the windows and the room allow go in one write.
         const shared = held.value();
-        // A frame no larger than the room a stream waits for, whatever size
-        // the server takes.
-        const piece = rest[0..@min(rest.len, Outbox.high_water)];
-        const n = shared.proto.writeData(shared.outbox.writer(), st.id, piece, end_stream and piece.len == rest.len) catch |err| {
-            // A frame cut short in the outbox: nothing after it could be read.
-            if (err == error.WriteFailed) shared.failure = .{ .io = h.conn.writeError() };
-            return error.ConnectionFailed;
-        };
-        rest = rest[n..];
-        if (rest.len == 0 and (n != 0 or !end_stream or bytes.len == 0)) {
-            if (end_stream) st.sent_end = true;
+        const before = rest.len;
+        const shut = while (shared.outbox.backlog() < Outbox.high_water) {
+            // A frame no larger than the room a stream waits for, whatever
+            // size the server takes.
+            const piece = rest[0..@min(rest.len, Outbox.high_water)];
+            const n = shared.proto.writeData(shared.outbox.writer(), st.id, piece, end_stream and piece.len == rest.len) catch |err| {
+                // A frame cut short in the outbox: nothing after it could be read.
+                if (err == error.WriteFailed) shared.failure = .{ .io = h.conn.writeError() };
+                return error.ConnectionFailed;
+            };
+            rest = rest[n..];
+            if (rest.len == 0 and (n != 0 or !end_stream or bytes.len == 0)) {
+                if (end_stream) st.sent_end = true;
+                h.post(io, &held);
+                return .whole;
+            }
+            if (n == 0) break true;
+        } else false;
+        if (rest.len != before) until = h.waitUntil(io, deadline);
+        if (shared.outbox.ready()) {
+            // The lock is let go for the write, and a window that opens
+            // meanwhile wakes no one: looked at again before any wait.
             h.post(io, &held);
-            return .whole;
+            continue;
         }
-        h.post(io, &held);
-        if (n == 0) {
-            // The window opens when a WINDOW_UPDATE is read: by this task
-            // if no one else is reading.
-            try h.pump(io, &held, .window, st, until);
-        } else {
-            until = h.waitUntil(io, deadline);
-        }
+        // The window opens when a WINDOW_UPDATE is read: by this task if no
+        // one else is reading.
+        if (shut) try h.pump(io, &held, .window, st, until);
     }
 }
 

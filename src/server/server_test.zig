@@ -2034,6 +2034,68 @@ test "requests at once share one HTTP/2 connection" {
     }.inSim, .{});
 }
 
+/// Counts the writes an `Io`'s sockets are asked for.
+const Writes = @import("shakedown").Layer(std.atomic.Value(u32), .{
+    .operate = struct {
+        fn operate(userdata: ?*anyopaque, op: Io.Operation) Io.Cancelable!Io.Operation.Result {
+            const layer = Writes.of(userdata);
+            if (op == .net_write) _ = layer.state.fetchAdd(1, .monotonic);
+            return layer.base.vtable.operate(layer.base.userdata, op);
+        }
+    }.operate,
+});
+
+test "an HTTP/2 upload goes in as few writes as the windows and its source allow" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const running = try Running.start(gpa, .{ .h2c = .alongside_http1 }, .of(h2Echo));
+            defer running.stop();
+            var writes: Writes = .init(test_io.io(), .init(0));
+            var seamed: test_io.Seamed = .{};
+            const io = seamed.over(writes.io());
+            var client = h2Client(gpa);
+            defer client.deinit(io);
+            var buf: [64]u8 = undefined;
+            const url = running.url(&buf, "/count");
+            const big = try gpa.alloc(u8, 1 << 20);
+            defer gpa.free(big);
+            @memset(big, 'u');
+            // The first opens the connection.
+            for ([_]enum { none, bytes, reader, writer }{ .none, .bytes, .reader, .writer }) |how| {
+                writes.state.store(0, .monotonic);
+                var source: Io.Reader = .fixed(big);
+                var response = switch (how) {
+                    .none => try client.send(io, .{ .url = url }),
+                    .bytes => try client.send(io, .{ .url = url, .method = .post, .body = .{ .bytes = big } }),
+                    .reader => try client.send(io, .{ .url = url, .method = .post, .body = .{ .reader = .{ .reader = &source, .length = big.len } } }),
+                    .writer => streamed: {
+                        var out = try client.begin(io, .{ .url = url, .method = .post, .body = .{ .streamed = .{ .length = big.len } } });
+                        defer out.deinit(io);
+                        for (0..big.len >> 10) |_| try out.writer().writeAll(big[0 .. 1 << 10]);
+                        break :streamed try out.finish(io);
+                    },
+                };
+                defer response.deinit(io);
+                const body = try response.collect(gpa, io, .limited(1 << 10));
+                defer gpa.free(body);
+                const n = writes.state.load(.monotonic);
+                errdefer std.debug.print("{t}: {d} writes\n", .{ how, n });
+                switch (how) {
+                    .none => {},
+                    .bytes => {
+                        try testing.expectEqualStrings("h2 POST /count 1048576", body);
+                        // 64 KiB a write, with room for the windows' edges.
+                        try testing.expect(n <= 40);
+                    },
+                    // A frame of 16 KiB a write, its head and end beside it.
+                    .reader, .writer => try testing.expect(n <= 72),
+                }
+            }
+        }
+    }.inSim, .{});
+}
+
 /// Reads the request's body into its own stack, and answers with a few bytes.
 fn sip(io: Io, request: *Request, response: *Response) anyerror!void {
     var body: [64]u8 = undefined;

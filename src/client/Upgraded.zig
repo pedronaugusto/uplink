@@ -171,7 +171,12 @@ fn drainTunnel(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.
     const u: *Upgraded = @alignCast(@fieldParentPtr("tunnel", w)); // safe: this vtable is installed only on an Upgraded's `tunnel`
     const s = u.carrier.stream;
     const io = u.write_io;
-    s.h2.send(io, s.stream, w.buffered(), false, null) catch |err| return u.tunnelFailed(err);
+    if (w.end != 0) {
+        s.h2.send(io, s.stream, w.buffered(), false, null) catch |err| return u.tunnelFailed(err);
+        w.end = 0;
+        // What has room in the buffer now waits there for more or a flush.
+        if (Io.Writer.countSplat(data, splat) <= w.buffer.len) return 0;
+    }
     var n: usize = 0;
     for (data[0 .. data.len - 1]) |d| {
         s.h2.send(io, s.stream, d, false, null) catch |err| return u.tunnelFailed(err);
@@ -181,7 +186,6 @@ fn drainTunnel(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.
         s.h2.send(io, s.stream, data[data.len - 1], false, null) catch |err| return u.tunnelFailed(err);
         n += data[data.len - 1].len;
     }
-    w.end = 0;
     return n;
 }
 

@@ -62,8 +62,13 @@ pub const DataWriter = struct {
 
     fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
         const dw: *DataWriter = @alignCast(@fieldParentPtr("interface", w)); // safe: this vtable is installed only on a DataWriter's interface
-        try dw.put(w.buffered());
-        w.end = 0;
+        if (w.end != 0) {
+            try dw.put(w.buffered());
+            w.end = 0;
+            // What has room in the buffer now waits there for more, and is no
+            // small frame of its own.
+            if (Io.Writer.countSplat(data, splat) <= w.buffer.len) return 0;
+        }
         var n: usize = 0;
         for (data[0 .. data.len - 1]) |d| {
             try dw.put(d);
@@ -174,7 +179,7 @@ pub fn initStream(run: Run, io: Io, h: *H2, st: *H2.Stream, buffer: BufferPool.B
             .io = io,
             .deadline = deadline,
             .remaining = length,
-            .interface = .{ .vtable = &.{ .drain = DataWriter.drain }, .buffer = buffer },
+            .interface = .{ .vtable = &.{ .drain = DataWriter.drain }, .buffer = buffer[0..H2.frame_data] },
         } },
     };
 }
