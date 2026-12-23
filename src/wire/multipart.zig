@@ -10,6 +10,7 @@
 //! line or its quoted string.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const aegis = @import("aegis");
 const Io = std.Io;
 const fields = @import("fields.zig");
@@ -200,6 +201,11 @@ pub const Reader = struct {
     /// Private: where a part's head is kept.
     head_buffer: []u8,
     state: Parts.Runtime(void) = .init({}),
+    /// Private: how many of `in`'s buffered bytes a search found to be the
+    /// part's data, not handed out yet, and whether its delimiter is what
+    /// follows them.
+    known: usize = 0,
+    delimited: bool = false,
     /// The current part's data.
     interface: Io.Reader,
     /// Private: why the last read failed.
@@ -357,25 +363,31 @@ pub const Reader = struct {
     /// moves the state on.
     fn dataSlice(r: *Reader, limit: usize) ReadError![]const u8 {
         const d = r.delimiter();
-        while (true) {
+        while (r.known == 0) {
+            if (r.delimited) {
+                r.delimited = false;
+                r.in.toss(d.len);
+                _ = r.state.step(.delimiter) catch aegis.assert.never("only a part's data is read");
+                return &.{};
+            }
             const buffered = r.in.buffered();
+            if (builtin.is_test) testing_only.searches += 1;
             if (std.mem.find(u8, buffered, d)) |at| {
-                if (at == 0) {
-                    r.in.toss(d.len);
-                    _ = r.state.step(.delimiter) catch aegis.assert.never("only a part's data is read");
-                    return &.{};
-                }
-                const n = @min(at, limit);
-                return r.take(n);
+                r.known = at;
+                r.delimited = true;
+                continue;
             }
             // No whole delimiter: what cannot start one is data.
-            const keep = d.len - 1;
-            if (buffered.len > keep) return r.take(@min(buffered.len - keep, limit));
+            r.known = buffered.len -| (d.len - 1);
+            if (r.known != 0) break;
             r.in.fillMore() catch |err| return switch (err) {
                 error.EndOfStream => error.Malformed,
                 error.ReadFailed => error.ReadFailed,
             };
         }
+        const n = @min(r.known, limit);
+        r.known -= n;
+        return r.take(n);
     }
 
     fn take(r: *Reader, n: usize) []const u8 {
@@ -396,6 +408,11 @@ pub const Reader = struct {
         return bytes.len;
     }
 };
+
+/// Test builds only: the searches for a delimiter on this thread.
+const testing_only = if (builtin.is_test) struct {
+    threadlocal var searches: usize = 0;
+} else struct {};
 
 /// `form-data; name="…"; filename="…"`, its quoted values unquoted and
 /// their WHATWG escapes undone in place.
@@ -546,6 +563,28 @@ test "a body is read part by part as it arrives, whatever the pieces it comes in
     }
     try testing.expectEqualStrings("AaB03x", boundaryFrom("multipart/form-data; boundary=\"AaB03x\"").?);
     try expect.equal(null, boundaryFrom("text/plain"));
+}
+
+test "a part read in small pieces is searched for its end once" {
+    const data: [16 * 1024]u8 = @splat('x');
+    const body = "--b\r\nContent-Disposition: form-data; name=a\r\n\r\n" ++ data ++
+        "\r\n--b\r\nContent-Disposition: form-data; name=c\r\n\r\nkept\r\n--b--\r\n";
+    var source: Io.Reader = .fixed(body);
+    var head_buf: [128]u8 = undefined;
+    var r: Reader = .init(&source, "b", &head_buf, &.{});
+    _ = (try r.next()).?;
+    testing_only.searches = 0;
+    var piece: [1024]u8 = undefined;
+    for (0..data.len / piece.len) |_| {
+        try r.body().readSliceAll(&piece);
+        try testing.expect(std.mem.allEqual(u8, &piece, 'x'));
+    }
+    try expect.equal(@as(usize, 0), try r.body().readSliceShort(&piece));
+    try expect.equal(@as(usize, 1), testing_only.searches);
+    // Left halfway, the rest of a part is skipped and the next is whole.
+    try testing.expectEqualStrings("c", (try r.next()).?.name);
+    try r.body().readSliceAll(piece[0..2]);
+    try expect.equal(null, try r.next());
 }
 
 test "a part not read is skipped, a preamble ignored, and a body cut short refused" {
