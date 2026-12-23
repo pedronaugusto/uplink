@@ -80,12 +80,12 @@ pub fn serve(f: *const Files, io: Io, request: *Request, response: *Response) an
         const index = f.options.index orelse return Router.plain(io, response, .not_found, "not found\n");
         var joined: [4096]u8 = undefined;
         const index_path = std.mem.print(&joined, "{s}/{s}", .{ relative, index }) catch return Router.plain(io, response, .not_found, "not found\n");
-        return f.serveFile(io, request, response, index_path);
+        return f.serveFile(io, request, response, index_path, null);
     }
     if (f.options.index) |index| if (std.mem.endsWith(u8, path, index) and path.len > index.len and path[path.len - index.len - 1] == '/')
         return redirectTo(io, request, response, "./");
     if (stat.kind != .file or path[path.len - 1] == '/') return Router.plain(io, response, .not_found, "not found\n");
-    return f.serveFile(io, request, response, relative);
+    return f.serveFile(io, request, response, relative, stat);
 }
 
 /// Whether `name` names something under the root, by the rules of this
@@ -123,44 +123,95 @@ fn redirectTo(io: Io, request: *const Request, response: *Response, suffix: []co
 /// A file's modification time to the nanosecond, for its entity tag.
 const Mtime = aegis.units.Instant(.real, .nanosecond, i96);
 
-fn serveFile(f: *const Files, io: Io, request: *Request, response: *Response, relative: []const u8) anyerror!void {
+/// What names one version of a file: its entity tag, and the last whole second
+/// it was modified in, as HTTP dates name it.
+const Version = struct {
+    modified: wire.date.Second,
+    tag: [48]u8 = undefined,
+    tag_len: usize = 0,
+
+    fn of(stat: Io.File.Stat) std.mem.PrintError!Version {
+        // A file a calendar can no longer hold is at its end.
+        var v: Version = .{ .modified = .fromTimestampClamped(stat.mtime, .down) };
+        // The modification time's bits in hex, big-endian: nothing reads them as a time.
+        v.tag_len = (try std.mem.print(&v.tag, "\"{x}-{x}\"", .{ stat.size, &Mtime.fromTimestamp(stat.mtime, .exact).encode(.big) })).len;
+        return v;
+    }
+
+    fn etag(v: *const Version) []const u8 {
+        return v.tag[0..v.tag_len];
+    }
+};
+
+/// What a request's conditions ask for, of the version there is.
+const Verdict = enum { send, failed, not_modified };
+
+/// RFC 9110 §13.2.2, in its order.
+fn judge(h: *const wire.fields.Headers, v: *const Version) Verdict {
+    if (h.get("if-match")) |list| {
+        if (!matchesEtag(list, v.etag(), .strong)) return .failed;
+    } else if (h.get("if-unmodified-since")) |date| {
+        if (wire.date.parse(date)) |since| if (v.modified.compare(since) == .gt) return .failed;
+    }
+    if (h.get("if-none-match")) |list| {
+        if (matchesEtag(list, v.etag(), .weak)) return .not_modified;
+    } else if (h.get("if-modified-since")) |date| {
+        if (wire.date.parse(date)) |since| if (v.modified.compare(since) != .gt) return .not_modified;
+    }
+    return .send;
+}
+
+fn conditional(h: *const wire.fields.Headers) bool {
+    for ([_][]const u8{ "if-none-match", "if-modified-since", "if-match", "if-unmodified-since" }) |name| if (h.get(name) != null) return true;
+    return false;
+}
+
+/// Answer for the version `v` where the request's conditions leave no body to
+/// send, and say whether they did. The fields that describe it are set but on
+/// a 412.
+fn settled(f: *const Files, io: Io, request: *const Request, response: *Response, v: *const Version) anyerror!bool {
+    const verdict = judge(&request.headers, v);
+    if (verdict == .failed) {
+        try precondition(io, response);
+        return true;
+    }
+    var date_buf: [wire.date.formatted_len]u8 = undefined;
+    try response.header("ETag", v.etag());
+    try response.header("Last-Modified", wire.date.format(v.modified, &date_buf));
+    try response.header("Accept-Ranges", "bytes");
+    if (f.options.cache_control) |cc| try response.header("Cache-Control", cc);
+    if (verdict == .send) return false;
+    try notModified(io, response);
+    return true;
+}
+
+/// Send the file at `relative`. `seen` is what is known of it by name, when it
+/// was looked at: enough for an answer without a body, and the file is then
+/// not opened.
+fn serveFile(f: *const Files, io: Io, request: *Request, response: *Response, relative: []const u8, seen: ?Io.File.Stat) anyerror!void {
+    const h = &request.headers;
+    if (seen) |stat| if (conditional(h)) {
+        const v: Version = try .of(stat);
+        if (judge(h, &v) != .send) {
+            _ = try f.settled(io, request, response, &v);
+            return;
+        }
+    };
     const file = f.root.get().openFile(io, relative, .{}) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => return Router.plain(io, response, .not_found, "not found\n"),
     };
     defer file.close(io);
+    // The file opened may not be the one seen: what is said of it is its own.
     const stat = try file.stat(io);
     if (stat.kind != .file) return Router.plain(io, response, .not_found, "not found\n");
     const size = stat.size;
-    // The last whole second, as HTTP dates name it; a file a calendar can
-    // no longer hold is at its end.
-    const modified = wire.date.Second.fromTimestampClamped(stat.mtime, .down);
-    var etag_buf: [48]u8 = undefined;
-    // The modification time's bits in hex, big-endian: nothing reads them as a time.
-    const etag = try std.mem.print(&etag_buf, "\"{x}-{x}\"", .{ size, &Mtime.fromTimestamp(stat.mtime, .exact).encode(.big) });
-    var date_buf: [wire.date.formatted_len]u8 = undefined;
-    const last_modified = wire.date.format(modified, &date_buf);
-
-    // RFC 9110 §13.2.2, in its order.
-    const h = &request.headers;
-    if (h.get("if-match")) |v| {
-        if (!matchesEtag(v, etag, .strong)) return precondition(io, response);
-    } else if (h.get("if-unmodified-since")) |v| {
-        if (wire.date.parse(v)) |since| if (modified.compare(since) == .gt) return precondition(io, response);
-    }
-    try response.header("ETag", etag);
-    try response.header("Last-Modified", last_modified);
-    try response.header("Accept-Ranges", "bytes");
-    if (f.options.cache_control) |cc| try response.header("Cache-Control", cc);
-    if (h.get("if-none-match")) |v| {
-        if (matchesEtag(v, etag, .weak)) return notModified(io, response);
-    } else if (h.get("if-modified-since")) |v| {
-        if (wire.date.parse(v)) |since| if (modified.compare(since) != .gt) return notModified(io, response);
-    }
+    const version: Version = try .of(stat);
+    if (try f.settled(io, request, response, &version)) return;
     const content_type = typeOf(relative);
     var spans: [range.max_ranges]range.Span = undefined;
     const ranges: range.Ranges = if (h.get("range")) |v| ranges: {
-        if (h.get("if-range")) |cond| if (!ifRange(cond, etag, modified)) break :ranges .whole;
+        if (h.get("if-range")) |cond| if (!ifRange(cond, version.etag(), version.modified)) break :ranges .whole;
         break :ranges range.parse(v, size, &spans);
     } else .whole;
     switch (ranges) {

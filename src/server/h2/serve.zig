@@ -245,7 +245,8 @@ fn answer(session: *Session, handler: *Handler, st: *Stream) void {
     if (host == null) return refuse(st, io, context, &response, .bad_request, "host");
     if (too_large) return refuse(st, io, context, &response, .payload_too_large, "body too large");
     if (unreadable) |err| return refuse(st, io, context, &response, .unsupported_media_type, codingRefusal(err));
-    const arrived = Io.Clock.awake.now(io);
+    // For the observer alone.
+    const arrived: Io.Timestamp = if (context.options.observer != null) Io.Clock.awake.now(io) else .zero;
     handler.handle(io, &request, &response) catch |err| {
         if (context.options.observer) |o| o.emit(.{ .failed = .{ .method = head.method.name, .path = target.path, .error_name = @errorName(err), .head_sent = response.headSent() } });
         if (response.headSent()) return ended(st, io, err);
