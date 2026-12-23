@@ -94,10 +94,12 @@ const State = struct {
 
 /// How many connections are kept, and opened.
 pub const Options = struct {
-    /// Idle connections kept for one route; more are closed. A client that
-    /// sends many requests at once to one HTTP/1.1 server should raise it to
-    /// their number, or each burst opens all but these again.
-    max_idle_per_route: u16 = 2,
+    /// Idle HTTP/1.1 connections kept for one route; more are closed. It
+    /// keeps one route from taking all of `max_idle`, which with
+    /// `idle_timeout` bounds what is kept. A client that sends more requests
+    /// than this at once to one server should raise both to their number, or
+    /// each burst opens the rest again, with a handshake each.
+    max_idle_per_route: u16 = 32,
     /// Idle connections kept in all; the oldest is closed for a new one.
     max_idle: u16 = 64,
     /// Connections open to one route at once, idle ones included, at least
@@ -605,6 +607,22 @@ test "the last kept is taken first, a route keeps its cap, and the pool its own"
             try expect.equal(@as(u32, 2), pool.count());
             while (pool.drain(io)) |_| {}
             try expect.equal(@as(u32, 0), pool.count());
+        }
+    }.inSim, .{});
+}
+
+test "a burst's connections to one route are kept for the next, up to half the pool" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            var pool: Pool = .init(testing.allocator, .{});
+            defer pool.deinit(io);
+            var conns: [33]Connection = undefined;
+            for (&conns) |*c| c.route = try Route.init(false, "a", 80, null);
+            for (conns[0..32]) |*c| try expect.equal(Kept{}, pool.keep(io, .{ .h1 = c }));
+            try expect.equal(@as(u32, 32), pool.count());
+            try expect.equal(&conns[0], pool.keep(io, .{ .h1 = &conns[32] }).evicted.?.h1);
+            while (pool.drain(io)) |_| {}
         }
     }.inSim, .{});
 }

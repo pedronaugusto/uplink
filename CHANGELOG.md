@@ -49,6 +49,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The reverse proxy makes a request's URL and fields in a buffer of its client's pool, where each request allocated and freed an arena.
 - A response served from the cache is copied and parsed once, in a pooled buffer, and one from `Cache.Memory` allocates nothing: its head was copied three times and parsed twice, with at least four allocations.
 - The server reads the clock for a request's time only where an observer is told it.
+- `Pool.Options.max_idle_per_route` is 32 by default, where it was 2: a client that sends up to 32 requests at once to one HTTP/1.1 server opens their connections once, where each burst opened all but two again, with a handshake each. `max_idle` (64) and `idle_timeout` (90 s) bound what is kept as before; write `.max_idle_per_route = 2` for the old number.
 
 ### Fixed
 

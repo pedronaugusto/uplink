@@ -179,7 +179,7 @@ the raw connection after a 101 or a `CONNECT`.
 TLS to an `https` proxy, a `CONNECT` tunnel or a SOCKS negotiation, TLS to the
 server. A request to an `http` server through an HTTP proxy goes in absolute
 form instead. The proxy is one, or the one the environment names per request,
-read once per scheme. Idle connections are kept per route, two by default and
+read once per scheme. Idle connections are kept per route, thirty-two by default and
 sixty-four in all, the most recently used taken first; one idle ninety seconds
 is closed rather than used. `max_per_route` limits the connections open to a
 route; past it a request waits, first come first served, for one to come back,
