@@ -30,6 +30,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - An HTTP/2 upload takes fewer socket writes. A body given as bytes sends up to 64 KiB of frames in one write, where each frame of 16 KiB was a write of its own, and a body from a reader or written by the caller goes in whole frames, where a frame of a few hundred bytes followed nearly every full one.
 - Requests sent at once to an HTTP/2 server the client has no connection to share one: the first opens it and the others wait for it, where each opened its own and all were kept.
 - With `Pool.Options.max_per_route` set, a connection that comes free wakes the one request it goes to, not every request waiting on any route.
+- An HTTP/2 answer known whole goes to the socket in one write, its body with its head.
+- A frame on an HTTP/2 connection the server answers wakes the stream it is for, not every stream that waits.
+- An HTTP/2 connection at rest frees the buffers a large answer or upload grew, up to 240 KiB each connection.
 
 ### Fixed
 

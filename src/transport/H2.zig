@@ -1071,5 +1071,7 @@ pub fn finish(h: *H2, io: Io, st: *Stream) void {
         st.* = undefined;
         shared.spare.append(h.ctx.gpa, st) catch h.ctx.gpa.destroy(st);
         h.post(io, &held);
+        const now = held.value();
+        if (now.streams.items.len == 0 and now.outbox.drained()) now.outbox.rest(&h.sending);
     }
 }

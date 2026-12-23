@@ -396,13 +396,9 @@ fn sendWhole(r: *Response, body: []const u8) Error!void {
         const coded = r.compressWhole(io, c, body, out_buffer) orelse break :compressed;
         if (coded.len >= body.len) break :compressed;
         r.declared = coded.len;
-        try r.sendHead(.length, c);
+        try r.sendHeadWith(.length, c, coded);
         r.remaining = 0;
-        if (r.stream) |st| {
-            if (!st.ended) st.writeData(r.socket.io, coded, true) catch |err| return r.failStream(err);
-            r.advance(.finish);
-            return;
-        }
+        if (r.stream != null) return r.advance(.finish);
         if (!r.head_only) r.out().writeAll(coded) catch return r.fail();
         r.advance(.finish);
         r.flushOut() catch return r.fail();
@@ -411,14 +407,12 @@ fn sendWhole(r: *Response, body: []const u8) Error!void {
     if (bodiless(r.status)) {
         if (body.len != 0) return error.BodyNotAllowed;
     } else if (!(r.head_only and body.len == 0 and r.declared != null)) r.declared = body.len;
-    try r.sendHead(.length, null);
+    try r.sendHeadWith(.length, null, body);
     if (r.stream) |st| {
-        if (!st.ended and !r.head_only and body.len != 0) {
-            r.remaining = 0;
-            st.writeData(r.socket.io, body, true) catch |err| return r.failStream(err);
-        } else if (!st.ended) try r.endH2(st);
-        r.advance(.finish);
-        return;
+        // The head took the body along, and ended the stream.
+        r.remaining = 0;
+        if (!st.ended) try r.endH2(st);
+        return r.advance(.finish);
     }
     try r.bodyBytes(&.{body}, 1);
     r.advance(.finish);
@@ -624,12 +618,18 @@ fn framingFor(r: *const Response, want: Framing, streamed: ?Encoder.Coding) Fram
 /// length is known (`declared`), `chunked` while streaming, `none` for a
 /// head alone. `coded` is the coding a whole body was put under.
 fn sendHead(r: *Response, want: Framing, coded: ?Encoder.Coding) Error!void {
+    return r.sendHeadWith(want, coded, "");
+}
+
+/// `sendHead`, on HTTP/2 with `whole` after it in the same write: a body
+/// known whole, which ends the stream. HTTP/1.1's is the caller's to write.
+fn sendHeadWith(r: *Response, want: Framing, coded: ?Encoder.Coding, whole: []const u8) Error!void {
     aegis.assert.invariant(r.state.current() == .open, "r.state.current() == .open");
     // A body streamed under a coding is chunked, whatever its length.
     const streamed = if (want == .chunked) r.coding(r.declared) else null;
     r.framing = r.framingFor(want, streamed);
     if (coded != null or streamed != null) try r.weakenTag();
-    if (r.stream) |st| return r.sendHeadH2(st, streamed, coded);
+    if (r.stream) |st| return r.sendHeadH2(st, streamed, coded, whole);
     const code = @backingInt(r.status);
     if (r.framing == .close) r.closing = true;
     if (r.socket.context.isStopping()) r.closing = true;
@@ -685,7 +685,7 @@ fn weakenTag(r: *Response) Error!void {
 /// The head as HTTP/2 HEADERS: the status and the fields with lower-case
 /// names, those of a connection's own left out; the stream ends with them
 /// when neither a body nor a trailer follows.
-fn sendHeadH2(r: *Response, st: *Session.Stream, streamed: ?Encoder.Coding, coded: ?Encoder.Coding) Error!void {
+fn sendHeadH2(r: *Response, st: *Session.Stream, streamed: ?Encoder.Coding, coded: ?Encoder.Coding, whole: []const u8) Error!void {
     const code = @backingInt(r.status);
     if (streamed) |c| try r.startEncoder(c);
     var list: [max_h2_fields]hpack.Field = undefined;
@@ -715,9 +715,10 @@ fn sendHeadH2(r: *Response, st: *Session.Stream, streamed: ?Encoder.Coding, code
     }
     n = wire.h2.message.appendLines(&list, n, r.fields_buffer[0..r.fields_len]) catch return error.HeadTooLarge;
     const end_stream = r.framing == .none or r.head_only or (r.framing == .length and r.declared.? == 0 and r.trailer_len == 0);
-    st.writeHeaders(r.socket.io, list[0..n], end_stream) catch |err| return r.failStream(err);
-    st.responded = true;
-    r.advance(.head);
+    const written = st.respond(r.socket.io, list[0..n], end_stream, whole);
+    // The head may have gone where the body after it failed.
+    if (st.responded) r.advance(.head);
+    written catch |err| return r.failStream(err);
 }
 
 /// The most fields an HTTP/2 head carries.

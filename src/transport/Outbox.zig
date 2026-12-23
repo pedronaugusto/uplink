@@ -70,6 +70,20 @@ pub fn drained(o: *const Outbox) bool {
     return !o.busy and o.backlog() == 0;
 }
 
+/// What each of the two buffers keeps at rest.
+pub const kept = 16 << 10;
+
+/// Free the buffers a large answer grew, `sending` the sender's: for a
+/// connection at rest with everything written, under its lock.
+pub fn rest(o: *Outbox, sending: *std.ArrayList(u8)) void {
+    aegis.assert.invariant(o.drained(), "o.drained()");
+    const gpa = o.pending.allocator;
+    if (sending.capacity > kept) sending.clearAndFree(gpa);
+    if (o.pending.writer.buffer.len <= kept) return;
+    o.pending.deinit();
+    o.pending = .init(gpa);
+}
+
 /// Hand what is pending to the sender, as `sending`; the sender's last
 /// buffer, emptied, takes new frames from here on.
 fn take(o: *Outbox, sending: *std.ArrayList(u8)) void {
@@ -185,6 +199,23 @@ test "what waits for a peer is over the most it may once it is past it" {
     try testing.expect(!outbox.over());
     try outbox.writer().writeByte('x');
     try testing.expect(outbox.over());
+}
+
+test "an outbox at rest keeps small buffers and frees large ones" {
+    var outbox: Outbox = .init(testing.allocator);
+    defer outbox.deinit();
+    var sending: std.ArrayList(u8) = .empty;
+    defer sending.deinit(testing.allocator);
+    for ([_]usize{ 100, high_water }) |n| {
+        for (0..2) |_| {
+            try outbox.writer().splatByteAll('x', n);
+            outbox.take(&sending);
+            sending.clearRetainingCapacity();
+        }
+        outbox.rest(&sending);
+        try expect.equal(n <= kept, outbox.pending.writer.buffer.len != 0);
+        try expect.equal(n <= kept, sending.capacity != 0);
+    }
 }
 
 test "a failed write drops what was pending and gives the role back" {

@@ -3425,6 +3425,114 @@ test "with no task to spare an HTTP/2 stream's handler reads its body and writes
     }
 }
 
+/// Answers in full: a few bytes, a thousand, or a mebibyte.
+fn inFull(io: Io, request: *Request, response: *Response) anyerror!void {
+    const body: [1 << 20]u8 = comptime @splat('w');
+    const n: usize = if (std.mem.eql(u8, request.path, "/small")) 5 else if (std.mem.eql(u8, request.path, "/thousand")) 1000 else body.len;
+    try response.send(io, body[0..n]);
+}
+
+test "an HTTP/2 answer known whole goes in one write, its head and its body" {
+    // On the system's sockets, as the test above.
+    const base = test_io.io();
+    var writes: Writes = .init(base, .init(0));
+    var serial: Serial = .init(writes.io(), 0);
+    var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(base, .{ .reuse_address = true });
+    defer listener.deinit(base);
+    var client: RawClient = undefined;
+    try client.over(try listener.socket.address.connect(base, .{ .mode = .stream }), .{});
+    const accepted = try listener.accept(base);
+    var server: Server = .init(testing.allocator, .of(inFull), .{ .h2c = .only });
+    defer server.deinit(base);
+    var serving = try base.concurrent(Server.serveConnection, .{ &server, serial.io(), accepted });
+    defer serving.await(base);
+    defer client.close();
+    try expect.equal(@as(usize, 5), (try client.answer(try client.request("GET", "/small", &.{}, true))).len);
+    // The settings' answers are written by the time the next request is.
+    try base.sleep(.fromMilliseconds(20), .awake);
+    writes.state.store(0, .monotonic);
+    try expect.equal(@as(usize, 5), (try client.answer(try client.request("GET", "/small", &.{}, true))).len);
+    try expect.equal(@as(u32, 1), writes.state.load(.monotonic));
+}
+
+test "a window that opens for one HTTP/2 stream wakes that stream, and none of the others waiting" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const h2 = RawClient.h2;
+            const base = test_io.io();
+            var wakes: Wakes = .init(base, .init(0));
+            var seamed: test_io.Seamed = .{};
+            var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(base, .{ .reuse_address = true });
+            defer listener.deinit(base);
+            var client: RawClient = undefined;
+            try client.over(try listener.socket.address.connect(base, .{ .mode = .stream }), .{ .initial_window_size = 0 });
+            const accepted = try listener.accept(base);
+            var server: Server = .init(testing.allocator, .of(inFull), .{ .h2c = .only });
+            defer server.deinit(base);
+            var serving = try base.concurrent(Server.serveConnection, .{ &server, seamed.over(wakes.io()), accepted });
+            defer serving.await(base);
+            defer client.close();
+            // Six answers wait, each with its head gone and its window shut.
+            var first: u31 = 0;
+            for (0..6) |i| {
+                const id = try client.request("GET", "/thousand", &.{}, true);
+                if (i == 0) first = id;
+            }
+            var heads: usize = 0;
+            while (heads != 6) if (try client.next()) |e| {
+                if (e == .headers) heads += 1;
+            };
+            try base.sleep(.fromMilliseconds(20), .awake);
+            wakes.state.store(0, .monotonic);
+            // The first's window opens by ten bytes at a time.
+            const r = &client.reader.interface;
+            r.toss(client.taken);
+            client.taken = 0;
+            const rounds = 20;
+            for (0..rounds) |_| {
+                try client.frame(.window_update, 0, first, &.{ 0, 0, 0, 10 });
+                while (true) {
+                    const head = h2.Head.parse((try r.take(h2.head_len))[0..h2.head_len]);
+                    try r.discardAll(head.len);
+                    if (head.type != .data) continue;
+                    try expect.equal(first, head.stream);
+                    try expect.equal(@as(usize, 10), head.len);
+                    break;
+                }
+            }
+            // The stream and the sending task, and a lock's now and then: eight
+            // and more when every task on the connection wakes.
+            try testing.expect(wakes.state.load(.monotonic) <= 4 * rounds);
+        }
+    }.inSim, .{});
+}
+
+test "an HTTP/2 connection at rest gives back what a large answer took" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            var counting: @import("shakedown").alloc.Counting = .init(gpa);
+            const running = try Running.start(counting.allocator(), .{ .h2c = .alongside_http1 }, .of(inFull));
+            defer running.stop();
+            var client = h2Client(gpa);
+            defer client.deinit(io);
+            var before: usize = 0;
+            for ([_][]const u8{ "/small", "/large" }) |path| {
+                var buf: [64]u8 = undefined;
+                {
+                    var response = try client.send(io, .{ .url = running.url(&buf, path) });
+                    defer response.deinit(io);
+                    _ = try response.reader(io).discardRemaining();
+                }
+                try io.sleep(.fromMilliseconds(20), .awake);
+                if (before == 0) before = counting.live_bytes;
+            }
+            try testing.expect(counting.live_bytes <= before + (32 << 10));
+        }
+    }.inSim, .{});
+}
+
 /// An `Io` that has as many tasks to spare for groups as its state says.
 const Sparing = @import("shakedown").Layer(std.atomic.Value(u32), .{
     .groupConcurrent = struct {

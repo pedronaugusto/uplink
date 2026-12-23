@@ -71,13 +71,11 @@ fn run(context: *Context, handler: *Handler, socket: *Socket, upgrade: ?Upgrade)
     {
         var held = session.shared.acquireUncancelable(io);
         defer held.deinit(io);
-        held.value().closed = true;
-        // What the connection still has to say goes before it closes.
+        // The streams end, and the sending task once what is encoded (a
+        // GOAWAY, say) has gone.
+        session.hangUp(held.value());
         session.stir(held.value());
     }
-    // The streams end, and the sending task once what is encoded (a
-    // GOAWAY, say) has gone.
-    session.changed.broadcast(io);
     // The streams' tasks end with the connection. A cancel that ends the
     // wait is the caller's: it stays asked for at its next cancelation point.
     tasks.await(io) catch io.recancel();
@@ -104,9 +102,7 @@ fn start(session: *Session, upgrade: ?Upgrade) bool {
     if (!shared.conn.checkPreface(preface)) {
         // The connection closes next; a GOAWAY the outbox cannot take for
         // want of memory closes it at once.
-        shared.conn.goaway(Session.out(shared), .protocol_error) catch {
-            shared.closed = true;
-        };
+        shared.conn.goaway(Session.out(shared), .protocol_error) catch session.hangUp(shared);
         session.post(shared);
         return false;
     }
@@ -300,15 +296,12 @@ fn finish(session: *Session, st: *Stream) void {
         // Data the handler left unread: no one will take it, and the
         // connection's window is the other streams' too.
         if (st.recv.len != 0 and !shared.closed) {
-            shared.conn.giveBack(Session.out(shared), null, st.recv.len) catch {
-                shared.closed = true;
-            };
+            shared.conn.giveBack(Session.out(shared), null, st.recv.len) catch session.hangUp(shared);
             session.post(shared);
         }
         session.retire(shared, st);
         session.settle(shared);
     }
-    session.changed.broadcast(io);
 }
 
 /// Why a request's codings were refused, for the observer.

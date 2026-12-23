@@ -561,16 +561,20 @@ the lock, and say so where they are declared.
   reaches it, so frames on a stream this end reset are passed over, their
   data given back to the connection's window. A connection remembers its
   last resets, more than its streams at once, for that.
-- **One lock, one condition, no write under the lock.** Frames are encoded
+- **One lock, a wake for whom it is for, no write under the lock.** Frames are encoded
   into an outbox under the session's lock, the protocol state behind it, and
   one task at a time writes the outbox to the socket with the lock let go:
   on the server a sending task of its own, on the client whichever request
   finds no one writing. An end that held its lock across a socket write
   could not read while the write waited, and two such ends stop each other
   once the socket buffers between them fill. A stream waits for room past a
-  high-water mark; the reading task never waits. A stream waiting for its
-  window, its data or room on the server waits on one condition the reading
-  and sending tasks broadcast.
+  high-water mark; the reading task never waits. On the server a stream
+  waits for its data or its window on a condition of its own, for room or the
+  connection's window on one of the session's, and the sending task on
+  another, signaled when there is something to send; the connection's end
+  wakes them all from one place (`Session.hangUp`). One condition for
+  everything, as it was, woke every waiting stream for each frame read and
+  each read of a body.
 - **The server's reading task gives up a wait, never the socket.** Its reads
   end at a deadline that leaves the socket as it was, looked at again as
   streams open and end while it waits: none of its own while one is open,
