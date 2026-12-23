@@ -26,6 +26,7 @@ const Context = @import("../transport/Context.zig");
 const Observer = @import("../transport/Observer.zig");
 const Pool = @import("../pool/Pool.zig");
 const Body = @import("../transport/Body.zig");
+const collecting = @import("../transport/collect.zig");
 const span = @import("../span.zig");
 const Decoder = @import("../coding/Decoder.zig");
 const Upgraded = @import("Upgraded.zig");
@@ -322,13 +323,25 @@ pub fn upgrade(r: *Response, io: Io) UpgradeError!Upgraded {
     return .{ .ctx = r.ctx, .pool = r.pool, .carrier = .{ .conn = conn } };
 }
 
-/// The whole body, at most `limit` bytes, in `gpa`.
+/// The whole body, at most `limit` bytes, in `gpa`: one allocation where the
+/// head declared its length and nothing coded it, 1 MiB of it before the body
+/// has come.
 pub fn collect(r: *Response, gpa: Allocator, io: Io, limit: Io.Limit) CollectError![]u8 {
-    const rd = r.reader(io);
-    return rd.allocRemaining(gpa, limit) catch |err| switch (err) {
+    const said = if (r.started or r.decoder != null) null else r.unread();
+    return collecting.collect(r.reader(io), gpa, limit, said) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.StreamTooLong => error.StreamTooLong,
         error.ReadFailed => r.failure(),
+    };
+}
+
+/// The length of a body none of which was read; null where the head did not
+/// say.
+fn unread(r: *const Response) ?u64 {
+    if (r.stream) |st| return st.content_length;
+    return switch (r.body.framing) {
+        .length => |n| n,
+        .none, .chunked, .until_close => null,
     };
 }
 

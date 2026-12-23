@@ -7,6 +7,7 @@ test {
     _ = @import("net.zig");
     _ = @import("net/dial_test.zig");
     _ = @import("transport.zig");
+    _ = @import("transport/collect.zig");
     _ = @import("coding.zig");
     _ = @import("pool.zig");
     _ = @import("client.zig");

@@ -1683,6 +1683,48 @@ fn h2Echo(io: Io, request: *Request, response: *Response) anyerror!void {
     try response.send(io, try std.mem.print(&buf, "{t} {s} {s} {d}", .{ request.version, request.method.name, request.path, body.len }));
 }
 
+/// Collects the body, and answers with how many allocations that took and as
+/// many bytes again as came.
+fn collectCounted(io: Io, request: *Request, response: *Response) anyerror!void {
+    var no_resize: @import("shakedown").alloc.NoResize = .init(testing.allocator);
+    var counting: @import("shakedown").alloc.Counting = .init(no_resize.allocator());
+    const gpa = counting.allocator();
+    const body = try request.collect(gpa, io, .limited(1 << 20));
+    defer gpa.free(body);
+    var digits: [20]u8 = undefined;
+    try response.header("X-Allocations", try std.mem.print(&digits, "{d}", .{counting.allocations}));
+    try response.send(io, body);
+}
+
+test "a body of a declared length is collected in one allocation, by the server and by the client" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            const running = try Running.start(testing.allocator, .{ .h2c = .alongside_http1 }, .of(collectCounted));
+            defer running.stop();
+            const sent = try testing.allocator.alloc(u8, 256 << 10);
+            defer testing.allocator.free(sent);
+            hexNoise(sent);
+            var buf: [64]u8 = undefined;
+            for ([_]bool{ false, true }) |h2| {
+                errdefer std.debug.print("HTTP/2: {}\n", .{h2});
+                var client: Client = if (h2) h2Client(testing.allocator) else .init(testing.allocator, .{});
+                defer client.deinit(io);
+                var response = try client.send(io, .{ .method = .post, .url = running.url(&buf, "/"), .body = .{ .bytes = sent } });
+                defer response.deinit(io);
+                try testing.expectEqualStrings("1", response.headers.get("x-allocations").?);
+                var no_resize: @import("shakedown").alloc.NoResize = .init(testing.allocator);
+                var counting: @import("shakedown").alloc.Counting = .init(no_resize.allocator());
+                const gpa = counting.allocator();
+                const back = try response.collect(gpa, io, .limited(1 << 20));
+                defer gpa.free(back);
+                try testing.expect(std.mem.eql(u8, sent, back));
+                try expect.equal(@as(u64, 1), counting.allocations);
+            }
+        }
+    }.inSim, .{});
+}
+
 fn h2Client(gpa: std.mem.Allocator) Client {
     return .init(gpa, .{ .http2 = .prior_knowledge });
 }

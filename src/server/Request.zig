@@ -15,6 +15,7 @@ const fields = wire.fields;
 const Method = wire.Method;
 const Version = wire.Version;
 const Body = @import("../transport/Body.zig");
+const collecting = @import("../transport/collect.zig");
 const BufferPool = @import("../transport/BufferPool.zig");
 const Decoder = @import("../coding/Decoder.zig");
 const Socket = @import("Socket.zig");
@@ -229,9 +230,12 @@ fn open(r: *Request, io: Io, decode: bool) *Io.Reader {
     return r.decoded orelse raw;
 }
 
-/// The whole body, at most `limit` bytes, in `gpa`.
+/// The whole body, at most `limit` bytes, in `gpa`: one allocation where the
+/// head declared its length, 1 MiB of it before the body has come.
 pub fn collect(r: *Request, gpa: Allocator, io: Io, limit: Io.Limit) CollectError![]u8 {
-    return r.reader(io).allocRemaining(gpa, limit) catch |err| switch (err) {
+    // The length declared is the body's as it is sent, and all of it.
+    const said = if (r.started or r.decoder != null) null else r.length();
+    return collecting.collect(r.reader(io), gpa, limit, said) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.StreamTooLong => error.StreamTooLong,
         error.ReadFailed => r.failure(),
