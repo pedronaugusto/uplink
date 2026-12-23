@@ -35,6 +35,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - An HTTP/2 connection at rest frees the buffers a large answer or upload grew, up to 240 KiB each connection.
 - A file, or any response body whose length was declared and is more than 4 KiB, goes in steps of up to 72 KiB: 15 reads and writes for each MiB in place of 256 reads and some 52 writes. A download under way holds the larger buffer.
 - `ReverseProxy` writes a body of no declared length on as much at a time as came from the upstream, where it flushed after every 4 KiB. A piece still goes on before the proxy waits for the next.
+- `Cache.Disk` writes a 304's new head to a small file beside the variant, where it copied the whole stored body and synced it, and evicts without a directory sync per file. Files stored before are read as they were.
 
 ### Fixed
 

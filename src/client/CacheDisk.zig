@@ -7,7 +7,8 @@
 //! length. It is written through airlock: under a temp name, then synced
 //! and renamed over the variant it replaces, the directory synced after,
 //! so a crash leaves the old variant or the whole new one, never a torn
-//! one. The index is held in memory and rebuilt from the directory's names
+//! one. A head brought up to date by a 304 goes in a small file beside the
+//! variant's, which is not written again (`HeadFile`). The index is held in memory and rebuilt from the directory's names
 //! at `open`, newest first by the time each file was written; temps a
 //! crash left go then.
 //!
@@ -72,15 +73,18 @@ pub fn open(gpa: Allocator, io: Io, dir: Io.Dir, options: Options) OpenError!Dis
     const Found = struct { name: Name, size: Size, written: Io.Timestamp };
     var found: std.ArrayList(Found) = .empty;
     defer found.deinit(gpa);
+    var heads: std.ArrayList(Found) = .empty;
+    defer heads.deinit(gpa);
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
         if (entry.kind != .file) continue;
-        const name = Name.parse(entry.name) orelse continue;
+        const is_head = std.mem.endsWith(u8, entry.name, HeadFile.suffix);
+        const name = Name.parse(if (is_head) entry.name[0 .. entry.name.len - HeadFile.suffix.len] else entry.name) orelse continue;
         const stat = dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch |err| switch (err) {
             error.FileNotFound => continue,
             else => |e| return e,
         };
-        try found.append(gpa, .{ .name = name, .size = .fromRaw(stat.size), .written = stat.mtime });
+        try (if (is_head) &heads else &found).append(gpa, .{ .name = name, .size = .fromRaw(stat.size), .written = stat.mtime });
     }
     // Oldest first: each goes in front of its key's variants, and at the
     // used end of the order, so the newest ends first and last to go.
@@ -90,6 +94,15 @@ pub fn open(gpa: Allocator, io: Io, dir: Io.Dir, options: Options) OpenError!Dis
         }
     }.older);
     for (found.items) |f| _ = try insert(gpa, &index, f.name, f.size);
+    for (heads.items) |h| {
+        if (find(&index, h.name)) |r| {
+            try index.setHead(r, h.size);
+        } else dir.deleteFile(io, &HeadFile.nameOf(h.name)) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            // glint-ignore: Z026 -- a head whose variant is gone says nothing to anyone, and the next open tries again
+            else => {},
+        };
+    }
     return .{ .gpa = gpa, .dir = .of(dir), .options = options, .state = .init(index) };
 }
 
@@ -156,12 +169,25 @@ const State = struct {
     /// Least recently used first.
     order: std.DoublyLinkedList = .{},
     bytes: Size = .fromRaw(0),
+
+    /// `r`'s head file takes `size` bytes from here on.
+    fn setHead(s: *State, r: *Record, size: Size) error{Overflow}!void {
+        const grown = r.size.add(size) catch return error.Overflow;
+        const total = s.bytes.add(size) catch return error.Overflow;
+        // Both sums hold the head file's bytes before, which go.
+        r.size = grown.sub(r.head) catch return error.Overflow;
+        s.bytes = total.sub(r.head) catch return error.Overflow;
+        r.head = size;
+    }
 };
 
-/// The index's record of a variant's file.
+/// The index's record of a variant's files.
 const Record = struct {
     name: Name,
+    /// What its files take.
     size: Size,
+    /// What its head file takes of that; zero with none.
+    head: Size = .fromRaw(0),
     next: ?*Record = null,
     node: std.DoublyLinkedList.Node = .{},
 };
@@ -174,6 +200,8 @@ const Held = struct {
     framing: Framing,
     /// The key, the values and the head, one allocation.
     text: []u8,
+    /// The head file as read, when there is one that is this variant's.
+    newer: []u8 = &.{},
 };
 
 /// A variant being written, until its commit or abort.
@@ -302,6 +330,64 @@ const Framing = struct {
     }
 };
 
+/// A variant's head and times after a 304, in a file of its own beside the
+/// variant's: the body is not written again to change them.
+///
+/// It names the variant it is for by a digest of all but the body, and ends
+/// with a digest of its own bytes. One that is torn, or was written for the
+/// variant's file before this one, is passed over and the variant's own head
+/// stands, as it does when the 304 never came. So it needs no sync: what a
+/// power cut can take is a head's freshness, not a variant.
+const HeadFile = struct {
+    const suffix = ".head";
+    const magic = "uplinkh1";
+    /// magic, the variant's digest, requested, received.
+    const header_len = magic.len + @sizeOf(Name.Hash) + 8 + 8;
+    const overhead = header_len + @sizeOf(Name.Hash);
+
+    fn nameOf(name: Name) [Name.text_len + suffix.len]u8 {
+        return name.text() ++ suffix.*;
+    }
+
+    /// What tells the variant with `framing` and `text`, its key, values and
+    /// head, from another under its name.
+    fn variantOf(framing: Framing, text: []const u8) Name.Hash {
+        var h: Sha256 = .init(.{});
+        for ([_]u64{ @bitCast(framing.requested), @bitCast(framing.received), framing.key_len, framing.vary_len, framing.head_len, framing.body.raw() }) |n| {
+            h.update(&std.mem.toBytes(std.mem.nativeToLittle(u64, n)));
+        }
+        h.update(text);
+        return h.finalResult()[0..@sizeOf(Name.Hash)].*;
+    }
+
+    fn write(gpa: Allocator, variant: Name.Hash, meta: Meta, head: []const u8) Allocator.Error![]u8 {
+        const out = try gpa.alloc(u8, overhead + head.len);
+        out[0..magic.len].* = magic.*;
+        out[magic.len..][0..variant.len].* = variant;
+        std.mem.writeInt(i64, out[magic.len + variant.len ..][0..8], meta.requested.raw(), .little);
+        std.mem.writeInt(i64, out[magic.len + variant.len + 8 ..][0..8], meta.received.raw(), .little);
+        @memcpy(out[header_len..][0..head.len], head);
+        out[header_len + head.len ..][0..@sizeOf(Name.Hash)].* = Name.hash(out[0 .. header_len + head.len]);
+        return out;
+    }
+
+    const Newer = struct { requested: i64, received: i64, head: []const u8 };
+
+    /// What `raw` says for `variant`, or null when it is not that variant's.
+    fn parse(variant: Name.Hash, raw: []const u8) ?Newer {
+        if (raw.len < overhead) return null;
+        const said = raw[0 .. raw.len - @sizeOf(Name.Hash)];
+        if (!std.mem.eql(u8, raw[said.len..], &Name.hash(said))) return null;
+        if (!std.mem.eql(u8, raw[0..magic.len], magic)) return null;
+        if (!std.mem.eql(u8, raw[magic.len..][0..variant.len], &variant)) return null;
+        return .{
+            .requested = std.mem.readInt(i64, raw[magic.len + variant.len ..][0..8], .little),
+            .received = std.mem.readInt(i64, raw[magic.len + variant.len + 8 ..][0..8], .little),
+            .head = said[header_len..],
+        };
+    }
+};
+
 /// The bytes a variant of `key`, `vary` and `head` takes besides its body,
 /// or null when they are longer than a store keeps.
 fn framingOf(key: []const u8, vary: []const u8, head: []const u8) ?Size {
@@ -367,19 +453,34 @@ fn freeIndex(gpa: Allocator, s: *State) void {
     s.keys.deinit(gpa);
 }
 
-/// Removes a variant's file. Already gone is what was asked.
-fn unlinkFile(d: *Disk, io: Io, name: Name) Error!void {
-    const text = name.text();
-    _ = airlock.remove(io, d.dir.get(), &text, .{ .sync = .{ .level = d.options.level, .blocking = d.options.blocking } }) catch |err| return switch (err) {
+/// Removes a variant's file, and its head file when it has one, with no sync:
+/// a removal that does not last leaves files the next `open` counts again.
+/// Already gone is what was asked.
+fn unlinkFiles(d: *Disk, io: Io, name: Name, has_head: bool) Error!void {
+    try d.unlink(io, &name.text());
+    // Nothing without its variant, so it goes second.
+    if (has_head) try d.unlink(io, &HeadFile.nameOf(name));
+}
+
+fn unlink(d: *Disk, io: Io, file_name: []const u8) Error!void {
+    _ = airlock.remove(io, d.dir.get(), file_name, .{ .sync = .{ .level = .none } }) catch |err| return switch (err) {
         error.FileNotFound => {},
         error.Canceled => error.Canceled,
         else => error.StoreFailed,
     };
 }
 
+/// Makes the removals before it last, as `Options.level` says: what must not
+/// come back after a power cut.
+fn syncRemoved(d: *Disk, io: Io) Error!void {
+    if (@backingInt(d.options.level) < @backingInt(airlock.Level.data)) return;
+    _ = airlock.syncDir(io, d.dir.get(), .{ .level = d.options.level, .blocking = d.options.blocking }) catch |err| return ioError(err);
+}
+
 fn lookup(iface: *Store, io: Io, key: []const u8, out: []Entry) Error!usize {
     const d = of(iface);
     var names: [Cache.max_variants]Name = undefined;
+    var has_head: [Cache.max_variants]bool = undefined;
     var count: usize = 0;
     {
         var held = d.state.acquireUncancelable(io);
@@ -391,14 +492,15 @@ fn lookup(iface: *Store, io: Io, key: []const u8, out: []Entry) Error!usize {
             s.order.remove(&at.node);
             s.order.append(&at.node);
             names[count] = at.name;
+            has_head[count] = at.head.raw() != 0;
             count += 1;
         }
     }
     var n: usize = 0;
     errdefer for (out[0..n]) |*e| release(iface, io, e);
-    for (names[0..count]) |name| {
+    for (names[0..count], has_head[0..count]) |name, newer| {
         // Evicted since the index was read: no longer stored.
-        out[n] = (try d.read(io, key, name)) orelse continue;
+        out[n] = (try d.read(io, key, name, newer)) orelse continue;
         n += 1;
     }
     return n;
@@ -406,7 +508,7 @@ fn lookup(iface: *Store, io: Io, key: []const u8, out: []Entry) Error!usize {
 
 /// The variant `name` of `key`, open; null when its file is gone. A file
 /// that is not one fails the lookup by name and is removed.
-fn read(d: *Disk, io: Io, key: []const u8, name: Name) Error!?Entry {
+fn read(d: *Disk, io: Io, key: []const u8, name: Name, has_head: bool) Error!?Entry {
     const text_name = name.text();
     var file: aegis.own.File = .init(d.dir.get().openFile(io, &text_name, .{}) catch |err| return switch (err) {
         error.FileNotFound => null,
@@ -431,14 +533,27 @@ fn read(d: *Disk, io: Io, key: []const u8, name: Name) Error!?Entry {
         try d.forget(io, name);
         return error.StoreFailed;
     }
-    held.* = .{ .handle = .{ .store = &d.storing }, .file = undefined, .framing = framing, .text = text };
+    const raw = if (has_head) try d.readHead(io, name) else &.{};
+    held.* = .{ .handle = .{ .store = &d.storing }, .file = undefined, .framing = framing, .text = text, .newer = raw };
     file.moveInto(&held.file);
     const open_file = held.file.borrow().*;
+    const own: HeadFile.Newer = .{ .requested = framing.requested, .received = framing.received, .head = text[framing.key_len + framing.vary_len ..] };
+    const last = if (raw.len != 0) HeadFile.parse(HeadFile.variantOf(framing, text), raw) orelse own else own;
     return .{
         .handle = &held.handle,
-        .meta = .{ .requested = .fromRaw(framing.requested), .received = .fromRaw(framing.received), .vary = text[framing.key_len..][0..framing.vary_len] },
-        .head = text[framing.key_len + framing.vary_len ..],
+        .meta = .{ .requested = .fromRaw(last.requested), .received = .fromRaw(last.received), .vary = text[framing.key_len..][0..framing.vary_len] },
+        .head = last.head,
         .body = .{ .file = .{ .file = .of(open_file), .offset = framing.bodyOffset(), .length = framing.body.raw() } },
+    };
+}
+
+/// The head file of `name` as it is, empty where it cannot be read or is
+/// longer than a store keeps: the variant's own head then stands.
+fn readHead(d: *Disk, io: Io, name: Name) error{ OutOfMemory, Canceled }![]u8 {
+    return d.dir.get().readFileAlloc(io, &HeadFile.nameOf(name), d.gpa, .limited(HeadFile.overhead + layout.max_text)) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Canceled => error.Canceled,
+        else => &.{},
     };
 }
 
@@ -457,12 +572,17 @@ fn frame(d: *Disk, io: Io, file: Io.File, key: []const u8) (Error || Framing.Not
 /// was not a variant of the key it was asked for. A removal that fails
 /// leaves a file the next `open` counts and finds again.
 fn forget(d: *Disk, io: Io, name: Name) Error!void {
+    var has_head = false;
     {
         var held = d.state.acquireUncancelable(io);
         defer held.deinit(io);
-        if (find(held.value(), name)) |r| d.drop(held.value(), r);
+        if (find(held.value(), name)) |r| {
+            has_head = r.head.raw() != 0;
+            d.drop(held.value(), r);
+        }
     }
-    try d.unlinkFile(io, name);
+    try d.unlinkFiles(io, name, has_head);
+    try d.syncRemoved(io);
 }
 
 fn readAt(io: Io, file: Io.File, buffer: []u8, offset: u64) Error!void {
@@ -480,6 +600,7 @@ fn release(iface: *Store, io: Io, entry: *const Entry) void {
     const held = d.heldOf(entry.handle);
     held.file.deinit(io);
     d.gpa.free(held.text);
+    d.gpa.free(held.newer);
     d.gpa.destroy(held);
 }
 
@@ -538,35 +659,48 @@ fn commit(iface: *Store, io: Io, writing: Writing) Error!void {
 }
 
 /// Puts the variant `name`, of `size` bytes and just written, in the index
-/// in place of the one with its name, then evicts until the store fits.
+/// in place of the one with its name, whose head file goes, then evicts until
+/// the store fits.
 fn account(d: *Disk, io: Io, name: Name, size: Size) Error!void {
-    var evicted: std.ArrayList(Name) = .empty;
+    var evicted: std.ArrayList(Evicted) = .empty;
     defer evicted.deinit(d.gpa);
+    var had_head = false;
     {
         var held = d.state.acquireUncancelable(io);
         defer held.deinit(io);
         const s = held.value();
-        if (find(s, name)) |old| d.drop(s, old);
+        if (find(s, name)) |old| {
+            had_head = old.head.raw() != 0;
+            d.drop(s, old);
+        }
         _ = insert(d.gpa, s, name, size) catch |err| {
             // Stored but not indexed: it would never be counted, so it goes. A
             // removal that fails fails the commit by its own cause, and leaves a
             // file the next `open` counts.
-            try d.unlinkFile(io, name);
+            try d.unlinkFiles(io, name, had_head);
             return switch (err) {
                 error.OutOfMemory => error.OutOfMemory,
                 error.Overflow => error.StoreFailed,
             };
         };
-        while (s.bytes.compare(d.options.max_bytes) == .gt) {
-            const node = s.order.first orelse break;
-            const r: *Record = @fieldParentPtr("node", node);
-            try evicted.append(d.gpa, r.name);
-            d.drop(s, r);
-        }
+        try d.evict(s, &evicted);
     }
-    // Out of the index already: a failed removal leaves a file the next
-    // `open` counts again.
-    for (evicted.items) |e| try d.unlinkFile(io, e);
+    if (had_head) try d.unlink(io, &HeadFile.nameOf(name));
+    for (evicted.items) |e| try d.unlinkFiles(io, e.name, e.has_head);
+}
+
+/// A variant taken out of the index, its files still to be removed.
+const Evicted = struct { name: Name, has_head: bool };
+
+/// Takes the least recently used variants out of the index until the store
+/// fits, into `out`.
+fn evict(d: *Disk, s: *State, out: *std.ArrayList(Evicted)) Allocator.Error!void {
+    while (s.bytes.compare(d.options.max_bytes) == .gt) {
+        const node = s.order.first orelse break;
+        const r: *Record = @fieldParentPtr("node", node);
+        try out.append(d.gpa, .{ .name = r.name, .has_head = r.head.raw() != 0 });
+        d.drop(s, r);
+    }
 }
 
 fn finish(d: *Disk, io: Io, w: *Written) void {
@@ -583,9 +717,45 @@ fn abort(iface: *Store, io: Io, writing: Writing) void {
 fn update(iface: *Store, io: Io, entry: *const Entry, meta: Meta, head: []const u8) Error!void {
     const d = of(iface);
     const held = d.heldOf(entry.handle);
+    const f = held.framing;
+    const key = held.text[0..f.key_len];
+    const vary = held.text[f.key_len..][0..f.vary_len];
+    if (!std.mem.eql(u8, vary, meta.vary)) return d.rewrite(io, held, meta, head);
+    if (framingOf(key, vary, head) == null) return error.StoreFailed;
+    const size: Size = .fromRaw(HeadFile.overhead + head.len);
+    const variant = (framingOf(key, vary, held.text[f.key_len + f.vary_len ..]) orelse return error.StoreFailed).add(f.body) catch return error.StoreFailed;
+    // The new head made it larger than the whole store: it cannot stay.
+    if (!fits(variant, size, d.options.max_bytes)) return error.StoreFailed;
+    const name: Name = .{ .key = Name.hash(key), .vary = Name.hash(vary) };
+    const text = try HeadFile.write(d.gpa, HeadFile.variantOf(f, held.text), meta, head);
+    defer d.gpa.free(text);
+    _ = airlock.writeFile(io, d.dir.get(), &HeadFile.nameOf(name), text, .{
+        .create = .{ .temp = .{ .random = temp_prefix } },
+        .commit = .{ .level = .none },
+    }) catch |err| return ioError(err);
+
+    var evicted: std.ArrayList(Evicted) = .empty;
+    defer evicted.deinit(d.gpa);
+    const stored = stored: {
+        var state = d.state.acquireUncancelable(io);
+        defer state.deinit(io);
+        const s = state.value();
+        const r = find(s, name) orelse break :stored false;
+        s.setHead(r, size) catch return error.StoreFailed;
+        try d.evict(s, &evicted);
+        break :stored true;
+    };
+    // Evicted or removed while it was held: nothing is left to head.
+    if (!stored) try d.unlink(io, &HeadFile.nameOf(name));
+    for (evicted.items) |e| try d.unlinkFiles(io, e.name, e.has_head);
+}
+
+/// `update` with other `Vary` values, which are another variant's name: the
+/// variant written again whole, its body copied from the file this holder has
+/// open.
+fn rewrite(d: *Disk, io: Io, held: *Held, meta: Meta, head: []const u8) Error!void {
+    const iface = &d.storing;
     const key = held.text[0..held.framing.key_len];
-    // The variant written again with its new head, its body copied from
-    // the file this holder has open.
     const writing = (try begin(iface, io, key, meta, head)) orelse return error.StoreFailed;
     const w = d.writtenOf(writing.handle);
     // The new head made it larger than the whole store: it cannot stay.
@@ -619,16 +789,17 @@ fn copyBody(io: Io, held: *Held, w: *Written) Error!void {
 
 fn remove(iface: *Store, io: Io, key: []const u8) Error!void {
     const d = of(iface);
-    var names: std.ArrayList(Name) = .empty;
+    var names: std.ArrayList(Evicted) = .empty;
     defer names.deinit(d.gpa);
     {
         var held = d.state.acquireUncancelable(io);
         defer held.deinit(io);
         const s = held.value();
         while (s.keys.get(Name.hash(key))) |r| {
-            try names.append(d.gpa, r.name);
+            try names.append(d.gpa, .{ .name = r.name, .has_head = r.head.raw() != 0 });
             d.drop(s, r);
         }
     }
-    for (names.items) |n| try d.unlinkFile(io, n);
+    for (names.items) |n| try d.unlinkFiles(io, n.name, n.has_head);
+    if (names.items.len != 0) try d.syncRemoved(io);
 }

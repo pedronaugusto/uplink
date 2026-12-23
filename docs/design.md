@@ -759,7 +759,13 @@ point. The shape is in the README; what the design depends on is:
   lengths, the key, the values, the head, the body as it came and a trailer
   with the body's length. airlock writes it under a temp name and renames it
   over the variant it replaces, the directory synced after (`Options.level`),
-  so a crash leaves the old variant or the whole new one. The index (sizes,
+  so a crash leaves the old variant or the whole new one. A 304 changes a
+  variant's head and times and nothing else, so they go in a small head file
+  beside it and its body is not written again. That file names its variant by a
+  digest and ends with one of its own bytes: a torn or stray one is passed over
+  and the variant's own head stands, so it is written without a sync. Evicting
+  syncs nothing either: a file that comes back is counted at the next `open`.
+  The index (sizes,
   least recently used order) is held in memory and rebuilt from the
   directory's names at `open`, newest first by write time; a crash's temps go
   then. What a file says is read once, at one boundary (`Framing.parse`), and

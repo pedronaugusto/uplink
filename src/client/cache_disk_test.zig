@@ -7,6 +7,7 @@ const Io = std.Io;
 const testing = std.testing;
 const expect = @import("shakedown").expect;
 const test_io = @import("../testing/io.zig");
+const airlock = @import("airlock");
 const Cache = @import("Cache.zig");
 
 const head = "HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\n";
@@ -39,6 +40,18 @@ fn files(io: Io, dir: Io.Dir) !usize {
     while (try it.next(io)) |_| n += 1;
     return n;
 }
+
+/// Counts the syncs a store asks for, and makes them.
+const Syncs = struct {
+    blocking: airlock.Blocking = .{ .run = run },
+    n: u32 = 0,
+
+    fn run(self: *airlock.Blocking, _: Io, job: *airlock.Blocking.Job) Io.Cancelable!void {
+        const s: *Syncs = @alignCast(@fieldParentPtr("blocking", self));
+        s.n += 1;
+        job.execute();
+    }
+};
 
 test "a variant outlives its store: a second open finds it, its head, times and body" {
     const io = test_io.io();
@@ -147,21 +160,110 @@ test "a 304's head replaces a held variant's, its body kept" {
     defer tmp.cleanup();
     var disk: Cache.Disk = try .open(testing.allocator, io, tmp.dir, .{ .max_bytes = .literal("1MiB") });
     defer disk.deinit(io);
-    const store = disk.store();
+    var store = disk.store();
     try put(store, io, "k", "", "body");
     var out: [Cache.max_variants]Cache.Entry = undefined;
     try expect.equal(@as(usize, 1), try store.lookup(io, "k", &out));
     const newer = "HTTP/1.1 200 OK\r\nCache-Control: max-age=600\r\nX-Checked: yes\r\n";
     try store.update(io, &out[0], .{ .requested = .fromRaw(1_800_000_000), .received = .fromRaw(1_800_000_001), .vary = "" }, newer);
     store.release(io, &out[0]);
+    const taken = disk.bytes(io);
+    // The store that wrote it finds it, and so does the next to open.
+    for (0..2) |_| {
+        try expect.equal(@as(usize, 1), try store.lookup(io, "k", &out));
+        {
+            defer store.release(io, &out[0]);
+            try testing.expectEqualStrings(newer, out[0].head);
+            try expect.equal(@as(i64, 1_800_000_001), out[0].meta.received.raw());
+            const body = try bodyOf(io, out[0]);
+            defer testing.allocator.free(body);
+            try testing.expectEqualStrings("body", body);
+        }
+        try expect.equal(@as(usize, 2), try files(io, tmp.dir));
+        disk.deinit(io);
+        disk = try .open(testing.allocator, io, tmp.dir, .{ .max_bytes = .literal("1MiB") });
+        store = disk.store();
+        try testing.expect(taken.eql(disk.bytes(io)));
+    }
+    // A variant stored anew has its own head, and the old one's file goes.
+    try put(store, io, "k", "", "other");
+    try expect.equal(@as(usize, 1), try files(io, tmp.dir));
+    try expect.equal(@as(usize, 1), try store.lookup(io, "k", &out));
+    try testing.expectEqualStrings(head, out[0].head);
+    store.release(io, &out[0]);
+    try store.remove(io, "k");
+    try expect.equal(@as(u64, 0), disk.bytes(io).raw());
+}
+
+test "a 304 writes no body again and syncs nothing, and a head file that is torn or another's is passed over" {
+    const io = test_io.io();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var syncs: Syncs = .{};
+    var disk: Cache.Disk = try .open(testing.allocator, io, tmp.dir, .{ .max_bytes = .literal("1MiB"), .blocking = &syncs.blocking });
+    defer disk.deinit(io);
+    const store = disk.store();
+    try put(store, io, "k", "", "body");
+    var name_buf: [128]u8 = undefined;
+    const name = blk: {
+        var it = tmp.dir.iterate();
+        break :blk try std.mem.print(&name_buf, "{s}", .{(try it.next(io)).?.name});
+    };
+    const before = try tmp.dir.statFile(io, name, .{});
+    const newer = "HTTP/1.1 200 OK\r\nCache-Control: max-age=600\r\n";
+    var out: [Cache.max_variants]Cache.Entry = undefined;
+    try expect.equal(@as(usize, 1), try store.lookup(io, "k", &out));
+    syncs.n = 0;
+    try store.update(io, &out[0], meta(""), newer);
+    store.release(io, &out[0]);
+    try expect.equal(@as(u32, 0), syncs.n);
+    // The variant's file is the one that was there.
+    try expect.equal(before.inode, (try tmp.dir.statFile(io, name, .{})).inode);
+
+    var head_buf: [136]u8 = undefined;
+    const head_name = try std.mem.print(&head_buf, "{s}.head", .{name});
+    const whole = try tmp.dir.readFileAlloc(io, head_name, testing.allocator, .limited(1 << 10));
+    defer testing.allocator.free(whole);
+    for (0..whole.len + 1) |n| {
+        try tmp.dir.writeFile(io, .{ .sub_path = head_name, .data = whole[0..n] });
+        try expect.equal(@as(usize, 1), try store.lookup(io, "k", &out));
+        defer store.release(io, &out[0]);
+        try testing.expectEqualStrings(if (n == whole.len) newer else head, out[0].head);
+    }
+    // Written for the variant before this one.
+    try put(store, io, "k", "", "longer body");
+    try expect.equal(@as(usize, 1), try store.lookup(io, "k", &out));
+    try store.update(io, &out[0], meta(""), newer);
+    store.release(io, &out[0]);
+    try tmp.dir.writeFile(io, .{ .sub_path = head_name, .data = whole });
     try expect.equal(@as(usize, 1), try store.lookup(io, "k", &out));
     defer store.release(io, &out[0]);
-    try testing.expectEqualStrings(newer, out[0].head);
-    try expect.equal(@as(i64, 1_800_000_001), out[0].meta.received.raw());
-    const body = try bodyOf(io, out[0]);
-    defer testing.allocator.free(body);
-    try testing.expectEqualStrings("body", body);
+    try testing.expectEqualStrings(head, out[0].head);
+}
+
+test "evicting syncs nothing, and removing a key's variants syncs the directory once" {
+    const io = test_io.io();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var syncs: Syncs = .{};
+    var disk: Cache.Disk = try .open(testing.allocator, io, tmp.dir, .{ .max_bytes = .literal("16KiB"), .blocking = &syncs.blocking });
+    defer disk.deinit(io);
+    const store = disk.store();
+    try put(store, io, "0", "", "small");
+    const a_store = syncs.n;
+    try testing.expect(a_store != 0);
+    var key_buf: [4]u8 = undefined;
+    for (1..50) |i| try put(store, io, try std.mem.print(&key_buf, "{d}", .{i}), "", "small");
+    syncs.n = 0;
+    const most: [(16 << 10) - 200]u8 = @splat('m');
+    try put(store, io, "large", "", &most);
     try expect.equal(@as(usize, 1), try files(io, tmp.dir));
+    try expect.equal(a_store, syncs.n);
+
+    for ([_][]const u8{ "a", "b", "c" }) |vary| try put(store, io, "k", vary, "small");
+    syncs.n = 0;
+    try store.remove(io, "k");
+    try expect.equal(@as(u32, 1), syncs.n);
 }
 
 test "a file that is not a variant is never served: the lookup fails by name and the file goes" {
