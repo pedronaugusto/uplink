@@ -274,9 +274,7 @@ pub fn acquire(run: *Run, io: Io, r: Context.Route) Error!Lease {
     const d = run.diagnostics();
     while (true) {
         var waited = false;
-        if (c.pool.options.max_per_route != null) if (d) |x| {
-            x.stage = .wait;
-        };
+        if (d) |x| x.stage = .wait;
         const got = c.pool.acquire(io, &r, run.deadline, &waited) catch |err| return switch (err) {
             error.TimedOut => {
                 if (d) |x| x.timeout = .deadline;
@@ -320,7 +318,10 @@ pub fn acquire(run: *Run, io: Io, r: Context.Route) Error!Lease {
                 if (c.context.observer) |o| o.emit(.{ .reused = .{ .host = r.host(), .port = r.port } });
                 return .{ .kind = .{ .h1 = conn }, .reused = true };
             },
-            .open => {
+            .open, .dial => {
+                // Others wait for a dial's connection, whatever becomes of it.
+                const dial = got == .dial;
+                errdefer if (dial) c.pool.dialed(io, &r, .failed);
                 const options: Connection.OpenOptions = .{ .diagnostics = d, .deadline = run.deadline };
                 const opened = if (H2Tunnel.serves(r)) H2Tunnel.open(&c.context, io, r, options) else Connection.open(&c.context, io, r, options);
                 const conn = opened catch |err| {
@@ -331,16 +332,22 @@ pub fn acquire(run: *Run, io: Io, r: Context.Route) Error!Lease {
                     };
                 };
                 _ = c.context.counters.in_use.fetchAddWrapping(.fromRaw(1), .monotonic);
-                if (!conn.speaksH2()) return .{ .kind = .{ .h1 = conn }, .reused = false };
-                return .{ .kind = .{ .h2 = try run.multiplex(io, conn) }, .reused = false };
+                if (!conn.speaksH2()) {
+                    if (dial) c.pool.dialed(io, &r, .http1);
+                    return .{ .kind = .{ .h1 = conn }, .reused = false };
+                }
+                const lease = try run.multiplex(io, conn);
+                if (dial) c.pool.dialed(io, &r, .http2);
+                return lease;
             },
         }
     }
 }
 
 /// Speak HTTP/2 on `conn`, just opened, and share it with the route's
-/// other exchanges.
-fn multiplex(run: *Run, io: Io, conn: *Connection) Error!*H2 {
+/// other exchanges; or, when another exchange's dial was first and its
+/// connection has room, share that one and close `conn`.
+fn multiplex(run: *Run, io: Io, conn: *Connection) Error!Lease {
     const c = run.shared;
     const h = H2.create(&c.context, io, conn) catch |err| {
         _ = c.context.counters.in_use.fetchSubWrapping(.fromRaw(1), .monotonic);
@@ -348,13 +355,25 @@ fn multiplex(run: *Run, io: Io, conn: *Connection) Error!*H2 {
         return err;
     };
     h.users.store(.fromRaw(1), .monotonic);
-    c.pool.share(io, h) catch {
+    errdefer {
         _ = c.context.counters.in_use.fetchSubWrapping(.fromRaw(1), .monotonic);
         h.users.store(.fromRaw(0), .monotonic);
         c.pool.close(io, .{ .h2 = h });
-        return error.OutOfMemory;
-    };
-    return h;
+    }
+    while (try c.pool.offer(io, h)) |other| {
+        const alive = other.alive(io) catch |err| {
+            c.pool.unshare(io, other);
+            return err;
+        };
+        if (alive) {
+            h.users.store(.fromRaw(0), .monotonic);
+            c.pool.close(io, .{ .h2 = h });
+            return .{ .kind = .{ .h2 = other }, .reused = true };
+        }
+        // Closed with its last exchange, this one or another.
+        c.pool.unshare(io, other);
+    }
+    return .{ .kind = .{ .h2 = h }, .reused = false };
 }
 
 /// One attempt: a connection, the request on it, the response's head. A

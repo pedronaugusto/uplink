@@ -28,6 +28,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A frame on a shared HTTP/2 connection wakes the client request it is for, and one more to go on reading where the reader is done, in place of every request waiting on the connection.
 - An HTTP/2 stream holds the data it has not handed over in a pooled buffer that grows as it fills, in place of 1 MiB per response at the client and 256 KiB per request body at the server. A small exchange on a warm HTTP/2 connection allocates nothing at either end.
 - An HTTP/2 upload takes fewer socket writes. A body given as bytes sends up to 64 KiB of frames in one write, where each frame of 16 KiB was a write of its own, and a body from a reader or written by the caller goes in whole frames, where a frame of a few hundred bytes followed nearly every full one.
+- Requests sent at once to an HTTP/2 server the client has no connection to share one: the first opens it and the others wait for it, where each opened its own and all were kept.
+- With `Pool.Options.max_per_route` set, a connection that comes free wakes the one request it goes to, not every request waiting on any route.
 
 ### Fixed
 
@@ -35,6 +37,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A handler that fails partway through a body of no declared length to an HTTP/1.0 client over TCP ends the connection with a reset, with TLS and without: the client's read fails, and the cut body is not read as a whole one.
 - `server.Files` on Windows answers a path that names a device, in any directory and with any extension (`NUL`, `com1.txt`, `a/aux`), with a 404, as it does one with a segment that ends in a dot or a space.
 - Over HTTP/2 a body is handed to the caller's writer with the connection's lock let go, on the client and on the server. A handler that writes the request's body into its own response as it reads it finishes, where it waited for ever, and a reader whose writer is slow holds up no other stream of the connection.
+- An HTTP/2 connection that no request uses is closed once it is past `Pool.Options.idle_timeout`, also when requests keep going to another connection. It stayed open until the client was freed.
 
 ## [0.12.3] - 2026-12-22
 

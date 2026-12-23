@@ -39,7 +39,8 @@ redirects: u8 = 0,
 /// retries cover; a stale kept connection's one resend is not counted.
 retries: u8 = 0,
 
-/// `wait` is for a connection under the pool's per-route limit; `connect`
+/// `wait` is for a connection: under the pool's per-route limit, or the
+/// HTTP/2 one another request is opening; `connect`
 /// covers the name's lookup too: the two run as one race.
 pub const Stage = enum { none, wait, connect, proxy_tls, tunnel, tls, write, head, body };
 

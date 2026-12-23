@@ -185,6 +185,15 @@ the lock, and say so where they are declared.
   likely still open at the server. An idle list is allocated once, at its cap;
   keeping and taking a connection allocate nothing after that. One idle longer
   than `idle_timeout` is closed instead of used.
+- **One request dials an HTTP/2 route, the others wait for its connection.**
+  Many requests at once to a server the client has no connection to yet would
+  each open one, where one carries them all. The pool knows a route speaks
+  HTTP/2 by prior knowledge or by what ALPN last agreed there. A dial that
+  fails, or agrees HTTP/1.1, lets those waiting dial for themselves, all at
+  once, so a server that is down costs each its own timeout and not the sum. To
+  a TLS server not met before each request dials, since waiting would put
+  HTTP/1.1 requests in a row; those that find another's HTTP/2 connection
+  already there use it and close their own.
 - **A kept connection is looked at before it is used**: one `recv` that peeks
   and does not wait, so an end or stray bytes close a plain connection. Over
   TLS the bytes may be a ticket or a close, and only the session can tell: each

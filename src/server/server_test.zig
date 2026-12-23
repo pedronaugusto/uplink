@@ -2034,6 +2034,65 @@ test "requests at once share one HTTP/2 connection" {
     }.inSim, .{});
 }
 
+test "first requests at once to an HTTP/2 server open one connection between them" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            const running = try Running.start(gpa, .{ .h2c = .alongside_http1 }, .of(h2Echo));
+            defer running.stop();
+            var client = h2Client(gpa);
+            defer client.deinit(io);
+            var buf: [64]u8 = undefined;
+            const url = running.url(&buf, "/echo");
+            const One = struct {
+                fn run(c: *Client, u: []const u8, ok: *std.atomic.Value(u32)) void {
+                    var response = c.send(test_io.io(), .{ .url = u }) catch return;
+                    response.deinit(test_io.io());
+                    _ = ok.fetchAdd(1, .monotonic);
+                }
+            };
+            var ok: std.atomic.Value(u32) = .init(0);
+            var group: Io.Group = .init;
+            defer group.cancel(io);
+            for (0..16) |_| group.concurrent(io, One.run, .{ &client, url, &ok }) catch return error.SkipZigTest;
+            try group.await(io);
+            try expect.equal(@as(u32, 16), ok.load(.monotonic));
+            try expect.equal(@as(u64, 1), client.stats().connections_opened);
+        }
+    }.inSim, .{});
+}
+
+test "an HTTP/2 connection no one asks for again is closed once it is past its time" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            const once = try Running.start(gpa, .{ .h2c = .alongside_http1 }, .of(h2Echo));
+            defer once.stop();
+            const often = try Running.start(gpa, .{ .h2c = .alongside_http1 }, .of(h2Echo));
+            defer often.stop();
+            var client: Client = .init(gpa, .{ .http2 = .prior_knowledge, .pool = .{ .idle_timeout = .fromSeconds(2) } });
+            defer client.deinit(io);
+            var buf: [64]u8 = undefined;
+            var often_buf: [64]u8 = undefined;
+            {
+                var response = try client.send(io, .{ .url = once.url(&buf, "/") });
+                response.deinit(io);
+            }
+            for (0..4) |_| {
+                var response = try client.send(io, .{ .url = often.url(&often_buf, "/") });
+                response.deinit(io);
+                try io.sleep(.fromSeconds(1), .awake);
+            }
+            var held = client.shared.pool.state.acquireUncancelable(io);
+            defer held.deinit(io);
+            try expect.equal(@as(usize, 1), held.value().multiplexed.items.len);
+            try expect.equal(often.port, held.value().multiplexed.items[0].h.conn.route.port);
+        }
+    }.inSim, .{});
+}
+
 /// Counts the writes an `Io`'s sockets are asked for.
 const Writes = @import("shakedown").Layer(std.atomic.Value(u32), .{
     .operate = struct {

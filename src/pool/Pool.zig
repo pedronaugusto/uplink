@@ -15,6 +15,11 @@
 //! wait ends at the exchange's deadline or when its task is canceled. A
 //! connection given back is handed straight to the first waiter, and an
 //! HTTP/2 one with room for more streams to as many as it has room for.
+//!
+//! On a route known to speak HTTP/2 one exchange dials at a time, limit or
+//! none: the others wait for its connection, which they are lent as far as it
+//! has room. When the dial fails, or the server turns out to speak HTTP/1.1,
+//! each dials for itself.
 
 const std = @import("std");
 const span = @import("../span.zig");
@@ -34,8 +39,6 @@ gpa: Allocator,
 /// Private: the idle connections and the limited routes, reached only
 /// through the lock beside them.
 state: aegis.BlockingGuarded(State),
-/// Private: broadcast when a waiter is granted its route, under `state`.
-grants: aegis.Condition = .initLimit(std.math.maxInt(usize)),
 /// `State.len`, readable without the lock: `Client.stats` reads it on its
 /// own, and a counter beside the lock is the design, not a second owner.
 idle_count: sync.Gauge = .init(.fromRaw(0)),
@@ -47,15 +50,53 @@ const State = struct {
     idle: []Idle = &.{},
     /// How many of `idle` are in use.
     len: usize = 0,
-    /// The limited routes; empty unless `max_per_route` is set.
+    /// The routes that are limited, and those an HTTP/2 dial is under way
+    /// on.
     routes: std.ArrayList(*RouteState) = .empty,
+    /// Hashes of the routes last seen to agree HTTP/2 by ALPN, zero for none,
+    /// and where the next goes. Two routes of one hash cost a wait at most.
+    agreed: [32]u64 = @splat(0),
+    agreed_next: usize = 0,
     /// HTTP/2 connections, shared by every exchange on their route.
     multiplexed: std.ArrayList(Shared) = .empty,
+
+    /// Whether a new connection of `route` will speak HTTP/2, as far as is
+    /// known.
+    fn speaksH2(s: *const State, route: *const Route) bool {
+        return switch (route.protocol) {
+            .h2_prior_knowledge => true,
+            .negotiate => std.mem.findScalar(u64, &s.agreed, hashOf(route)) != null,
+            .http1, .h2c_upgrade => false,
+        };
+    }
+
+    /// Note what a new connection of `route` agreed.
+    fn learn(s: *State, route: *const Route, h2: bool) void {
+        if (route.protocol != .negotiate) return;
+        const hash = hashOf(route);
+        const at = std.mem.findScalar(u64, &s.agreed, hash);
+        if (!h2) {
+            if (at) |i| s.agreed[i] = 0;
+        } else if (at == null) {
+            s.agreed[s.agreed_next] = hash;
+            s.agreed_next = (s.agreed_next + 1) % s.agreed.len;
+        }
+    }
+
+    fn hashOf(route: *const Route) u64 {
+        var h: std.hash.Wyhash = .init(route.port);
+        for (route.host()) |c| h.update(&.{std.ascii.toLower(c)});
+        h.update(&.{@intFromBool(route.secure)});
+        h.update(std.mem.asBytes(&@as(usize, if (route.proxy) |p| @intFromPtr(p) else 0)));
+        return @max(1, h.final());
+    }
 };
 
 /// How many connections are kept, and opened.
 pub const Options = struct {
-    /// Idle connections kept for one route; more are closed.
+    /// Idle connections kept for one route; more are closed. A client that
+    /// sends many requests at once to one HTTP/1.1 server should raise it to
+    /// their number, or each burst opens all but these again.
     max_idle_per_route: u16 = 2,
     /// Idle connections kept in all; the oldest is closed for a new one.
     max_idle: u16 = 64,
@@ -99,10 +140,13 @@ const Shared = struct {
     since: ?awake.Instant = null,
 };
 
-/// A limited route: its connections open, and its waiters.
+/// A route exchanges may wait for: its connections open, counted when routes
+/// are limited, and its waiters.
 const RouteState = struct {
     route: Route,
     open: u32 = 0,
+    /// An exchange was given `.dial` and has not told `dialed` yet.
+    dialing: bool = false,
     waiters: std.DoublyLinkedList = .{},
 };
 
@@ -110,8 +154,21 @@ const RouteState = struct {
 const Waiter = struct {
     node: std.DoublyLinkedList.Node = .{},
     granted: Grant = .none,
+    /// Signaled once `granted` is set, under the pool's lock.
+    wake: aegis.Condition = .init(),
 
-    const Grant = union(enum) { none, open, idle: Kind, shared: *H2 };
+    const Grant = union(enum) { none, open, dial, idle: Kind, shared: *H2 };
+
+    /// Give `w`, just taken off its route's list, what it waited for. The
+    /// waiter's frame is there until the lock is let go.
+    fn grant(w: *Waiter, io: Io, what: Grant) void {
+        w.granted = what;
+        w.wake.signal(io);
+    }
+
+    fn of(node: *std.DoublyLinkedList.Node) *Waiter {
+        return @fieldParentPtr("node", node);
+    }
 };
 
 /// An empty pool.
@@ -148,6 +205,9 @@ pub const Acquired = union(enum) {
     /// Room for a new connection, which the caller opens; when it cannot,
     /// it tells `closed` with the route.
     open,
+    /// `open`, on a route that speaks HTTP/2: others wait for the
+    /// connection, and the caller owes them `dialed` however it went.
+    dial,
     /// An HTTP/2 connection with room for another stream, shared: the
     /// caller gives its use back with `unshare`.
     shared: *H2,
@@ -188,18 +248,20 @@ pub fn acquire(p: *Pool, io: Io, route: *const Route, deadline: ?Io.Timestamp, w
             return .{ .shared = h };
         }
         if (p.takeLocked(io, s, route)) |found| return found;
-        const max = p.options.max_per_route orelse return .open;
+        const h2 = s.speaksH2(route);
+        if (p.options.max_per_route == null and !h2) return .open;
         const state = try p.stateOf(s, route);
-        if (state.open < max) {
-            state.open += 1;
-            return .open;
+        if (!state.dialing and p.hasRoom(state)) {
+            if (p.options.max_per_route != null) state.open += 1;
+            state.dialing = h2;
+            return if (h2) .dial else .open;
         }
         state.waiters.append(&w.node);
         break :enlist state;
     };
     waited.* = true;
     const timeout: Io.Timeout = if (deadline) |d| .{ .deadline = .{ .raw = d, .clock = .awake } } else .none;
-    while (w.granted == .none) held.wait(&p.grants, io, timeout) catch |err| {
+    while (w.granted == .none) held.wait(&w.wake, io, timeout) catch |err| {
         // Granted as the wait gave up: the grant is taken all the same. A
         // cancel stays asked for at the task's next cancelation point, and
         // the caller's cleanup gives the grant back.
@@ -212,12 +274,13 @@ pub fn acquire(p: *Pool, io: Io, route: *const Route, deadline: ?Io.Timestamp, w
         return switch (err) {
             error.Timeout => error.TimedOut,
             error.Canceled => error.Canceled,
-            error.WaiterLimit => unreachable, // unreachable: the waiters have no limit
+            error.WaiterLimit => unreachable, // unreachable: a waiter is alone on its wake
         };
     };
     return switch (w.granted) {
         .none => unreachable, // unreachable: the wait ends granted, or returned above
         .open => .open,
+        .dial => .dial,
         .idle => |k| .{ .idle = k },
         .shared => |h| .{ .shared = h },
     };
@@ -259,9 +322,15 @@ fn stateOf(p: *Pool, s: *State, route: *const Route) Allocator.Error!*RouteState
     return r;
 }
 
+/// Whether another connection may be opened on the route.
+fn hasRoom(p: *const Pool, state: *const RouteState) bool {
+    const max = p.options.max_per_route orelse return true;
+    return state.open < max;
+}
+
 /// Drop a route's state once nothing is open on it and nobody waits.
 fn forget(p: *Pool, s: *State, state: *RouteState) void {
-    if (state.open != 0 or state.waiters.first != null) return;
+    if (state.open != 0 or state.dialing or state.waiters.first != null) return;
     for (s.routes.items, 0..) |r, i| if (r == state) {
         _ = s.routes.swapRemove(i);
         break;
@@ -275,8 +344,9 @@ pub const Kept = struct {
     /// of all past the pool's, or the connection itself when none may be
     /// kept.
     evicted: ?Kind = null,
-    /// The oldest idle connection, when it was idle past its time: one per
-    /// keep, so a pool in use never holds an expired one for long.
+    /// An idle connection past its time, the oldest or an HTTP/2 one no one
+    /// uses: one per keep, so a pool in use never holds an expired one for
+    /// long.
     expired: ?Kind = null,
 };
 
@@ -285,20 +355,19 @@ pub fn keep(p: *Pool, io: Io, k: Kind) Kept {
     var held = p.state.acquireUncancelable(io);
     defer held.deinit(io);
     const s = held.value();
-    if (p.options.max_per_route != null) {
-        if (findState(s, k.route())) |state| if (state.waiters.popFirst()) |node| {
-            const w: *Waiter = @fieldParentPtr("node", node);
-            w.granted = .{ .idle = k };
-            p.grants.broadcast(io);
-            return .{};
-        };
-    }
+    if (findState(s, k.route())) |state| if (state.waiters.popFirst()) |node| {
+        Waiter.of(node).grant(io, .{ .idle = k });
+        return .{};
+    };
     if (p.options.max_idle == 0 or p.options.max_idle_per_route == 0) return .{ .evicted = k };
     if (s.idle.len == 0) s.idle = p.gpa.alloc(Idle, p.options.max_idle) catch return .{ .evicted = k };
     var kept: Kept = .{};
     const now: ?awake.Instant = if (p.options.idle_timeout != null) awake.now(io) else null;
     if (s.len != 0) if (now) |t| if (p.expiredAt(s.idle[0], t)) {
         kept.expired = p.removeAt(s, 0).kind;
+    };
+    if (kept.expired == null) if (now) |t| if (p.expiredShared(s, t)) |h| {
+        kept.expired = .{ .h2 = h };
     };
     var same: usize = 0;
     var oldest_same: ?usize = null;
@@ -318,35 +387,95 @@ pub fn keep(p: *Pool, io: Io, k: Kind) Kept {
     return kept;
 }
 
+/// An HTTP/2 connection no one uses and past its time, taken out for the
+/// caller to close, under the lock. `acquire` looks no further than the first
+/// with room, so those behind it are found here.
+fn expiredShared(p: *Pool, s: *State, now: awake.Instant) ?*H2 {
+    for (s.multiplexed.items, 0..) |m, i| {
+        if (!m.h.users.load(.acquire).eql(.fromRaw(0))) continue;
+        if (!p.expiredAt(.{ .kind = .{ .h2 = m.h }, .since = m.since }, now)) continue;
+        _ = s.multiplexed.swapRemove(i);
+        return m.h;
+    }
+    return null;
+}
+
+/// `share`, unless a connection of the route with room for another stream is
+/// there already, as after a burst of first exchanges, each of which dialed:
+/// then that one, a use of it taken for the caller, who closes `h`.
+pub fn offer(p: *Pool, io: Io, h: *H2) Allocator.Error!?*H2 {
+    {
+        var held = p.state.acquireUncancelable(io);
+        defer held.deinit(io);
+        for (held.value().multiplexed.items) |*m| {
+            if (!m.h.conn.route.eql(&h.conn.route) or !m.h.canOpen(io)) continue;
+            _ = m.h.users.fetchAddWrapping(.fromRaw(1), .monotonic);
+            m.since = null;
+            return m.h;
+        }
+        try p.shareLocked(io, held.value(), h);
+    }
+    return null;
+}
+
 /// Share `h`, just opened by an exchange that uses it, with every exchange
 /// on its route, those waiting for the route first.
 pub fn share(p: *Pool, io: Io, h: *H2) Allocator.Error!void {
     var held = p.state.acquireUncancelable(io);
     defer held.deinit(io);
-    const s = held.value();
+    try p.shareLocked(io, held.value(), h);
+}
+
+fn shareLocked(p: *Pool, io: Io, s: *State, h: *H2) Allocator.Error!void {
     try s.multiplexed.append(p.gpa, .{ .h = h });
-    p.lend(io, s, &s.multiplexed.items[s.multiplexed.items.len - 1]);
+    s.learn(&h.conn.route, true);
+    lend(io, s, &s.multiplexed.items[s.multiplexed.items.len - 1]);
+}
+
+/// How the dial an exchange was given as `Acquired.dial` went, told after
+/// `offer`, or `closed`.
+pub const Dialed = enum { http2, http1, failed };
+
+/// The dial `acquire` gave out as `Acquired.dial` is over. Those who waited
+/// for it share what there is; with HTTP/2 and no room left the first of them
+/// dials the next, and without it each dials for itself.
+pub fn dialed(p: *Pool, io: Io, route: *const Route, how: Dialed) void {
+    var held = p.state.acquireUncancelable(io);
+    defer held.deinit(io);
+    const s = held.value();
+    if (how == .http1) s.learn(route, false);
+    const found = findState(s, route);
+    aegis.assert.invariant(found != null and found.?.dialing, "a route keeps its state while its dial is under way");
+    const state = found.?;
+    for (s.multiplexed.items) |*m| if (m.h.conn.route.eql(route)) lend(io, s, m);
+    state.dialing = false;
+    while (p.hasRoom(state) and !state.dialing) {
+        const node = state.waiters.popFirst() orelse break;
+        if (p.options.max_per_route != null) state.open += 1;
+        state.dialing = how == .http2;
+        Waiter.of(node).grant(io, if (state.dialing) .dial else .open);
+    }
+    p.forget(s, state);
 }
 
 /// Hand a shared connection to the exchanges waiting for its route, first
 /// come first served, while it has room for another; under the lock.
-fn lend(p: *Pool, io: Io, s: *State, m: *Shared) void {
+fn lend(io: Io, s: *State, m: *Shared) void {
     const state = findState(s, &m.h.conn.route) orelse return;
-    var granted = false;
     while (state.waiters.first != null and m.h.canOpen(io)) {
-        const w: *Waiter = @fieldParentPtr("node", state.waiters.popFirst().?);
+        const w: *Waiter = .of(state.waiters.popFirst().?);
         _ = m.h.users.fetchAddWrapping(.fromRaw(1), .monotonic);
         m.since = null;
-        w.granted = .{ .shared = m.h };
-        granted = true;
+        w.grant(io, .{ .shared = m.h });
     }
-    if (granted) p.grants.broadcast(io);
 }
 
 /// An exchange is done with `h`: its place goes to the first exchange
 /// waiting for the route, `h` is kept for the next while it can carry one,
-/// and the last user closes it once it cannot.
+/// and the last user closes it once it cannot. One that no one uses and is
+/// past its time is closed too.
 pub fn unshare(p: *Pool, io: Io, h: *H2) void {
+    var past: ?*H2 = null;
     const close_it = blk: {
         var held = p.state.acquireUncancelable(io);
         defer held.deinit(io);
@@ -357,13 +486,23 @@ pub fn unshare(p: *Pool, io: Io, h: *H2) void {
                 _ = s.multiplexed.swapRemove(i);
                 break :blk true;
             }
-            p.lend(io, s, m);
-            if (p.options.idle_timeout != null and h.users.load(.acquire).eql(.fromRaw(0))) m.since = awake.now(io);
+            lend(io, s, m);
+            if (p.options.idle_timeout != null and h.users.load(.acquire).eql(.fromRaw(0))) {
+                const now = awake.now(io);
+                m.since = now;
+                past = p.expiredShared(s, now);
+                // With a timeout of nothing it may be this one.
+                if (past == h) {
+                    past = null;
+                    break :blk true;
+                }
+            }
             break :blk false;
         };
         break :blk false;
     };
     if (close_it) p.close(io, .{ .h2 = h });
+    if (past) |other| p.close(io, .{ .h2 = other });
 }
 
 /// Close `k` and give its room on its route to the first exchange waiting
@@ -394,12 +533,13 @@ pub fn closed(p: *Pool, io: Io, route: *const Route) void {
     const state = findState(s, route);
     aegis.assert.invariant(state != null, "a limited route keeps its state while anything is open on it");
     const limited = state.?;
-    if (limited.waiters.popFirst()) |node| {
-        const w: *Waiter = @fieldParentPtr("node", node);
-        w.granted = .open;
-        p.grants.broadcast(io);
+    // While a dial is under way they wait for its connection, and `dialed`
+    // gives them the room there is.
+    if (!limited.dialing) if (limited.waiters.popFirst()) |node| {
+        limited.dialing = s.speaksH2(route);
+        Waiter.of(node).grant(io, if (limited.dialing) .dial else .open);
         return;
-    }
+    };
     limited.open -= 1;
     p.forget(s, limited);
 }
@@ -619,7 +759,115 @@ test "a cancel that meets a route's grant is still asked for once the grant is t
     }.inSim, .{});
 }
 
-/// How many limited routes the pool keeps state for.
+/// Counts the tasks an `Io` is asked to wake.
+const Wakes = shakedown.Layer(std.atomic.Value(u32), .{
+    .futexWake = struct {
+        fn futexWake(userdata: ?*anyopaque, ptr: *const u32, max: u32) void {
+            const layer = Wakes.of(userdata);
+            _ = layer.state.fetchAdd(1, .monotonic);
+            layer.base.vtable.futexWake(layer.base.userdata, ptr, max);
+        }
+    }.futexWake,
+});
+
+test "a route's grant wakes the exchange it goes to, and none of the others waiting" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const count_of = 64;
+            var wakes: Wakes = .init(test_io.io(), .init(0));
+            var seamed: test_io.Seamed = .{};
+            const io = seamed.over(wakes.io());
+            var pool: Pool = .init(testing.allocator, .{ .max_per_route = 1 });
+            defer pool.deinit(io);
+            const route: Route = try .init(false, "a", 80, null);
+            var conn: Connection = undefined;
+            conn.route = route;
+            const Turn = struct {
+                fn run(pl: *Pool, tio: Io, r: Route, served: *std.atomic.Value(u32)) void {
+                    var w = false;
+                    const got = pl.acquire(tio, &r, null, &w) catch return;
+                    _ = served.fetchAdd(1, .monotonic);
+                    _ = pl.keep(tio, got.idle);
+                }
+            };
+            var waited = false;
+            try expect.equal(Acquired.open, try pool.acquire(io, &route, null, &waited));
+            var served: std.atomic.Value(u32) = .init(0);
+            var group: Io.Group = .init;
+            defer group.cancel(io);
+            for (0..count_of) |_| group.concurrent(io, Turn.run, .{ &pool, io, route, &served }) catch return error.SkipZigTest;
+            try waitForWaiters(&pool, &route, count_of);
+            wakes.state.store(0, .monotonic);
+            try expect.equal(Kept{}, pool.keep(io, .{ .h1 = &conn }));
+            try group.await(io);
+            try expect.equal(@as(u32, count_of), served.load(.monotonic));
+            // A grant each, and the lock's and the group's own beside them;
+            // some two thousand when every waiter wakes for each.
+            try testing.expect(wakes.state.load(.monotonic) <= 4 * count_of);
+            while (pool.drain(io)) |_| {}
+            pool.closed(io, &route);
+        }
+    }.inSim, .{});
+}
+
+test "a dial that fails lets those who waited for its connection dial for themselves" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            for ([_]Dialed{ .failed, .http1 }) |how| {
+                var pool: Pool = .init(testing.allocator, .{});
+                defer pool.deinit(io);
+                var route: Route = try .init(false, "a", 80, null);
+                route.protocol = .h2_prior_knowledge;
+                var waited = false;
+                try expect.equal(Acquired.dial, try pool.acquire(io, &route, null, &waited));
+                const Wait = struct {
+                    fn run(pl: *Pool, r: Route, out: *AcquireError!Acquired) void {
+                        var w = false;
+                        out.* = pl.acquire(test_io.io(), &r, null, &w);
+                    }
+                };
+                var got: [3]AcquireError!Acquired = undefined;
+                var group: Io.Group = .init;
+                defer group.cancel(io);
+                for (&got) |*out| group.concurrent(io, Wait.run, .{ &pool, route, out }) catch return error.SkipZigTest;
+                try waitForWaiters(&pool, &route, got.len);
+                pool.dialed(io, &route, how);
+                try group.await(io);
+                for (got) |g| try expect.equal(Acquired.open, try g);
+                try expect.equal(@as(usize, 0), routeCount(&pool));
+            }
+        }
+    }.inSim, .{});
+}
+
+test "a route that agreed HTTP/2 is known to speak it, until it agrees HTTP/1.1 or many others came" {
+    var state: State = .{};
+    var route: Route = try .init(true, "a.example", 443, null);
+    route.protocol = .negotiate;
+    try testing.expect(!state.speaksH2(&route));
+    state.learn(&route, true);
+    state.learn(&route, true);
+    try testing.expect(state.speaksH2(&route));
+    var same: Route = try .init(true, "A.Example", 443, null);
+    same.protocol = .negotiate;
+    try testing.expect(state.speaksH2(&same));
+    var other: Route = try .init(true, "a.example", 8443, null);
+    other.protocol = .negotiate;
+    try testing.expect(!state.speaksH2(&other));
+    state.learn(&route, false);
+    try testing.expect(!state.speaksH2(&route));
+
+    state.learn(&route, true);
+    for (0..state.agreed.len) |i| {
+        other.port = @intCast(1000 + i);
+        state.learn(&other, true);
+    }
+    try testing.expect(!state.speaksH2(&route));
+    try testing.expect(state.speaksH2(&other));
+}
+
+/// How many routes the pool keeps state for.
 fn routeCount(p: *Pool) usize {
     var held = p.state.acquireUncancelable(test_io.io());
     defer held.deinit(test_io.io());
