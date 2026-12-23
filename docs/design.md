@@ -45,21 +45,23 @@ re-exports it as `wire`. The client imports the codecs through the module, never
 by path, so a type is one declaration whichever name a program reaches it by,
 and the compiler holds `wire` to its two imports.
 
-Why a module and not only the layer: Zig analyses what is used, so a program
-that imports `uplink` and calls the codecs compiles none of the client. What
-it does not avoid is fetching: a build that reaches `uplink` fetches reactor,
-cloak and warp with it. A separate module buys something only where a part's dependencies
-should not be compiled by those who do not use it, and the codecs are such a part:
-a server or a proxy parsing HTTP/1.1 has no use for the client's runtime or its
-TLS. `tls`, `net`, `transport`, `coding`, `pool` and `client` are not modules:
-they share reactor, cloak and warp, and no user wants one without the rest.
+Why a module and not only the layer: Zig analyses what is used, so a program that
+imports `uplink` and calls the codecs compiles none of the client. What neither avoids
+is the download: a build that depends on uplink downloads reactor, cloak, warp,
+xenoglyph and airlock with it, whichever module it imports. A separate module buys
+something only where a part's dependencies should not be compiled by those who do not
+use it, and the codecs are such a part: a server or a proxy parsing HTTP/1.1 has no use
+for the client's runtime or its TLS. `tls`, `net`, `transport`, `coding`, `pool` and
+`client` are not modules: they share reactor, cloak and warp, and no user wants one
+without the rest.
 
 The build has no option. Both modules are always declared, and reactor, cloak, warp,
-xenoglyph and airlock are lazy dependencies: fetched with uplink, and compiled only in a
-program that imports `uplink`. A wire-only user imports `uplink.wire` and compiles `std` and
-aegis; the common user, who builds the client, imports `uplink` and gets the whole package.
-A choice of what to build is the program's imports, never an argument to the dependency: two
-dependents asking with different arguments would get two copies of the package.
+xenoglyph and airlock are plain dependencies, for `uplink` needs them all: Zig downloads
+them with uplink before its `build` runs, and compiles them only in a program that imports
+`uplink`. A wire-only user imports `uplink.wire` and compiles `std` and aegis; the common
+user, who builds the client, imports `uplink` and gets the whole package. A choice of what
+to build is the program's imports, never an argument to the dependency: two dependents
+asking with different arguments would get two copies of the package.
 `zig build check-consumer` builds the client's project from the package's directory
 with fetching off and only the packages uplink's graph needs in the package directory;
 `check-wire-consumer` is the wire-only one, with the same packages: a project that

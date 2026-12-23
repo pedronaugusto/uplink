@@ -23,30 +23,25 @@
         .reactor = .{
             .url = "git+https://github.com/pedronaugusto/reactor?ref=v0.10.4#adf08ab6187cdf085d0649122b99f6e178316e5e",
             .hash = "reactor-0.10.4-MjQ-WAPpGgDPBR5NUTsbZzEwlPr_jEqvgOvvrIw_Cjg_",
-            .lazy = true,
         },
 
         .cloak = .{
             .url = "git+https://github.com/pedronaugusto/cloak?ref=v0.25.3#15aa59c232dd1fe1b454a3dce6e67d29ef67da53",
             .hash = "cloak-0.25.3-9onwcRTRgQDBPKzxu2L6w2rnX0GwTicpNIKj3nCYvBAG",
-            .lazy = true,
         },
 
         .warp = .{
             .url = "git+https://github.com/pedronaugusto/warp?ref=v0.5.2#76c7f7cd3dfce48b7b79a1df5988e02869b8bf7e",
             .hash = "warp-0.5.2-JASxFb6WMQAYYeKqbndg4FWu-FBn7U3S6PeXc5d5euXT",
-            .lazy = true,
         },
 
         .xenoglyph = .{
             .url = "git+https://github.com/pedronaugusto/xenoglyph?ref=v0.6.3#499a3ff84764b9f3db0c8dabc151cab5136a0d79",
             .hash = "xenoglyph-0.6.3-YKXZldERVABrnElqKXm5llsRz36YTy6jVlCqX4Bs_ezF",
-            .lazy = true,
         },
         .airlock = .{
             .url = "git+https://github.com/pedronaugusto/airlock?ref=v0.8.3#9fc2f78632fb7374a4034e292daf77fdf2b23d36",
             .hash = "airlock-0.8.3-rfvu6I63CQAyylCrDn9Opi31YVYujQNa6VEod2_eoiSQ",
-            .lazy = true,
         },
     },
     .dev_dependencies = .{

@@ -1,5 +1,5 @@
 //! What a project that depends on uplink and nothing else writes. Built by
-//! `zig build check-consumer` with only aegis, reactor and cloak to fetch, so uplink's
+//! `zig build check-consumer` with only uplink's own dependencies there, so its
 //! build.zig must work without any of its own CI or test dependencies.
 const std = @import("std");
 const uplink = @import("uplink");

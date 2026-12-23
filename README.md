@@ -28,9 +28,9 @@ your module's imports. It depends on `std`,
 [aegis](https://github.com/pedronaugusto/aegis),
 [reactor](https://github.com/pedronaugusto/reactor),
 [cloak](https://github.com/pedronaugusto/cloak),
-[warp](https://github.com/pedronaugusto/warp) and
-[xenoglyph](https://github.com/pedronaugusto/xenoglyph), lazy dependencies compiled
-only in a program that imports `uplink`.
+[warp](https://github.com/pedronaugusto/warp),
+[xenoglyph](https://github.com/pedronaugusto/xenoglyph) and
+[airlock](https://github.com/pedronaugusto/airlock). Zig downloads them with uplink.
 
 The codecs are a module of their own. A program that reads and writes HTTP
 messages and has no use for the client, a server, a proxy or a test tool,
@@ -41,9 +41,10 @@ const uplink = b.dependency("uplink", .{ .target = target, .optimize = optimize 
 const wire = uplink.module("uplink.wire");
 ```
 
-and compiles `std` and aegis alone: the client's packages are fetched with uplink, as lazy
-dependencies, and nothing of them is compiled. `uplink` exposes the codecs too, as
-`uplink.wire`; the two are the same declarations, not copies.
+and compiles `std` and aegis alone. The client's packages, reactor, cloak, warp, xenoglyph
+and airlock, are downloaded with uplink either way; nothing of them is compiled there.
+`uplink` exposes the codecs too, as `uplink.wire`; the two are the same declarations, not
+copies.
 
 ## Stability
 
@@ -453,16 +454,16 @@ reactor's runtime both are kept on every system.
   linked into the module, except that cloak links the platform's own trust
   store on macOS and Windows.
 - [cloak](https://github.com/pedronaugusto/cloak) is the TLS engine, with the
-  certificates, keys and authorities. It is a lazy dependency, compiled only in
-  a program that imports `uplink`.
+  certificates, keys and authorities. Like the four after it, it is compiled only
+  in a program that imports `uplink`.
 - [reactor](https://github.com/pedronaugusto/reactor) is the evented `std.Io`,
-  and owns the sockets' deadlines, name lookup and connecting. It is a lazy
-  dependency, compiled only in a program that imports `uplink`.
+  and owns the sockets' deadlines, name lookup and connecting.
 - [warp](https://github.com/pedronaugusto/warp) decodes and encodes gzip,
-  deflate and zstd, every checksum verified. It is a lazy dependency too.
+  deflate and zstd, every checksum verified.
 - [xenoglyph](https://github.com/pedronaugusto/xenoglyph) maps a URL's host to
-  the name DNS has (UTS #46 ToASCII, `Bücher.de` to `xn--bcher-kva.de`). It is
-  a lazy dependency, compiled only in a program that imports `uplink`.
+  the name DNS has (UTS #46 ToASCII, `Bücher.de` to `xn--bcher-kva.de`).
+- [airlock](https://github.com/pedronaugusto/airlock) writes the disk cache's
+  files durably, and says which paths a file server refuses.
 - [preflight](https://github.com/pedronaugusto/preflight) runs the source checks,
   the tests and CI.
 - [shakedown](https://github.com/pedronaugusto/shakedown) is the layered `Io`,

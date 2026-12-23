@@ -22,6 +22,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `server.Router.addFor` routes a pattern to a function together with the context it takes first, of any type.
 
+### Changed
+
+- reactor, cloak, warp, xenoglyph and airlock are plain dependencies of the package, where they were lazy ones that `build` asked for every time: Zig downloads them with uplink, and a first build configures once. `dependency.module("uplink")` is the client as before, and a program that imports `uplink.wire` alone still compiles `std` and aegis alone, though the five are downloaded with the package either way.
+
 ### Fixed
 
 - Any span or timeout may be given, `std.Io.Duration.max` included, to an option, a request's `timeout`, `Request.gone` or a wait for something to read: one below zero is zero, one past 584 years is that, and no deadline overflows.

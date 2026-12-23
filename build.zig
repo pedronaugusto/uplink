@@ -1,4 +1,5 @@
 const std = @import("std");
+const reactor_build = @import("reactor");
 
 /// What a project that depends on uplink is given: `uplink.wire`, the codecs, and `uplink`,
 /// the client over them. No option: a program compiles the module it imports.
@@ -7,46 +8,51 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
 
     //=====================================================================
-    // The modules. Pure Zig, `std`, aegis, reactor and cloak. Two are
-    // published. `uplink.wire` is the codecs, sans I/O, and imports `std`
-    // and aegis alone. `uplink` is everything: the client on top of the
-    // codecs, with reactor, the family's evented `std.Io`, which owns the
-    // sockets' deadlines, name lookup and connecting (uplink runs on any
-    // `Io`, and on reactor's it needs no task of its own to keep a deadline),
-    // and cloak, the family's TLS, whose system trust links the platform's
-    // own libraries on macOS and Windows.
+    // The modules, pure Zig. Two are published. `uplink.wire` is the codecs,
+    // sans I/O, and imports `std` and aegis alone. `uplink` is everything:
+    // the client on top of the codecs, with reactor, the family's evented
+    // `std.Io`, which owns the sockets' deadlines, name lookup and connecting
+    // (uplink runs on any `Io`, and on reactor's it needs no task of its own
+    // to keep a deadline), and cloak, the family's TLS, whose system trust
+    // links the platform's own libraries on macOS and Windows.
     //
-    // reactor, cloak, warp (the codings), xenoglyph (domain names) and
-    // airlock (the disk cache's durable files, and which paths a file server
-    // refuses) are lazy dependencies: fetched with uplink, and compiled only
-    // in a program that imports `uplink`. A program that imports
-    // `uplink.wire` alone compiles std and aegis.
+    // warp has the codings, xenoglyph domain names, and airlock the disk
+    // cache's durable files and which paths a file server refuses. All five
+    // are plain dependencies, for `uplink` needs them all: Zig downloads them
+    // with uplink, and compiles them only in a program that imports `uplink`.
+    // A program that imports `uplink.wire` alone compiles std and aegis.
     //=====================================================================
 
     const aegis = b.dependency("aegis", .{ .target = target, .optimize = optimize }).module("aegis");
-    // Every lazy dependency asked for before any is used, so one configure pass marks them all.
-    const reactor: ?*std.Build.Module = if (b.dependencyLazy("reactor", .{ .target = target, .optimize = optimize })) |package| package.module("reactor") else |_| null;
-    const cloak: ?*std.Build.Module = if (b.dependencyLazy("cloak", .{ .target = target, .optimize = optimize })) |package| package.module("cloak") else |_| null;
-    const warp: ?*std.Build.Module = if (b.dependencyLazy("warp", .{ .target = target, .optimize = optimize })) |package| package.module("warp") else |_| null;
-    const xenoglyph: ?*std.Build.Module = if (b.dependencyLazy("xenoglyph", .{ .target = target, .optimize = optimize })) |package| package.module("xenoglyph") else |_| null;
-    const airlock: ?*std.Build.Module = if (b.dependencyLazy("airlock", .{ .target = target, .optimize = optimize })) |package| package.module("airlock") else |_| null;
-    _ = uplinkModules(b, target, optimize, aegis, .{ .reactor = reactor, .cloak = cloak, .warp = warp, .xenoglyph = xenoglyph, .airlock = airlock });
-}
-
-/// The lazy dependency `name` of `p`, or null where it is not fetched yet: std has marked it
-/// needed, and the build fetches it and configures again, so this pass makes nothing of it.
-fn fetched(p: *std.Build, name: []const u8, args: anytype) ?*std.Build.Dependency {
-    return p.dependencyLazy(name, args) catch |err| switch (err) {
-        error.LazyDependencyNeeded => null,
-    };
+    // Each module named and rooted by literals: preflight's release check reads what the
+    // package exports from this text.
+    const wire = b.addModule("uplink.wire", .{
+        .root_source_file = b.path("src/wire.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "aegis", .module = aegis }},
+    });
+    // One set of source files per module: `uplink` imports `uplink.wire` rather than its
+    // files, so a type is one declaration whichever a user names.
+    _ = b.addModule("uplink", .{
+        .root_source_file = b.path("src/uplink.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "aegis", .module = aegis },
+            .{ .name = "reactor", .module = b.dependency("reactor", .{ .target = target, .optimize = optimize }).module("reactor") },
+            .{ .name = "cloak", .module = b.dependency("cloak", .{ .target = target, .optimize = optimize }).module("cloak") },
+            .{ .name = "warp", .module = b.dependency("warp", .{ .target = target, .optimize = optimize }).module("warp") },
+            .{ .name = "xenoglyph", .module = b.dependency("xenoglyph", .{ .target = target, .optimize = optimize }).module("xenoglyph") },
+            .{ .name = "airlock", .module = b.dependency("airlock", .{ .target = target, .optimize = optimize }).module("airlock") },
+            .{ .name = "uplink.wire", .module = wire },
+        },
+    });
 }
 
 /// uplink's development: its tests, example, checks and benchmarks, under
 /// preflight's gate. Run through bay.
 pub fn dev(b: *std.Build, tools: type) void {
-    // std's lazyImport compares every package of the tree at comptime: the tree passes the
-    // default branch quota (preflight's lazy-import check).
-    @setEvalBranchQuota(10_000);
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
     const preflight = tools.preflight;
@@ -54,13 +60,11 @@ pub fn dev(b: *std.Build, tools: type) void {
     const p = package.builder;
     const aegis_package = p.dependency("aegis", .{ .target = target, .optimize = optimize });
     const aegis = aegis_package.module("aegis");
-    // reactor, cloak, warp, xenoglyph and airlock are lazy: one not fetched yet ends this configure
-    // pass (`fetched`).
-    const reactor_package = fetched(p, "reactor", .{ .target = target, .optimize = optimize }) orelse return;
-    const cloak_package = fetched(p, "cloak", .{ .target = target, .optimize = optimize }) orelse return;
-    const warp_package = fetched(p, "warp", .{ .target = target, .optimize = optimize }) orelse return;
-    const xenoglyph_package = fetched(p, "xenoglyph", .{ .target = target, .optimize = optimize }) orelse return;
-    const airlock_package = fetched(p, "airlock", .{ .target = target, .optimize = optimize }) orelse return;
+    const reactor_package = p.dependency("reactor", .{ .target = target, .optimize = optimize });
+    const cloak_package = p.dependency("cloak", .{ .target = target, .optimize = optimize });
+    const warp_package = p.dependency("warp", .{ .target = target, .optimize = optimize });
+    const xenoglyph_package = p.dependency("xenoglyph", .{ .target = target, .optimize = optimize });
+    const airlock_package = p.dependency("airlock", .{ .target = target, .optimize = optimize });
     const reactor = reactor_package.module("reactor");
     const cloak = cloak_package.module("cloak");
     const warp = warp_package.module("warp");
@@ -69,7 +73,6 @@ pub fn dev(b: *std.Build, tools: type) void {
     const shakedown = b.dependency("shakedown", .{ .target = target, .optimize = optimize });
     // reactor's seam for the simulated network's tests: an `Io` whose sockets are not the
     // system's, where reactor's raw socket calls ask the test instead.
-    const reactor_build = b.lazyImport(@This(), "reactor") orelse return;
     const reactor_testing = reactor_build.testing(reactor_package, shakedown.module("shakedown"));
 
     const module = package.module("uplink");
@@ -85,8 +88,7 @@ pub fn dev(b: *std.Build, tools: type) void {
     };
 
     //=====================================================================
-    // Tests. shakedown is a dev dependency: production uplink
-    // imports aegis alone.
+    // Tests. shakedown is a dev dependency: neither module imports it.
     //=====================================================================
 
     const test_filter = b.option([]const u8, "test-filter", "Select tests by name");
@@ -223,8 +225,8 @@ pub fn dev(b: *std.Build, tools: type) void {
             .optimize = optimize,
         },
     });
-    // A project that depends on uplink by path, with only aegis, reactor,
-    // cloak and warp (and what they depend on) to fetch: the build a
+    // A project that depends on uplink by path, with only its dependencies
+    // (and what they depend on) there and nothing to fetch from: the build a
     // client's user gets.
     const packages: []const *std.Build.Dependency = &.{ aegis_package, reactor_package, cloak_package, warp_package, xenoglyph_package, airlock_package };
     preflight.addConsumerCheck(b, p, .{ .package = "uplink", .program = p.path("ci/consumer.zig"), .modules = &.{ "uplink", "uplink.wire" } });
@@ -247,54 +249,6 @@ fn benchImports(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.l
         .{ .name = "cloak", .module = cloak },
         .{ .name = "warp", .module = warp },
     }) catch @panic("OOM");
-}
-
-/// What the build publishes: the codecs, and everything.
-const Modules = struct {
-    /// `uplink.wire`: the codecs, sans I/O, on `std` and aegis alone.
-    wire: *std.Build.Module,
-    /// `uplink`, which names every concern.
-    root: *std.Build.Module,
-};
-
-/// The lazy packages `uplink` imports, each null until it is fetched.
-const Lazy = struct {
-    reactor: ?*std.Build.Module,
-    cloak: ?*std.Build.Module,
-    warp: ?*std.Build.Module,
-    xenoglyph: ?*std.Build.Module,
-    airlock: ?*std.Build.Module,
-};
-
-/// The modules, one set of source files per module: `uplink` imports `uplink.wire`
-/// rather than its files, so a type is one declaration whichever a user names.
-fn uplinkModules(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize, aegis: *std.Build.Module, lazy: Lazy) Modules {
-    // Each module named and rooted by literals: preflight's release check reads what the
-    // package exports from this text.
-    const wire = b.addModule("uplink.wire", .{
-        .root_source_file = b.path("src/wire.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{.{ .name = "aegis", .module = aegis }},
-    });
-    // Declared before reactor and cloak are fetched: a consumer's first pass
-    // must find the module it asks for, and only learns here what to fetch.
-    // They are imported once they are there.
-    const root = b.addModule("uplink", .{
-        .root_source_file = b.path("src/uplink.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{
-            .{ .name = "aegis", .module = aegis },
-            .{ .name = "uplink.wire", .module = wire },
-        },
-    });
-    if (lazy.reactor) |module| root.addImport("reactor", module);
-    if (lazy.cloak) |module| root.addImport("cloak", module);
-    if (lazy.warp) |module| root.addImport("warp", module);
-    if (lazy.xenoglyph) |module| root.addImport("xenoglyph", module);
-    if (lazy.airlock) |module| root.addImport("airlock", module);
-    return .{ .wire = wire, .root = root };
 }
 
 /// What both builds of the test suite are made from.
