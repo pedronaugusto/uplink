@@ -44,6 +44,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `server.Files` answers a conditional request that needs no body, a 304 or a 412, from the file's status by name: one file system call where there were four. A file that cannot be opened is answered 304 to a client that has its current version, where it was a 404.
 - The server reads the clock for a request's time only where an observer is told it.
 - An HTTP/2 head is encoded with a few string comparisons for each field, where each was compared with all 61 names of HPACK's static table and then with every entry of the dynamic one. What goes on the wire is the same.
+- An HTTP/2 connection counts its open streams as they come and go, and looks for no stream or reset it can have none of: a request opened looked at each of its stream slots two or three times and at 256 remembered resets, under the connection's lock.
 
 ### Fixed
 

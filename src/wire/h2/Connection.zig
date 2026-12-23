@@ -23,6 +23,7 @@
 //! All memory is the caller's, given at `init`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const aegis = @import("aegis");
 const Io = std.Io;
 const h2 = @import("frame.zig");
@@ -50,6 +51,9 @@ decoder: hpack.Decoder,
 encoder: hpack.Encoder,
 /// Private: the streams this end knows of.
 streams: []Stream,
+/// Private: how many of them are open, the peer's and this end's (`move`).
+open_peers: u32 = 0,
+open_own: u32 = 0,
 /// Private: a header block gathered across CONTINUATION frames.
 block: []u8,
 block_len: usize = 0,
@@ -83,9 +87,11 @@ settings_seen: u32 = 0,
 pings: u32 = 0,
 empty: u32 = 0,
 /// Private: the streams this end reset last, each new one over the oldest:
-/// what the peer sent them before it heard is taken and dropped.
-reset_ids: [remembered_resets]u31 = @splat(0),
+/// what the peer sent them before it heard is taken and dropped. The first
+/// `reset_count` are ids, held whole so that one look compares several.
+reset_ids: [remembered_resets]u32 = @splat(0),
 reset_at: usize = 0,
+reset_count: usize = 0,
 /// The code a `ConnectionError` sent.
 closed_with: ErrorCode = .no_error,
 
@@ -155,9 +161,33 @@ fn sends(state: StreamState) bool {
     return Lifecycle.next(state, .end_local) != null;
 }
 
-/// Move `s` along `event`'s edge, which its caller found there.
-fn move(s: *Stream, event: StreamEvent) void {
+/// Whether a stream in `state` counts against a limit of streams at once.
+fn counts(state: StreamState) bool {
+    return state != .idle and state != .closed;
+}
+
+/// Move `s`, one of `c`'s, along `event`'s edge, which its caller found there.
+fn move(c: *Connection, s: *Stream, event: StreamEvent) void {
+    const before = counts(s.state);
     s.state = Lifecycle.next(s.state, event) orelse aegis.assert.never("a stream moves only along an edge its state has");
+    c.count(s.id, before, counts(s.state));
+}
+
+/// A stream `id` went from open or not to open or not.
+fn count(c: *Connection, id: u31, before: bool, after: bool) void {
+    if (before == after) return;
+    const n = if (c.peers(id)) &c.open_peers else &c.open_own;
+    if (after) n.* += 1 else n.* -= 1;
+}
+
+/// Test builds only: the stream slots and the remembered resets looked at on
+/// this thread.
+const testing_only = if (builtin.is_test) struct {
+    threadlocal var looked: usize = 0;
+} else struct {};
+
+fn look(n: usize) void {
+    if (builtin.is_test) testing_only.looked += n;
 }
 
 pub const Stream = struct {
@@ -280,8 +310,8 @@ pub fn upgradeServer(c: *Connection, client_settings: []const u8) h2.Settings.Er
 fn openUpgraded(c: *Connection, end: StreamEvent) void {
     const s = c.freeSlot() orelse aegis.assert.never("a new connection has a free stream slot");
     s.* = .{ .id = 1, .state = .idle, .send_window = c.remote.initial_window_size, .recv_window = c.localSettings().initial_window_size };
-    move(s, .opened);
-    move(s, end);
+    c.move(s, .opened);
+    c.move(s, end);
 }
 
 /// The server's check of the client's preface, the first bytes of the
@@ -299,23 +329,20 @@ fn windowUpdate(w: *Io.Writer, id: u31, increment: u31) Io.Writer.Error!void {
 
 /// The stream `id`, or null when this end keeps no state for it.
 pub fn stream(c: *Connection, id: u31) ?*Stream {
-    for (c.streams) |*s| if (s.id == id and s.state != .idle) return s;
+    // One no one has opened is in no slot.
+    if (c.idle(id)) return null;
+    for (c.streams) |*s| {
+        look(1);
+        if (s.id == id and s.state != .idle) return s;
+    }
     return null;
 }
 
-/// How many streams are open (not idle, not closed) on `side`'s count.
-fn openCount(c: *const Connection, peer: bool) u32 {
-    var n: u32 = 0;
-    for (c.streams) |s| {
-        if (s.state == .idle or s.state == .closed) continue;
-        const ours = (s.id % 2 == 1) == (c.role == .client);
-        if (ours != peer) n += 1;
-    }
-    return n;
-}
-
 fn freeSlot(c: *Connection) ?*Stream {
-    for (c.streams) |*s| if (s.state == .idle or s.state == .closed) return s;
+    for (c.streams) |*s| {
+        look(1);
+        if (!counts(s.state)) return s;
+    }
     return null;
 }
 
@@ -342,7 +369,7 @@ fn streamError(c: *Connection, w: *Io.Writer, id: u31, code: ErrorCode) Error!?E
         if (c.resets > c.limits.max_resets) return c.connectionError(w, .enhance_your_calm);
     }
     try c.rstWrite(w, id, code);
-    if (c.stream(id)) |s| if (s.state != .closed) move(s, .reset);
+    if (c.stream(id)) |s| if (s.state != .closed) c.move(s, .reset);
     return .{ .reset_sent = .{ .stream = id, .code = code } };
 }
 
@@ -354,6 +381,7 @@ fn rstWrite(c: *Connection, w: *Io.Writer, id: u31, code: ErrorCode) Error!void 
     if (c.idle(id) or c.resetHere(id)) return;
     c.reset_ids[c.reset_at] = id;
     c.reset_at = (c.reset_at + 1) % c.reset_ids.len;
+    c.reset_count = @min(c.reset_count + 1, c.reset_ids.len);
 }
 
 /// Whether frames on stream `id` are read for what they do to the
@@ -367,7 +395,10 @@ fn passedOver(c: *const Connection, id: u31) bool {
 
 /// Whether this end reset stream `id`, as far back as it remembers.
 fn resetHere(c: *const Connection, id: u31) bool {
-    return std.mem.findScalar(u31, &c.reset_ids, id) != null;
+    // One no one has opened is never remembered (`rstWrite`).
+    if (c.reset_count == 0 or c.idle(id)) return false;
+    look(c.reset_count);
+    return std.mem.findScalar(u32, c.reset_ids[0..c.reset_count], id) != null;
 }
 
 fn goawayWrite(c: *Connection, w: *Io.Writer, code: ErrorCode, debug: []const u8) Io.Writer.Error!void {
@@ -498,7 +529,7 @@ fn rstStream(c: *Connection, w: *Io.Writer, h: Head, payload: []const u8) Error!
     if (s.state == .closed) return null;
     c.resets += 1;
     if (c.resets > c.limits.max_resets) return c.connectionError(w, .enhance_your_calm);
-    move(s, .reset);
+    c.move(s, .reset);
     return .{ .reset = .{ .stream = h.stream, .code = code } };
 }
 
@@ -549,8 +580,7 @@ fn dataError(c: *Connection, w: *Io.Writer, id: u31, code: ErrorCode, n: usize) 
 }
 
 fn endRemote(c: *Connection, s: *Stream) void {
-    _ = c;
-    move(s, .end_remote);
+    c.move(s, .end_remote);
 }
 
 fn headers(c: *Connection, w: *Io.Writer, h: Head, payload: []const u8) Error!?Event {
@@ -561,14 +591,13 @@ fn headers(c: *Connection, w: *Io.Writer, h: Head, payload: []const u8) Error!?E
     });
     if (prio) |p| if (p.dependency == h.stream) return c.connectionError(w, .protocol_error);
     if (fragment.len > c.block.len or past(fragment.len, c.limits.max_header_block)) return c.connectionError(w, .enhance_your_calm);
+    c.continuing_end_stream = h.has(Flags.end_stream);
+    // Whole in its frame, as nearly every one is: decoded where it is.
+    if (h.has(Flags.end_headers)) return c.headerBlock(w, h.stream, fragment);
     @memcpy(c.block[0..fragment.len], fragment);
     c.block_len = fragment.len;
-    c.continuing_end_stream = h.has(Flags.end_stream);
-    if (!h.has(Flags.end_headers)) {
-        c.continuing = h.stream;
-        return null;
-    }
-    return c.headerBlock(w, h.stream);
+    c.continuing = h.stream;
+    return null;
 }
 
 fn continuation(c: *Connection, w: *Io.Writer, h: Head, payload: []const u8) Error!?Event {
@@ -581,7 +610,7 @@ fn continuation(c: *Connection, w: *Io.Writer, h: Head, payload: []const u8) Err
     c.block_len += payload.len;
     if (!h.has(Flags.end_headers)) return null;
     c.continuing = null;
-    return c.headerBlock(w, h.stream);
+    return c.headerBlock(w, h.stream, c.block[0..c.block_len]);
 }
 
 /// Whether `n` bytes are past `limit`.
@@ -589,14 +618,14 @@ fn past(n: usize, limit: Limits.Bytes) bool {
     return aegis.units.Bytes(usize).fromRaw(n).compare(limit.convert(usize)) == .gt;
 }
 
-/// A whole header block for stream `id`: decoded, and the stream opened
-/// or moved on.
-fn headerBlock(c: *Connection, w: *Io.Writer, id: u31) Error!?Event {
+/// `block`, a whole header block for stream `id`: decoded, and the stream
+/// opened or moved on.
+fn headerBlock(c: *Connection, w: *Io.Writer, id: u31, block: []const u8) Error!?Event {
     const end_stream = c.continuing_end_stream;
     const list_limit = @min(c.field_bytes.len, c.limits.max_header_list.raw());
     // The block is decoded whatever becomes of the stream: the decoder's
     // table must see every block (RFC 9113 §4.3).
-    const decoded = c.decoder.decode(c.block[0..c.block_len], c.field_bytes[0..list_limit], c.fields);
+    const decoded = c.decoder.decode(block, c.field_bytes[0..list_limit], c.fields);
     const fields = decoded catch |err| switch (err) {
         error.Compression => return c.connectionError(w, .compression_error),
         // Too large to keep: the stream is refused, the connection kept.
@@ -625,7 +654,7 @@ fn headerBlock(c: *Connection, w: *Io.Writer, id: u31) Error!?Event {
     }
     if (id <= c.last_peer_stream) return c.connectionError(w, .stream_closed);
     c.last_peer_stream = id;
-    if (c.openCount(true) >= c.limits.max_concurrent_streams) return c.streamError(w, id, .refused_stream);
+    if (c.open_peers >= c.limits.max_concurrent_streams) return c.streamError(w, id, .refused_stream);
     const f = fields orelse return c.streamError(w, id, .refused_stream);
     const s = c.freeSlot() orelse return c.streamError(w, id, .refused_stream);
     s.* = .{
@@ -634,7 +663,7 @@ fn headerBlock(c: *Connection, w: *Io.Writer, id: u31) Error!?Event {
         .recv_window = c.localSettings().initial_window_size,
         .headers_received = true,
     };
-    move(s, .opened);
+    c.move(s, .opened);
     if (end_stream) c.endRemote(s);
     return .{ .headers = .{ .stream = id, .fields = f, .end_stream = end_stream } };
 }
@@ -688,13 +717,13 @@ pub fn opens(c: *const Connection) bool {
 /// Open a stream for a request (a client's); its id.
 pub fn open(c: *Connection) WriteError!u31 {
     if (!c.opens()) return error.GoingAway;
-    if (c.remote.max_concurrent_streams) |max| if (c.openCount(false) >= max) return error.TooManyStreams;
+    if (c.remote.max_concurrent_streams) |max| if (c.open_own >= max) return error.TooManyStreams;
     const s = c.freeSlot() orelse return error.TooManyStreams;
     const id = c.next_stream;
     if (std.math.add(u31, id, 2)) |next| c.next_stream = next else |_| c.ids_spent = true;
     s.* = .{ .id = id, .state = .idle, .send_window = c.remote.initial_window_size, .recv_window = c.localSettings().initial_window_size };
     // Open before its headers go, so `stream` finds it.
-    move(s, .opened);
+    c.move(s, .opened);
     return id;
 }
 
@@ -727,14 +756,16 @@ pub fn writeHeaders(c: *Connection, w: *Io.Writer, id: u31, fields: []const hpac
 }
 
 fn endLocal(c: *Connection, s: *Stream) void {
-    _ = c;
-    move(s, .end_local);
+    c.move(s, .end_local);
 }
 
 /// How much `id` may send now: the smaller of its window and the
 /// connection's, and at most one frame.
 pub fn sendable(c: *Connection, id: u31) usize {
-    const s = c.stream(id) orelse return 0;
+    return c.sendableOn(c.stream(id) orelse return 0);
+}
+
+fn sendableOn(c: *const Connection, s: *const Stream) usize {
     const window = @min(s.send_window, c.send_window);
     if (window <= 0) return 0;
     return @min(@as(usize, @intCast(window)), c.remote.max_frame_size);
@@ -748,7 +779,7 @@ pub fn writeData(c: *Connection, w: *Io.Writer, id: u31, bytes: []const u8, end_
     const s = c.stream(id) orelse return error.StreamClosed;
     if (!sends(s.state)) return error.StreamClosed;
     if (bytes.len == 0 and !end_stream) return 0;
-    const n = @min(bytes.len, c.sendable(id));
+    const n = @min(bytes.len, c.sendableOn(s));
     if (n == 0 and bytes.len != 0) return 0;
     const last = end_stream and n == bytes.len;
     h2.writeFrame(w, .{ .len = @intCast(n), .type = .data, .flags = if (last) Flags.end_stream else 0, .stream = id }, &.{bytes[0..n]}) catch return error.WriteFailed;
@@ -761,7 +792,7 @@ pub fn writeData(c: *Connection, w: *Io.Writer, id: u31, bytes: []const u8, end_
 /// Reset `id` with `code`.
 pub fn reset(c: *Connection, w: *Io.Writer, id: u31, code: ErrorCode) WriteError!void {
     c.rstWrite(w, id, code) catch return error.WriteFailed;
-    if (c.stream(id)) |s| if (s.state != .closed) move(s, .reset);
+    if (c.stream(id)) |s| if (s.state != .closed) c.move(s, .reset);
 }
 
 /// Tell the peer this end is going away: no stream past the last it
@@ -772,7 +803,9 @@ pub fn goaway(c: *Connection, w: *Io.Writer, code: ErrorCode) WriteError!void {
 
 /// Forget `id` once its exchange is done both ways, freeing its slot.
 pub fn release(c: *Connection, id: u31) void {
-    if (c.stream(id)) |s| s.* = .{};
+    const s = c.stream(id) orelse return;
+    c.count(id, counts(s.state), false);
+    s.* = .{};
 }
 
 const testing = std.testing;
@@ -1131,6 +1164,84 @@ const Pair = struct {
         return p.events[0..n];
     }
 };
+
+/// How many streams are open on the peer's count or this end's, by a look at
+/// each.
+fn openByLook(c: *const Connection, peer: bool) u32 {
+    var n: u32 = 0;
+    for (c.streams) |s| {
+        if (counts(s.state) and c.peers(s.id) == peer) n += 1;
+    }
+    return n;
+}
+
+test "the streams counted open are the streams open, whatever ends them" {
+    var p: Pair = undefined;
+    p.init(.{ .max_concurrent_streams = 6, .max_resets = 10_000 });
+    var random: std.Random.DefaultPrng = .init(9113);
+    const r = random.random();
+    var ids: [6]u31 = undefined;
+    var open_ids: std.ArrayList(u31) = .initBuffer(&ids);
+    for (0..2000) |_| {
+        if (open_ids.items.len < ids.len and r.boolean()) {
+            open_ids.appendAssumeCapacity(try p.request());
+            _ = try p.serve();
+        } else if (open_ids.items.len != 0) {
+            const id = open_ids.swapRemove(r.uintLessThan(usize, open_ids.items.len));
+            switch (r.uintLessThan(u8, 4)) {
+                // Ended both ways, and forgotten at both ends.
+                0 => {
+                    _ = try p.client.writeData(&p.sent, id, "", true);
+                    _ = try p.serve();
+                    try p.server.writeHeaders(&p.out, id, &.{.{ .name = ":status", .value = "200" }}, true, &p.scratch);
+                },
+                1 => try p.server.reset(&p.out, id, .internal_error),
+                2 => {
+                    try p.client.reset(&p.sent, id, .cancel);
+                    _ = try p.serve();
+                },
+                // Forgotten while open.
+                else => {},
+            }
+            p.server.release(id);
+            p.client.release(id);
+        }
+        p.out.end = 0;
+        for ([_]*const Connection{ &p.client, &p.server }) |c| {
+            try expect.equal(openByLook(c, true), c.open_peers);
+            try expect.equal(openByLook(c, false), c.open_own);
+        }
+    }
+}
+
+test "a new stream is opened without a look at every slot and every reset" {
+    var p: Pair = undefined;
+    p.init(.{});
+    testing_only.looked = 0;
+    const id = try p.request();
+    _ = try p.serve();
+    // At each end the slot it takes, and the client's own on it.
+    try testing.expect(testing_only.looked <= 4);
+    testing_only.looked = 0;
+    try expect.equal(@as(usize, 1), try p.client.writeData(&p.sent, id, "x", false));
+    try expect.equal(@as(usize, 1), testing_only.looked);
+    // One reset is one to look at, for a stream there was.
+    try p.server.reset(&p.out, id, .no_error);
+    testing_only.looked = 0;
+    _ = try p.request();
+    p.sent.end = 0;
+    try testing.expect(testing_only.looked <= 4);
+}
+
+test "a header block whole in its frame is decoded there, and one in two is gathered" {
+    var p: Pair = undefined;
+    p.init(.{});
+    @memset(p.server.block, 0xaa);
+    _ = try p.request();
+    const events = try p.serve();
+    try testing.expectEqualStrings("POST", events[0].?.headers.fields[0].value);
+    try testing.expect(std.mem.allEqual(u8, p.server.block, 0xaa));
+}
 
 test "a stream this end reset is reset once, whatever was still on its way" {
     // Forgotten with its reset, or still kept.
