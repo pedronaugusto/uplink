@@ -1168,10 +1168,17 @@ const Reads = struct {
     }
 };
 
-/// Serves connections over an `Io` that counts the reads of the awake clock.
+/// Serves connections over an `Io` that counts the reads of the awake clock,
+/// and refuses to open a file where it is told to.
 const Asked = struct {
-    const State = struct { clock: u32 = 0 };
-    const L = @import("shakedown").Layer(State, .{ .now = now });
+    const State = struct { clock: u32 = 0, unreadable: bool = false };
+    const L = @import("shakedown").Layer(State, .{ .now = now, .dirOpenFile = dirOpenFile });
+
+    fn dirOpenFile(userdata: ?*anyopaque, dir: Io.Dir, path: []const u8, options: Io.Dir.OpenFileOptions) Io.File.OpenError!Io.File {
+        const l = L.of(userdata);
+        if (l.state.unreadable) return error.AccessDenied;
+        return l.base.vtable.dirOpenFile(l.base.userdata, dir, path, options);
+    }
 
     fn now(userdata: ?*anyopaque, clock: Io.Clock) Io.Timestamp {
         const l = L.of(userdata);
@@ -1221,6 +1228,63 @@ test "a request's time is taken for an observer alone" {
             }
             // Five requests more: for each, when it came and when it was answered.
             try expect.equal(each[0] + 10, each[1]);
+        }
+    }.inSim, .{});
+}
+
+/// `answer` without its `Date` line.
+fn undated(gpa: std.mem.Allocator, answer: []const u8) ![]u8 {
+    const line = std.mem.find(u8, answer, "\r\nDate: ") orelse return gpa.dupe(u8, answer);
+    const end = std.mem.findPos(u8, answer, line + 2, "\r\n").?;
+    return std.mem.concat(gpa, u8, &.{ answer[0..line], answer[end..] });
+}
+
+// RFC 9110 §13.2.1: a condition is ignored where the answer without it would be
+// neither a 2xx nor a 412. A 304 or a 412 would tell that the file exists.
+test "a file that cannot be opened is answered as one that is not there, whatever the request's conditions" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            const dir = try Io.Dir.cwd().createDirPathOpen(io, "unreadable", .{});
+            defer dir.close(io);
+            try dir.writeFile(io, .{ .sub_path = "a.txt", .data = "secret" });
+            var files: server_ns.Files = .init(dir, .{ .cache_control = "max-age=5" });
+            _, const whole = try Asked.serve(gpa, .{}, .{}, files.handler(), "GET /a.txt HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+            defer gpa.free(whole);
+            try testing.expect(std.mem.startsWith(u8, whole, "HTTP/1.1 200 "));
+            const name = "ETag: ";
+            const at = std.mem.find(u8, whole, name).? + name.len;
+            const etag = whole[at..][0..std.mem.findScalar(u8, whole[at..], '\r').?];
+
+            _, const missing = try Asked.serve(gpa, .{}, .{}, files.handler(), "GET /b.txt HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+            defer gpa.free(missing);
+            try testing.expect(std.mem.startsWith(u8, missing, "HTTP/1.1 404 "));
+            const wanted = try undated(gpa, missing);
+            defer gpa.free(wanted);
+            const past = "Thu, 01 Jan 1970 00:00:00 GMT";
+            const future = "Fri, 31 Dec 9999 23:59:59 GMT";
+            for ([_][2][]const u8{
+                .{ "X-None", "of them" },
+                .{ "If-None-Match", "*" },
+                .{ "If-None-Match", etag },
+                .{ "If-None-Match", "\"other\"" },
+                .{ "If-Match", "*" },
+                .{ "If-Match", etag },
+                .{ "If-Match", "\"other\"" },
+                .{ "If-Modified-Since", past },
+                .{ "If-Modified-Since", future },
+                .{ "If-Unmodified-Since", past },
+                .{ "If-Unmodified-Since", future },
+            }) |field| {
+                errdefer std.debug.print("{s}: {s}\n", .{ field[0], field[1] });
+                var ask: [256]u8 = undefined;
+                _, const got = try Asked.serve(gpa, .{ .unreadable = true }, .{}, files.handler(), try std.mem.print(&ask, "GET /a.txt HTTP/1.1\r\nHost: x\r\n{s}: {s}\r\nConnection: close\r\n\r\n", .{ field[0], field[1] }));
+                defer gpa.free(got);
+                const answer = try undated(gpa, got);
+                defer gpa.free(answer);
+                try testing.expectEqualStrings(wanted, answer);
+            }
         }
     }.inSim, .{});
 }
