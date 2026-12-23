@@ -1149,7 +1149,7 @@ fn asciiUrl(c: *Shared, io: Io, text: []const u8, u: url_mod.Url) Error!AsciiUrl
     if (u.ipv6()) return .{ .url = u, .text = text, .buffer = &.{} };
     var host_bytes: [256]u8 = undefined;
     var w: Io.Writer = .fixed(&host_bytes);
-    const failures = xenoglyph.idna.toAscii(u.host, &w, .url) catch return error.InvalidUrl;
+    const failures = xenoglyph.idna.toAscii(&w, u.host, .url) catch return error.InvalidUrl;
     if (failures.any()) return error.InvalidUrl;
     const host = w.buffered();
     // The URL Standard's host parser: no forbidden domain code point in what
