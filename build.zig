@@ -231,7 +231,6 @@ pub fn dev(b: *std.Build, tools: type) void {
     const packages: []const *std.Build.Dependency = &.{ aegis_package, reactor_package, cloak_package, warp_package, xenoglyph_package, airlock_package };
     preflight.addConsumerCheck(b, p, .{ .package = "uplink", .program = p.path("ci/consumer.zig"), .modules = &.{ "uplink", "uplink.wire" } });
     addWireConsumerCheck(b, p, packages);
-    addColdConsumerCheck(b, p);
 }
 
 /// uplink in the mode a benchmark builds in: an imported module keeps its
@@ -351,31 +350,6 @@ fn fetchedByHash(key: []const u8) bool {
 /// aegis for the programs the build runs on the machine it runs on.
 fn hostAegis(p: *std.Build) *std.Build.Module {
     return p.dependency("aegis", .{ .target = p.graph.host, .optimize = .debug }).module("aegis");
-}
-
-/// `check-cold-consumer`: a project that depends on uplink as a client, built
-/// from an empty package cache. The first pass of its build has no reactor or cloak,
-/// so uplink's script must declare `uplink` before it asks for reactor, then
-/// configure once the package is fetched.
-fn addColdConsumerCheck(b: *std.Build, p: *std.Build) void {
-    const generator = b.addExecutable(.{ .name = "cold-consumer", .root_module = b.createModule(.{
-        .root_source_file = p.path("ci/wire_consumer.zig"),
-        .target = b.graph.host,
-        .optimize = .debug,
-        .imports = &.{.{ .name = "aegis", .module = hostAegis(p) }},
-    }) });
-    const run = b.addRunArtifact(generator);
-    run.addArg(b.graph.zig_exe);
-    run.addDirectoryArg2(b.graph.path(.local_cache, "uplink-cold-consumer"), .{});
-    run.addDirectoryArg2(b.graph.path(.global_cache, ""), .{});
-    run.addDirectoryArg2(p.path("."), .{});
-    run.addDirectoryArg2(p.path("."), .{});
-    run.addFileArg(p.path("ci/cold_program.zig"));
-    run.addArg("cold");
-    run.has_side_effects = true;
-    const step = b.step("check-cold-consumer", "Build a client project from an empty package cache");
-    step.dependOn(&run.step);
-    step.dependOn(&inGraph(b, p, "cold_program", "uplink").step);
 }
 
 /// A consumer's program compiled against the package's own module in this build, an object

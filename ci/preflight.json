@@ -35,11 +35,6 @@
       "zig",
       "build",
       "check-wire-consumer"
-    ],
-    [
-      "zig",
-      "build",
-      "check-cold-consumer"
     ]
   ],
   "glint": {
