@@ -79,6 +79,13 @@ pub const AcceptError = error{
 /// into `out`, which must stay where it is while the connection is used.
 /// Over HTTP/2 the handshake is an extended `CONNECT` (RFC 8441), and the
 /// stream is taken over.
+///
+/// `gpa` is the connection's own: what it unpacks messages with, the buffers
+/// it writes them through, and its compressor where the parameters agreed keep
+/// the history between messages. Where each message starts with a fresh one,
+/// as the default has it, the compressor is the server's: made with the
+/// allocator `Server.init` was given, and kept for the server's next message,
+/// `Server.Options.max_free_buffers` of them at most.
 pub fn accept(out: *Accepted, gpa: Allocator, io: Io, request: *ServerRequest, response: *ServerResponse, options: AcceptOptions) AcceptError!void {
     const h = &request.headers;
     const over_h2 = request.version == .h2;

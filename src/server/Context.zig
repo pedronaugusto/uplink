@@ -103,7 +103,8 @@ pub const Options = struct {
     compression: ?Compression = null,
     /// Told every request, with its status and timing.
     observer: ?*Observer = null,
-    /// The most free buffers of each size kept.
+    /// The most free buffers of each size kept, and the most free
+    /// compressors of WebSocket messages, of over 200 KiB each.
     max_free_buffers: u32 = 64,
 };
 
