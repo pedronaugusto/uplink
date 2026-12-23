@@ -231,6 +231,17 @@ fn open(r: *Response, io: Io, buffer: ?[]u8) *Io.Reader {
     return r.decoded orelse if (r.tee) |*t| &t.interface else &r.body.interface;
 }
 
+/// Private: whether the next read of the body has something to give, bytes or
+/// the end, without waiting for the server. False where it cannot be told, as
+/// of a body the client decodes. `reader` was called.
+pub fn ready(r: *Response, io: Io) bool {
+    if (r.decoder != null) return false;
+    if (r.stored != null) return true;
+    if (r.tee) |*t| if (t.interface.bufferedLen() != 0) return true;
+    if (r.body.ready()) return true;
+    return if (r.stream) |st| st.waits(io) else false;
+}
+
 fn storedReader(st: *Stored, io: Io) *Io.Reader {
     switch (st.entry.body) {
         .bytes => |bytes| {

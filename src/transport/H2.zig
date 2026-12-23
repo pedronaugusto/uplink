@@ -501,6 +501,14 @@ pub const Stream = struct {
         return false;
     }
 
+    /// Whether data waits to be read, or the data's end; no frame is read for
+    /// it.
+    pub fn waits(st: *Stream, io: Io) bool {
+        var held = st.h2.shared.acquireUncancelable(io);
+        defer letGo(io, &held);
+        return st.recv.len != 0 or st.recv_end;
+    }
+
     /// Wait up to `timeout` for data, the stream's end or its failure,
     /// which the next read finds; a wait that times out leaves the stream
     /// and the connection as they were.

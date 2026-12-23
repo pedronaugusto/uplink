@@ -294,6 +294,8 @@ fn answerWith(io: Io, response: *Response, upstream: *ClientResponse) Error!void
     if (length) |n| if (!announced) response.setLength(n) catch |err| return sendFailed(err);
     const from = upstream.reader(io);
     const to = response.writer(io) catch |err| return sendFailed(err);
+    var flushed = false;
+    var owed = false;
     while (true) {
         // A step moves at most what the response's buffer holds.
         const n = from.stream(to, .limited(to.buffer.len)) catch |err| switch (err) {
@@ -306,9 +308,15 @@ fn answerWith(io: Io, response: *Response, upstream: *ClientResponse) Error!void
                 return answerReset(io, response, if (failed == error.TimedOut) .gateway_timeout else .bad_gateway);
             },
         };
-        // A body of no declared length streams: what came goes on now,
-        // as an event stream needs it to.
-        if (length == null and n != 0) response.flush(io) catch |err| return sendFailed(err);
+        if (length != null) continue;
+        // A body of no declared length streams: what came goes on before the
+        // wait for more, as an event stream needs it to. The first piece goes
+        // at once, which keeps the server from coding the rest.
+        owed = owed or n != 0;
+        if (!owed or (flushed and upstream.ready(io))) continue;
+        response.flush(io) catch |err| return sendFailed(err);
+        flushed = true;
+        owed = false;
     }
     if (upstream.trailers()) |t| {
         if (length != null and !announced) return error.TrailerAfterLength;

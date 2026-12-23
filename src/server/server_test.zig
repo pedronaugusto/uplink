@@ -3455,6 +3455,58 @@ test "an HTTP/2 answer known whole goes in one write, its head and its body" {
     try expect.equal(@as(u32, 1), writes.state.load(.monotonic));
 }
 
+/// Counts the positional reads an `Io`'s files are asked for.
+const PositionalReads = @import("shakedown").Layer(std.atomic.Value(u32), .{
+    .fileReadPositional = struct {
+        fn fileReadPositional(userdata: ?*anyopaque, from: Io.File, data: []const []u8, offset: u64) Io.File.ReadPositionalError!usize {
+            const layer = PositionalReads.of(userdata);
+            _ = layer.state.fetchAdd(1, .monotonic);
+            return layer.base.vtable.fileReadPositional(layer.base.userdata, from, data, offset);
+        }
+    }.fileReadPositional,
+});
+
+test "a large file is read and written in large steps" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const base = test_io.io();
+            const dir = try Io.Dir.cwd().createDirPathOpen(base, "large", .{});
+            defer dir.close(base);
+            const text = try gpa.alloc(u8, 1 << 20);
+            defer gpa.free(text);
+            for (text, 0..) |*c, i| c.* = @truncate((i *% 7) >> 3);
+            try dir.writeFile(base, .{ .sub_path = "a.bin", .data = text });
+            var files: server_ns.Files = .init(dir, .{});
+            var writes: Writes = .init(base, .init(0));
+            var reads: PositionalReads = .init(writes.io(), .init(0));
+            var seamed: test_io.Seamed = .{};
+            var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(base, .{ .reuse_address = true });
+            defer listener.deinit(base);
+            const client = try listener.socket.address.connect(base, .{ .mode = .stream });
+            defer client.close(base);
+            const accepted = try listener.accept(base);
+            var server: Server = .init(gpa, files.handler(), .{});
+            defer server.deinit(base);
+            var serving = try base.concurrent(Server.serveConnection, .{ &server, seamed.over(reads.io()), accepted });
+            defer serving.await(base);
+            var wbuf: [256]u8 = undefined;
+            var w = client.writer(base, &wbuf);
+            try w.interface.writeAll("GET /a.bin HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+            try w.interface.flush();
+            var rbuf: [4096]u8 = undefined;
+            var r = client.reader(base, &rbuf);
+            const answer = try r.interface.allocRemaining(gpa, .limited(2 << 20));
+            defer gpa.free(answer);
+            try testing.expect(std.mem.endsWith(u8, answer, text));
+            try testing.expect(reads.state.load(.monotonic) <= 16);
+            // A write the socket takes in part is one more; 52 of them at least
+            // in steps of 4 KiB.
+            try testing.expect(writes.state.load(.monotonic) <= 40);
+        }
+    }.inSim, .{});
+}
+
 test "a window that opens for one HTTP/2 stream wakes that stream, and none of the others waiting" {
     try test_io.simulated(struct {
         fn inSim() !void {

@@ -217,13 +217,17 @@ pub fn closeAfter(r: *Response) void {
     r.closing = true;
 }
 
-/// The body's writer. Its buffer is the server's, a few KiB: a body that
-/// fits goes out with its length counted.
+/// The body's writer. Its buffer is the server's, a few KiB, more when a
+/// longer length was declared (`setLength`): a body that fits goes out with its
+/// length counted.
 pub fn writer(r: *Response, io: Io) Error!*Io.Writer {
     r.socket.adopt(io);
     if (r.state.current() == .hijacked or r.state.current() == .ended) return error.HeadSent;
     if (r.body_buffer.len == 0) {
-        r.body_buffer = try r.socket.context.buffers.acquire(io, .small);
+        // A long body moves in steps of its buffer, each a read of its source
+        // and a write.
+        const wanted = if (r.head_only) 0 else std.math.lossyCast(usize, r.declared orelse 0);
+        r.body_buffer = try r.socket.context.buffers.acquire(io, BufferPool.Class.fitting(wanted) orelse .large);
         r.interface.buffer = r.body_buffer;
     }
     return &r.interface;

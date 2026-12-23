@@ -216,6 +216,95 @@ test "a streamed answer comes back streamed, with its trailer and without its co
     }.inSim, .{});
 }
 
+/// A mebibyte, its length not said.
+fn undeclared(io: Io, _: *Request, response: *Response) anyerror!void {
+    const w = try response.writer(io);
+    const piece: [4 << 10]u8 = @splat('u');
+    for (0..256) |_| try w.writeAll(&piece);
+    try response.end(io);
+}
+
+/// Counts the writes an `Io`'s sockets are asked for.
+const Writes = @import("shakedown").Layer(std.atomic.Value(u32), .{
+    .operate = struct {
+        fn operate(userdata: ?*anyopaque, op: Io.Operation) Io.Cancelable!Io.Operation.Result {
+            const layer = Writes.of(userdata);
+            if (op == .net_write) _ = layer.state.fetchAdd(1, .monotonic);
+            return layer.base.vtable.operate(layer.base.userdata, op);
+        }
+    }.operate,
+});
+
+test "a body of no declared length is written on a read's worth at a time" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const base = test_io.io();
+            var f: Fixture = undefined;
+            try f.start(.of(undeclared), "", .{ .upstream = undefined });
+            defer f.stop();
+            var writes: Writes = .init(base, .init(0));
+            var seamed: test_io.Seamed = .{};
+            var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(base, .{ .reuse_address = true });
+            defer listener.deinit(base);
+            const stream = try listener.socket.address.connect(base, .{ .mode = .stream });
+            defer stream.close(base);
+            const accepted = try listener.accept(base);
+            var server: Server = .init(gpa, &f.proxy.handler, .{});
+            defer server.deinit(base);
+            var serving = try base.concurrent(Server.serveConnection, .{ &server, seamed.over(writes.io()), accepted });
+            defer serving.await(base);
+            var wbuf: [256]u8 = undefined;
+            var w = stream.writer(base, &wbuf);
+            try w.interface.writeAll("GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+            try w.interface.flush();
+            var rbuf: [4096]u8 = undefined;
+            var r = stream.reader(base, &rbuf);
+            const got = try r.interface.allocRemaining(gpa, .limited(2 << 20));
+            defer gpa.free(got);
+            try expect.equal(@as(usize, 1 << 20), std.mem.countScalar(u8, got[std.mem.find(u8, got, "\r\n\r\n").?..], 'u'));
+            // At least 256 when each step of 4 KiB is flushed.
+            try testing.expect(writes.state.load(.monotonic) <= 160);
+        }
+    }.inSim, .{});
+}
+
+/// Set once the client has read the event before.
+var event_read: [2]Io.Event = .{ .unset, .unset };
+
+/// Sends an event once the one before it has been read.
+fn eventAfterEvent(io: Io, _: *Request, response: *Response) anyerror!void {
+    const w = try response.writer(io);
+    for ([_][]const u8{ "first;", "second;", "third;" }, 0..) |event, i| {
+        if (i != 0) try event_read[i - 1].wait(io);
+        try w.writeAll(event);
+        try response.flush(io);
+    }
+    try response.end(io);
+}
+
+test "each event of a stream passes through before the next comes" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            event_read = .{ .unset, .unset };
+            var f: Fixture = undefined;
+            try f.start(.of(eventAfterEvent), "", .{ .upstream = undefined });
+            defer f.stop();
+            var client: Client = .init(testing.allocator, .{ .timeouts = .{ .activity = .fromSeconds(10) } });
+            defer client.deinit(io);
+            var buf: [64]u8 = undefined;
+            var response = try client.send(io, .{ .url = f.front.url(&buf, "/") });
+            defer response.deinit(io);
+            const r = response.reader(io);
+            for ([_][]const u8{ "first;", "second;", "third;" }, 0..) |event, i| {
+                try testing.expectEqualStrings(event, try r.take(event.len));
+                if (i < event_read.len) event_read[i].set(io);
+            }
+        }
+    }.inSim, .{});
+}
+
 fn hello(io: Io, _: *Request, response: *Response) anyerror!void {
     try response.send(io, "hello");
 }

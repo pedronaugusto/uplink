@@ -176,6 +176,25 @@ fn streamChunked(b: *Body, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError
     }
 }
 
+/// Whether the next read has body bytes, or the body's end or failure, with
+/// nothing more from the connection: what has come of a chunk's framing alone
+/// is not enough.
+pub fn ready(b: *const Body) bool {
+    if (b.interface.bufferedLen() != 0 or b.state.current() != .reading) return true;
+    const came = b.in.buffered();
+    if (b.framing != .chunked) return came.len != 0;
+    // The framing is looked at on a copy, and taken by the read.
+    var d = b.chunked;
+    var at: usize = 0;
+    while (true) {
+        if (d.pending() != 0) return at < came.len;
+        if (d.done()) return true;
+        if (at == came.len) return false;
+        const step = d.feed(came[at..]) catch return true;
+        at += step.consumed;
+    }
+}
+
 /// Room left for trailer bytes, the rest of the buffer going to the
 /// fields they are parsed into.
 pub const trailer_fields = 64;
@@ -294,6 +313,27 @@ test "a chunked body is decoded where it lies, and what follows it is left" {
     var malformed: Body = .init(&bad, .chunked, &buf);
     try expect.failure(error.ReadFailed, readAll(&malformed));
     try expect.equal(State.malformed, malformed.state.current());
+}
+
+test "a body is ready once a byte of it came, or its end, not at a chunk's framing" {
+    const text = "4\r\nWiki\r\n0\r\nA: b\r\n\r\n";
+    var buf: [2]u8 = undefined;
+    for (0..text.len + 1) |n| {
+        var in: Io.Reader = .fixed(text[0..n]);
+        var b: Body = .init(&in, .chunked, &buf);
+        // Its first byte is the fourth, and once the four are read the next
+        // thing to come is the end.
+        try expect.equal(n > 3, b.ready());
+        if (n < 7) continue;
+        var got: [4]u8 = undefined;
+        try b.interface.readSliceAll(&got);
+        try expect.equal(n == text.len, b.ready());
+    }
+    var in: Io.Reader = .fixed("x");
+    var plain: Body = .init(&in, .{ .length = 2 }, &buf);
+    try testing.expect(plain.ready());
+    in.toss(1);
+    try testing.expect(!plain.ready());
 }
 
 test "a chunked body's trailer fields are gathered, and an empty section takes nothing" {
