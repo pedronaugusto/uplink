@@ -613,6 +613,77 @@ test "responses go compressed when the client accepts a coding, and as they are 
     }.inSim, .{});
 }
 
+/// Text that codes to about half its length: hex digits of seeded noise.
+fn hexNoise(out: []u8) void {
+    var random: std.Random.DefaultPrng = .init(0x51);
+    for (out) |*c| c.* = "0123456789abcdef"[random.random().int(u4)];
+}
+
+const BufferPool = @import("../transport/BufferPool.zig");
+
+/// A long body given whole: text, or on `/noise` one that no coding shortens,
+/// as long as the buffer its coded form goes in.
+fn longWhole(io: Io, request: *Request, response: *Response) anyerror!void {
+    const gpa = testing.allocator;
+    const noise = std.mem.eql(u8, request.path, "/noise");
+    const body = try gpa.alloc(u8, if (noise) BufferPool.Class.large.len() else 1 << 19);
+    defer gpa.free(body);
+    if (noise) {
+        var random: std.Random.DefaultPrng = .init(0x52);
+        random.random().bytes(body);
+    } else hexNoise(body);
+    try response.header("Content-Type", "text/plain");
+    try response.header("ETag", "\"long\"");
+    try response.send(io, body);
+}
+
+test "a body given whole goes compressed however long its coded form is, and as it is where that is no gain" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            const text = try gpa.alloc(u8, 1 << 19);
+            defer gpa.free(text);
+            hexNoise(text);
+            inline for ([_]Server.Coding{ .gzip, .zstd, .br }) |coding| {
+                const name = coding.name();
+                errdefer std.debug.print("{s}\n", .{name});
+                const running = try Running.start(gpa, .{ .h2c = .alongside_http1, .compression = .{ .codecs = Server.offer(&.{coding}) } }, .of(longWhole));
+                defer running.stop();
+                var buf: [64]u8 = undefined;
+                for ([_]bool{ false, true }) |h2| {
+                    var client: Client = if (h2) h2Client(gpa) else .init(gpa, .{});
+                    defer client.deinit(io);
+                    var response = try client.send(io, .{ .url = running.url(&buf, "/") });
+                    defer response.deinit(io);
+                    try testing.expectEqualStrings(name, response.headers.get("content-encoding").?);
+                    try testing.expectEqualStrings("W/\"long\"", response.headers.get("etag").?);
+                    try expect.equal(null, response.headers.get("content-length"));
+                    const body = try response.collect(gpa, io, .limited(1 << 20));
+                    defer gpa.free(body);
+                    try testing.expect(std.mem.eql(u8, text, body));
+                    var noise = try client.send(io, .{ .url = running.url(&buf, "/noise") });
+                    defer noise.deinit(io);
+                    try expect.equal(null, noise.headers.get("content-encoding"));
+                    const same = try noise.collect(gpa, io, .limited(1 << 20));
+                    defer gpa.free(same);
+                    try expect.equal(BufferPool.Class.large.len(), same.len);
+                }
+                // On the wire, fewer bytes than the body has.
+                var ask: [128]u8 = undefined;
+                const got = try running.raw(gpa, try std.fmt.bufPrint(&ask, "GET / HTTP/1.1\r\nHost: x\r\nAccept-Encoding: {s}\r\nConnection: close\r\n\r\n", .{name}));
+                defer gpa.free(got);
+                try testing.expect(got.len > BufferPool.Class.large.len() and got.len < text.len * 3 / 4);
+                // HTTP/1.0 has no chunks: the body as it is, its length said.
+                const old = try running.raw(gpa, try std.fmt.bufPrint(&ask, "GET / HTTP/1.0\r\nAccept-Encoding: {s}\r\n\r\n", .{name}));
+                defer gpa.free(old);
+                try testing.expect(std.mem.find(u8, old, "Content-Length: 524288\r\n") != null);
+                try testing.expect(std.mem.endsWith(u8, old, text));
+            }
+        }
+    }.inSim, .{});
+}
+
 test "a server offering Brotli writes it and a client reads it back, whole and streamed, on a kept encoder" {
     try test_io.simulated(struct {
         fn inSim() !void {

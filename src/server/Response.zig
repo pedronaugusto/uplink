@@ -13,9 +13,9 @@
 //!
 //! With compression on, a body of a type worth compressing, long enough,
 //! to a client that accepts a coding the server offers, goes out under that
-//! coding, through warp: whole with its compressed length when it fits the
+//! coding, through warp: whole with its compressed length when that fits a
 //! buffer (and only if compressing made it smaller), chunked as it is
-//! written otherwise, with `Vary: Accept-Encoding` either way. A strong
+//! compressed otherwise, with `Vary: Accept-Encoding` either way. A strong
 //! `ETag` names the bytes as they are, so a coded body's goes out weak.
 //!
 //! A response must not move once `writer` has been called.
@@ -324,6 +324,12 @@ fn endBody(r: *Response) Error!void {
         r.framed.flush() catch return r.fail();
     }
     if (r.declared != null and r.remaining != 0) return r.finishShort();
+    return r.endFraming();
+}
+
+/// The end of a body whose bytes have all gone through its framing: the
+/// trailer, and what says that it is whole.
+fn endFraming(r: *Response) Error!void {
     if (r.stream) |st| {
         if (!st.ended) try r.endH2(st);
         r.advance(.finish);
@@ -367,17 +373,44 @@ fn finishShort(r: *Response) Error {
     return error.BodyIncomplete;
 }
 
-/// `body` compressed with `c` into `out_buffer`; null when it does not
-/// compress into the buffer, or no encoder can be had for want of memory:
-/// compressing is optional, and the body then goes as it is.
-fn compressWhole(r: *Response, io: Io, c: Encoder.Coding, body: []const u8, out_buffer: []u8) ?[]const u8 {
-    var sink: Io.Writer = .fixed(out_buffer);
-    const encoders = &r.socket.context.encoders.?;
-    const e = encoders.acquire(io, c, &sink) catch return null;
-    defer encoders.release(io, e);
-    e.writer().writeAll(body) catch return null;
-    e.finish() catch return null;
-    return sink.buffered();
+/// Send `body` under `c`: whole, with its coded length, when that fits the
+/// framed writer's buffer, and chunked from where it does not
+/// (`drainFramed`), so what is coded is coded once. False, with nothing sent,
+/// where the body goes as it is: coded it is no shorter, it would end an
+/// HTTP/1.0 client's connection, or there is no memory for the encoder, and
+/// coding is optional.
+fn sendCoded(r: *Response, c: Encoder.Coding, body: []const u8) Error!bool {
+    const io = r.socket.io;
+    r.declared = body.len;
+    r.startEncoder(c, .large) catch {
+        r.dropEncoder(io);
+        r.dropFramed(io);
+        return false;
+    };
+    const e = r.encoder.?;
+    const written: Io.Writer.Error!void = if (e.writer().writeAll(body)) |_| e.finish() else |err| err;
+    if (r.state.current() == .streaming) {
+        written catch return r.fail();
+        r.framed.flush() catch return r.fail();
+        r.remaining = 0;
+        try r.endFraming();
+        return true;
+    }
+    // A head that failed on its way out is no body's to follow.
+    if (r.broken) return r.failure();
+    const coded = r.framed.buffered();
+    const shorter = if (written) |_| coded.len < body.len else |_| false;
+    r.dropEncoder(io);
+    defer r.dropFramed(io);
+    if (!shorter) return false;
+    r.declared = coded.len;
+    try r.sendHeadWith(.length, c, coded);
+    r.remaining = 0;
+    r.advance(.finish);
+    if (r.stream != null) return true;
+    r.out().writeAll(coded) catch return r.fail();
+    r.flushOut() catch return r.fail();
+    return true;
 }
 
 /// A body known whole: its own length, or compressed and the length of
@@ -390,24 +423,7 @@ fn sendWhole(r: *Response, body: []const u8) Error!void {
         try r.bodyBytes(&.{body}, 1);
         return r.endBody();
     }
-    if (r.coding(body.len)) |c| compressed: {
-        const pool = &r.socket.context.buffers;
-        const io = r.socket.io;
-        // Compressing is optional: with no large buffer to be had for want
-        // of memory, the body goes as it is.
-        const out_buffer = (pool.acquire(io, .large) catch null) orelse break :compressed;
-        defer pool.release(io, out_buffer);
-        const coded = r.compressWhole(io, c, body, out_buffer) orelse break :compressed;
-        if (coded.len >= body.len) break :compressed;
-        r.declared = coded.len;
-        try r.sendHeadWith(.length, c, coded);
-        r.remaining = 0;
-        if (r.stream != null) return r.advance(.finish);
-        if (!r.head_only) r.out().writeAll(coded) catch return r.fail();
-        r.advance(.finish);
-        r.flushOut() catch return r.fail();
-        return;
-    }
+    if (r.coding(body.len)) |c| if (try r.sendCoded(c, body)) return;
     if (bodiless(r.status)) {
         if (body.len != 0) return error.BodyNotAllowed;
     } else if (!(r.head_only and body.len == 0 and r.declared != null)) r.declared = body.len;
@@ -522,14 +538,13 @@ pub fn cutShort(r: *const Response) bool {
 /// Private: give back the response's buffers and its encoder.
 pub fn release(r: *Response, io: Io) void {
     const pool = &r.socket.context.buffers;
-    for ([_]BufferPool.Buffer{ r.fields_buffer, r.body_buffer, r.trailer_buffer, r.framed_buffer, r.tunnel_in }) |b| if (b.len != 0) pool.release(io, b);
+    r.dropEncoder(io);
+    r.dropFramed(io);
+    for ([_]BufferPool.Buffer{ r.fields_buffer, r.body_buffer, r.trailer_buffer, r.tunnel_in }) |b| if (b.len != 0) pool.release(io, b);
     r.tunnel_in = &.{};
     r.fields_buffer = &.{};
     r.body_buffer = &.{};
     r.trailer_buffer = &.{};
-    r.framed_buffer = &.{};
-    if (r.encoder) |e| r.socket.context.encoders.?.release(io, e);
-    r.encoder = null;
 }
 
 /// Private: forget everything set, for an answer the server writes in its
@@ -637,7 +652,7 @@ fn sendHeadWith(r: *Response, want: Framing, coded: ?Encoder.Coding, whole: []co
     const code = @backingInt(r.status);
     if (r.framing == .close) r.closing = true;
     if (r.socket.context.isStopping()) r.closing = true;
-    if (streamed) |c| try r.startEncoder(c);
+    if (streamed) |c| try r.startEncoder(c, .small);
     const w = r.out();
     h1.writeStatusLine(w, r.status) catch return r.fail();
     if (!r.has_date) {
@@ -691,7 +706,7 @@ fn weakenTag(r: *Response) Error!void {
 /// when neither a body nor a trailer follows.
 fn sendHeadH2(r: *Response, st: *Session.Stream, streamed: ?Encoder.Coding, coded: ?Encoder.Coding, whole: []const u8) Error!void {
     const code = @backingInt(r.status);
-    if (streamed) |c| try r.startEncoder(c);
+    if (streamed) |c| try r.startEncoder(c, .small);
     var list: [max_h2_fields]hpack.Field = undefined;
     var n: usize = 0;
     var status_buf: [4]u8 = undefined;
@@ -728,11 +743,27 @@ fn sendHeadH2(r: *Response, st: *Session.Stream, streamed: ?Encoder.Coding, code
 /// The most fields an HTTP/2 head carries.
 const max_h2_fields = 128;
 
-fn startEncoder(r: *Response, c: Encoder.Coding) Error!void {
+/// Start the encoder of a body, its output framed through a buffer of
+/// `class`. A body given whole has its own at work when its head goes out.
+fn startEncoder(r: *Response, c: Encoder.Coding, class: BufferPool.Class) Error!void {
+    if (r.encoder != null) return;
     const io = r.socket.io;
-    r.framed_buffer = try r.socket.context.buffers.acquire(io, .small);
+    r.framed_buffer = try r.socket.context.buffers.acquire(io, class);
     r.framed.buffer = r.framed_buffer;
     r.encoder = try r.socket.context.encoders.?.acquire(io, c, &r.framed);
+}
+
+fn dropEncoder(r: *Response, io: Io) void {
+    if (r.encoder) |e| r.socket.context.encoders.?.release(io, e);
+    r.encoder = null;
+}
+
+/// Give back the framed writer's buffer, and what is in it.
+fn dropFramed(r: *Response, io: Io) void {
+    if (r.framed_buffer.len != 0) r.socket.context.buffers.release(io, r.framed_buffer);
+    r.framed_buffer = &.{};
+    r.framed.buffer = &.{};
+    r.framed.end = 0;
 }
 
 /// Write body bytes as written by the handler: held to a declared length,
@@ -810,6 +841,14 @@ fn drainTunnel(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.
     return n;
 }
 
+/// The head of a body given whole, `coded` bytes of whose coded form do not
+/// fit the buffer: it goes on as a streamed one does. Refused, with nothing
+/// sent, where the body is to go as it is.
+fn spill(r: *Response, coded: usize) Io.Writer.Error!void {
+    if (r.http1_0 or coded >= r.declared.?) return error.WriteFailed;
+    r.sendHead(.chunked, null) catch return error.WriteFailed;
+}
+
 /// What the encoder writes, framed onto the connection.
 fn drainFramed(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
     const r: *Response = @alignCast(@fieldParentPtr("framed", w)); // safe: this vtable is installed only on a Response's `framed`
@@ -817,6 +856,7 @@ fn drainFramed(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.
     var n: usize = 0;
     for (data[0 .. data.len - 1]) |d| n += d.len;
     n += data[data.len - 1].len * splat;
+    if (r.state.current() == .open) try r.spill(buffered.len + n);
     if (buffered.len != 0) r.frame(&.{buffered}, 1, buffered.len) catch return error.WriteFailed;
     if (n != 0) r.frame(data, splat, n) catch return error.WriteFailed;
     return w.consume(buffered.len + n);
