@@ -98,9 +98,15 @@ pub fn acquire(p: *BufferPool, io: Io, class: Class) Allocator.Error!Buffer {
     return p.gpa.alignedAlloc(u8, alignment, classes[i]);
 }
 
-/// Give back a buffer `acquire` returned.
+/// A buffer of at least `n` bytes: one of the pool's sizes where one is
+/// large enough, else one of `n` bytes, which is freed once given back.
+pub fn atLeast(p: *BufferPool, io: Io, n: usize) Allocator.Error!Buffer {
+    return p.acquire(io, Class.fitting(n) orelse return p.gpa.alignedAlloc(u8, alignment, n));
+}
+
+/// Give back a buffer `acquire` or `atLeast` returned.
 pub fn release(p: *BufferPool, io: Io, buffer: Buffer) void {
-    const class = Class.fitting(buffer.len).?;
+    const class = Class.fitting(buffer.len) orelse return p.gpa.free(buffer);
     aegis.assert.invariant(buffer.len == class.len(), "buffer.len == class.len()");
     const i = @backingInt(class);
     const node = place.one(Node, buffer, 0);
@@ -147,4 +153,8 @@ test "a given-back buffer is handed out again, and past the cap it is freed" {
     pool.release(io, r);
     try expect.equal(BufferPool.Class.large, BufferPool.Class.fitting(20 << 10).?);
     try expect.equal(null, BufferPool.Class.fitting((72 << 10) + 1));
+    const past = try pool.atLeast(io, (72 << 10) + 1);
+    try expect.equal(@as(usize, (72 << 10) + 1), past.len);
+    pool.release(io, past);
+    try expect.equal(@as(u32, 0), pool.kept(io, .large));
 }

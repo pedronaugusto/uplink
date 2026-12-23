@@ -2034,6 +2034,44 @@ test "requests at once share one HTTP/2 connection" {
     }.inSim, .{});
 }
 
+/// Reads the request's body into its own stack, and answers with a few bytes.
+fn sip(io: Io, request: *Request, response: *Response) anyerror!void {
+    var body: [64]u8 = undefined;
+    _ = try request.reader(io).readSliceShort(&body);
+    try response.send(io, "a small answer");
+}
+
+test "a small exchange on a warm HTTP/2 connection allocates nothing, at the client or the server" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            const Counting = @import("shakedown").alloc.Counting;
+            var at_server: Counting = .init(testing.allocator);
+            var at_client: Counting = .init(testing.allocator);
+            const running = try Running.start(at_server.allocator(), .{ .h2c = .alongside_http1 }, .of(sip));
+            defer running.stop();
+            var client = h2Client(at_client.allocator());
+            defer client.deinit(io);
+            var buf: [64]u8 = undefined;
+            const url = running.url(&buf, "/");
+            for (0..40) |i| {
+                if (i == 20) for ([_]*Counting{ &at_server, &at_client }) |c| {
+                    c.* = .{ .child = c.child, .live_bytes = c.live_bytes };
+                };
+                var response = try client.send(io, if (i % 2 == 0) .{ .url = url } else .{ .url = url, .method = .post, .body = .{ .bytes = "twelve bytes" } });
+                defer response.deinit(io);
+                var body: [64]u8 = undefined;
+                const n = try response.reader(io).readSliceShort(&body);
+                try testing.expectEqualStrings("a small answer", body[0..n]);
+            }
+            for ([_]*const Counting{ &at_server, &at_client }) |c| {
+                try expect.equal(@as(u64, 0), c.allocations);
+                try expect.equal(@as(u64, 0), c.frees);
+            }
+        }
+    }.inSim, .{});
+}
+
 /// Counts the tasks an `Io` is asked to wake.
 const Wakes = @import("shakedown").Layer(std.atomic.Value(u32), .{
     .futexWake = struct {

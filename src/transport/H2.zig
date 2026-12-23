@@ -31,6 +31,7 @@ const Context = @import("Context.zig");
 const BufferPool = @import("BufferPool.zig");
 const span = @import("../span.zig");
 const Outbox = @import("Outbox.zig");
+const Ring = @import("Ring.zig");
 const Timed = @import("../net/Timed.zig");
 
 const H2 = @This();
@@ -52,6 +53,8 @@ const Shared = struct {
     /// The frames for the socket.
     outbox: Outbox,
     streams: std.ArrayList(*Stream) = .empty,
+    /// Streams that are done, for the next ones to take.
+    spare: std.ArrayList(*Stream) = .empty,
     scratch: []u8,
     /// A task holds the reading token.
     reading: bool = false,
@@ -112,7 +115,7 @@ pub const Failure = union(enum) {
 /// How long a reader without a deadline waits for a frame at a time.
 const idle_wait: Io.Duration = .fromSeconds(std.time.s_per_hour);
 
-/// The receive window each stream gets: what its buffer may hold.
+/// The receive window each stream gets: what may wait in it for its reader.
 pub const stream_window: h2.Connection.Limits.Bytes = .literal("1MiB");
 
 /// The settings a client sends.
@@ -260,10 +263,17 @@ fn begin(h: *H2, io: Io) error{ConnectionFailed}!void {
 pub fn abandon(h: *H2) void {
     const shared = h.shared.teardown();
     for (shared.streams.items) |st| h.ctx.gpa.destroy(st);
-    shared.streams.deinit(h.ctx.gpa);
+    h.freeStreams(shared);
     shared.outbox.deinit();
     h.ctx.gpa.free(h.memory);
     h.ctx.gpa.destroy(h);
+}
+
+/// Free the lists of streams and those kept for reuse.
+fn freeStreams(h: *H2, shared: *Shared) void {
+    for (shared.spare.items) |st| h.ctx.gpa.destroy(st);
+    shared.spare.deinit(h.ctx.gpa);
+    shared.streams.deinit(h.ctx.gpa);
 }
 
 /// Close the connection, telling the peer when it can still hear, and free
@@ -280,7 +290,7 @@ pub fn close(h: *H2, io: Io) void {
         };
         if (shared.failure == null) _ = shared.outbox.sendAlone(ConnSink{ .conn = h.conn });
     }
-    shared.streams.deinit(h.ctx.gpa);
+    h.freeStreams(shared);
     shared.outbox.deinit();
     h.sending.deinit(h.ctx.gpa);
     h.conn.close(io);
@@ -402,11 +412,11 @@ pub const Stream = struct {
     interim: u8 = 0,
     /// A frame of the response came, taken or refused.
     heard: bool = false,
-    /// Received data, a ring no larger than the window.
-    recv: []u8 = &.{},
-    recv_start: usize = 0,
-    recv_len: usize = 0,
+    /// Received data, no more of it than the window.
+    recv: Ring = .{},
     recv_end: bool = false,
+    /// The length the response's head declared.
+    content_length: ?u64 = null,
     reset_code: ?h2.ErrorCode = null,
     refused: bool = false,
     trailer_buffer: BufferPool.Buffer = &.{},
@@ -459,23 +469,20 @@ pub const Stream = struct {
         var held = h.shared.acquire(io) catch return error.Canceled;
         defer letGo(io, &held);
         const until: Wait = if (st.unbound) .by(st.read_deadline) else h.waitUntil(io, st.read_deadline);
-        while (st.recv_len == 0) {
+        while (st.recv.len == 0) {
             if (st.recv_end) return error.EndOfStream;
             try h.failed(st, held.value());
             try h.pump(io, &held, .frame, st, until);
         }
-        const first = @min(st.recv_len, st.recv.len - st.recv_start);
-        const n = @min(first, limit.toInt() orelse first);
         // The writer may wait for a socket of its own, or use this connection:
-        // the lock is let go while it takes the bytes. They stay as they are,
-        // since this reader alone takes any off and new ones go past them.
-        const bytes = st.recv[st.recv_start..][0..n];
+        // the lock is let go while it takes the bytes.
+        const bytes = st.recv.lend(limit.toInt() orelse std.math.maxInt(usize));
         letGo(io, &held);
         const written = w.writeAll(bytes);
         held = h.shared.acquireUncancelable(io);
+        const n = if (written) |_| bytes.len else |_| 0;
+        st.recv.take(&h.ctx.buffers, io, n);
         try written;
-        st.recv_start = (st.recv_start + n) % st.recv.len;
-        st.recv_len -= n;
         const shared = held.value();
         shared.proto.giveBack(shared.outbox.writer(), st.id, n) catch {
             shared.failure = .{ .io = h.conn.writeError() };
@@ -489,7 +496,7 @@ pub const Stream = struct {
     pub fn arrived(st: *Stream, io: Io) Io.Cancelable!bool {
         var held = try st.h2.shared.acquire(io);
         defer held.deinit(io);
-        if (st.recv_len != 0 or st.recv_end) return true;
+        if (st.recv.len != 0 or st.recv_end) return true;
         st.h2.failed(st, held.value()) catch return true;
         return false;
     }
@@ -502,7 +509,7 @@ pub const Stream = struct {
         var held = h.shared.acquire(io) catch return error.Canceled;
         defer letGo(io, &held);
         const until: Wait = .by(span.ending(io, timeout));
-        while (st.recv_len == 0 and !st.recv_end) {
+        while (st.recv.len == 0 and !st.recv_end) {
             h.failed(st, held.value()) catch return .ready;
             h.pump(io, &held, .frame, st, until) catch |err| switch (err) {
                 error.TimedOut => return .timed_out,
@@ -642,7 +649,7 @@ pub fn open(h: *H2, io: Io, fields: []const hpack.Field, end_stream: bool, head:
     if (!shared.proto.encoder.fitsIn(fields, shared.scratch.len)) return error.HeadTooLarge;
     const id = shared.proto.open() catch return error.Refused;
     errdefer shared.proto.release(id);
-    const st = try h.ctx.gpa.create(Stream);
+    const st = shared.spare.pop() orelse try h.ctx.gpa.create(Stream);
     errdefer h.ctx.gpa.destroy(st);
     st.* = .{ .h2 = h, .id = id, .sent_end = end_stream, .expects_body = !head, .interface = .{ .vtable = &.{ .stream = Stream.streamRead }, .buffer = &.{}, .seek = 0, .end = 0 } };
     try shared.streams.append(h.ctx.gpa, st);
@@ -927,6 +934,7 @@ fn dispatch(h: *H2, io: Io, shared: *Shared, event: h2.Connection.Event) Allocat
                 st.fields = head.fields;
                 st.status = head.status;
                 if (has_body) {
+                    st.content_length = head.content_length;
                     if (shared.proto.stream(st.id)) |s| s.content_length = head.content_length;
                 }
             } else {
@@ -947,18 +955,7 @@ fn dispatch(h: *H2, io: Io, shared: *Shared, event: h2.Connection.Event) Allocat
                 };
                 return;
             };
-            if (d.bytes.len != 0) {
-                if (st.recv.len == 0) st.recv = try h.ctx.gpa.alloc(u8, stream_window.raw());
-                var at = (st.recv_start + st.recv_len) % st.recv.len;
-                var rest = d.bytes;
-                while (rest.len != 0) {
-                    const n = @min(rest.len, st.recv.len - at);
-                    @memcpy(st.recv[at..][0..n], rest[0..n]);
-                    rest = rest[n..];
-                    at = (at + n) % st.recv.len;
-                }
-                st.recv_len += d.bytes.len;
-            }
+            try st.recv.append(&h.ctx.buffers, io, d.bytes, st.content_length orelse 0, stream_window.raw());
             if (d.end_stream) st.recv_end = true;
             wakeStream(io, shared, st);
         },
@@ -1051,14 +1048,17 @@ pub fn finish(h: *H2, io: Io, st: *Stream) void {
         shared.proto.release(st.id);
         // Data the exchange left unread: no one will take it, and the
         // connection's window is the other streams' too.
-        if (st.recv_len != 0 and shared.failure == null) shared.proto.giveBack(shared.outbox.writer(), null, st.recv_len) catch {
+        if (st.recv.len != 0 and shared.failure == null) shared.proto.giveBack(shared.outbox.writer(), null, st.recv.len) catch {
             shared.failure = .{ .io = h.conn.writeError() };
         };
         forget(shared, st);
+        const buffers = &h.ctx.buffers;
+        if (st.head_buffer.len != 0) buffers.release(io, st.head_buffer);
+        if (st.trailer_buffer.len != 0) buffers.release(io, st.trailer_buffer);
+        st.recv.deinit(buffers, io);
+        // Kept for the next stream; one there is no room to keep is freed.
+        st.* = undefined;
+        shared.spare.append(h.ctx.gpa, st) catch h.ctx.gpa.destroy(st);
         h.post(io, &held);
     }
-    if (st.head_buffer.len != 0) h.ctx.buffers.release(io, st.head_buffer);
-    if (st.trailer_buffer.len != 0) h.ctx.buffers.release(io, st.trailer_buffer);
-    if (st.recv.len != 0) h.ctx.gpa.free(st.recv);
-    h.ctx.gpa.destroy(st);
 }

@@ -580,6 +580,11 @@ the lock, and say so where they are declared.
   Its reads end at the request's deadline without ending the socket, and what
   came of a frame, or of a TLS record, stays for the next reader, so a request
   that gives up gives up its turn and nothing else. A connection costs no task while it sits idle.
+- **A stream's data waits in as much memory as it takes.** What came and is
+  not read yet lies in a ring (`transport.Ring`) that starts in a pooled
+  buffer and grows, up to the window, only when it is full: a small body
+  allocates nothing on a warm connection, and the window a peer is given is
+  no memory until the peer uses it. Finished streams are kept for the next.
 - **One way to say what HTTP/2 refuses.** `wire.h2.message` checks request,
   response and trailer blocks and turns HTTP/1.1 field lines into fields,
   dropping those of a connection's own; the server and the client both use

@@ -286,7 +286,6 @@ fn requestExpect(fields: []const Field) []const u8 {
 /// window, its buffers back.
 fn finish(session: *Session, st: *Stream) void {
     const io = session.socket.io;
-    const pool = &session.context.buffers;
     {
         var held = session.shared.acquireUncancelable(io);
         defer held.deinit(io);
@@ -300,18 +299,15 @@ fn finish(session: *Session, st: *Stream) void {
         }
         // Data the handler left unread: no one will take it, and the
         // connection's window is the other streams' too.
-        if (st.recv_len != 0 and !shared.closed) {
-            shared.conn.giveBack(Session.out(shared), null, st.recv_len) catch {
+        if (st.recv.len != 0 and !shared.closed) {
+            shared.conn.giveBack(Session.out(shared), null, st.recv.len) catch {
                 shared.closed = true;
             };
             session.post(shared);
         }
+        session.retire(shared, st);
         session.settle(shared);
     }
-    pool.release(io, st.head_buffer);
-    if (st.trailer_buffer.len != 0) pool.release(io, st.trailer_buffer);
-    if (st.recv.len != 0) session.context.gpa.free(st.recv);
-    session.context.gpa.destroy(st);
     session.changed.broadcast(io);
 }
 

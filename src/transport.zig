@@ -25,6 +25,7 @@ pub const Head = @import("transport/Head.zig");
 pub const H2 = @import("transport/H2.zig");
 /// The frames an HTTP/2 connection has for its socket, both ends'.
 pub const Outbox = @import("transport/Outbox.zig");
+pub const Ring = @import("transport/Ring.zig");
 
 test {
     _ = Connection;
@@ -39,4 +40,5 @@ test {
     _ = Head;
     _ = H2;
     _ = Outbox;
+    _ = Ring;
 }

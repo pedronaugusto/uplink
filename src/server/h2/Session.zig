@@ -32,6 +32,7 @@ const Socket = @import("../Socket.zig");
 const span = @import("../../span.zig");
 const Timed = @import("../../net/Timed.zig");
 const Outbox = @import("../../transport/Outbox.zig");
+const Ring = @import("../../transport/Ring.zig");
 
 const Session = @This();
 
@@ -62,6 +63,8 @@ pub const Shared = struct {
     outbox: Outbox,
     /// The streams being answered.
     streams: std.ArrayList(*Stream) = .empty,
+    /// Streams that are done, for the next ones to take.
+    spare: std.ArrayList(*Stream) = .empty,
     /// Where a header block is encoded before it goes.
     scratch: []u8,
     /// The connection serves streams: its preface came, and the request it
@@ -76,7 +79,8 @@ pub const Shared = struct {
     closed: bool = false,
 };
 
-/// The receive window a stream starts with: what its buffer holds.
+/// The receive window a stream starts with: what may wait in it for its
+/// reader.
 pub const stream_window: h2.Connection.Limits.Bytes = .literal("256KiB");
 
 /// The memory a session takes, besides its streams' buffers.
@@ -161,6 +165,8 @@ pub fn init(context: *Context, socket: *Socket, alone: bool) Allocator.Error!Ses
 /// Free what the session holds; every stream must be done.
 pub fn deinit(s: *Session) void {
     const shared = s.shared.teardown();
+    for (shared.spare.items) |st| s.context.gpa.destroy(st);
+    shared.spare.deinit(s.context.gpa);
     shared.streams.deinit(s.context.gpa);
     shared.outbox.deinit();
     s.sending.deinit(s.context.gpa);
@@ -420,7 +426,6 @@ fn unread(s: *Session, err: Io.Reader.Error, within: bool) Read {
 /// What the reading task does with an event, under the lock; a new
 /// request's stream to answer.
 fn handle(s: *Session, shared: *Shared, event: h2.Connection.Event) error{OutOfMemory}!?*Stream {
-    const gpa = s.context.gpa;
     switch (event) {
         .headers => |hd| {
             if (find(shared, hd.stream)) |st| {
@@ -450,7 +455,7 @@ fn handle(s: *Session, shared: *Shared, event: h2.Connection.Event) error{OutOfM
                 };
                 return null;
             };
-            try st.deliver(gpa, d.bytes, d.end_stream);
+            try st.deliver(d.bytes, d.end_stream);
         },
         .reset => |rs| if (find(shared, rs.stream)) |st| {
             st.reset_code = rs.code;
@@ -494,13 +499,29 @@ pub fn startStream(s: *Session, shared: *Shared, id: u31, fields: []const hpack.
         return null;
     };
     if (shared.conn.stream(id)) |slot| slot.content_length = head.content_length;
-    const st = try gpa.create(Stream);
+    const st = shared.spare.pop() orelse try gpa.create(Stream);
     errdefer gpa.destroy(st);
     st.* = .{ .session = s, .id = id, .head_buffer = buffer, .fields = kept, .recv_end = end_stream, .content_length = head.content_length, .interface = undefined };
     st.initReader();
     try shared.streams.append(gpa, st);
     s.stir(shared);
     return st;
+}
+
+/// A stream that is off the list and done with, under the lock: its buffers go
+/// back, and it is kept for a request to come.
+pub fn retire(s: *Session, shared: *Shared, st: *Stream) void {
+    const io = s.socket.io;
+    const pool = &s.context.buffers;
+    pool.release(io, st.head_buffer);
+    if (st.trailer_buffer.len != 0) pool.release(io, st.trailer_buffer);
+    st.recv.deinit(pool, io);
+    st.* = undefined;
+    // One there is no room to keep is freed.
+    if (shared.spare.items.len < Layout.streams) {
+        if (shared.spare.append(s.context.gpa, st)) |_| return else |_| {}
+    }
+    s.context.gpa.destroy(st);
 }
 
 /// A frame of a stream's was cut short in the outbox for want of memory:
@@ -555,10 +576,8 @@ pub const Stream = struct {
     /// The request's fields, in a buffer of the server's pool.
     head_buffer: BufferPool.Buffer,
     fields: []Field,
-    /// Received data, a ring; at most the stream's window.
-    recv: []u8 = &.{},
-    recv_start: usize = 0,
-    recv_len: usize = 0,
+    /// Received data, no more of it than the stream's window.
+    recv: Ring = .{},
     recv_end: bool = false,
     /// The length the request's head declared, which the connection holds
     /// its data to.
@@ -612,7 +631,7 @@ pub const Stream = struct {
         var held = s.shared.acquire(io) catch return error.Canceled;
         defer held.deinit(io);
         const until: Io.Timeout = if (!st.unbound) st.activity(io) else if (st.read_until) |at| .{ .deadline = .{ .raw = at, .clock = .awake } } else .none;
-        while (st.recv_len == 0) {
+        while (st.recv.len == 0) {
             if (st.recv_end) return error.EndOfStream;
             if (st.reset_code != null or held.value().closed) return error.StreamClosed;
             s.awaitChange(io, &held, until) catch |err| return switch (err) {
@@ -626,20 +645,16 @@ pub const Stream = struct {
         }
         if (st.allowance == 0) return error.BodyTooLarge;
         const allowed = if (st.allowance) |left| std.math.lossyCast(usize, left) else std.math.maxInt(usize);
-        const first = @min(st.recv_len, st.recv.len - st.recv_start, allowed);
-        const n = @min(first, limit.toInt() orelse first);
         // The writer may wait for a socket of its own, or be this stream's
-        // response: the lock is let go while it takes the bytes. They stay as
-        // they are, since this reader alone takes any off and new ones go
-        // past them.
-        const bytes = st.recv[st.recv_start..][0..n];
+        // response: the lock is let go while it takes the bytes.
+        const bytes = st.recv.lend(@min(allowed, limit.toInt() orelse allowed));
         held.deinit(io);
         const written = w.writeAll(bytes);
         held = s.shared.acquireUncancelable(io);
+        const n = if (written) |_| bytes.len else |_| 0;
+        st.recv.take(&s.context.buffers, io, n);
         try written;
         if (st.allowance) |*left| left.* -= n;
-        st.recv_start = (st.recv_start + n) % st.recv.len;
-        st.recv_len -= n;
         const shared = held.value();
         shared.conn.giveBack(out(shared), st.id, n) catch {
             shared.closed = true;
@@ -649,21 +664,10 @@ pub const Stream = struct {
     }
 
     /// Data for the stream from the reading task, under the lock: copied
-    /// into the ring, which the window bounds.
-    pub fn deliver(st: *Stream, gpa: Allocator, bytes: []const u8, end: bool) Allocator.Error!void {
-        if (bytes.len != 0) {
-            if (st.recv.len == 0) st.recv = try gpa.alloc(u8, stream_window.raw());
-            aegis.assert.invariant(st.recv_len + bytes.len <= st.recv.len, "st.recv_len + bytes.len <= st.recv.len");
-            var at = (st.recv_start + st.recv_len) % st.recv.len;
-            var rest = bytes;
-            while (rest.len != 0) {
-                const n = @min(rest.len, st.recv.len - at);
-                @memcpy(st.recv[at..][0..n], rest[0..n]);
-                rest = rest[n..];
-                at = (at + n) % st.recv.len;
-            }
-            st.recv_len += bytes.len;
-        }
+    /// into its ring, which the window bounds.
+    pub fn deliver(st: *Stream, bytes: []const u8, end: bool) Allocator.Error!void {
+        const s = st.session;
+        try st.recv.append(&s.context.buffers, s.socket.io, bytes, st.content_length orelse 0, stream_window.raw());
         if (end) st.recv_end = true;
     }
 
@@ -747,7 +751,7 @@ pub const Stream = struct {
         var held = try s.shared.acquire(io);
         defer held.deinit(io);
         const until = aegis.units.clampTimeout(timeout).toDeadline(io);
-        while (st.recv_len == 0 and !st.recv_end and st.reset_code == null and !held.value().closed) {
+        while (st.recv.len == 0 and !st.recv_end and st.reset_code == null and !held.value().closed) {
             s.awaitChange(io, &held, until) catch |err| switch (err) {
                 error.TimedOut => return .timed_out,
                 error.Canceled => return error.Canceled,
@@ -788,7 +792,7 @@ pub const Stream = struct {
         const io = st.session.socket.io;
         var held = st.session.shared.acquireUncancelable(io);
         defer held.deinit(io);
-        return st.recv_end and st.recv_len == 0;
+        return st.recv_end and st.recv.len == 0;
     }
 
     /// The request's trailer fields, once they came.
