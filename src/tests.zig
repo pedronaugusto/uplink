@@ -17,6 +17,7 @@ test {
     _ = @import("client/cache_disk_test.zig");
     _ = @import("client/Cache.zig");
     _ = @import("client/tls_test.zig");
+    _ = @import("client/ascii_host.zig");
     _ = @import("transport/verify_test.zig");
     _ = @import("ws_test.zig");
     _ = @import("reverse_proxy_test.zig");

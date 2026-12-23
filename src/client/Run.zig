@@ -44,7 +44,7 @@ const Prepare = @import("Prepare.zig");
 const Cache = @import("Cache.zig");
 const policy = @import("policy.zig");
 const rules = wire.cache;
-const xenoglyph = @import("xenoglyph");
+const ascii_host = @import("ascii_host.zig");
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
 const Run = @This();
@@ -1161,20 +1161,14 @@ const Resolved = struct { buffer: BufferPool.Buffer, text: []const u8 };
 /// (empty when it is the text it came from).
 const AsciiUrl = struct { url: url_mod.Url, text: []const u8, buffer: BufferPool.Buffer };
 
-/// `text`, which parsed as `u`, with its host in IDNA's ASCII form (UTS #46
-/// ToASCII with the URL Standard's options, xenoglyph's `idna`): `text`
+/// `text`, which parsed as `u`, with its host in IDNA's ASCII form
+/// (`ascii_host.zig`): `text`
 /// itself when its host is that already, else a copy in a pooled buffer.
 /// A host IDNA refuses is an invalid URL.
 fn asciiUrl(c: *Shared, io: Io, text: []const u8, u: url_mod.Url) Error!AsciiUrl {
     if (u.ipv6()) return .{ .url = u, .text = text, .buffer = &.{} };
-    var host_bytes: [256]u8 = undefined;
-    var w: Io.Writer = .fixed(&host_bytes);
-    const failures = xenoglyph.idna.toAscii(&w, u.host, .url) catch return error.InvalidUrl;
-    if (failures.any()) return error.InvalidUrl;
-    const host = w.buffered();
-    // The URL Standard's host parser: no forbidden domain code point in what
-    // domain-to-ASCII gave, which its URL mode leaves to it.
-    for (host) |byte| if (url_mod.forbiddenDomainCodePoint(byte)) return error.InvalidUrl;
+    var host_bytes: [ascii_host.max_len]u8 = undefined;
+    const host = try ascii_host.of(u.host, &host_bytes);
     if (std.mem.eql(u8, host, u.host)) return .{ .url = u, .text = text, .buffer = &.{} };
     const buffers = &c.context.buffers;
     for ([_]BufferPool.Class{ .small, .record, .large }) |class| {

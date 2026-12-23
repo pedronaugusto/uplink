@@ -40,6 +40,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `server.Request.collect` and `client.Response.collect` take a body whose length was declared, and that no coding covers, into one allocation of that length, where a buffer grew step by step and was copied at each. A length past 1 MiB claims 1 MiB until the bytes come.
 - A `CookieJar` keeps its cookies in the order they were made in: `save` writes them so without a sort, a full jar finds its oldest at once, and a cookie set over plain HTTP looks for a `Secure` one it would shadow only where the jar has one.
 - `Cache.Memory` gives back the room a body grew by once it is stored, so what it holds is what it counts against its `max_bytes`; it could be half as much again.
+- A URL whose host is plain lower-case ASCII, as nearly every one is, is sent to without IDNA's tables read for it.
 
 ### Fixed
 
