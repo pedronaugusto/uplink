@@ -106,6 +106,34 @@ fn freshServed(kind: Kind) !void {
     try expect.equal(@as(u64, 1), server.requests.load(.monotonic).raw());
 }
 
+test "a response served from memory allocates nothing" {
+    const io = test_io.io();
+    const server = try Server.start(testing.allocator, io, Server.fixed("HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\nETag: \"v1\"\r\nContent-Length: 3\r\n\r\none"));
+    defer server.stop();
+    var counting: shakedown.alloc.Counting = .init(testing.allocator);
+    var memory: Cache.Memory = .init(counting.allocator(), .literal("1MiB"));
+    defer memory.deinit(io);
+    var cache: Cache = .init(memory.store(), .{});
+    var client: Client = .init(counting.allocator(), .{ .cache = &cache });
+    defer client.deinit(io);
+    var buf: [64]u8 = undefined;
+    const url = server.url(&buf, "/a");
+    for (0..23) |i| {
+        if (i == 3) counting = .{ .child = counting.child, .live_bytes = counting.live_bytes };
+        var response = try client.send(io, .{ .url = url });
+        defer response.deinit(io);
+        try expect.equal(if (i == 0) Response.CacheStatus.miss else .hit, response.cache);
+        try testing.expectEqualStrings("3", response.headers.get("content-length").?);
+        try testing.expectEqualStrings("\"v1\"", response.headers.get("etag").?);
+        try expect.equal(i != 0, response.headers.get("age") != null);
+        var body: [8]u8 = undefined;
+        const n = try response.reader(io).readSliceShort(&body);
+        try testing.expectEqualStrings("one", body[0..n]);
+    }
+    try expect.equal(@as(u64, 0), counting.allocations);
+    try expect.equal(@as(u64, 0), counting.frees);
+}
+
 /// A body far past what a response's reader holds, so one read in part
 /// has not all arrived.
 const large: [64 << 10]u8 = @splat('x');

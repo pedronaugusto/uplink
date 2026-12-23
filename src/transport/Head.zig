@@ -25,6 +25,8 @@ buffer: BufferPool.Buffer,
 len: usize,
 /// The most fields the buffer has room for.
 max_fields: u16,
+/// Bytes kept free after the head, for values of fields added to it.
+spare: usize = 0,
 
 /// The smallest body reader buffer a head buffer leaves.
 pub const min_body_buffer = 1024;
@@ -68,7 +70,7 @@ pub fn gather(io: Io, pool: *BufferPool, r: *Io.Reader, limits: h1.Limits, progr
         if (buffered.len != 0) progress.* = true;
         const window = buffered[0..@min(buffered.len, limits.max_head.raw())];
         if (h1.findHeadEnd(window, scan)) |end| {
-            const head = try place(io, pool, buffered[0..end], limits);
+            const head = try place(io, pool, buffered[0..end], "", .{ .max_fields = limits.max_fields });
             r.toss(end);
             return head;
         }
@@ -116,14 +118,28 @@ fn gatherLong(io: Io, pool: *BufferPool, r: *Io.Reader, limits: h1.Limits) Error
     }
 }
 
-/// Copy `whole`, a whole head, into a pooled buffer that fits it, its
-/// fields and a body reader buffer.
-fn place(io: Io, pool: *BufferPool, whole: []const u8, limits: h1.Limits) Error!Head {
-    const need = std.mem.alignForward(usize, whole.len, @alignOf(Field)) + fieldsBytes(limits.max_fields) + min_body_buffer;
+/// Fields `restore` leaves room for past those a head may have, and the
+/// bytes for their values: two numbers.
+pub const restored_fields = 2;
+const restored_spare = 40;
+
+/// A copy of `text`, a head kept with no blank line after it, its blank line
+/// added: a response made of it may have `restored_fields` more fields, their
+/// values in `spareBytes`.
+pub fn restore(io: Io, pool: *BufferPool, text: []const u8, limits: h1.Limits) Error!Head {
+    return place(io, pool, text, "\r\n", .{ .max_fields = limits.max_fields + restored_fields, .spare = restored_spare });
+}
+
+/// Copy a whole head, `start` and `end`, into a pooled buffer that fits it,
+/// what `room` asks for and a body reader buffer.
+fn place(io: Io, pool: *BufferPool, start: []const u8, end: []const u8, room: struct { max_fields: u16, spare: usize = 0 }) Error!Head {
+    const len = start.len + end.len;
+    const need = std.mem.alignForward(usize, len + room.spare, @alignOf(Field)) + fieldsBytes(room.max_fields) + min_body_buffer;
     const class = BufferPool.Class.fitting(@max(need, BufferPool.Class.record.len())) orelse return error.HeadTooLarge;
     const buffer = try pool.acquire(io, class);
-    @memcpy(buffer[0..whole.len], whole);
-    return .{ .buffer = buffer, .len = whole.len, .max_fields = limits.max_fields };
+    @memcpy(buffer[0..start.len], start);
+    @memcpy(buffer[start.len..len], end);
+    return .{ .buffer = buffer, .len = len, .max_fields = room.max_fields, .spare = room.spare };
 }
 
 /// The head's bytes, to parse in place.
@@ -131,15 +147,20 @@ pub fn bytes(h: *const Head) []u8 {
     return h.buffer[0..h.len];
 }
 
+/// Where values of fields added to the head go.
+pub fn spareBytes(h: *const Head) []u8 {
+    return h.buffer[h.len..][0..h.spare];
+}
+
 /// Where the head's fields go.
 pub fn fields(h: *const Head) []Field {
-    const at = std.mem.alignForward(usize, h.len, @alignOf(Field));
+    const at = std.mem.alignForward(usize, h.len + h.spare, @alignOf(Field));
     return layout.many(Field, h.buffer, at, h.max_fields);
 }
 
 /// What the buffer leaves for the body reader.
 pub fn bodyBuffer(h: *const Head) []u8 {
-    const at = std.mem.alignForward(usize, h.len, @alignOf(Field)) + fieldsBytes(h.max_fields);
+    const at = std.mem.alignForward(usize, h.len + h.spare, @alignOf(Field)) + fieldsBytes(h.max_fields);
     return h.buffer[at..];
 }
 

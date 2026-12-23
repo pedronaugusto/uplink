@@ -107,7 +107,8 @@ the lock, and say so where they are declared.
 - **A warm exchange allocates nothing.** On a kept HTTP/1.1 connection,
   cookies and a kept answer to a challenge included, a small exchange takes
   buffers from the client's pool, writes with one `writev`, reads once and
-  looks at the socket once. Two tests count it; neither is timed.
+  looks at the socket once. An answer from a memory cache allocates nothing
+  either. Tests count it; none is timed.
 - **A fired deadline poisons its connection.** It reports `TimedOut` and is
   never reused. A cancel during a head leaves nothing in the pool, and a
   cancel during a body closes the connection.

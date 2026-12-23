@@ -33,6 +33,7 @@ const Pool = @import("../pool/Pool.zig");
 const Context = @import("../transport/Context.zig");
 const Diagnostics = @import("../transport/Diagnostics.zig");
 const Head = @import("../transport/Head.zig");
+const Scratch = @import("../transport/Scratch.zig");
 const BufferPool = @import("../transport/BufferPool.zig");
 const Shared = @import("Shared.zig");
 const Request = @import("Request.zig");
@@ -1255,45 +1256,40 @@ fn random(io: Io) u64 {
 // one is revalidated, a response from the network is stored as it is read,
 // and an unsafe method's success invalidates.
 
-/// A stored variant parsed for its rules: its head copied with its fields,
-/// held with the variant.
+/// A stored variant whose origin is asked about it: its head parsed, held with
+/// the variant.
 const Revalidating = struct {
     entry: Cache.Entry,
-    parsed: Parsed,
+    stored: Stored,
     etag: ?[]const u8,
     modified: ?[]const u8,
 };
 
-/// A stored head parsed into memory of the client's allocator.
-const Parsed = struct {
-    bytes: []u8,
-    fields: []fields.Field,
-    status: u16,
-    headers: fields.Headers,
+/// A stored head, copied into a pooled buffer and parsed there once: the cache's
+/// rules read it, and the response it serves takes the buffer over.
+const Stored = struct {
+    head: Head,
+    parsed: h1.ResponseHead,
+    pool: *BufferPool,
 
-    fn deinit(p: *Parsed, gpa: std.mem.Allocator) void {
-        gpa.free(p.bytes);
-        gpa.free(p.fields);
-        p.* = undefined;
+    fn release(s: *Stored, io: Io) void {
+        s.head.release(io, s.pool);
+        s.* = undefined;
     }
 };
 
-fn parseStored(run: *Run, head: []const u8) ?Parsed {
-    const gpa = run.shared.context.gpa;
+/// `text`, a head as the store keeps it, its lines with no blank line after.
+fn readStored(run: *const Run, io: Io, text: []const u8) error{ OutOfMemory, HttpProtocolError }!Stored {
+    const pool = &run.shared.context.buffers;
     const limits = run.shared.options.limits;
-    const bytes = gpa.alloc(u8, head.len + 2) catch return null;
-    @memcpy(bytes[0..head.len], head);
-    @memcpy(bytes[head.len..], "\r\n");
-    const storage = gpa.alloc(fields.Field, limits.max_fields) catch {
-        gpa.free(bytes);
-        return null;
+    var head = Head.restore(io, pool, text, limits) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.HttpProtocolError,
     };
-    const parsed = (h1.parseResponse(bytes, storage, limits) catch null) orelse {
-        gpa.free(bytes);
-        gpa.free(storage);
-        return null;
-    };
-    return .{ .bytes = bytes, .fields = storage, .status = @backingInt(parsed.head.status), .headers = parsed.head.headers };
+    errdefer head.release(io, pool);
+    const parsed = (h1.parseResponse(head.bytes(), head.fields(), limits) catch return error.HttpProtocolError) orelse
+        return error.HttpProtocolError;
+    return .{ .head = head, .parsed = parsed.head, .pool = pool };
 }
 
 /// Whether a 304's fields name the stored variant by its `ETag` (§4.3.4).
@@ -1304,7 +1300,7 @@ fn answersFor(v: *const Revalidating, answered: *const fields.Headers) bool {
 fn endRevalidating(run: *Run, io: Io) void {
     var v = run.revalidating orelse return;
     run.revalidating = null;
-    v.parsed.deinit(run.shared.context.gpa);
+    v.stored.release(io);
     run.shared.options.cache.?.store.release(io, &v.entry);
 }
 
@@ -1456,9 +1452,10 @@ fn fromCache(run: *Run, io: Io) Error!?Response {
     if (!run.method.eql(.get)) return null;
     run.endRevalidating(io);
     try run.takeCookie(io);
-    var arena: std.heap.ArenaAllocator = .init(c.context.gpa);
-    defer arena.deinit();
-    const request = try run.asking(io, arena.allocator(), .asked);
+    var scratch: Scratch = undefined;
+    try scratch.init(io, &c.context.buffers, .record, c.context.gpa);
+    defer scratch.deinit(io);
+    const request = try run.asking(io, scratch.allocator(), .asked);
     const asked = rules.readRequest(&request.headers);
     if (asked.no_store and !asked.only_if_cached) return null;
     var found: [Cache.max_variants]Cache.Entry = undefined;
@@ -1476,86 +1473,73 @@ fn fromCache(run: *Run, io: Io) Error!?Response {
         run.cacheSaid(.miss);
         return null;
     };
-    var parsed = run.parseStored(entry.head) orelse {
+    var stored = run.readStored(io, entry.head) catch {
         cache.store.release(io, &entry);
         run.cacheFailed(error.StoreFailed);
         return null;
     };
+    const headers = &stored.parsed.headers;
     const now = span.calendar(io);
-    const age = rules.currentAge(&parsed.headers, .{ .requested = entry.meta.requested, .received = entry.meta.received }, now);
-    const life = rules.lifetime(cache.options.kind, parsed.status, &parsed.headers, cache.heuristicCap()) orelse 0;
-    switch (rules.use(cache.options.kind, &parsed.headers, life, age, asked)) {
-        .fresh, .stale => |use| {
-            parsed.deinit(c.context.gpa);
-            return try run.serve(io, cache, entry, age, if (use == .fresh) .hit else .stale);
-        },
+    const age = rules.currentAge(headers, .{ .requested = entry.meta.requested, .received = entry.meta.received }, now);
+    const life = rules.lifetime(cache.options.kind, @backingInt(stored.parsed.status), headers, cache.heuristicCap()) orelse 0;
+    switch (rules.use(cache.options.kind, headers, life, age, asked)) {
+        .fresh, .stale => |use| return try run.serve(io, cache, entry, stored, age, if (use == .fresh) .hit else .stale),
         .revalidate => {
-            const etag = parsed.headers.get("etag");
-            const modified = parsed.headers.get("last-modified");
+            const etag = headers.get("etag");
+            const modified = headers.get("last-modified");
             if (asked.only_if_cached or (etag == null and modified == null)) {
-                parsed.deinit(c.context.gpa);
+                stored.release(io);
                 cache.store.release(io, &entry);
                 if (asked.only_if_cached) return try run.synthesized(io, cache);
                 run.cacheSaid(.miss);
                 return null;
             }
-            run.revalidating = .{ .entry = entry, .parsed = parsed, .etag = etag, .modified = modified };
+            run.revalidating = .{ .entry = entry, .stored = stored, .etag = etag, .modified = modified };
             return null;
         },
     }
 }
 
-/// A stored variant served, `age` seconds old (§4, §5.1): its head with
-/// `Age` and its body's length, its body from the store.
-fn serve(run: *Run, io: Io, cache: *Cache, entry: Cache.Entry, age: u32, status: Response.CacheStatus) Error!Response {
-    const c = run.shared;
-    const head = c.context.gpa.print("{s}Age: {d}\r\nContent-Length: {d}\r\n\r\n", .{ entry.head, age, entry.body.len() }) catch {
-        cache.store.release(io, &entry);
-        return error.OutOfMemory;
-    };
-    defer c.context.gpa.free(head);
-    const response = run.fromStored(io, cache, entry, head, status) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.HttpProtocolError => {
-            run.cacheFailed(error.StoreFailed);
-            return error.HttpProtocolError;
-        },
-    };
+/// A stored variant served, `age` seconds old (§4, §5.1): its head `stored`
+/// with `Age` and its body's length, its body from the store. Both are the
+/// response's from here, or released.
+fn serve(run: *Run, io: Io, cache: *Cache, entry: Cache.Entry, stored: Stored, age: u32, status: Response.CacheStatus) Error!Response {
+    const response = try run.fromStored(io, cache, entry, stored, age, status);
     run.cacheSaid(status);
     return response;
 }
 
-/// A response from a stored variant, its head `head` (the status line,
-/// the fields, `Age` and the body's length, as HTTP/1.1 writes them), its
-/// body the variant's, which it holds until `deinit`; with no variant, a
-/// response the cache made, with no body. A head that does not parse
-/// releases the variant and is `HttpProtocolError`.
-fn fromStored(run: *const Run, io: Io, cache: *Cache, entry: ?Cache.Entry, head: []const u8, status: Response.CacheStatus) error{ OutOfMemory, HttpProtocolError }!Response {
+/// A response from `stored`, a head the store kept, with `Age` when `age` says
+/// one and the body's length: its body the variant's, which it holds until
+/// `deinit`; with no variant, a response the cache made, with no body.
+fn fromStored(run: *const Run, io: Io, cache: *Cache, entry: ?Cache.Entry, stored: Stored, age: ?u32, status: Response.CacheStatus) error{OutOfMemory}!Response {
     errdefer if (entry) |e| cache.store.release(io, &e);
+    var s = stored;
+    errdefer s.release(io);
     const ctx = &run.shared.context;
-    const limits = run.shared.options.limits;
-    var text: Io.Reader = .fixed(head);
-    var progress = false;
-    var gathered = Head.gather(io, &ctx.buffers, &text, limits, &progress) catch |err| return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        else => error.HttpProtocolError,
-    };
-    errdefer gathered.release(io, &ctx.buffers);
-    const parsed = (h1.parseResponse(gathered.bytes(), gathered.fields(), limits) catch return error.HttpProtocolError) orelse
-        return error.HttpProtocolError;
     const length = if (entry) |e| e.body.len() else 0;
+    // Their values go past the head, and the head is not parsed again.
+    var numbers: Io.Writer = .fixed(s.head.spareBytes());
+    var n = s.parsed.headers.fields.len;
+    const all = s.head.fields();
+    if (age) |seconds| {
+        all[n] = .{ .name = "Age", .value = numberIn(&numbers, seconds) };
+        n += 1;
+    }
+    all[n] = .{ .name = "Content-Length", .value = numberIn(&numbers, length) };
+    n += 1;
     var response: Response = .{
-        .status = parsed.head.status,
-        .version = parsed.head.version,
-        .reason = parsed.head.reason,
-        .headers = parsed.head.headers,
+        .status = s.parsed.status,
+        .version = s.parsed.version,
+        .reason = s.parsed.reason,
+        .headers = .init(all[0..n]),
         .ctx = ctx,
         .pool = &run.shared.pool,
         .conn = null,
-        .head_buffer = gathered.buffer,
-        .body_buffer = gathered.bodyBuffer(),
+        .head_buffer = s.head.buffer,
+        .body_buffer = s.head.bodyBuffer(),
         .keep_alive = false,
-        .body = .init(Io.Reader.ending, if (run.method.bodiless()) .none else .{ .length = length }, gathered.bodyBuffer()),
+        .body = .init(Io.Reader.ending, if (run.method.bodiless()) .none else .{ .length = length }, s.head.bodyBuffer()),
         .cache = status,
         .stored = if (entry) |e| .{ .cache = cache, .entry = e } else null,
     };
@@ -1563,13 +1547,21 @@ fn fromStored(run: *const Run, io: Io, cache: *Cache, entry: ?Cache.Entry, head:
     return response;
 }
 
+/// `number` in digits, in `w`'s buffer.
+fn numberIn(w: *Io.Writer, number: u64) []const u8 {
+    const start = w.end;
+    w.print("{d}", .{number}) catch aegis.assert.never("a restored head has room for its two numbers");
+    return w.buffered()[start..];
+}
+
 /// The 504 `only-if-cached` gets when nothing stored may answer
 /// (§5.2.1.7).
 fn synthesized(run: *Run, io: Io, cache: *Cache) Error!Response {
-    const response = run.fromStored(io, cache, null, "HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\n\r\n", .synthesized) catch |err| switch (err) {
+    const stored = run.readStored(io, "HTTP/1.1 504 Gateway Timeout\r\n") catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.HttpProtocolError => unreachable, // unreachable: the head is this file's own, and parses
     };
+    const response = try run.fromStored(io, cache, null, stored, null, .synthesized);
     run.cacheSaid(.synthesized);
     return response;
 }
@@ -1596,7 +1588,7 @@ fn throughCache(run: *Run, io: Io, response: Response) Error!Response {
             return r;
         }
         if (status == 304) {
-            const merged = mergeHead(c.context.gpa, &v.parsed, &r.headers) catch {
+            const merged = mergeHead(c.context.gpa, &v.stored, &r.headers) catch {
                 run.cacheFailed(error.OutOfMemory);
                 return r;
             };
@@ -1609,25 +1601,28 @@ fn throughCache(run: *Run, io: Io, response: Response) Error!Response {
                 return r;
             }
             const entry = v.entry;
-            v.parsed.deinit(c.context.gpa);
+            v.stored.release(io);
             run.revalidating = null;
             r.deinit(io);
             // `entry` still names the variant's old head; the merged one
             // is the head served.
-            var served = entry;
-            served.head = merged;
-            return try run.serve(io, cache, served, 0, .revalidated);
+            const served = run.readStored(io, merged) catch |err| {
+                cache.store.release(io, &entry);
+                if (err == error.HttpProtocolError) run.cacheFailed(error.StoreFailed);
+                return err;
+            };
+            return try run.serve(io, cache, entry, served, 0, .revalidated);
         }
         if (status >= 500) {
-            const stored = rules.readResponse(&v.parsed.headers);
-            const age = rules.currentAge(&v.parsed.headers, .{ .requested = v.entry.meta.requested, .received = v.entry.meta.received }, now);
-            const life = rules.lifetime(cache.options.kind, v.parsed.status, &v.parsed.headers, cache.heuristicCap()) orelse 0;
+            const headers = &v.stored.parsed.headers;
+            const stored = rules.readResponse(headers);
+            const age = rules.currentAge(headers, .{ .requested = v.entry.meta.requested, .received = v.entry.meta.received }, now);
+            const life = rules.lifetime(cache.options.kind, @backingInt(v.stored.parsed.status), headers, cache.heuristicCap()) orelse 0;
             if (stored.stale_if_error) |allowed| if (age -| life <= allowed and !stored.must_revalidate) {
-                const entry = v.entry;
-                v.parsed.deinit(c.context.gpa);
+                const kept = v.*;
                 run.revalidating = null;
                 r.deinit(io);
-                return try run.serve(io, cache, entry, age, .stale);
+                return try run.serve(io, cache, kept.entry, kept.stored, age, .stale);
             };
         }
         run.endRevalidating(io);
@@ -1701,13 +1696,14 @@ fn storedHead(gpa: std.mem.Allocator, r: *const Response) std.mem.Allocator.Erro
 
 /// The stored head brought up to date by a 304's fields (§3.2): each field
 /// the 304 sends replaces the stored ones of its name; the rest stay.
-fn mergeHead(gpa: std.mem.Allocator, stored: *const Parsed, answered: *const fields.Headers) std.mem.Allocator.Error![]u8 {
+fn mergeHead(gpa: std.mem.Allocator, stored: *const Stored, answered: *const fields.Headers) std.mem.Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(gpa);
     errdefer out.deinit();
     const w = &out.writer;
-    const line_end = std.mem.findScalar(u8, stored.bytes, '\n').? + 1;
-    w.writeAll(stored.bytes[0..line_end]) catch return error.OutOfMemory;
-    var kept = stored.headers.iterator();
+    const text = stored.head.bytes();
+    const line_end = std.mem.findScalar(u8, text, '\n').? + 1;
+    w.writeAll(text[0..line_end]) catch return error.OutOfMemory;
+    var kept = stored.parsed.headers.iterator();
     while (kept.next()) |f| {
         if (notStored(f.name)) continue;
         if (answered.get(f.name) != null and !notStored(f.name)) continue;

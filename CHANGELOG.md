@@ -49,6 +49,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A server's WebSockets hold no compressor between messages, as was said of them: each kept over 200 KiB from its first compressed message to its close. A message takes one from the few the server keeps (`max_free_buffers` at most). A client told to keep no context holds none either.
 - A WebSocket client masks a frame in the stream's buffer, or 64 KiB at a time, where it kept a copy as large as the largest message sent; a message written in pieces is not gathered into a second buffer first, but for a client's of several; and a connection gives back what a large message grew.
 - The reverse proxy makes a request's URL and fields in a buffer of its client's pool, where each request allocated and freed an arena.
+- A response served from the cache is copied and parsed once, in a pooled buffer, and one from `Cache.Memory` allocates nothing: its head was copied three times and parsed twice, with at least four allocations.
 
 ### Fixed
 
