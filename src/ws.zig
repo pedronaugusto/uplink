@@ -128,6 +128,7 @@ pub fn accept(out: *Accepted, gpa: Allocator, io: Io, request: *ServerRequest, r
         .canceledFn = canceledAccepted,
         .readByFn = readAcceptedBy,
     }, options.conn, agreed);
+    out.conn.compressors = &response.socket.context.compressors;
     out.conn.keepsPingInterval(io) catch |err| {
         out.conn.deinit();
         return err;
@@ -393,4 +394,5 @@ fn httpUrl(url: []const u8, buffer: []u8) ?[]const u8 {
 
 test {
     _ = Conn;
+    _ = @import("ws/Compressor.zig");
 }

@@ -493,7 +493,8 @@ the lock, and say so where they are declared.
   (`Transport.readByFn`), and while `close` waits, at its timeout.
 - **A server keeps no compressor between messages by default**
   (`no_context_takeover`): a kept DEFLATE state costs its memory per
-  connection.
+  connection. A message takes one from the few the server keeps
+  (`max_free_buffers`), and gives it back at its end.
 
 ### Reverse proxy
 

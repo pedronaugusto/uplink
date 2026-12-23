@@ -7,6 +7,7 @@ const std = @import("std");
 const Io = std.Io;
 const testing = std.testing;
 const expect = @import("shakedown").expect;
+const Counting = @import("shakedown").alloc.Counting;
 const test_io = @import("testing/io.zig");
 const ws = @import("ws.zig");
 const wire = @import("uplink.wire");
@@ -63,6 +64,107 @@ fn echo(io: Io, request: *Request, response: *Response) anyerror!void {
         const message = next orelse return;
         defer testing.allocator.free(message.bytes);
         try accepted.conn.send(io, message.kind, message.bytes);
+    }
+}
+
+/// Where `echoCounted` takes its memory.
+var counted: std.mem.Allocator = undefined;
+
+/// Echo every message back, the connection's own memory from `counted`.
+fn echoCounted(io: Io, request: *Request, response: *Response) anyerror!void {
+    var accepted: ws.Accepted = undefined;
+    try ws.accept(&accepted, counted, io, request, response, .{});
+    defer accepted.deinit();
+    while (true) {
+        const message = try accepted.conn.readMessage(testing.allocator, io, .limited(1 << 16)) orelse return;
+        defer testing.allocator.free(message.bytes);
+        try accepted.conn.send(io, message.kind, message.bytes);
+    }
+}
+
+test "a server's idle WebSockets hold no compressor" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            var counting: Counting = .init(gpa);
+            counted = counting.allocator();
+            const running = try Running.startWith(counted, .{}, .of(echoCounted));
+            defer running.stop();
+            var client: Client = .init(gpa, .{});
+            defer client.deinit(io);
+            var sockets: [8]ws.Opened = undefined;
+            var n: usize = 0;
+            defer for (sockets[0..n]) |*s| s.deinit(io);
+            for (&sockets) |*s| {
+                try open(running, &client, s, .{});
+                n += 1;
+            }
+            const before = counting.live_bytes;
+            for (&sockets) |*s| {
+                try testing.expect(s.conn.deflate != null);
+                for (0..2) |_| {
+                    try s.conn.send(io, .text, "hello, hello, hello");
+                    const back = (try s.conn.readMessage(gpa, io, .limited(1 << 10))).?;
+                    defer gpa.free(back.bytes);
+                    try testing.expectEqualStrings("hello, hello, hello", back.bytes);
+                }
+            }
+            // Each keeps a decoder and a little room; the compressor, over
+            // 200 KiB, is one for them all.
+            try testing.expect(counting.live_bytes <= before + sockets.len * (128 << 10));
+        }
+    }.inSim, .{});
+}
+
+test "a client masks a frame where it goes, and a large one leaves little behind" {
+    const io = test_io.io();
+    const gpa = testing.allocator;
+    var counting: Counting = .init(gpa);
+    var frames: Frames = .{ .reader = undefined };
+    const conn = frames.open("");
+    defer conn.deinit();
+    conn.gpa = counting.allocator();
+    var buffer: [4096]u8 = undefined;
+    var sink: Io.Writer.Discarding = .init(&buffer);
+    conn.transport.writer = &sink.writer;
+    const large = try gpa.alloc(u8, 1 << 20);
+    defer gpa.free(large);
+    @memset(large, 'x');
+    try conn.send(io, .binary, large[0..1000]);
+    try expect.equal(@as(u64, 0), counting.allocations);
+    try conn.send(io, .binary, large);
+    try testing.expect(counting.live_bytes <= 64 << 10);
+}
+
+test "a message in pieces goes from the buffers it was written to" {
+    const io = test_io.io();
+    const gpa = testing.allocator;
+    var counting: Counting = .init(gpa);
+    var sending: Frames = .{ .reader = undefined };
+    const from = sending.open("");
+    defer from.deinit();
+    from.role = .server;
+    from.gpa = counting.allocator();
+    var piece: [16]u8 = undefined;
+    var small = from.writer(io, .text, &piece);
+    try small.interface.writeAll("in one");
+    try small.end();
+    var long = from.writer(io, .text, &piece);
+    try long.interface.writeAll("then ");
+    try long.interface.splatByteAll('y', 100);
+    try long.interface.writeAll("!");
+    try long.end();
+    try expect.equal(@as(u64, 0), counting.allocations);
+
+    var receiving: Frames = .{ .reader = undefined };
+    const to = receiving.open(sending.writer.buffered());
+    defer to.deinit();
+    const y: [100]u8 = @splat('y');
+    for ([_][]const u8{ "in one", "then " ++ y ++ "!" }) |want| {
+        const got = (try to.readMessage(gpa, io, .limited(1 << 10))).?;
+        defer gpa.free(got.bytes);
+        try testing.expectEqualStrings(want, got.bytes);
     }
 }
 
@@ -720,6 +822,12 @@ test "after a message cut between its frames nothing goes but control frames" {
         var piece: [4]u8 = undefined;
         var mw = conn.writer(io, .binary, &piece);
         try mw.interface.writeAll("begun");
+        {
+            // The rest needs room the first frame did not leave.
+            var held = try conn.writing.acquire(io);
+            defer held.deinit(io);
+            held.value().compressed.clearAndFree(conn.gpa);
+        }
         starve(&failing, true);
         try expect.failure(error.WriteFailed, mw.interface.writeAll(&content));
         try expect.failure(error.OutOfMemory, mw.end());

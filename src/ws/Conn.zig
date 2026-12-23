@@ -26,6 +26,7 @@ const std = @import("std");
 const sync = @import("../sync.zig");
 const aegis = @import("aegis");
 const warp = @import("warp");
+const Compressor = @import("Compressor.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const wire = @import("uplink.wire");
@@ -43,6 +44,10 @@ options: Options,
 deflate: ?ws.Deflate,
 /// Private: what the reading task keeps.
 reading: Reading = .{},
+/// Private: where a message's compressor comes from when each message starts
+/// with a fresh history: the server's own, for a connection it accepted. Null
+/// makes one for each message.
+compressors: ?*Compressor.Pool = null,
 /// Private: what writers share, under its lock.
 writing: aegis.BlockingGuarded(Writing),
 /// Private: a close frame was sent.
@@ -184,14 +189,27 @@ pub const Inflater = struct {
 };
 
 const Writing = struct {
-    deflate: ?warp.Deflate = null,
+    deflate: ?*Compressor = null,
     /// A message's compressed bytes, before they go.
     compressed: std.ArrayList(u8) = .empty,
-    /// A client's masked copy of a frame's payload.
+    /// A client's masked copy of a payload the stream's buffer cannot hold,
+    /// a piece of it at a time.
     scratch: std.ArrayList(u8) = .empty,
-    /// A fragment's pieces gathered into one payload.
+    /// A fragment's pieces gathered into one payload, where they must be:
+    /// for a client to mask, or a piece repeated to compress.
     gathered: std.ArrayList(u8) = .empty,
+
+    /// Give back what a large message grew.
+    fn settle(w: *Writing, gpa: Allocator) void {
+        for ([_]*std.ArrayList(u8){ &w.compressed, &w.gathered }) |list| {
+            if (list.capacity > kept_len) list.clearAndFree(gpa);
+        }
+    }
 };
+
+/// The most of each list a connection keeps between messages, and the most
+/// a client masks at once.
+const kept_len = 64 << 10;
 
 /// A connection over `transport`, as `role`, with `deflate` the
 /// parameters agreed, if any.
@@ -213,7 +231,7 @@ pub fn keepsPingInterval(c: *Conn, io: Io) error{ ConcurrencyUnavailable, Cancel
 pub fn deinit(c: *Conn) void {
     if (c.reading.inflate) |i| c.gpa.destroy(i);
     const w = c.writing.teardown();
-    if (w.deflate) |*d| d.deinit();
+    if (w.deflate) |d| d.destroy();
     w.scratch.deinit(c.gpa);
     w.compressed.deinit(c.gpa);
     w.gathered.deinit(c.gpa);
@@ -653,10 +671,11 @@ pub fn send(c: *Conn, io: Io, kind: Kind, payload: []const u8) WriteError!void {
     const w = held.value();
     if (c.close_sent.load(.acquire) == .set) return error.Closed;
     if (c.cut.load(.acquire) == .set) return error.ConnectionFailed;
-    errdefer unsent(w);
+    defer w.settle(c.gpa);
+    errdefer c.unsent(io, w);
     const opcode: ws.Opcode = if (kind == .text) .text else .binary;
     if (c.deflate != null) {
-        const coded = try c.compress(w, payload, true);
+        const coded = try c.compress(io, w, &.{payload}, true);
         try c.frame(io, w, .{ .opcode = opcode, .rsv1 = true, .len = coded.len }, coded);
     } else {
         try c.frame(io, w, .{ .opcode = opcode, .len = payload.len }, payload);
@@ -666,30 +685,50 @@ pub fn send(c: *Conn, io: Io, kind: Kind, payload: []const u8) WriteError!void {
 
 /// What the compressor took did not go: the next message does not reach
 /// into a history the peer lacks.
-fn unsent(w: *Writing) void {
-    if (w.deflate) |*d| d.reset(.nothing);
+fn unsent(c: *Conn, io: Io, w: *Writing) void {
+    if (c.startsFresh()) return c.dropCompressor(io, w);
+    if (w.deflate) |d| d.deflate.reset(.nothing);
 }
 
-/// `input` compressed onto the message's stream into `w.compressed`; at
-/// the message's end, flushed and its sync tail stripped.
-fn compress(c: *Conn, w: *Writing, input: []const u8, end: bool) WriteError![]const u8 {
+/// Whether each message this end sends starts with a fresh history, so no
+/// compressor is kept between them.
+fn startsFresh(c: *const Conn) bool {
+    const params = c.deflate orelse return false;
+    return if (c.role == .server) params.server_no_context_takeover else params.client_no_context_takeover;
+}
+
+/// The compressor of the message being written, taken at its start or kept
+/// from the last.
+fn takeCompressor(c: *Conn, io: Io, w: *Writing) Allocator.Error!*warp.Deflate {
+    if (w.deflate) |d| return &d.deflate;
     const params = c.deflate.?;
-    if (w.deflate == null) {
-        const bits: u4 = (if (c.role == .server) params.server_max_window_bits else params.client_max_window_bits) orelse 15;
-        w.deflate = warp.Deflate.init(c.gpa, .{ .level = c.options.deflate_level, .max_level = c.options.deflate_level, .container = .raw, .window_bits = @max(bits, 9) }) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.InvalidOptions => aegis.assert.never("the window is at least 9 bits and the hash bits are warp's own"),
-        };
-    }
-    const d = &w.deflate.?;
+    const bits: u4 = (if (c.role == .server) params.server_max_window_bits else params.client_max_window_bits) orelse 15;
+    const shape: Compressor.Shape = .{ .level = c.options.deflate_level, .window_bits = @max(bits, 9) };
+    const taken = if (c.startsFresh() and c.compressors != null) try c.compressors.?.take(io, shape) else try Compressor.create(c.gpa, shape);
+    w.deflate = taken;
+    return &taken.deflate;
+}
+
+fn dropCompressor(c: *Conn, io: Io, w: *Writing) void {
+    const d = w.deflate orelse return;
+    w.deflate = null;
+    if (c.compressors) |p| p.give(io, d) else d.destroy();
+}
+
+/// `parts` compressed onto the message's stream into `w.compressed`; at the
+/// message's end, flushed and its sync tail stripped.
+fn compress(c: *Conn, io: Io, w: *Writing, parts: []const []const u8, end: bool) WriteError![]const u8 {
+    const d = try c.takeCompressor(io, w);
     w.compressed.clearRetainingCapacity();
-    var at: usize = 0;
-    while (at < input.len) {
-        try w.compressed.ensureUnusedCapacity(c.gpa, 4096);
-        const out = w.compressed.unusedCapacitySlice();
-        const step = d.write(input[at..], out);
-        w.compressed.items.len += step.out_len;
-        at += step.in_len;
+    for (parts) |input| {
+        var at: usize = 0;
+        while (at < input.len) {
+            try w.compressed.ensureUnusedCapacity(c.gpa, 4096);
+            const out = w.compressed.unusedCapacitySlice();
+            const step = d.write(input[at..], out);
+            w.compressed.items.len += step.out_len;
+            at += step.in_len;
+        }
     }
     if (end) {
         while (true) {
@@ -702,8 +741,7 @@ fn compress(c: *Conn, w: *Writing, input: []const u8, end: bool) WriteError![]co
         w.compressed.items.len -= 4;
         // An empty message compresses to one empty stored block's byte.
         if (w.compressed.items.len == 0) try w.compressed.append(c.gpa, 0x00);
-        const fresh = if (c.role == .server) params.server_no_context_takeover else params.client_no_context_takeover;
-        if (fresh) d.reset(.nothing);
+        if (c.startsFresh()) c.dropCompressor(io, w);
     }
     return w.compressed.items;
 }
@@ -763,21 +801,61 @@ fn fragment(c: *Conn, io: Io, mw: *MessageWriter, parts: []const []const u8, spl
     const w = held.value();
     if (c.close_sent.load(.acquire) == .set) return error.Closed;
     if (c.cut.load(.acquire) == .set) return error.ConnectionFailed;
-    errdefer unsent(w);
-    // The frame's payload in one piece: compressed, or gathered.
-    w.gathered.clearRetainingCapacity();
-    for (parts, 0..) |part, i| {
-        const times = if (i == parts.len - 1) splat else 1;
-        for (0..times) |_| try w.gathered.appendSlice(c.gpa, part);
-    }
+    defer w.settle(c.gpa);
+    errdefer c.unsent(io, w);
     if (c.deflate != null) {
-        const coded = try c.compress(w, w.gathered.items, last);
+        // A repeated piece is mostly a byte or two, too little for a call.
+        const coded = if (splat == 1) try c.compress(io, w, parts, last) else try c.compress(io, w, &.{try c.gather(w, parts, splat)}, last);
         try c.frame(io, w, .{ .fin = last, .rsv1 = first, .opcode = mw.opcode, .len = coded.len }, coded);
+    } else if (single(parts, splat)) |payload| {
+        try c.frame(io, w, .{ .fin = last, .opcode = mw.opcode, .len = payload.len }, payload);
     } else {
-        try c.frame(io, w, .{ .fin = last, .opcode = mw.opcode, .len = w.gathered.items.len }, w.gathered.items);
+        const head: ws.Header = .{ .fin = last, .opcode = mw.opcode, .len = lengthOf(parts, splat) };
+        if (c.role == .server) {
+            const out = c.transport.writer;
+            var head_buf: [ws.Header.max_len]u8 = undefined;
+            out.writeAll(ws.writeHeader(&head_buf, head)) catch return c.streamFailed();
+            for (parts, 0..) |part, i| {
+                if (part.len == 0) continue;
+                out.splatBytesAll(part, if (i == parts.len - 1) splat else 1) catch return c.streamFailed();
+            }
+        } else {
+            // A client masks one payload.
+            try c.frame(io, w, head, try c.gather(w, parts, splat));
+        }
     }
     mw.opcode = .continuation;
     if (last) c.transport.flushFn(&c.transport, io) catch return c.streamFailed();
+}
+
+/// The bytes of `parts`, the last repeated `splat` times.
+fn lengthOf(parts: []const []const u8, splat: usize) usize {
+    var len: usize = 0;
+    for (parts, 0..) |part, i| len += if (i == parts.len - 1) part.len * splat else part.len;
+    return len;
+}
+
+/// `parts`, the last repeated `splat` times, as one piece in `w.gathered`.
+fn gather(c: *Conn, w: *Writing, parts: []const []const u8, splat: usize) Allocator.Error![]const u8 {
+    w.gathered.clearRetainingCapacity();
+    try w.gathered.ensureTotalCapacity(c.gpa, lengthOf(parts, splat));
+    for (parts, 0..) |part, i| {
+        for (0..if (i == parts.len - 1) splat else 1) |_| w.gathered.appendSliceAssumeCapacity(part);
+    }
+    return w.gathered.items;
+}
+
+/// The one piece of `parts`, the last repeated `splat` times, that holds
+/// anything; empty when none does, and null when several do.
+fn single(parts: []const []const u8, splat: usize) ?[]const u8 {
+    var only: []const u8 = "";
+    for (parts, 0..) |part, i| {
+        const times = if (i == parts.len - 1) splat else 1;
+        if (part.len == 0 or times == 0) continue;
+        if (only.len != 0 or times != 1) return null;
+        only = part;
+    }
+    return only;
 }
 
 /// Close: send a close with `code` and `reason`, then wait up to
@@ -840,25 +918,39 @@ fn sendClose(c: *Conn, io: Io, code: u16, reason: []const u8) WriteError!void {
 /// Write one frame, masked when this end is a client. Out of memory, none
 /// of it goes; a control frame takes none.
 fn frame(c: *Conn, io: Io, w: *Writing, head: ws.Header, payload: []const u8) WriteError!void {
-    var h = head;
     const out = c.transport.writer;
-    var small: [125]u8 = undefined;
-    var body = payload;
-    if (c.role == .client) {
-        var key: [4]u8 = undefined;
-        io.random(&key);
-        h.mask = key;
-        // The caller's bytes stay as they were: a masked copy goes.
-        const copy = if (payload.len <= small.len) small[0..payload.len] else copy: {
-            w.scratch.clearRetainingCapacity();
-            try w.scratch.resize(c.gpa, payload.len);
-            break :copy w.scratch.items;
-        };
-        @memcpy(copy, payload);
-        ws.mask(key, 0, copy);
-        body = copy;
-    }
     var head_buf: [ws.Header.max_len]u8 = undefined;
-    out.writeAll(ws.writeHeader(&head_buf, h)) catch return c.streamFailed();
-    out.writeAll(body) catch return c.streamFailed();
+    if (c.role == .server) {
+        out.writeAll(ws.writeHeader(&head_buf, head)) catch return c.streamFailed();
+        out.writeAll(payload) catch return c.streamFailed();
+        return;
+    }
+    // The caller's bytes stay as they were: a masked copy goes, made in the
+    // stream's own buffer when the frame fits it.
+    var h = head;
+    var key: [4]u8 = undefined;
+    io.random(&key);
+    h.mask = key;
+    const start = ws.writeHeader(&head_buf, h);
+    if (start.len + payload.len <= out.buffer.len) {
+        const room = out.writableSlice(start.len + payload.len) catch return c.streamFailed();
+        @memcpy(room[0..start.len], start);
+        @memcpy(room[start.len..], payload);
+        ws.mask(key, 0, room[start.len..]);
+        return;
+    }
+    var small: [125]u8 = undefined;
+    const piece = if (payload.len <= small.len) small[0..payload.len] else piece: {
+        try w.scratch.resize(c.gpa, @min(payload.len, kept_len));
+        break :piece w.scratch.items;
+    };
+    out.writeAll(start) catch return c.streamFailed();
+    var at: usize = 0;
+    while (at < payload.len) {
+        const masked = piece[0..@min(piece.len, payload.len - at)];
+        @memcpy(masked, payload[at..][0..masked.len]);
+        ws.mask(key, at, masked);
+        out.writeAll(masked) catch return c.streamFailed();
+        at += masked.len;
+    }
 }

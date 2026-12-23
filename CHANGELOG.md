@@ -46,6 +46,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - An HTTP/2 head is encoded with a few string comparisons for each field, where each was compared with all 61 names of HPACK's static table and then with every entry of the dynamic one. What goes on the wire is the same.
 - An HTTP/2 connection counts its open streams as they come and go, and looks for no stream or reset it can have none of: a request opened looked at each of its stream slots two or three times and at 256 remembered resets, under the connection's lock.
 - A multipart part read in small pieces is searched for its end once for what is buffered, where every read searched all of it again.
+- A server's WebSockets hold no compressor between messages, as was said of them: each kept over 200 KiB from its first compressed message to its close. A message takes one from the few the server keeps (`max_free_buffers` at most). A client told to keep no context holds none either.
+- A WebSocket client masks a frame in the stream's buffer, or 64 KiB at a time, where it kept a copy as large as the largest message sent; a message written in pieces is not gathered into a second buffer first, but for a client's of several; and a connection gives back what a large message grew.
 
 ### Fixed
 

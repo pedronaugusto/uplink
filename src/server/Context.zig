@@ -19,6 +19,7 @@ const BufferPool = @import("../transport/BufferPool.zig");
 const Head = @import("../transport/Head.zig");
 const Windows = @import("../coding/windows.zig").Windows;
 const Encoder = @import("../coding/Encoder.zig");
+const Compressor = @import("../ws/Compressor.zig");
 
 const Context = @This();
 
@@ -31,6 +32,8 @@ windows: Windows,
 /// The encoders compressed responses are written through, when
 /// compression is on.
 encoders: ?Encoder.Pool,
+/// The compressors WebSocket messages are written through.
+compressors: Compressor.Pool,
 /// Private: the server's own ticket keys, when its TLS options ask for
 /// them.
 tickets: ?cloak.tls.TicketKeys,
@@ -235,6 +238,7 @@ pub fn init(gpa: Allocator, options: Options) Context {
         .buffers = .init(gpa, options.max_free_buffers),
         .windows = .init(options.max_zstd_window, options.max_brotli_window),
         .encoders = if (options.compression) |c| .init(gpa, c.codecs, c.settings, options.max_free_buffers) else null,
+        .compressors = .init(gpa, options.max_free_buffers),
         .tickets = if (own) |r| cloak.tls.TicketKeys.init(gpa, .{ .lifetime = r.lifetime, .rotation = r.rotation }) catch aegis.assert.never("a ticket lives one second to seven days, its key issues as long, and the two need at most 32 keys") else null,
         .key_log = if (options.tls) |t| if (t.key_log) |w| .init(w) else null else null,
         .live = .init(.{}),
@@ -273,6 +277,7 @@ pub fn ticketKeys(c: *Context, io: Io) error{ OutOfMemory, EntropyUnavailable, C
 pub fn deinit(c: *Context, io: Io) void {
     c.windows.deinit(c.gpa);
     if (c.encoders) |*e| e.deinit(io);
+    c.compressors.deinit(io);
     if (c.tickets) |*t| t.deinit();
     c.buffers.deinit(io);
     c.* = undefined;
