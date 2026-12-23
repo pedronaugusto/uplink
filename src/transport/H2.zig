@@ -422,7 +422,14 @@ pub const Stream = struct {
         }
         const first = @min(st.recv_len, st.recv.len - st.recv_start);
         const n = @min(first, limit.toInt() orelse first);
-        try w.writeAll(st.recv[st.recv_start..][0..n]);
+        // The writer may wait for a socket of its own, or use this connection:
+        // the lock is let go while it takes the bytes. They stay as they are,
+        // since this reader alone takes any off and new ones go past them.
+        const bytes = st.recv[st.recv_start..][0..n];
+        held.deinit(io);
+        const written = w.writeAll(bytes);
+        held = h.shared.acquireUncancelable(io);
+        try written;
         st.recv_start = (st.recv_start + n) % st.recv.len;
         st.recv_len -= n;
         const shared = held.value();

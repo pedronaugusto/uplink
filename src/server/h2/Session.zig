@@ -628,7 +628,15 @@ pub const Stream = struct {
         const allowed = if (st.allowance) |left| std.math.lossyCast(usize, left) else std.math.maxInt(usize);
         const first = @min(st.recv_len, st.recv.len - st.recv_start, allowed);
         const n = @min(first, limit.toInt() orelse first);
-        try w.writeAll(st.recv[st.recv_start..][0..n]);
+        // The writer may wait for a socket of its own, or be this stream's
+        // response: the lock is let go while it takes the bytes. They stay as
+        // they are, since this reader alone takes any off and new ones go
+        // past them.
+        const bytes = st.recv[st.recv_start..][0..n];
+        held.deinit(io);
+        const written = w.writeAll(bytes);
+        held = s.shared.acquireUncancelable(io);
+        try written;
         if (st.allowance) |*left| left.* -= n;
         st.recv_start = (st.recv_start + n) % st.recv.len;
         st.recv_len -= n;

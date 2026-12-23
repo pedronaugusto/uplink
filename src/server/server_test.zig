@@ -1920,6 +1920,82 @@ test "data an HTTP/2 stream's reader leaves unread takes nothing from the stream
     }.inSim, .{});
 }
 
+/// Answers with the request's body, written on as it is read.
+fn pour(io: Io, request: *Request, response: *Response) anyerror!void {
+    if (std.mem.eql(u8, request.path, "/small")) return response.send(io, "small");
+    const w = try response.writer(io);
+    _ = try request.reader(io).streamRemaining(w);
+    return response.end(io);
+}
+
+test "a handler pours an HTTP/2 request's body into its own response" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            const running = try Running.start(gpa, .{ .h2c = .alongside_http1 }, .of(pour));
+            defer running.stop();
+            var client = h2Client(gpa);
+            defer client.deinit(io);
+            var buf: [64]u8 = undefined;
+            const body = try gpa.alloc(u8, 64 << 10);
+            defer gpa.free(body);
+            for (body, 0..) |*b, i| b.* = @truncate(i *% 31);
+            var response = try client.send(io, .{ .url = running.url(&buf, "/pour"), .method = .post, .body = .{ .bytes = body } });
+            defer response.deinit(io);
+            const back = try response.collect(gpa, io, .limited(1 << 20));
+            defer gpa.free(back);
+            try expect.equalSlices(u8, body, back);
+        }
+    }.inSim, .{});
+}
+
+/// A writer that has another request of the same client answered before it
+/// takes what it is given.
+const Asking = struct {
+    client: *Client,
+    url: []const u8,
+    asked: u32 = 0,
+    took: usize = 0,
+    interface: Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
+
+    fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
+        const a: *Asking = @alignCast(@fieldParentPtr("interface", w)); // safe: this vtable is installed only on an Asking's interface
+        const io = test_io.io();
+        var response = a.client.send(io, .{ .url = a.url }) catch return error.WriteFailed;
+        defer response.deinit(io);
+        a.asked += 1;
+        var n: usize = 0;
+        for (data[0 .. data.len - 1]) |d| n += d.len;
+        n += splat * data[data.len - 1].len;
+        a.took += n;
+        return n;
+    }
+};
+
+test "a writer that takes an HTTP/2 response's body may use the connection meanwhile" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            const running = try Running.start(gpa, .{ .h2c = .alongside_http1 }, .of(pour));
+            defer running.stop();
+            var client = h2Client(gpa);
+            defer client.deinit(io);
+            var buf: [64]u8 = undefined;
+            var small_buf: [64]u8 = undefined;
+            const body: [20_000]u8 = @splat('p');
+            var response = try client.send(io, .{ .url = running.url(&buf, "/pour"), .method = .post, .body = .{ .bytes = &body } });
+            defer response.deinit(io);
+            var taker: Asking = .{ .client = &client, .url = running.url(&small_buf, "/small") };
+            try expect.equal(body.len, try response.reader(io).streamRemaining(&taker.interface));
+            try expect.equal(body.len, taker.took);
+            try testing.expect(taker.asked != 0);
+            try expect.equal(@as(u64, 1), client.stats().connections_opened);
+        }
+    }.inSim, .{});
+}
+
 test "requests at once share one HTTP/2 connection" {
     try test_io.simulated(struct {
         fn inSim() !void {

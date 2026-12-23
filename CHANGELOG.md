@@ -31,6 +31,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Any span or timeout may be given, `std.Io.Duration.max` included, to an option, a request's `timeout`, `Request.gone` or a wait for something to read: one below zero is zero, one past 584 years is that, and no deadline overflows.
 - A handler that fails partway through a body of no declared length to an HTTP/1.0 client over TCP ends the connection with a reset, with TLS and without: the client's read fails, and the cut body is not read as a whole one.
 - `server.Files` on Windows answers a path that names a device, in any directory and with any extension (`NUL`, `com1.txt`, `a/aux`), with a 404, as it does one with a segment that ends in a dot or a space.
+- Over HTTP/2 a body is handed to the caller's writer with the connection's lock let go, on the client and on the server. A handler that writes the request's body into its own response as it reads it finishes, where it waited for ever, and a reader whose writer is slow holds up no other stream of the connection.
 
 ## [0.12.3] - 2026-12-22
 
