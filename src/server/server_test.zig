@@ -2919,22 +2919,26 @@ test "a client resumes its sessions from the server's tickets, unless either end
     }.inSim, .{});
 }
 
-/// An ECH key: its config, published with `public_name`, and its pair.
+/// An ECH key: its config, a list of it to publish, and the key a server holds.
 const EchKey = struct {
     pair: cloak.tls.ech.KeyPair,
     config_buf: [128]u8 = undefined,
     config: []u8 = &.{},
     list_buf: [140]u8 = undefined,
     list: []u8 = &.{},
+    server: cloak.tls.ech.Key = undefined,
 
     fn init(k: *EchKey, seed: u8, id: u8) !void {
         k.* = .{ .pair = cloak.tls.ech.keyPair(&@as([32]u8, @splat(seed))) };
+        errdefer k.pair.deinit();
         k.config = try cloak.tls.ech.writeConfig(&k.config_buf, .{ .id = id, .public_key = k.pair.public, .public_name = "localhost", .max_name_length = 32 });
         k.list = try cloak.tls.ech.writeList(&k.list_buf, &.{k.config});
+        k.server = try .init(testing.allocator, k.config, k.pair.secret.expose());
     }
 
-    fn key(k: *const EchKey) cloak.tls.ech.Key {
-        return .{ .config = k.config, .secret = k.pair.secret.expose() };
+    fn deinit(k: *EchKey) void {
+        k.server.deinit();
+        k.pair.deinit();
     }
 };
 
@@ -2947,10 +2951,10 @@ test "an origin is reached as its HTTPS record says, its name hidden by ECH, and
             defer t.destroy(gpa);
             var held: EchKey = undefined;
             try held.init(1, 1);
-            defer held.pair.deinit();
+            defer held.deinit();
             var stale: EchKey = undefined;
             try stale.init(2, 2);
-            defer stale.pair.deinit();
+            defer stale.deinit();
             const Case = struct {
                 /// The keys the server holds.
                 server: []const cloak.tls.ech.Key,
@@ -2959,7 +2963,7 @@ test "an origin is reached as its HTTPS record says, its name hidden by ECH, and
                 connections: u64,
                 ech: u32,
             };
-            const keys = [_]cloak.tls.ech.Key{held.key()};
+            const keys = [_]cloak.tls.ech.Key{held.server};
             for ([_]Case{
                 // The record's config is the server's: accepted.
                 .{ .server = &keys, .published = held.list, .connections = 1, .ech = 1 },

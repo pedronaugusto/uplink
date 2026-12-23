@@ -126,8 +126,10 @@ pub const ServerOptions = struct {
     /// with no new key exchange, giving up forward secrecy between its
     /// connections.
     tls12_tickets: bool = false,
-    /// Encrypted Client Hello keys (RFC 9849): each a published config and
-    /// the secret of its key, borrowed for as long as the server uses them.
+    /// Encrypted Client Hello keys (RFC 9849), each made and checked once
+    /// with `cloak.tls.ech.Key.init` from a published config and its secret.
+    /// The slice and its keys are borrowed for as long as the server uses
+    /// them; the caller releases each key after that with its `deinit`.
     ech_keys: []const cloak.tls.ech.Key = &.{},
 
     /// Whose keys seal a server's tickets.

@@ -17,6 +17,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Response.fromStored`, `Response.storeInto`, `Response.releaseHead`, `Response.release`, `Response.releaseShared`, `Response.fromStream`, `Response.StoredOptions` and `Response.StreamOptions` are not declared: they were the client's own. `Response.deinit` releases a response.
 - `Upgraded.awaitReadable`, `server.Response.Hijacked.awaitReadable`, `ws.Conn.Transport.readableFn` and `net.Timed.awaitReadable` take an `Io.Timeout` in place of an `Io.Duration`: write `.{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } }` for `.fromSeconds(1)`. A deadline is one too, and `.none` waits until something comes.
 - `ws.Conn.readMessage` takes `gpa` before `io`, and what it returns has a name: `ws.Conn.WholeMessage`, with the fields `kind` and `bytes`. What it fails with is `ws.Conn.ReadMessageError`.
+- `tls.ServerOptions.ech_keys` takes cloak's checked keys: make each once with `cloak.tls.ech.Key.init(gpa, config, secret)` in place of `.{ .config = config, .secret = secret }`, and release it with `deinit` once the server is done with it. A config and a secret that are no pair fail there, with `error.InvalidConfig`, and no connection checks them again.
 
 ### Added
 
