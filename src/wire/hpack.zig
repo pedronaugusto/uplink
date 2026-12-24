@@ -538,9 +538,13 @@ fn readString(block: []const u8, pos: *usize, out: []u8, used: *usize) Error![]c
 /// Writes header blocks.
 pub const Encoder = struct {
     table: Table,
-    /// A table size the encoder must announce at the start of its next
-    /// block, after the peer's setting changed it.
-    pending_size: ?usize = null,
+    /// What the encoder must announce at the start of its next block, after
+    /// the peer's setting changed its table's size.
+    pending: ?Resized = null,
+
+    /// The smallest size since the last block, whose evictions the peer's
+    /// table must make too, and the size now (RFC 7541 §4.2).
+    pub const Resized = struct { least: usize, now: usize };
 
     pub fn init(table: Table) Encoder {
         return .{ .table = table };
@@ -551,14 +555,14 @@ pub const Encoder = struct {
     pub fn setLimit(e: *Encoder, size: usize) void {
         const fits = @min(size, e.table.bytes.len / 2);
         e.table.setMaxSize(fits);
-        e.pending_size = fits;
+        e.pending = .{ .least = if (e.pending) |p| @min(p.least, fits) else fits, .now = fits };
     }
 
     /// Whether `fields` surely encode within `room` bytes, counting none as
     /// indexed: asked before `encode`, which leaves the table ahead of the
     /// peer's when its writer fails halfway.
     pub fn fitsIn(e: *const Encoder, fields: []const Field, room: usize) bool {
-        const size_update = if (e.pending_size) |size| intLen(5, size) else 0;
+        const size_update = if (e.pending) |p| intLen(5, p.now) + (if (p.least < p.now) intLen(5, p.least) else 0) else 0;
         // A name's index at the longest, the block's own fields in the table.
         const index = intLen(4, static_table.len + e.table.count + fields.len);
         var plain: usize = size_update;
@@ -572,9 +576,10 @@ pub const Encoder = struct {
     /// Write `fields` as one header block. A writer with no room for them
     /// fails it halfway (`fitsIn`), and the encoder is not to be used again.
     pub fn encode(e: *Encoder, w: *Io.Writer, fields: []const Field) Io.Writer.Error!void {
-        if (e.pending_size) |size| {
-            try writeInt(w, 0x20, 5, size);
-            e.pending_size = null;
+        if (e.pending) |p| {
+            if (p.least < p.now) try writeInt(w, 0x20, 5, p.least);
+            try writeInt(w, 0x20, 5, p.now);
+            e.pending = null;
         }
         for (fields) |f| try e.field(w, f);
     }
@@ -797,6 +802,35 @@ test "a field sent before is found among many without comparing it with each" {
     try testing.expect(testing_only.compared <= 8);
 }
 
+test "a table made smaller and larger again before a block is announced as both" {
+    var eb: [Table.bytesFor(4096)]u8 = undefined;
+    var ee: [Table.entriesFor(4096)]Table.Entry = undefined;
+    var db: [Table.bytesFor(4096)]u8 = undefined;
+    var de: [Table.entriesFor(4096)]Table.Entry = undefined;
+    var e: Encoder = .init(.init(&eb, &ee, 4096));
+    var d: Decoder = .init(.init(&db, &de, 4096));
+    var block: [64]u8 = undefined;
+    var out: [64]u8 = undefined;
+    var fields: [2]Field = undefined;
+    const field: Field = .{ .name = "x-a", .value = "1" };
+    var w: Io.Writer = .fixed(&block);
+    try e.encode(&w, &.{field});
+    _ = try d.decode(w.buffered(), &out, &fields);
+    e.setLimit(4096);
+    e.setLimit(0);
+    e.setLimit(4096);
+    w = .fixed(&block);
+    try e.encode(&w, &.{field});
+    try testing.expect(std.mem.startsWith(u8, w.buffered(), &.{ 0x20, 0x3f, 0xe1, 0x1f }));
+    const read = try d.decode(w.buffered(), &out, &fields);
+    try testing.expectEqualStrings("1", read[0].value);
+    try expect.equal(@as(usize, 1), d.table.count);
+    // Once: the next block says nothing of it.
+    w = .fixed(&block);
+    try e.encode(&w, &.{field});
+    try expect.equal(@as(usize, 1), w.buffered().len);
+}
+
 test "fields said to fit a room encode within it" {
     var eb: [512]u8 = undefined;
     var ee: [9]Table.Entry = undefined;
@@ -813,6 +847,7 @@ test "fields said to fit a room encode within it" {
         var least: usize = 0;
         while (true) : (least += 1) {
             var e: Encoder = .init(.init(&eb, &ee, 256));
+            e.setLimit(100);
             e.setLimit(200);
             if (!e.fitsIn(fields, least)) continue;
             var w: Io.Writer = .fixed(block[0..least]);

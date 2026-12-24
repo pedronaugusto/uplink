@@ -20,6 +20,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `tls.ServerOptions.ech_keys` takes cloak's checked keys: make each once with `cloak.tls.ech.Key.init(gpa, config, secret)` in place of `.{ .config = config, .secret = secret }`, and release it with `deinit` once the server is done with it. A config and a secret that are no pair fail there, with `error.InvalidConfig`, and no connection checks them again.
 - `wire.h2.Connection.giveBack` takes the stream the data was read from, never null: the connection's window is given back by `wire.h2.Connection.receive`, as the data comes.
 - `ws.Conn.WriteError` has `TimedOut`: the peer took nothing for twice `ping_interval`.
+- `wire.hpack.Encoder.pending_size` is `wire.hpack.Encoder.pending`, a `wire.hpack.Encoder.Resized` of the smallest size and the size now.
 
 ### Added
 
@@ -127,6 +128,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A client whose proxy refuses its Digest answer without saying the nonce is stale, as one that restarted may, is asked again at its next request. Every later request gave the refused answer again and failed, until a new `Client`.
 - `Diagnostics.timeout` names the limit that ran out of a `CONNECT` over an HTTP/2 proxy, and of a SOCKS proxy's target being looked up here. The first left it null and the second said `connect` whatever the limit was.
 - `Timeouts.activity` bounds the wait for an HTTP/2 server's window from the last byte written. It was counted from before the write, so an upload on a slow link ended `TimedOut` as its bytes were moving.
+- An HTTP/2 peer that makes its header table smaller and larger again before the next header block is told both sizes (RFC 7541 §4.2), and the table size in an `h2c` upgrade's `HTTP2-Settings` holds from the first response. A peer that checks ended the connection.
 
 ## [0.12.3] - 2026-12-22
 

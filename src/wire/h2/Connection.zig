@@ -302,10 +302,22 @@ pub fn upgradeClient(c: *Connection) void {
 /// and stream 1 is the request, ended on the client's side.
 pub fn upgradeServer(c: *Connection, client_settings: []const u8) h2.Settings.Error!void {
     aegis.assert.invariant(c.role == .server and c.last_peer_stream == 0, "a server's connection upgrades before any stream");
-    try c.remote.apply(client_settings, false);
+    try c.applyRemote(client_settings);
     c.last_peer_stream = 1;
     c.openUpgraded(.end_remote);
     c.stream(1).?.headers_received = true;
+}
+
+/// Take a payload of the peer's settings. The encoder hears every table size
+/// in it, not the last alone: a smaller one before it has emptied the
+/// peer's table.
+fn applyRemote(c: *Connection, payload: []const u8) h2.Settings.Error!void {
+    try c.remote.apply(payload, c.role == .client);
+    var at: usize = 0;
+    while (at < payload.len) : (at += 6) {
+        if (std.mem.readInt(u16, payload[at..][0..2], .big) != @backingInt(h2.Setting.header_table_size)) continue;
+        c.encoder.setLimit(std.mem.readInt(u32, payload[at + 2 ..][0..4], .big));
+    }
 }
 
 fn openUpgraded(c: *Connection, end: StreamEvent) void {
@@ -463,7 +475,7 @@ fn settings(c: *Connection, w: *Io.Writer, h: Head, payload: []const u8) Error!?
     c.settings_seen += 1;
     if (c.settings_seen > c.limits.max_settings) return c.connectionError(w, .enhance_your_calm);
     const old_window = c.remote.initial_window_size;
-    c.remote.apply(payload, c.role == .client) catch |err| return c.connectionError(w, switch (err) {
+    c.applyRemote(payload) catch |err| return c.connectionError(w, switch (err) {
         error.ProtocolError => .protocol_error,
         error.FlowControlError => .flow_control_error,
         error.FrameSizeError => .frame_size_error,
@@ -476,7 +488,6 @@ fn settings(c: *Connection, w: *Io.Writer, h: Head, payload: []const u8) Error!?
         s.send_window += delta;
         if (s.send_window > std.math.maxInt(u31)) return c.connectionError(w, .flow_control_error);
     };
-    c.encoder.setLimit(c.remote.header_table_size);
     c.remote_known = true;
     h2.writeFrame(w, .{ .len = 0, .type = .settings, .flags = Flags.ack, .stream = 0 }, &.{}) catch return error.WriteFailed;
     return .settings;
@@ -848,6 +859,21 @@ test "an upgraded connection's stream 1 is the request, ended on the client's si
     var bad: TestMemory = .{};
     var refused: Connection = .init(.server, .{}, .{}, bad.memory());
     try expect.failure(error.FrameSizeError, refused.upgradeServer(&.{ 0, 4, 0, 0, 0 }));
+    // A client that keeps no table is sent nothing out of one.
+    var nm: TestMemory = .{};
+    var none: Connection = .init(.server, .{}, .{}, nm.memory());
+    try none.upgradeServer(&.{ 0, 1, 0, 0, 0, 0 });
+    var scratch: [256]u8 = undefined;
+    var sent: [256]u8 = undefined;
+    var sw: Io.Writer = .fixed(&sent);
+    try none.writeHeaders(&sw, 1, &.{ .{ .name = ":status", .value = "200" }, .{ .name = "x-a", .value = "1" }, .{ .name = "x-a", .value = "1" } }, true, &scratch);
+    var table_bytes: [hpack.Table.bytesFor(0)]u8 = undefined;
+    var table_entries: [hpack.Table.entriesFor(0)]hpack.Table.Entry = undefined;
+    var decoder: hpack.Decoder = .init(.init(&table_bytes, &table_entries, 0));
+    var out: [64]u8 = undefined;
+    var fields: [4]hpack.Field = undefined;
+    const read = try decoder.decode(sw.buffered()[h2.head_len..], &out, &fields);
+    try testing.expectEqualStrings("1", read[2].value);
 }
 
 const TestMemory = struct {
