@@ -1,7 +1,7 @@
 //! How a client answers its proxy, once the proxy has asked: one answer,
 //! shared by every connection, so a tunnel through a proxy that wants one
-//! is answered once. A Digest answer counts its uses of the nonce across them; a stale nonce is answered once
-//! more with the fresh one.
+//! is answered once. A Digest answer counts its uses of the nonce across
+//! them; a stale nonce is answered once more with the fresh one.
 
 const std = @import("std");
 const aegis = @import("aegis");
@@ -25,8 +25,9 @@ const State = struct {
     /// Which answer that is.
     current: Given = .none,
 
-    /// Answer with `next` from here on, in place of what was.
-    fn put(state: *State, next: Answer) void {
+    /// Answer with `next` from here on, in place of what was, or with none
+    /// until the proxy asks again.
+    fn put(state: *State, next: ?Answer) void {
         if (state.answer) |*previous| switch (previous.*) {
             .basic => {},
             .digest => |*d| d.deinit(),
@@ -90,8 +91,9 @@ pub const ChallengeError = error{
 /// Take the challenges of a 407 to a request that carried `given`: whether
 /// it is to be made again with an answer. False when there is no credential
 /// to answer with, or when the answer the proxy has now is the one it
-/// refused — a Digest nonce gone stale is answered again. When nothing can
-/// answer, the offered schemes go to `offered`.
+/// refused: a Digest nonce gone stale is answered again, and a Digest answer
+/// refused otherwise is given to no other request. When nothing can answer,
+/// the offered schemes go to `offered`.
 pub fn challenged(pa: *ProxyAuth, gpa: Allocator, io: Io, credential: ?Proxy.Credential, given: Given, headers: *const fields.Headers, offered: *Io.Writer) ChallengeError!bool {
     const c = credential orelse return false;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -119,7 +121,12 @@ pub fn challenged(pa: *ProxyAuth, gpa: Allocator, io: Io, credential: ?Proxy.Cre
             if (ch.scheme != .digest) continue;
             const stale = ch.param("stale") orelse continue;
             if (std.ascii.eqlIgnoreCase(stale, "true") and auth.Digest.speaks(ch)) break ch;
-        } else return false;
+        } else {
+            // A proxy may forget a nonce and not say stale: the answer goes,
+            // and the next request is asked, and answers the nonce there is.
+            state.put(null);
+            return false;
+        };
         state.put(.{ .digest = try .init(gpa, fresh, &cnonce(io)) });
         return true;
     }
@@ -178,7 +185,16 @@ test "a Digest challenge is answered, a stale nonce answered again, and a refusa
     w = .fixed(&buf);
     const second = try pa.writeField(io, &w, credential, "CONNECT", "h:443");
     try testing.expect(std.mem.find(u8, w.buffered(), "nonce=\"n2\"") != null);
-    try testing.expect(!try pa.challenged(testing.allocator, io, credential, second, &headersOf("Digest realm=\"p\", nonce=\"n3\""), &offered));
+    const again = headersOf("Digest realm=\"p\", nonce=\"n3\"");
+    try testing.expect(!try pa.challenged(testing.allocator, io, credential, second, &again, &offered));
+    // The next request does not give the answer refused, and answers what it
+    // is asked.
+    w = .fixed(&buf);
+    const third = try pa.writeField(io, &w, credential, "CONNECT", "h:443");
+    try testing.expect(third == .none);
+    try testing.expect(try pa.challenged(testing.allocator, io, credential, third, &again, &offered));
+    _ = try pa.writeField(io, &w, credential, "CONNECT", "h:443");
+    try testing.expect(std.mem.find(u8, w.buffered(), "nonce=\"n3\"") != null);
     var unanswered: ProxyAuth = .init;
     defer unanswered.deinit(io);
     try expect.failure(error.ProxyAuthMethodUnsupported, unanswered.challenged(testing.allocator, io, credential, .none, &headersOf("Negotiate"), &offered));

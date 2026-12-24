@@ -124,6 +124,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - An HTTP/1.1 request whose absolute target names no valid host (`http://user@a/`, `http://a,b/`) is a 400, as one whose `Host` does is. `server.Request.host` was what stood there.
 - A challenge whose first parameter has whitespace around its `=` (`Digest realm = "files"`) is read whole. The parameter was lost, and a right answer made without its realm refused.
 - A request whose `Transfer-Encoding` gives `chunked` parameters (`chunked;x=y`) is a 400. It was read as `chunked`, which something in front of the server may not do.
+- A client whose proxy refuses its Digest answer without saying the nonce is stale, as one that restarted may, is asked again at its next request. Every later request gave the refused answer again and failed, until a new `Client`.
 
 ## [0.12.3] - 2026-12-22
 
