@@ -499,7 +499,10 @@ the lock, and say so where they are declared.
   `ping_interval` asks the stream whether anything came, without a deadline
   that would end it, pings, and closes after a second silence. Within a
   frame a pong has no place, so the read itself ends at twice the interval
-  (`Transport.readByFn`), and while `close` waits, at its timeout.
+  (`Transport.readByFn`), and while `close` waits, at its timeout. A write
+  ends when the peer took nothing of it for twice the interval
+  (`Transport.boundWritesFn`), so a task that waits for its turn to write a
+  ping or a close waits for no longer than the one that has it.
 - **A server keeps no compressor between messages by default**
   (`no_context_takeover`): a kept DEFLATE state costs its memory per
   connection. A message takes one from the few the server keeps

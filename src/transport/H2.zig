@@ -442,9 +442,12 @@ pub const Stream = struct {
     read_io: Io = undefined,
     read_deadline: ?Io.Timestamp = null,
     read_failure: ?Error = null,
-    /// No activity timeout bounds the reads: a tunnel's protocol keeps
-    /// its own time.
+    /// No activity timeout bounds the reads and writes: a tunnel's protocol
+    /// keeps its own time.
     unbound: bool = false,
+    /// What bounds each wait of an unbound stream's writes. The writing
+    /// task's own.
+    write_patience: span.Patience = .{},
     /// The tasks listed as waiting for this stream: its reader, and the
     /// writer of its request's body.
     waiters: u8 = 0,
@@ -756,7 +759,7 @@ pub fn send(h: *H2, io: Io, st: *Stream, bytes: []const u8, end_stream: bool, de
 fn write(h: *H2, io: Io, st: *Stream, bytes: []const u8, end_stream: bool, deadline: ?Io.Timestamp, carries: enum { body, tunnel }) Error!Sent {
     var held = h.shared.acquire(io) catch return error.Canceled;
     defer letGo(io, &held);
-    var until = h.waitUntil(io, deadline);
+    var until = h.writeWait(io, st, deadline);
     var rest = bytes;
     while (true) {
         if (carries == .body and st.answered()) return .answered;
@@ -788,7 +791,7 @@ fn write(h: *H2, io: Io, st: *Stream, bytes: []const u8, end_stream: bool, deadl
             }
             if (n == 0) break true;
         } else false;
-        if (rest.len != before) until = h.waitUntil(io, deadline);
+        if (rest.len != before) until = h.writeWait(io, st, deadline);
         if (shared.outbox.ready()) {
             // The lock is let go for the write, and a window that opens
             // meanwhile wakes no one: looked at again before any wait.
@@ -843,7 +846,7 @@ const Wait = struct {
     /// When it ends if nothing comes meanwhile.
     end: ?Io.Timestamp,
     /// What bounds the read of a frame that has begun by then.
-    patience: Connection.Patience,
+    patience: span.Patience,
 
     /// A wait that ends at `t`, a frame under way or not.
     fn by(t: ?Io.Timestamp) Wait {
@@ -860,6 +863,14 @@ fn waitUntil(h: *const H2, io: Io, deadline: ?Io.Timestamp) Wait {
     const quiet = span.after(Io.Clock.awake.now(io), activity);
     if (deadline == null or span.before(quiet, deadline.?)) wait.end = quiet;
     return wait;
+}
+
+/// The wait of a write on `st` that starts now: to `deadline`, and to the
+/// activity timeout, or on an unbound stream by what its protocol gave.
+fn writeWait(h: *const H2, io: Io, st: *const Stream, deadline: ?Io.Timestamp) Wait {
+    if (!st.unbound) return h.waitUntil(io, deadline);
+    const own = st.write_patience.end(io) orelse return .by(deadline);
+    return .by(if (deadline == null or span.before(own, deadline.?)) own else deadline);
 }
 
 /// Wait to be woken, no longer than `deadline`: for what `on` says of `st`,

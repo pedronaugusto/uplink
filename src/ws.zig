@@ -134,6 +134,8 @@ pub fn accept(out: *Accepted, gpa: Allocator, io: Io, request: *ServerRequest, r
         .readableFn = readableAccepted,
         .canceledFn = canceledAccepted,
         .readByFn = readAcceptedBy,
+        .boundWritesFn = boundAcceptedWrites,
+        .timedOutFn = timedOutAccepted,
     }, options.conn, agreed);
     out.conn.compressors = &response.socket.context.compressors;
     out.conn.keepsPingInterval(io) catch |err| {
@@ -162,6 +164,14 @@ fn canceledAccepted(t: *Conn.Transport) bool {
 
 fn readAcceptedBy(t: *Conn.Transport, until: ?Io.Timestamp) void {
     acceptedOf(t).stream.readBy(until);
+}
+
+fn boundAcceptedWrites(t: *Conn.Transport, silence: ?Io.Duration, until: ?Io.Timestamp) void {
+    acceptedOf(t).stream.boundWrites(silence, until);
+}
+
+fn timedOutAccepted(t: *Conn.Transport) bool {
+    return acceptedOf(t).stream.timedOut();
 }
 
 fn refuse(io: Io, response: *ServerResponse, status: std.http.Status, err: AcceptError) AcceptError {
@@ -362,6 +372,8 @@ fn open(out: *Opened, client: *Client, gpa: Allocator, io: Io, http_url: []const
         .readableFn = readableOpened,
         .canceledFn = canceledOpened,
         .readByFn = readOpenedBy,
+        .boundWritesFn = boundOpenedWrites,
+        .timedOutFn = timedOutOpened,
     }, options.conn, agreed);
     out.conn.keepsPingInterval(io) catch |err| {
         out.deinit(io);
@@ -389,6 +401,14 @@ fn canceledOpened(t: *Conn.Transport) bool {
 
 fn readOpenedBy(t: *Conn.Transport, until: ?Io.Timestamp) void {
     openedOf(t).stream.readBy(until);
+}
+
+fn boundOpenedWrites(t: *Conn.Transport, silence: ?Io.Duration, until: ?Io.Timestamp) void {
+    openedOf(t).stream.boundWrites(silence, until);
+}
+
+fn timedOutOpened(t: *Conn.Transport) bool {
+    return openedOf(t).stream.timedOut();
 }
 
 /// `url` with `ws` made `http` and `wss` made `https`, in `buffer`.

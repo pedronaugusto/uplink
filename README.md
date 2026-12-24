@@ -343,7 +343,7 @@ arrives and fails at the frame that breaks it (1007), refuses what RFC
 6455 forbids (1002) and what passes its limits (1009), and writes messages
 whole or in pieces. One task reads and one writes. A keepalive ping needs
 no task: a reader that waits `ping_interval` sends one, and closes after
-twice that. Compression is warp's; a server keeps no compressor between
+twice that, as a write does that the peer takes nothing of. Compression is warp's; a server keeps no compressor between
 messages by default. Over HTTP/2 both ends speak a WebSocket as an
 extended `CONNECT` (RFC 8441), a stream of a shared connection carrying its
 frames: the client asks so when it speaks HTTP/2 and the server's settings

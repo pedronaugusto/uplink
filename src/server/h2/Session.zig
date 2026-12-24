@@ -301,18 +301,20 @@ fn awaitChange(s: *Session, on: *aegis.Condition, io: Io, held: anytype, until: 
 }
 
 /// Wait, under the lock, until the outbox has room for a stream's frames,
-/// the stream is reset or the connection ends. The wait has no limit of its
-/// own: the outbox is every stream's, and the write that holds it up keeps
-/// the activity timeout, which ends the connection. What the stream encoded
-/// before goes first.
+/// the stream is reset or the connection ends. The wait has no limit but one
+/// a stream taken over was given: the outbox is every stream's, and the
+/// write that holds it up keeps the activity timeout, which ends the
+/// connection. What the stream encoded before goes first.
 fn awaitRoom(s: *Session, st: *Stream, io: Io, held: anytype) WriteError!void {
+    if (held.value().outbox.backlog() < Outbox.high_water) return;
+    const until: Io.Timeout = if (st.unbound) st.writeEnd(io) else .none;
     while (held.value().outbox.backlog() >= Outbox.high_water and st.reset_code == null and !held.value().closed) {
         s.post(held.value());
         if (held.value().outbox.backlog() < Outbox.high_water) break;
-        s.awaitChange(&s.room, io, held, .none) catch |err| return switch (err) {
+        s.awaitChange(&s.room, io, held, until) catch |err| return switch (err) {
             error.Canceled => error.Canceled,
             error.WaiterLimit => error.WriteFailed,
-            error.TimedOut => unreachable, // unreachable: the wait has no deadline
+            error.TimedOut => error.TimedOut,
         };
     }
 }
@@ -578,8 +580,9 @@ pub const WriteError = error{
     /// The peer reset the stream, or the connection ended.
     StreamClosed,
     WriteFailed,
-    /// The client opened no window within the activity timeout: the stream
-    /// is reset.
+    /// The client opened no window within the activity timeout, which resets
+    /// the stream, or within the time whoever took it over gave its writes
+    /// (`Stream.write_patience`).
     TimedOut,
     Canceled,
 };
@@ -636,6 +639,9 @@ pub const Stream = struct {
     /// When the reads of a stream taken over end, on the awake clock; null
     /// for none.
     read_until: ?Io.Timestamp = null,
+    /// What bounds each wait of the writes of a stream taken over. The
+    /// writing task's own.
+    write_patience: span.Patience = .{},
 
     /// The request's data, as it comes.
     pub fn reader(st: *Stream, io: Io) *Io.Reader {
@@ -749,6 +755,13 @@ pub const Stream = struct {
         return .{ .deadline = .{ .raw = span.after(Io.Clock.awake.now(io), limit), .clock = .awake } };
     }
 
+    /// When a wait of the stream's writes starting now ends: after the
+    /// activity timeout, or as whoever took the stream over said.
+    fn writeEnd(st: *const Stream, io: Io) Io.Timeout {
+        if (!st.unbound) return st.activity(io);
+        return .{ .deadline = .{ .raw = st.write_patience.end(io) orelse return .none, .clock = .awake } };
+    }
+
     /// Write `bytes` as DATA, waiting for the windows as they allow, and
     /// end the stream after them when `end_stream`.
     pub fn writeData(st: *Stream, io: Io, bytes: []const u8, end_stream: bool) WriteError!void {
@@ -784,11 +797,12 @@ pub const Stream = struct {
                 // what went goes out, and the reading task wakes this when a
                 // WINDOW_UPDATE opens it.
                 s.post(shared);
-                if (until == null) until = st.activity(io);
+                if (until == null) until = st.writeEnd(io);
                 const shut = if (shared.conn.send_window <= 0) &s.opened else &st.changed;
                 s.awaitChange(shut, io, held, until.?) catch |err| return switch (err) {
                     error.TimedOut => {
-                        st.resetHeld(held.value(), .cancel);
+                        // Whoever took the stream over ends it.
+                        if (!st.unbound) st.resetHeld(held.value(), .cancel);
                         return error.TimedOut;
                     },
                     error.Canceled, error.WaiterLimit => error.Canceled,

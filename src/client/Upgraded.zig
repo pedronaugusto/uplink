@@ -19,6 +19,7 @@ const H2 = @import("../transport/H2.zig");
 const Outbox = @import("../transport/Outbox.zig");
 const Pool = @import("../pool/Pool.zig");
 const Timed = @import("../net/Timed.zig");
+const span = @import("../span.zig");
 
 const Upgraded = @This();
 
@@ -140,6 +141,26 @@ pub fn readBy(u: *Upgraded, until: ?Io.Timestamp) void {
         .conn => |conn| conn.read_until = until,
         .stream => |s| s.stream.read_deadline = until,
     }
+}
+
+/// End every write of an unbound stream from here on that waits `silence`
+/// with the peer taking nothing, or past `until` on the awake clock; with
+/// neither, as at first, none. A write that runs out fails with `TimedOut`,
+/// and nothing more goes. For the writing task.
+pub fn boundWrites(u: *Upgraded, silence: ?Io.Duration, until: ?Io.Timestamp) void {
+    const patience: span.Patience = .{ .silence = silence, .until = until };
+    switch (u.carrier) {
+        .conn => |conn| conn.write_patience = patience,
+        .stream => |s| s.stream.write_patience = patience,
+    }
+}
+
+/// Whether the write that just failed ran out of its time.
+pub fn timedOut(u: *const Upgraded) bool {
+    return switch (u.carrier) {
+        .conn => |conn| conn.failed() == .timed_out,
+        .stream => if (u.write_failure) |err| err == error.TimedOut else false,
+    };
 }
 
 /// Close the stream; TLS close_notify is sent as a courtesy. A stream of

@@ -750,6 +750,90 @@ test "a stream that failed for a cancelation says so on reads and writes, and on
     }
 }
 
+/// A server that sends without end to a client that takes nothing, and reads
+/// beside it: how each ended, and when.
+const Pushed = struct {
+    var sent: ?anyerror = null;
+    var read: ?anyerror = null;
+    var took: Io.Duration = .zero;
+
+    fn handle(io: Io, request: *Request, response: *Response) anyerror!void {
+        var accepted: ws.Accepted = undefined;
+        try ws.accept(&accepted, testing.allocator, io, request, response, .{ .compression = null, .conn = .{ .ping_interval = .fromSeconds(1) } });
+        defer accepted.deinit();
+        const began = Io.Clock.awake.now(io);
+        var pushing = try io.concurrent(push, .{ &accepted.conn, io });
+        defer pushing.cancel(io);
+        const message = accepted.conn.readMessage(testing.allocator, io, .limited(64)) catch |err| {
+            read = err;
+            took = began.durationTo(Io.Clock.awake.now(io));
+            pushing.await(io);
+            return;
+        };
+        if (message) |m| testing.allocator.free(m.bytes);
+    }
+
+    fn push(conn: *ws.Conn, io: Io) void {
+        const piece: [64 << 10]u8 = @splat('x');
+        while (true) conn.send(io, .binary, &piece) catch |err| {
+            sent = err;
+            return;
+        };
+    }
+};
+
+test "a peer that takes nothing ends the connection after twice the ping interval, whoever writes" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            for ([_]Client.Options{ .{ .http2 = .off }, .{ .http2 = .prior_knowledge } }) |options| {
+                Pushed.sent = null;
+                Pushed.read = null;
+                const running = try Running.startWith(gpa, .{ .h2c = .alongside_http1 }, .of(Pushed.handle));
+                defer running.stop();
+                var client: Client = .init(gpa, options);
+                defer client.deinit(io);
+                var opened: ws.Opened = undefined;
+                try open(running, &client, &opened, .{ .compression = null });
+                defer opened.deinit(io);
+                try io.sleep(.fromSeconds(5), .awake);
+                try expect.equal(error.TimedOut, Pushed.sent.?);
+                try expect.equal(error.TimedOut, Pushed.read.?);
+                try testing.expect(Pushed.took.nanoseconds >= 2 * std.time.ns_per_s and Pushed.took.nanoseconds < 4 * std.time.ns_per_s);
+            }
+        }
+    }.inSim, .{});
+}
+
+test "a close ends in its time though another task's message holds the stream up" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            const running = try Running.startWith(gpa, .{ .h2c = .alongside_http1 }, .of(deaf));
+            defer running.stop();
+            const payload = try gpa.alloc(u8, 12 << 20);
+            defer gpa.free(payload);
+            @memset(payload, 'x');
+            for ([_]Client.Options{ .{ .http2 = .off }, .{ .http2 = .prior_knowledge } }) |options| {
+                var client: Client = .init(gpa, options);
+                defer client.deinit(io);
+                var opened: ws.Opened = undefined;
+                try open(running, &client, &opened, .{ .compression = null, .conn = .{ .close_timeout = .fromSeconds(1) } });
+                defer opened.deinit(io);
+                var sending = io.concurrent(sendBinary, .{ &opened.conn, io, payload }) catch return error.SkipZigTest;
+                defer _ = sending.cancel(io) catch {};
+                try io.sleep(.fromMilliseconds(200), .awake);
+                const began = Io.Clock.awake.now(io);
+                try opened.conn.close(io, wire.ws.Close.normal, "");
+                const took = began.durationTo(Io.Clock.awake.now(io));
+                try testing.expect(took.nanoseconds >= std.time.ns_per_s and took.nanoseconds < 2 * std.time.ns_per_s);
+            }
+        }
+    }.inSim, .{});
+}
+
 /// Take the connection over and read nothing of it for a while.
 fn deaf(io: Io, request: *Request, response: *Response) anyerror!void {
     var accepted: ws.Accepted = undefined;
@@ -975,12 +1059,8 @@ test "after a message cut between its frames nothing goes but control frames" {
         var piece: [4]u8 = undefined;
         var mw = conn.writer(io, .binary, &piece);
         try mw.interface.writeAll("begun");
-        {
-            // The rest needs room the first frame did not leave.
-            var held = try conn.writing.acquire(io);
-            defer held.deinit(io);
-            held.value().compressed.clearAndFree(conn.gpa);
-        }
+        // The rest needs room the first frame did not leave.
+        conn.writing.compressed.clearAndFree(conn.gpa);
         starve(&failing, true);
         try expect.failure(error.WriteFailed, mw.interface.writeAll(&content));
         try expect.failure(error.OutOfMemory, mw.end());

@@ -86,7 +86,7 @@ failure: aegis.Atomic(Failure) = .init(.none),
 /// read.
 shared: bool = false,
 /// How long the exchange reading a shared connection waits for its reads.
-patience: Patience = .{},
+patience: span.Patience = .{},
 /// Private: why the last read of a shared connection was given up, the
 /// connection as it was (`gaveUp`).
 gave_up: ?GaveUp = null,
@@ -109,14 +109,9 @@ unbound: bool = false,
 /// none. The reading task's own.
 read_until: ?Io.Timestamp = null,
 
-/// What bounds a shared connection's reads for the exchange that reads it.
-/// Neither ends the connection: what came is there for the next read.
-pub const Patience = struct {
-    /// When the exchange gives up, on the awake clock.
-    until: ?Io.Timestamp = null,
-    /// How long it waits for a read that brings nothing.
-    silence: ?Io.Duration = null,
-};
+/// What bounds each write of an unbound connection; one that runs out ends
+/// the connection. The writing task's own.
+write_patience: span.Patience = .{},
 
 /// Why a read of a shared connection was given up: its exchange's time ran
 /// out, or its task was canceled.
@@ -948,9 +943,9 @@ fn paced(conn: *const Connection, reading: bool) bool {
 /// found without reading the clock.
 fn operationLimit(conn: *Connection, io: Io, reading: bool) ?Limit {
     if (conn.unbound) {
-        // A write, which another task may be making, has no limit.
-        if (!reading) return null;
-        return .{ .at = conn.read_until orelse return null, .kind = .deadline };
+        // A write, which another task may be making, has its own.
+        const at = if (reading) conn.read_until else conn.write_patience.end(io);
+        return .{ .at = at orelse return null, .kind = .deadline };
     }
     var t = conn.ctx.timeouts;
     if (!conn.paced(reading)) t.low_speed = null;
@@ -1063,11 +1058,7 @@ pub fn writeCanceled(conn: *Connection) bool {
 fn readShared(conn: *Connection, data: [][]u8) error{ EndOfStream, Failed }!usize {
     if (conn.failed() == .canceled) return error.Failed;
     const io = conn.io;
-    var until = conn.patience.until;
-    if (conn.patience.silence) |silence| {
-        const quiet = span.after(Io.Clock.awake.now(io), silence);
-        if (until == null or span.before(quiet, until.?)) until = quiet;
-    }
+    const until = conn.patience.end(io);
     if (conn.ctx.timeouts.low_speed) |l| if (!conn.unbound) {
         const at = conn.speed.deadline(Io.Clock.awake.now(io), l);
         if (until == null or span.before(at, until.?)) return conn.readOnce(data);

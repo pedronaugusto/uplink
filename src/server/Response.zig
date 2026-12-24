@@ -477,6 +477,21 @@ pub const Hijacked = struct {
         if (h.stream) |st| st.read_until = until else h.socket.until = until;
     }
 
+    /// End every write from here on that waits `silence` with the peer taking
+    /// nothing, or past `until` on the awake clock; with neither, as at
+    /// first, none. A write that runs out fails, and nothing more goes. For
+    /// the writing task.
+    pub fn boundWrites(h: Hijacked, silence: ?Io.Duration, until: ?Io.Timestamp) void {
+        const patience: span.Patience = .{ .silence = silence, .until = until };
+        if (h.stream) |st| st.write_patience = patience else h.socket.write_patience = patience;
+    }
+
+    /// Whether the write that just failed ran out of its time.
+    pub fn timedOut(h: Hijacked) bool {
+        if (h.stream == null) return h.socket.failed() == .timed_out;
+        return if (h.response.cut) |err| err == error.TimedOut else false;
+    }
+
     /// Whether a read or write failed for a cancelation: the handler's
     /// task's, or the connection's.
     pub fn canceled(h: Hijacked) bool {

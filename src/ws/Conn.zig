@@ -4,7 +4,7 @@
 //!
 //! One task reads and one writes at a time; the two may be different tasks.
 //! A ping is answered with a pong and a close with a close, on the reading
-//! task, the write lock shared with the writer's frames. Text is checked as
+//! task, the turn to write shared with the writer's frames. Text is checked as
 //! UTF-8 as it arrives, failing at the frame that breaks it (1007). A frame
 //! or message past its limit is refused with 1009, and anything RFC 6455
 //! forbids (a reserved bit or opcode, an unmasked frame from a client, a
@@ -16,6 +16,8 @@
 //! No task watches the connection: with `ping_interval` set, a reader that
 //! waits that long for a frame sends a ping, and closes after twice that.
 //! Within a frame, where no pong can come, it closes after twice that alone.
+//! A peer that takes nothing of what is written for twice the interval ends
+//! the connection too, whichever task is writing.
 //! An interval the `Io` cannot keep (no bounded wait for a frame) is
 //! refused with `ConcurrencyUnavailable` when the connection is made, and
 //! never left to a reader that just reads.
@@ -48,8 +50,11 @@ reading: Reading = .{},
 /// with a fresh history: the server's own, for a connection it accepted. Null
 /// makes one for each message.
 compressors: ?*Compressor.Pool = null,
-/// Private: what writers share, under its lock.
-writing: aegis.BlockingGuarded(Writing),
+/// Private: the turn to write a frame, one task's at a time. Taken by
+/// `takeTurn`, and held while the stream is written.
+turn: Io.Semaphore = .{ .permits = 1 },
+/// Private: what writers share, whoever has the turn.
+writing: Writing = .{},
 /// Private: a close frame was sent.
 close_sent: sync.Latch = .init(.clear),
 /// Private: a message's first frames went and its rest cannot: only
@@ -97,11 +102,15 @@ pub const Options = struct {
     max_message: aegis.units.Bytes(u64) = .literal("16MiB"),
     /// The largest frame on the wire.
     max_frame: aegis.units.Bytes(u64) = .literal("16MiB"),
-    /// How long `close` waits for the peer's close.
+    /// How long `close` takes: for its own close to go, behind a frame
+    /// another task is writing, and for the peer's to come. A close sent for
+    /// the peer's, or for what the peer broke, is given up after it too.
     close_timeout: Io.Duration = .fromSeconds(5),
     /// Ping after this much silence, and close after twice it; null never
     /// pings. A peer silent within a frame is not pinged, since it could not
-    /// answer, and is closed after twice it too.
+    /// answer, and is closed after twice it too. A write the peer takes
+    /// nothing of for twice it fails with `TimedOut`, and the connection
+    /// with it.
     ping_interval: ?Io.Duration = null,
     /// The level messages are compressed at, 1-9, when compression is
     /// agreed.
@@ -127,6 +136,14 @@ pub const Transport = struct {
     /// that cannot: `ping_interval` and `close_timeout` then bound the wait
     /// for a frame, and not a wait within one.
     readByFn: ?*const fn (t: *Transport, until: ?Io.Timestamp) void = null,
+    /// End every write from here on that waits `silence` with the peer
+    /// taking nothing, or past `until` on the awake clock, or none; a stream
+    /// a write ran out on is written no more. Null for a stream that cannot:
+    /// `ping_interval` and `close_timeout` then bound no write.
+    boundWritesFn: ?*const fn (t: *Transport, silence: ?Io.Duration, until: ?Io.Timestamp) void = null,
+    /// Whether the write that just failed ran out of the time
+    /// `boundWritesFn` gave it; null for a stream that cannot say.
+    timedOutFn: ?*const fn (t: *Transport) bool = null,
 };
 
 /// Why a read failed.
@@ -150,6 +167,9 @@ pub const WriteError = error{
     ConnectionFailed,
     /// A close was sent: nothing more goes.
     Closed,
+    /// The peer took nothing for twice `ping_interval`: the connection is
+    /// over.
+    TimedOut,
     /// A control frame's payload past 125 bytes.
     PayloadTooLarge,
     Canceled,
@@ -190,8 +210,8 @@ pub const Inflater = struct {
 
 const Writing = struct {
     /// A write of the stream failed, and a frame may have gone in part:
-    /// whatever went after it would be read as the rest of that frame.
-    broken: bool = false,
+    /// whatever went after it would be read as the rest of that frame. Why.
+    broken: ?WriteError = null,
     deflate: ?*Compressor = null,
     /// A message's compressed bytes, before they go.
     compressed: std.ArrayList(u8) = .empty,
@@ -217,7 +237,7 @@ const kept_len = 64 << 10;
 /// A connection over `transport`, as `role`, with `deflate` the
 /// parameters agreed, if any.
 pub fn init(gpa: Allocator, role: Role, transport: Transport, options: Options, deflate: ?ws.Deflate) Conn {
-    return .{ .gpa = gpa, .role = role, .transport = transport, .options = options, .deflate = deflate, .writing = .init(.{}) };
+    return .{ .gpa = gpa, .role = role, .transport = transport, .options = options, .deflate = deflate };
 }
 
 /// `ConcurrencyUnavailable` when `ping_interval` is set and the `Io`
@@ -233,7 +253,7 @@ pub fn keepsPingInterval(c: *Conn, io: Io) error{ ConcurrencyUnavailable, Cancel
 /// close.
 pub fn deinit(c: *Conn) void {
     if (c.reading.inflate) |i| c.gpa.destroy(i);
-    const w = c.writing.teardown();
+    const w = &c.writing;
     if (w.deflate) |d| d.destroy();
     w.scratch.deinit(c.gpa);
     w.compressed.deinit(c.gpa);
@@ -350,6 +370,7 @@ fn streamFailed(c: *Conn) error{ ConnectionFailed, Canceled } {
 fn answerFailed(err: WriteError) ReadError {
     return switch (err) {
         error.Canceled => error.Canceled,
+        error.TimedOut => error.TimedOut,
         error.OutOfMemory => error.OutOfMemory,
         error.ConnectionFailed, error.Closed, error.PayloadTooLarge => error.ConnectionFailed,
     };
@@ -415,7 +436,11 @@ fn waitForFrame(c: *Conn, io: Io) ReadError!void {
         .unbounded => return error.ConcurrencyUnavailable,
         .timed_out => {},
     }
-    c.ping(io, "") catch |err| return answerFailed(err);
+    c.sendControl(io, .ping, "", .{ .silence = interval }) catch |err| return switch (err) {
+        // The peer takes nothing either.
+        error.TimedOut => c.silent(io),
+        else => |e| answerFailed(e),
+    };
     switch (try c.transport.readableFn(&c.transport, io, span.within(interval))) {
         .ready => return,
         .unbounded => return error.ConcurrencyUnavailable,
@@ -424,16 +449,19 @@ fn waitForFrame(c: *Conn, io: Io) ReadError!void {
     return c.silent(io);
 }
 
+/// How long a close to a peer that fell silent may take to go.
+const last_word: Io.Duration = .fromMilliseconds(100);
+
 /// The peer was silent for longer than the connection waits.
 fn silent(c: *Conn, io: Io) ReadError {
     // Its close did not come in time, and this end's went already.
     if (c.close_by != null) return error.TimedOut;
     if (c.failure == null) c.failure = ws.Close.going_away;
-    // The peer is gone or silent, and the close a courtesy; a cancel that
-    // stops it is the read's answer.
-    c.sendClose(io, ws.Close.going_away, "") catch |err| switch (err) {
+    // The peer is gone or silent, and the close a courtesy, which waits for
+    // no one; a cancel that stops it is the read's answer.
+    c.sendClose(io, ws.Close.going_away, "", last_word) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
-        error.ConnectionFailed, error.Closed, error.PayloadTooLarge, error.OutOfMemory => {},
+        error.ConnectionFailed, error.TimedOut, error.Closed, error.PayloadTooLarge, error.OutOfMemory => {},
     };
     return error.TimedOut;
 }
@@ -500,7 +528,7 @@ fn control(c: *Conn, io: Io, h: ws.Header) ReadError!?u16 {
             c.peer_close = peer;
             // Answer with the same code, unless one went already.
             const answer = if (peer.code == ws.Close.no_status) ws.Close.normal else peer.code;
-            c.sendClose(io, answer, "") catch |err| switch (err) {
+            c.sendClose(io, answer, "", c.options.close_timeout) catch |err| switch (err) {
                 error.Closed => {},
                 else => return answerFailed(err),
             };
@@ -530,9 +558,9 @@ fn fail(c: *Conn, io: Io, code: u16) ReadError {
     // The connection has failed; the close tells the peer why if it can
     // still hear. A cancel that stops it is the read's answer, `failure`
     // keeping the code.
-    c.sendClose(io, code, "") catch |err| switch (err) {
+    c.sendClose(io, code, "", c.options.close_timeout) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
-        error.ConnectionFailed, error.Closed, error.PayloadTooLarge, error.OutOfMemory => {},
+        error.ConnectionFailed, error.TimedOut, error.Closed, error.PayloadTooLarge, error.OutOfMemory => {},
     };
     return error.ProtocolError;
 }
@@ -675,11 +703,10 @@ fn inflateInto(c: *Conn, w: *Io.Writer, limit: Io.Limit, input: []const u8, what
 
 /// Send a message whole, compressed when compression was agreed.
 pub fn send(c: *Conn, io: Io, kind: Kind, payload: []const u8) WriteError!void {
-    var held = c.writing.acquire(io) catch return error.Canceled;
-    defer held.deinit(io);
-    const w = held.value();
+    const w = try c.takeTurn(io, c.patience());
+    defer c.turn.post(io);
     if (c.close_sent.load(.acquire) == .set) return error.Closed;
-    if (w.broken) return error.ConnectionFailed;
+    if (w.broken) |why| return goneFor(why);
     if (c.cut.load(.acquire) == .set) return error.ConnectionFailed;
     defer w.settle(c.gpa);
     errdefer c.unsent(io, w);
@@ -693,10 +720,38 @@ pub fn send(c: *Conn, io: Io, kind: Kind, payload: []const u8) WriteError!void {
     c.transport.flushFn(&c.transport, io) catch return c.cutOff(w);
 }
 
+/// How long a write waits for a peer that takes nothing: twice
+/// `ping_interval`, as a read does for one that sends nothing.
+fn patience(c: *const Conn) span.Patience {
+    const interval = c.options.ping_interval orelse return .{};
+    return .{ .silence = span.sum(interval, interval) };
+}
+
+/// Take the turn to write a frame, given back by `turn.post`: waited for
+/// until `limit.until`, whoever has it being bounded itself. `limit` bounds
+/// each write of the stream made in it.
+fn takeTurn(c: *Conn, io: Io, limit: span.Patience) error{ TimedOut, Canceled }!*Writing {
+    const until: Io.Timeout = if (limit.until) |at| .{ .deadline = .{ .raw = at, .clock = .awake } } else .none;
+    c.turn.waitTimeout(io, until) catch |err| return switch (err) {
+        error.Timeout => error.TimedOut,
+        error.Canceled => error.Canceled,
+    };
+    if (c.transport.boundWritesFn) |boundWrites| boundWrites(&c.transport, limit.silence, limit.until);
+    return &c.writing;
+}
+
 /// A write of the stream failed: nothing more goes on it.
-fn cutOff(c: *Conn, w: *Writing) error{ ConnectionFailed, Canceled } {
-    w.broken = true;
-    return c.streamFailed();
+fn cutOff(c: *Conn, w: *Writing) WriteError {
+    const stalled = if (c.transport.timedOutFn) |timedOut| timedOut(&c.transport) else false;
+    const why: WriteError = if (stalled) error.TimedOut else c.streamFailed();
+    w.broken = why;
+    return why;
+}
+
+/// A frame refused on a stream whose write failed before for `why`: a cancel
+/// was that write's.
+fn goneFor(why: WriteError) WriteError {
+    return if (why == error.TimedOut) error.TimedOut else error.ConnectionFailed;
 }
 
 /// What the compressor took did not go: the next message does not reach
@@ -812,11 +867,10 @@ pub fn writer(c: *Conn, io: Io, kind: Kind, buffer: []u8) MessageWriter {
 fn fragment(c: *Conn, io: Io, mw: *MessageWriter, parts: []const []const u8, splat: usize, last: bool) WriteError!void {
     const first = mw.opcode != .continuation;
     errdefer if (!first) c.cut.store(.set, .release);
-    var held = c.writing.acquire(io) catch return error.Canceled;
-    defer held.deinit(io);
-    const w = held.value();
+    const w = try c.takeTurn(io, c.patience());
+    defer c.turn.post(io);
     if (c.close_sent.load(.acquire) == .set) return error.Closed;
-    if (w.broken) return error.ConnectionFailed;
+    if (w.broken) |why| return goneFor(why);
     if (c.cut.load(.acquire) == .set) return error.ConnectionFailed;
     defer w.settle(c.gpa);
     errdefer c.unsent(io, w);
@@ -875,19 +929,20 @@ fn single(parts: []const []const u8, splat: usize) ?[]const u8 {
     return only;
 }
 
-/// Close: send a close with `code` and `reason`, then wait up to
-/// `close_timeout` for the peer's, skipping what comes before it. Call it
-/// while no other task reads. A stream that fails ends the close; a cancel
+/// Close: send a close with `code` and `reason`, then wait for the peer's,
+/// skipping what comes before it, all within `close_timeout`. Call it while
+/// no other task reads; one that writes a frame meanwhile is waited for, and
+/// where the time ends first is its caller's to stop. A stream that fails ends the close; a cancel
 /// ends it as `error.Canceled`.
 pub fn close(c: *Conn, io: Io, code: u16, reason: []const u8) Io.Cancelable!void {
-    c.sendClose(io, code, reason) catch |err| switch (err) {
+    const until = span.after(Io.Clock.awake.now(io), c.options.close_timeout);
+    c.sendClose(io, code, reason, c.options.close_timeout) catch |err| switch (err) {
         // A close already sent waits for the peer's.
         error.Closed => {},
         error.Canceled => return error.Canceled,
-        // The stream is gone: there is nothing to wait for.
-        error.ConnectionFailed, error.PayloadTooLarge, error.OutOfMemory => return,
+        // The stream is gone, or the time is: there is nothing to wait for.
+        error.ConnectionFailed, error.TimedOut, error.PayloadTooLarge, error.OutOfMemory => return,
     };
-    const until = span.after(Io.Clock.awake.now(io), c.options.close_timeout);
     c.close_by = until;
     defer c.close_by = null;
     while (c.peer_close == null and c.failure == null) {
@@ -903,35 +958,35 @@ pub fn close(c: *Conn, io: Io, code: u16, reason: []const u8) Io.Cancelable!void
 
 /// Send a ping.
 pub fn ping(c: *Conn, io: Io, payload: []const u8) WriteError!void {
-    return c.sendControl(io, .ping, payload);
+    return c.sendControl(io, .ping, payload, c.patience());
 }
 
 /// Send a pong.
 pub fn pong(c: *Conn, io: Io, payload: []const u8) WriteError!void {
-    return c.sendControl(io, .pong, payload);
+    return c.sendControl(io, .pong, payload, c.patience());
 }
 
-fn sendControl(c: *Conn, io: Io, opcode: ws.Opcode, payload: []const u8) WriteError!void {
+fn sendControl(c: *Conn, io: Io, opcode: ws.Opcode, payload: []const u8, limit: span.Patience) WriteError!void {
     if (payload.len > 125) return error.PayloadTooLarge;
-    var held = c.writing.acquire(io) catch return error.Canceled;
-    defer held.deinit(io);
-    const w = held.value();
+    const w = try c.takeTurn(io, limit);
+    defer c.turn.post(io);
     if (c.close_sent.load(.acquire) == .set) return error.Closed;
-    if (w.broken) return error.ConnectionFailed;
+    if (w.broken) |why| return goneFor(why);
     try c.frame(io, w, .{ .opcode = opcode, .len = payload.len }, payload);
     c.transport.flushFn(&c.transport, io) catch return c.cutOff(w);
 }
 
-fn sendClose(c: *Conn, io: Io, code: u16, reason: []const u8) WriteError!void {
+/// Send a close, unless it takes longer than `time`.
+fn sendClose(c: *Conn, io: Io, code: u16, reason: []const u8, time: Io.Duration) WriteError!void {
+    const limit: span.Patience = .{ .until = span.after(Io.Clock.awake.now(io), time) };
     var payload: [125]u8 = undefined;
     std.mem.writeInt(u16, payload[0..2], code, .big);
     const n = @min(reason.len, 123);
     @memcpy(payload[2..][0..n], reason[0..n]);
-    var held = c.writing.acquire(io) catch return error.Canceled;
-    defer held.deinit(io);
-    const w = held.value();
+    const w = try c.takeTurn(io, limit);
+    defer c.turn.post(io);
     if (c.close_sent.swap(.set, .acq_rel) == .set) return error.Closed;
-    if (w.broken) return error.ConnectionFailed;
+    if (w.broken) |why| return goneFor(why);
     try c.frame(io, w, .{ .opcode = .close, .len = 2 + n }, payload[0 .. 2 + n]);
     c.transport.flushFn(&c.transport, io) catch return c.cutOff(w);
 }

@@ -19,10 +19,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `ws.Conn.readMessage` takes `gpa` before `io`, and what it returns has a name: `ws.Conn.WholeMessage`, with the fields `kind` and `bytes`. What it fails with is `ws.Conn.ReadMessageError`.
 - `tls.ServerOptions.ech_keys` takes cloak's checked keys: make each once with `cloak.tls.ech.Key.init(gpa, config, secret)` in place of `.{ .config = config, .secret = secret }`, and release it with `deinit` once the server is done with it. A config and a secret that are no pair fail there, with `error.InvalidConfig`, and no connection checks them again.
 - `wire.h2.Connection.giveBack` takes the stream the data was read from, never null: the connection's window is given back by `wire.h2.Connection.receive`, as the data comes.
+- `ws.Conn.WriteError` has `TimedOut`: the peer took nothing for twice `ping_interval`.
 
 ### Added
 
 - `server.Router.addFor` routes a pattern to a function together with the context it takes first, of any type.
+- `ws.Conn.Transport.boundWritesFn` and `timedOutFn`, `client.Upgraded.boundWrites` and `timedOut`, and `server.Response.Hijacked.boundWrites` and `timedOut`: a stream taken over has its writes bounded as its reads are, by a silence and by a moment.
 
 ### Changed
 
@@ -115,6 +117,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A redirect of `server.Files` or of a router keeps the whole query, however long the head may be. Where the path and the query passed 8 KiB together the request was answered 500.
 - A byte or a short piece written many times over (`splatByteAll`, padding) to an HTTP/2 body or to a stream taken over goes in whole frames. Each time went as a frame of its own, ten bytes for each byte of padding.
 - A WebSocket on which a write failed partway sends nothing more: a ping, a message or a close after it is refused with `ConnectionFailed`. Over HTTP/2, where the stream outlives a canceled write, they went, and the peer read them as the rest of the frame that was cut. A stream taken over (`client.Upgraded`, `server.Response.hijack`) and a body written over HTTP/2 fail for good after a failed write likewise, and such a stream is reset, not ended.
+- `ws.Conn` keeps `ping_interval` and `close_timeout` against a peer that stops reading. A write it takes nothing of for twice the interval ends the connection, the reading task with it, and `close` gives up in its time though its own frame cannot go or another task is writing one. Both waited for the write, for as long as the peer kept the connection open.
 
 ## [0.12.3] - 2026-12-22
 

@@ -44,6 +44,9 @@ phase: Phases.Runtime(void) = .init({}),
 /// The end of the handshake, the idle wait or the head, on the awake
 /// clock; or of a hijacked connection's reads, when its handler set one.
 until: ?Io.Timestamp = null,
+/// What bounds each write of a hijacked connection, when its handler says
+/// so; one that runs out ends the connection. The writing task's own.
+write_patience: span.Patience = .{},
 /// Why the first operation that failed did; `failed` reads it.
 failure: aegis.Atomic(Failure) = .init(.none),
 /// HTTP/2: one task reads while the streams' tasks write, each write
@@ -561,9 +564,9 @@ fn deadline(c: *Socket, op: Io.Operation) ?Io.Timestamp {
     if (c.multiplexed and !stream_owner.Endpoint.isRead(op)) return c.activityDeadline();
     return switch (c.phase.current()) {
         .handshake, .idle, .head, .drain => c.until,
-        // The handler's own time for its reads, and none for its writes,
-        // which another task may be making.
-        .hijacked => if (stream_owner.Endpoint.isRead(op)) c.until else null,
+        // The handler's own times: its writes, which another task may be
+        // making, have theirs apart.
+        .hijacked => if (stream_owner.Endpoint.isRead(op)) c.until else c.write_patience.end(c.io),
         .h2 => null,
         .answer => c.activityDeadline(),
     };

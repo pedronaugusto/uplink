@@ -40,6 +40,20 @@ pub fn ending(io: Io, timeout: Io.Timeout) ?Io.Timestamp {
     };
 }
 
+/// How long an operation waits: for as long as nothing moves, until a
+/// moment on the awake clock, whichever is first, or with neither for good.
+pub const Patience = struct {
+    until: ?Io.Timestamp = null,
+    silence: ?Io.Duration = null,
+
+    /// When a wait that starts now ends; null for one with no end.
+    pub fn end(p: Patience, io: Io) ?Io.Timestamp {
+        const quiet = after(Io.Clock.awake.now(io), p.silence orelse return p.until);
+        const until = p.until orelse return quiet;
+        return if (before(until, quiet)) until else quiet;
+    }
+};
+
 /// How long ago `from` was, on the awake clock it was read from: zero when
 /// the clock stepped back since.
 pub fn since(io: Io, from: Io.Timestamp) Io.Duration {
@@ -101,6 +115,19 @@ test "a wait ends its span from now, at its deadline whatever its clock, or neve
         const at: Io.Timeout = .{ .deadline = .{ .raw = after(which.now(io), .fromSeconds(3)), .clock = which } };
         try expect.equal(after(now, .fromSeconds(3)), ending(io, at).?);
     }
+}
+
+test "patience ends at its moment or after its silence, whichever is first" {
+    const shakedown = @import("shakedown");
+    var clock: shakedown.Clock = .init(std.testing.io, .{});
+    const io = clock.io();
+    const soon = after(Io.Clock.awake.now(io), .fromSeconds(1));
+    const late = after(Io.Clock.awake.now(io), .fromSeconds(3));
+    try expect.equal(null, (Patience{}).end(io));
+    try expect.equal(soon, (Patience{ .until = soon }).end(io).?);
+    try expect.equal(soon, (Patience{ .silence = .fromSeconds(1) }).end(io).?);
+    try expect.equal(soon, (Patience{ .until = late, .silence = .fromSeconds(1) }).end(io).?);
+    try expect.equal(soon, (Patience{ .until = soon, .silence = .fromSeconds(3) }).end(io).?);
 }
 
 test "spans compare and add as they are, a sum held to what one span may be" {
