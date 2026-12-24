@@ -2157,6 +2157,42 @@ test "a final HTTP/1.1 answer is the response though a write of the body failed,
     }.inSim, .{});
 }
 
+test "a request whose HTTP/1.1 answer began is not sent again when the connection breaks, and one with no answer is" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const base = test_io.io();
+            const gpa = testing.allocator;
+            const body = try gpa.alloc(u8, 1 << 20);
+            defer gpa.free(body);
+            @memset(body, 'x');
+            for ([_]bool{ true, false }) |began| {
+                errdefer std.debug.print("an answer began: {}\n", .{began});
+                var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(base, .{ .reuse_address = true });
+                defer listener.deinit(base);
+                var url_buf: [64]u8 = undefined;
+                const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
+                var server: Deaf = .{ .pieces = if (began) &.{"HTTP/1.1 4"} else &.{}, .wait = .fromMilliseconds(20) };
+                var serving = base.concurrent(Deaf.serve, .{ &server, &listener }) catch return error.SkipZigTest;
+                defer serving.cancel(base);
+                var breaking: Breaking.L = .init(base, .{});
+                var seamed: test_io.Seamed = .{};
+                const io = seamed.over(breaking.io());
+                var client: Client = .init(gpa, .{ .timeouts = .{ .activity = .fromSeconds(2) }, .retries = .none });
+                defer client.deinit(io);
+                gpa.free(try get(&client, io, url));
+                breaking.state = .{ .writes = 0 };
+                const result = client.send(io, .{ .method = .put, .url = url, .body = .{ .bytes = body } });
+                breaking.state = .{};
+                // The second connection's write is not broken: the server reads nothing there either.
+                try expect.failure(if (began) error.ConnectionFailed else error.TimedOut, result);
+                try expect.equal(@as(u32, if (began) 1 else 2), server.asked);
+                gpa.free(try get(&client, io, url));
+                try expect.equal(@as(u64, if (began) 2 else 3), client.stats().connections_opened);
+            }
+        }
+    }.inSim, .{});
+}
+
 /// Answers the first connection's one request and closes it, with a GOAWAY
 /// before or without; answers the others' requests at their end.
 const Leaving = struct {

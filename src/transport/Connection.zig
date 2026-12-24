@@ -100,6 +100,8 @@ cut: Cut = .none,
 upload: Upload = .none,
 /// Private: the bytes written since `heedAnswer`.
 uploaded: usize = 0,
+/// Whether any of an answer was seen while the request's body was written.
+heard: bool = false,
 /// The exchange this connection serves, for its failure details; null
 /// between exchanges.
 diagnostics: ?*Diagnostics = null,
@@ -705,6 +707,7 @@ pub fn reusable(conn: *const Connection) bool {
 pub fn heedAnswer(conn: *Connection) void {
     conn.upload = .body;
     conn.uploaded = 0;
+    conn.heard = false;
 }
 
 /// The body has been written, or dropped.
@@ -737,6 +740,7 @@ fn said(conn: *Connection) Said {
     const line = version ++ "1 ";
     while (true) {
         const bytes = r.buffered();
+        if (bytes.len != 0) conn.heard = true;
         if (!std.mem.startsWith(u8, bytes, version[0..@min(bytes.len, version.len)])) return .other;
         if (bytes.len < line.len + 3) return .little;
         const status = std.fmt.parseInt(u10, bytes[line.len..][0..3], 10) catch return .other;

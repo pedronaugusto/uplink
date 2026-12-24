@@ -98,6 +98,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Such an answer is taken however many pieces it comes in, and through a proxy's HTTP/2 tunnel. Once a write of the body
   has failed any final answer is the response, a success too, whether it was there by then or comes within 100 ms or the
   request's deadline, the sooner of the two.
+- An idempotent HTTP/1.1 request with a body, on a kept connection that broke when part of an answer had come, fails with
+  `error.ConnectionFailed`. It was sent again, though the server had begun to answer it.
 - A body of no bytes labelled with a coding, as an answer an intermediary emptied or a server's empty file comes, reads as an empty body on the client and on the server. It failed with `error.BadContentEncoding`.
 - `net.Dns.System` keeps a name server written with its interface, `nameserver fe80::1%eth0`, as a router's link-local address is. It was passed over without a word, and every lookup failed where it was the only one.
 - `net.Dns.System` asks the local host where `/etc/resolv.conf` has no `nameserver` line, as the C library does and as it already did where the file is missing. Every lookup failed.

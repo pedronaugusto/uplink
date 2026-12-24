@@ -477,6 +477,8 @@ fn exchange(run: *Run, io: Io, lease: *Lease, r: Context.Route) H2Error!Response
         if (try run.awaitContinue(io, conn)) |refused| return refused;
     }
     if (has_body) conn.heedAnswer();
+    // An answer that began is progress, one the write's failure cut short too.
+    errdefer run.progress = run.progress or (has_body and conn.heard);
     switch (run.body) {
         .none, .streamed => {},
         .bytes => |b| conn.writer().writeAll(b) catch return conn.writeError(),
