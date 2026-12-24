@@ -179,8 +179,7 @@ fn awaitAccepting(s: *Server, io: Io) Io.Cancelable!void {
     defer held.deinit(io);
     while (held.value().* != .stopped) held.wait(&s.accepting_ended, io, .none) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
-        // No deadline, and no limit on the waiters.
-        error.Timeout, error.WaiterLimit => unreachable,
+        error.Timeout, error.WaiterLimit => aegis.assert.never("no deadline, and no limit on the waiters"),
     };
 }
 
@@ -190,8 +189,7 @@ fn awaitAcceptingUncancelable(s: *Server, io: Io) void {
     var held = s.accepting.acquireUncancelable(io);
     defer held.deinit(io);
     while (held.value().* != .stopped) held.waitUncancelable(&s.accepting_ended, io, .none) catch |err| switch (err) {
-        // No deadline, and no limit on the waiters.
-        error.Timeout, error.WaiterLimit => unreachable,
+        error.Timeout, error.WaiterLimit => aegis.assert.never("no deadline, and no limit on the waiters"),
     };
 }
 

@@ -994,7 +994,7 @@ fn performWatched(conn: *Connection, op: Io.Operation) error{Failed}!?Io.Operati
     const limit = conn.operationLimit(io, false);
     if (limit) |l| conn.armed.store(l.kind, .monotonic);
     const at: ?Io.Timestamp = if (limit) |l| l.at else null;
-    var done: Io.Event = .unset;
+    var done: aegis.Signal(void) = .init();
     var writing = io.concurrent(performIn, .{ &conn.timed, io, op, at, &done }) catch
         return try conn.settled(conn.timed.perform(io, op, at), limit, false);
     while (true) {
@@ -1003,19 +1003,20 @@ fn performWatched(conn: *Connection, op: Io.Operation) error{Failed}!?Io.Operati
             error.Canceled => error.Canceled,
         };
         const over = came catch {
-            // The write's own end is no matter: the task was asked to stop.
+            // glint-ignore: Z026 -- the task was told to stop: how its write ended is no matter
             if (writing.cancel(io)) |_| {} else |_| {}
             return conn.fail(.canceled);
         };
         if (!over) continue;
+        // glint-ignore: Z026 -- the answer is there: how the write given up ended is no matter
         if (writing.cancel(io)) |_| {} else |_| {}
         return null;
     }
     return try conn.settled(writing.await(io), limit, false);
 }
 
-fn performIn(timed: *Timed, io: Io, op: Io.Operation, at: ?Io.Timestamp, done: *Io.Event) Timed.Error!Io.Operation.Result {
-    defer done.set(io);
+fn performIn(timed: *Timed, io: Io, op: Io.Operation, at: ?Io.Timestamp, done: *aegis.Signal(void)) Timed.Error!Io.Operation.Result {
+    defer _ = done.set(io, {});
     return timed.perform(io, op, at);
 }
 

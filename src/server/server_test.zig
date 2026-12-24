@@ -3081,8 +3081,8 @@ fn heldBack(io: Io, request: *Request, response: *Response) anyerror!void {
     return response.send(io, "");
 }
 
-fn statusOf(client: *Client, io: Io, url: []const u8) Client.SendError!std.http.Status {
-    var response = try client.send(io, .{ .url = url });
+fn statusOf(client: *Client, io: Io, method: @import("uplink.wire").Method, url: []const u8) Client.SendError!std.http.Status {
+    var response = try client.send(io, .{ .method = method, .url = url });
     defer response.deinit(io);
     return response.status;
 }
@@ -3110,13 +3110,13 @@ test "a write that fails on a shared HTTP/2 connection leaves reading it to the 
             var other_buf: [64]u8 = undefined;
             const other_url = try std.mem.print(&other_buf, "https://127.0.0.1:{d}/other", .{running.port});
 
-            var waiting = io.concurrent(statusOf, .{ &client, io, held_url }) catch return error.SkipZigTest;
+            var waiting = io.concurrent(statusOf, .{ &client, io, .get, held_url }) catch return error.SkipZigTest;
             // Only so a test that failed ends; after `await` it does nothing.
             defer if (waiting.cancel(io)) |_| {} else |_| {};
             // The first request has gone, and its task reads for its answer.
             try base.sleep(.fromMilliseconds(500), .awake);
             counted.state.fail_write.store(true, .release);
-            try expect.failure(error.ConnectionFailed, statusOf(&client, io, other_url));
+            try expect.failure(error.ConnectionFailed, statusOf(&client, io, .post, other_url));
             try expect.equal(@as(u32, 1), counted.state.most.load(.acquire));
             // It reads on, and what the server sends it is its own.
             Held.let_go.store(true, .release);
