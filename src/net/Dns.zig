@@ -583,13 +583,20 @@ pub const System = struct {
             error.FileNotFound => sys.fromText(io, "nameserver 127.0.0.1\n"),
             else => error.ConfigurationUnreadable,
         };
-        sys.fromText(io, text);
+        try sys.fromText(io, text);
     }
 
-    fn fromText(sys: *System, _: Io, text: []const u8) void {
+    /// The configuration in `text`, each server with the interface its zone
+    /// names, as a link-local one is written (`fe80::1%eth0`).
+    fn fromText(sys: *System, io: Io, text: []const u8) Io.Cancelable!void {
         sys.config = .parse(text);
         for (sys.config.serverList()) |server| {
-            const address = reactor.net.literal(server, 53) orelse continue;
+            const address = IpAddress.resolve(io, server, 53) catch |err| switch (err) {
+                error.Canceled => return error.Canceled,
+                // No address, or on an interface this machine does not have:
+                // the servers after it are kept.
+                else => continue,
+            };
             sys.servers[sys.server_count] = address;
             sys.server_count += 1;
         }
@@ -818,6 +825,18 @@ test "the system's configuration is read: its servers, at most three" {
     };
     try std.testing.expect(sys.server_count <= dns.Config.max_servers);
     for (sys.serverList()) |server| try expect.equal(53, server.getPort());
+}
+
+test "a name server with a zone is kept with its interface, and one that is no address is passed over" {
+    const os = @import("builtin").target.os.tag;
+    const io = @import("../testing/io.zig").io();
+    const loopback = if (os == .linux) "lo" else if (os == .macos) "lo0" else return error.SkipZigTest;
+    var sys: System = .{};
+    try sys.fromText(io, "nameserver fe80::1%" ++ loopback ++ "\nnameserver not-an-address\nnameserver 192.0.2.53\n");
+    try expect.equal(2, sys.server_count);
+    try std.testing.expect(!sys.servers[0].ip6.interface.isNone());
+    try expect.equal(53, sys.servers[0].getPort());
+    try expect.equalSlices(u8, &.{ 192, 0, 2, 53 }, &sys.servers[1].ip4.bytes);
 }
 
 /// A name server on loopback for the tests, over UDP: `small.test` has an A

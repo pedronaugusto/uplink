@@ -507,7 +507,8 @@ pub const Alpn = struct {
 
 /// A resolver's configuration, as `resolv.conf` writes it.
 pub const Config = struct {
-    /// The name servers, at most three, as text: an IPv4 or IPv6 address.
+    /// The name servers, at most three, as text: an IPv4 or IPv6 address,
+    /// the latter with a zone where it is link-local (`fe80::1%eth0`).
     servers: [max_servers][]const u8 = undefined,
     server_count: u8 = 0,
     /// The domains a short name is tried under, at most six.
