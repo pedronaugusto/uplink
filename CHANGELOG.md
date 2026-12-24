@@ -27,6 +27,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   at a time and `wire.multipart.Reader` work on it. It had none, and each of them panicked.
 - A write that fails on an HTTP/2 connection leaves reading the connection to the task that reads it. Where the server
   asks for a client certificate, the task whose write failed read the connection's TLS too, at the same time as the other.
+- A request canceled while its bytes are written to an HTTP/2 connection is the only one that ends as `error.Canceled`.
+  The other requests on the connection ended so too, though no one had canceled them; they end as
+  `error.ConnectionFailed`, or with their answer when that still comes. A cancel in a look at a connection that goes
+  through an HTTP/2 proxy ends no other request.
 
 ## [0.12.3] - 2026-12-22
 

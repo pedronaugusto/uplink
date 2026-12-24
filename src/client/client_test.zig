@@ -1110,13 +1110,18 @@ const RawServer = struct {
 
     /// Take `listener`'s next connection and its preface, and say `settings`.
     fn accept(s: *RawServer, listener: *Io.net.Server, settings: h2.Settings) !void {
+        return s.acceptWithin(listener, settings, .{});
+    }
+
+    /// `accept`, with the protocol's state kept within `limits`.
+    fn acceptWithin(s: *RawServer, listener: *Io.net.Server, settings: h2.Settings, limits: h2.Connection.Limits) !void {
         const io = test_io.io();
         const stream = try listener.accept(io);
         errdefer stream.close(io);
         s.* = .{ .stream = stream, .proto = undefined, .reader = undefined, .writer = undefined };
         s.reader = stream.reader(io, &s.read_buffer);
         s.writer = stream.writer(io, &s.write_buffer);
-        s.proto = .init(.server, settings, .{}, s.memory.memory());
+        s.proto = .init(.server, settings, limits, s.memory.memory());
         const r = &s.reader.interface;
         try testing.expect(s.proto.checkPreface(try r.peek(h2.preface.len)));
         r.toss(h2.preface.len);
@@ -1215,6 +1220,69 @@ test "an HTTP/2 response that declares a body and ends without it fails its requ
             try server.respond(try server.request(), &head, true);
             asking.await(io);
             try expect.equal(std.http.Status.ok, whole.status.?);
+        }
+    }.inSim, .{});
+}
+
+test "an HTTP/2 request canceled while its body is written is Canceled alone" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
+            defer listener.deinit(io);
+            var client: Client = .init(testing.allocator, .{ .http2 = .prior_knowledge, .retries = .none });
+            defer client.deinit(io);
+            var buf: [64]u8 = undefined;
+            const url = try std.mem.print(&buf, "http://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
+
+            // The first request opens the connection, and reads it for all.
+            var first: Sending = .{};
+            var reading = io.concurrent(Sending.run, .{ &first, &client, .{ .url = url } }) catch return error.SkipZigTest;
+            defer reading.cancel(io);
+            const server = try testing.allocator.create(RawServer);
+            defer testing.allocator.destroy(server);
+            try server.acceptWithin(&listener, .{ .initial_window_size = std.math.maxInt(u31) }, .{ .connection_window = RawServer.h2.Connection.Limits.max_window });
+            defer server.close();
+            const id = try server.request();
+
+            // The server reads nothing more: a body of far more than the
+            // socket's buffers hold is stopped in the middle of its write.
+            const body = try testing.allocator.alloc(u8, 64 << 20);
+            defer testing.allocator.free(body);
+            @memset(body, 'x');
+            var second: Sending = .{};
+            var writing = io.concurrent(Sending.run, .{ &second, &client, .{ .url = url, .method = .post, .body = .{ .bytes = body } } }) catch return error.SkipZigTest;
+            defer writing.cancel(io);
+            try io.sleep(.fromMilliseconds(300), .awake);
+            // The third waits for its answer.
+            var third: Sending = .{};
+            var waiting = io.concurrent(Sending.run, .{ &third, &client, .{ .url = url, .method = .post, .body = .{ .bytes = "small" } } }) catch return error.SkipZigTest;
+            defer waiting.cancel(io);
+            try io.sleep(.fromMilliseconds(300), .awake);
+
+            writing.cancel(io);
+            try expect.equal(error.Canceled, second.failure.?);
+            // Part of a frame may have gone: the connection is over for the
+            // request that waits, which no one canceled.
+            waiting.await(io);
+            try expect.equal(error.ConnectionFailed, third.failure.?);
+            // What the server sends is read still, a frame that comes in two
+            // reads as well.
+            const head = [_]RawH2.hpack.Field{.{ .name = ":status", .value = "204" }};
+            var scratch: [256]u8 = undefined;
+            var frame_bytes: [256]u8 = undefined;
+            var frame: Io.Writer = .fixed(&frame_bytes);
+            try server.proto.writeHeaders(&frame, id, &head, true, &scratch);
+            const w = &server.writer.interface;
+            try w.writeAll(frame.buffered()[0..RawServer.h2.head_len]);
+            try w.flush();
+            try io.sleep(.fromMilliseconds(50), .awake);
+            try w.writeAll(frame.buffered()[RawServer.h2.head_len..]);
+            try w.flush();
+            reading.await(io);
+            try expect.equal(@as(?anyerror, null), first.failure);
+            try expect.equal(std.http.Status.no_content, first.status.?);
+            try expect.equal(@as(u64, 1), client.stats().connections_opened);
         }
     }.inSim, .{});
 }

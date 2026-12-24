@@ -93,6 +93,9 @@ gave_up: ?GaveUp = null,
 /// Private: a read was given up before now, which a session keeps as its
 /// first failure.
 given_up: bool = false,
+/// Private: whether a cancel ended a write of a shared connection. The one
+/// task that writes at a time has it.
+cut: Cut = .none,
 /// The exchange this connection serves, for its failure details; null
 /// between exchanges.
 diagnostics: ?*Diagnostics = null,
@@ -114,6 +117,16 @@ pub const Patience = struct {
 /// Why a read of a shared connection was given up: its exchange's time ran
 /// out, or its task was canceled.
 pub const GaveUp = error{ TimedOut, Canceled };
+
+/// What a cancel did to a shared connection's writes.
+const Cut = enum {
+    none,
+    /// It ended one, which may have sent part of a frame: nothing more is
+    /// written. The task it was meant for has yet to hear of it.
+    canceled,
+    /// That task has heard (`writeCanceled`).
+    told,
+};
 
 /// Why an operation failed.
 pub const Failure = enum(u8) {
@@ -585,7 +598,11 @@ fn fillArrived(conn: *Connection, io: Io) Io.Cancelable!Look {
             .ready => if (r.end != 0) .waiting else .ended,
         },
         .carrier => {
-            r.fillMore() catch return if (conn.failed() == .canceled) error.Canceled else .ended;
+            r.fillMore() catch {
+                if (conn.failed() == .canceled) return error.Canceled;
+                if (conn.gaveUp()) |why| if (why == error.Canceled) return error.Canceled;
+                return .ended;
+            };
             return .waiting;
         },
     }
@@ -906,16 +923,37 @@ fn nearer(best: *?Limit, candidate: Limit) void {
 fn perform(conn: *Connection, op: Io.Operation) error{Failed}!Io.Operation.Result {
     if (conn.failed() == .canceled) return error.Failed;
     const io = conn.io;
-    const limit = conn.operationLimit(io, stream_owner.Endpoint.isRead(op));
+    const reading = stream_owner.Endpoint.isRead(op);
+    const limit = conn.operationLimit(io, reading);
     if (limit) |l| conn.armed.store(l.kind, .monotonic);
     return conn.timed.perform(io, op, if (limit) |l| l.at else null) catch |err| switch (err) {
         error.TimedOut => {
             conn.noteTimedOut(limit.?.kind);
             return error.Failed;
         },
-        error.Canceled => conn.fail(.canceled),
+        error.Canceled => conn.canceled(reading),
         error.ConcurrencyUnavailable => conn.fail(.unbounded),
     };
+}
+
+/// A cancel ended a read or a write. It is the connection's end when one
+/// exchange has it. On a shared one it is that task's alone: its read is
+/// given up, and its write, which may have sent part of a frame, ends the
+/// connection for the others as any broken write does.
+fn canceled(conn: *Connection, reading: bool) error{Failed} {
+    if (!conn.shared) return conn.fail(.canceled);
+    if (reading) return conn.giveUp(error.Canceled);
+    conn.cut = .canceled;
+    return conn.fail(.broken);
+}
+
+/// Whether a cancel of the task that calls ended the shared connection's
+/// write that just failed: said once, to the task that wrote, which owes the
+/// cancel an answer.
+pub fn writeCanceled(conn: *Connection) bool {
+    if (conn.cut != .canceled) return false;
+    conn.cut = .told;
+    return true;
 }
 
 /// A read of a shared connection, by the one task whose turn it is: how
@@ -974,7 +1012,7 @@ fn readOnce(conn: *Connection, data: [][]u8) error{ EndOfStream, Failed }!usize 
             const result = try conn.perform(owned.borrow().readOp(data));
             return stream_owner.Endpoint.readCount(result) catch conn.fail(.broken);
         },
-        .carrier => |carrier| return conn.carried(carrier.vtable.read(carrier, conn.io, data[0], conn.limitAt(true))),
+        .carrier => |carrier| return conn.carried(carrier.vtable.read(carrier, conn.io, data[0], conn.limitAt(true)), true),
     }
 }
 
@@ -987,14 +1025,14 @@ fn limitAt(conn: *Connection, reading: bool) ?Io.Timestamp {
 }
 
 /// A carrier's answer, a failure recorded as a socket operation's is.
-fn carried(conn: *Connection, result: Carrier.Error!usize) error{ EndOfStream, Failed }!usize {
+fn carried(conn: *Connection, result: Carrier.Error!usize, reading: bool) error{ EndOfStream, Failed }!usize {
     return result catch |err| switch (err) {
         error.EndOfStream => error.EndOfStream,
         error.TimedOut => {
             conn.noteTimedOut(conn.armed.load(.monotonic));
             return error.Failed;
         },
-        error.Canceled => conn.fail(.canceled),
+        error.Canceled => conn.canceled(reading),
         error.Broken => conn.fail(.broken),
     };
 }
@@ -1123,6 +1161,7 @@ const SocketWriter = struct {
     fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
         const sw: *SocketWriter = @alignCast(@fieldParentPtr("interface", w)); // safe: this vtable is installed only on a SocketWriter's interface
         const conn: *Connection = @alignCast(@fieldParentPtr("output", sw)); // safe: a SocketWriter lives only in a Connection's `output`
+        if (conn.cut != .none) return error.WriteFailed;
         const n = switch (conn.bottom) {
             .endpoint => |*owned| counted: {
                 const result = conn.perform(owned.borrow().writeOp(w.buffered(), data, splat)) catch return error.WriteFailed;
@@ -1131,7 +1170,7 @@ const SocketWriter = struct {
                     return error.WriteFailed;
                 };
             },
-            .carrier => |carrier| conn.carried(carrier.vtable.write(carrier, conn.io, w.buffered(), data, splat, conn.limitAt(false))) catch return error.WriteFailed,
+            .carrier => |carrier| conn.carried(carrier.vtable.write(carrier, conn.io, w.buffered(), data, splat, conn.limitAt(false)), false) catch return error.WriteFailed,
         };
         conn.moved(n, false);
         return w.consume(n);
