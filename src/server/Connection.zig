@@ -149,6 +149,9 @@ fn serveOne(c: *Connection) bool {
     const host_field = rh.headers.getKnown(.host);
     if (rh.version == .http1_1 and (host_field == null or countFields(&rh.headers, "host") != 1)) return c.refuse(.bad_request, "host");
     if (host_field) |h| if (!hosts.valid(h)) return c.refuse(.bad_request, "host");
+    // A target's own host, an absolute one's or a CONNECT's, stands in the
+    // field's place.
+    if (target.authority) |a| if (!hosts.valid(a)) return c.refuse(.bad_request, "host");
     const framing = h1.requestFraming(rh) catch return c.refuse(.bad_request, "framing");
     var expects_continue = false;
     if (rh.headers.getKnown(.expect)) |e| {

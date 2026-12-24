@@ -121,6 +121,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A server answers an HTTP/1.0 client that asked for its connection to be kept with `Connection: keep-alive`. It kept the connection and did not say so, and a client that takes silence for a close, as `ab -k` does, waited out the idle timeout.
 - A handler that returns with a response the server cannot end, a body written under a 204 or a 304 among them, has its request answered 500, and the observer hears `failed`. The connection closed, or the stream was reset, with no response and no event.
 - The head of a `HEAD` or of a 304 that says a length may be pushed out (`Response.flush`) before `end`, which failed with `BodyIncomplete` and closed the connection.
+- An HTTP/1.1 request whose absolute target names no valid host (`http://user@a/`, `http://a,b/`) is a 400, as one whose `Host` does is. `server.Request.host` was what stood there.
 
 ## [0.12.3] - 2026-12-22
 
