@@ -3334,6 +3334,78 @@ const RawClient = struct {
     }
 };
 
+/// Waits for its client to leave, ends a task of its own and says how that
+/// ended; `/after` is answered.
+fn endingItsOwn(io: Io, request: *Request, response: *Response) anyerror!void {
+    if (std.mem.eql(u8, request.path, "/after")) return response.send(io, "after");
+    var own = try io.concurrent(Io.sleep, .{ io, Io.Duration.fromSeconds(3600), Io.Clock.awake });
+    // a wait that fails ends the task as the client's leaving does
+    _ = request.gone(io, .none) catch {};
+    try own.cancel(io);
+    try response.send(io, "never canceled");
+}
+
+test "a handler that ends with a cancel its own task never had ends its stream alone" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            const running = try Running.start(testing.allocator, .{ .h2c = .only }, .of(endingItsOwn));
+            defer running.stop();
+            var client: RawClient = undefined;
+            try client.connect(running, .{});
+            defer client.close();
+            const id = try client.request("GET", "/", &.{}, true);
+            try io.sleep(.fromMilliseconds(50), .awake);
+            try client.proto.reset(&client.writer.interface, id, .cancel);
+            try client.writer.interface.flush();
+            client.proto.release(id);
+            // The handler has returned by now.
+            try io.sleep(.fromMilliseconds(50), .awake);
+            const after = try client.request("GET", "/after", &.{}, true);
+            try expect.equal(@as(u10, 200), (try client.answer(after)).status);
+        }
+    }.inSim, .{});
+}
+
+/// Ends with a cancel: at once, or for `/sleep` once its task is canceled.
+fn canceling(io: Io, request: *Request, _: *Response) anyerror!void {
+    if (std.mem.eql(u8, request.path, "/sleep")) try io.sleep(.fromSeconds(3600), .awake);
+    return error.Canceled;
+}
+
+test "with no task to spare an HTTP/2 connection ends when its handler ends with a cancel" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const base = test_io.io();
+            for ([_][]const u8{ "/", "/sleep" }) |path| {
+                var serial: Serial = .init(base, 0);
+                var seamed: test_io.Seamed = .{};
+                var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(base, .{ .reuse_address = true });
+                defer listener.deinit(base);
+                const stream = try listener.socket.address.connect(base, .{ .mode = .stream });
+                var client: RawClient = undefined;
+                try client.over(stream, .{});
+                defer client.close();
+                const accepted = try listener.accept(base);
+                var server: Server = .init(testing.allocator, .{ .h2c = .only }, .of(canceling));
+                defer server.deinit(base);
+                var serving = base.concurrent(Server.serveConnection, .{ &server, seamed.over(serial.io()), accepted }) catch return error.SkipZigTest;
+                defer serving.cancel(base);
+                // Both ends' settings said and acknowledged: nothing of the
+                // client's is on its way when the server closes.
+                while (!client.proto.remote_known or client.proto.local_pending != null) _ = try client.next();
+                const id = try client.request("GET", path, &.{}, true);
+                if (std.mem.eql(u8, path, "/sleep")) {
+                    try base.sleep(.fromMilliseconds(50), .awake);
+                    serving.cancel(base);
+                }
+                try expect.equal(.cancel, (try client.answer(id)).reset.?);
+                try expect.equal(null, try client.ended());
+            }
+        }
+    }.inSim, .{});
+}
+
 test "a request that declares data and ends short of it is reset" {
     try test_io.simulated(struct {
         fn inSim() !void {

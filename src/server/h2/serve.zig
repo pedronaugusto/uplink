@@ -185,16 +185,24 @@ fn dispatch(session: *Session, handler: *Handler, tasks: *Io.Group, st: *Stream)
     };
 }
 
-/// Answer the request on `st` with the handler, then forget the stream.
-/// A stream whose answer cannot be written is reset (RFC 9113 §8.1): CANCEL for a cancel, which stays asked for at
-/// the task's next cancelation point, and INTERNAL_ERROR for any other failure.
+/// The answer to `st` ended with `err`: the stream is reset (RFC 9113 §8.1),
+/// with CANCEL for a cancel and INTERNAL_ERROR for any other failure. The
+/// cancel may have been another task's, one the handler waited for, so
+/// nothing is asked of this one again. A stream's own task ends here anyway;
+/// the reading task, where it answers the streams itself, ends the
+/// connection, as HTTP/1.1's does: the cancel may have been its own.
 fn ended(st: *Stream, io: Io, err: anyerror) void {
-    if (err == error.Canceled) {
-        st.reset(io, .cancel);
-        io.recancel();
-    } else st.reset(io, .internal_error);
+    if (err != error.Canceled) return st.reset(io, .internal_error);
+    st.reset(io, .cancel);
+    const session = st.session;
+    if (!session.alone) return;
+    session.socket.noteCanceled();
+    var held = session.shared.acquireUncancelable(io);
+    defer held.deinit(io);
+    held.value().closed = true;
 }
 
+/// Answer the request on `st` with the handler, then forget the stream.
 fn answer(session: *Session, handler: *Handler, st: *Stream) void {
     const context = session.context;
     const io = session.socket.io;
