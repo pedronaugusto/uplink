@@ -133,6 +133,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `wire.multipart.Reader` reads a part's head line longer than the buffer of the reader it is given; the head buffer alone bounds a head, as `HeadTooLarge` says.
 - An `https` origin whose first HTTPS record names an endpoint the system gives up connecting to is tried at the next record, and then as it is. With no connect timeout set, or one still to come, the request failed `TimedOut` there.
 - `wire.sigv4` signs a field given more than once as one, its values joined by commas, as SigV4 has it; the storage refused the signature. A `Host` among `Request.headers`, which the URL already says, is `InvalidRequest`.
+- A WebSocket message whose destination fails, a file that is full or a list with no memory, is read on or skipped as it was. Its bytes were counted and checked as UTF-8 a second time, which could fail the connection of a peer that sent valid text.
 
 ## [0.12.3] - 2026-12-22
 

@@ -1094,6 +1094,25 @@ test "a message left part read is skipped without its buffer, which its caller m
     try testing.expectEqualStrings("hi", try n.reader().take(2));
 }
 
+test "a message whose destination fails is counted and checked once, and the next is read" {
+    const io = test_io.io();
+    // A text of four bytes, a character of two in its middle, and another.
+    var frames: Frames = .{ .reader = undefined };
+    const conn = frames.open("\x81\x04a\u{e9}b\x81\x02ok");
+    defer conn.deinit();
+    conn.options.max_message = .fromRaw(4);
+    var buf: [16]u8 = undefined;
+    const first = (try conn.next(io, &buf)).?;
+    var nowhere: Io.Writer = .failing;
+    // The piece ends inside the character.
+    try expect.failure(error.WriteFailed, first.reader().stream(&nowhere, .limited(2)));
+    try expect.failure(error.WriteFailed, first.reader().stream(&nowhere, .limited(2)));
+    const second = (try conn.next(io, &buf)).?;
+    var out: [8]u8 = undefined;
+    const n = try second.reader().readSliceShort(&out);
+    try testing.expectEqualStrings("ok", out[0..n]);
+}
+
 test "a whole message too long for its limit leaves the connection reading the next" {
     const io = test_io.io();
     var bytes: [2 + 100 + 4]u8 = undefined;

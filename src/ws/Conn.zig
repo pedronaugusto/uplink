@@ -651,8 +651,16 @@ fn streamPayload(c: *Conn, w: *Io.Writer, limit: Io.Limit) StreamError!usize {
             continue;
         }
         const n = @min(payload.len, limit.toInt() orelse payload.len);
+        const total = rd.total;
+        const utf8 = rd.utf8;
         try c.deliver(io, payload[0..n]);
-        w.writeAll(payload[0..n]) catch return error.WriteFailed;
+        w.writeAll(payload[0..n]) catch {
+            // The bytes stay where they are, to be read again or skipped:
+            // they are counted and checked then.
+            rd.total = total;
+            rd.utf8 = utf8;
+            return error.WriteFailed;
+        };
         c.consume(n);
         return n;
     }
