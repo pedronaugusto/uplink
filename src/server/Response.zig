@@ -327,7 +327,10 @@ fn endBody(r: *Response) Error!void {
         e.finish() catch return r.fail();
         r.framed.flush() catch return r.fail();
     }
-    if (r.declared != null and r.remaining != 0) return r.finishShort();
+    // A head that went out alone, a `HEAD`'s or a 304's, owes none of the
+    // length it says.
+    const head_alone = (r.head_only or bodiless(r.status)) and r.remaining == r.declared;
+    if (r.declared != null and r.remaining != 0 and !head_alone) return r.finishShort();
     return r.endFraming();
 }
 
