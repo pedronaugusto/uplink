@@ -579,17 +579,23 @@ pub const System = struct {
         }
         const text = Io.Dir.cwd().readFile(io, "/etc/resolv.conf", &sys.text) catch |err| return switch (err) {
             error.Canceled => error.Canceled,
-            // No file: the C library asks the local host.
-            error.FileNotFound => sys.fromText(io, "nameserver 127.0.0.1\n"),
+            // No file names no server.
+            error.FileNotFound => sys.fromText(io, ""),
             else => error.ConfigurationUnreadable,
         };
         try sys.fromText(io, text);
     }
 
     /// The configuration in `text`, each server with the interface its zone
-    /// names, as a link-local one is written (`fe80::1%eth0`).
+    /// names, as a link-local one is written (`fe80::1%eth0`). Where the
+    /// text names no server the local host is asked, as the C library does.
     fn fromText(sys: *System, io: Io, text: []const u8) Io.Cancelable!void {
         sys.config = .parse(text);
+        if (sys.config.server_count == 0) {
+            sys.servers[0] = .{ .ip4 = .loopback(53) };
+            sys.server_count = 1;
+            return;
+        }
         for (sys.config.serverList()) |server| {
             const address = IpAddress.resolve(io, server, 53) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
@@ -837,6 +843,17 @@ test "a name server with a zone is kept with its interface, and one that is no a
     try std.testing.expect(!sys.servers[0].ip6.interface.isNone());
     try expect.equal(53, sys.servers[0].getPort());
     try expect.equalSlices(u8, &.{ 192, 0, 2, 53 }, &sys.servers[1].ip4.bytes);
+}
+
+test "a configuration that names no server leaves the local host to ask" {
+    const io = @import("../testing/io.zig").io();
+    for ([_][]const u8{ "", "search corp.example\noptions ndots:2\n" }) |text| {
+        var sys: System = .{};
+        try sys.fromText(io, text);
+        try expect.equal(1, sys.server_count);
+        try expect.equal(53, sys.servers[0].getPort());
+        try expect.equalSlices(u8, &.{ 127, 0, 0, 1 }, &sys.servers[0].ip4.bytes);
+    }
 }
 
 /// A name server on loopback for the tests, over UDP: `small.test` has an A
