@@ -1040,8 +1040,12 @@ fn frame(c: *Conn, io: Io, w: *Writing, head: ws.Header, payload: []const u8) Wr
     }
     var small: [125]u8 = undefined;
     const piece = if (payload.len <= small.len) small[0..payload.len] else piece: {
-        try w.scratch.resize(c.gpa, @min(payload.len, kept_len));
-        break :piece w.scratch.items;
+        const len = @min(payload.len, kept_len);
+        w.scratch.clearRetainingCapacity();
+        // It is kept, so it takes what it needs and no more: a list that
+        // grows by itself takes half as much again.
+        try w.scratch.ensureTotalCapacityPrecise(c.gpa, len);
+        break :piece w.scratch.addManyAsSliceAssumeCapacity(len);
     };
     out.writeAll(start) catch return c.cutOff(w);
     var at: usize = 0;
