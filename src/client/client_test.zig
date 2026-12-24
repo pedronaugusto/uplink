@@ -1514,6 +1514,42 @@ test "a request an HTTP/2 server says it did not process goes again, whatever it
     }.inSim, .{});
 }
 
+/// Answers every request with a GOAWAY for an error of its own that counts
+/// the request among those it may have processed; counts them.
+const FailedOver = struct {
+    var asked: u32 = 0;
+
+    fn on(c: *H2Server.Conn, event: RawH2.h2.Connection.Event) anyerror!bool {
+        if (event != .headers) return true;
+        asked += 1;
+        var said: [8]u8 = undefined;
+        std.mem.writeInt(u32, said[0..4], event.headers.stream, .big);
+        std.mem.writeInt(u32, said[4..8], @backingInt(RawH2.h2.ErrorCode.internal_error), .big);
+        try RawH2.h2.writeFrame(c.w, .{ .len = said.len, .type = .goaway, .flags = 0, .stream = 0 }, &.{&said});
+        return true;
+    }
+};
+
+test "a request an HTTP/2 server may have processed before it failed is not sent again" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            const Request = @import("Request.zig");
+            const Case = struct { method: @FieldType(Request, "method"), body: Request.Body = .none };
+            for ([_]Case{ .{ .method = .post, .body = .{ .bytes = "whole" } }, .{ .method = .get } }) |case| {
+                const server = try H2Server.start(testing.allocator, io, .{ .on = FailedOver.on });
+                defer server.stop();
+                FailedOver.asked = 0;
+                var client: Client = .init(testing.allocator, .{ .http2 = .prior_knowledge, .retries = .none });
+                defer client.deinit(io);
+                var url_buf: [64]u8 = undefined;
+                try expect.failure(error.ConnectionFailed, client.send(io, .{ .method = case.method, .url = server.url(&url_buf, "/"), .body = case.body }));
+                try expect.equal(@as(u32, 1), FailedOver.asked);
+            }
+        }
+    }.inSim, .{});
+}
+
 /// Answers a request with a 413 at its head and takes no more of its body
 /// than the window the stream began with.
 const TooLarge = struct {

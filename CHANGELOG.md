@@ -68,6 +68,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A WebSocket message whose decompression found no memory fails its read with `error.OutOfMemory` and leaves the
   connection usable: `close` closes it, and a later read skips that message and reads the next. Both read memory nothing
   had been written to.
+- A request in progress when an HTTP/2 server fails with a GOAWAY that counts it among those the server may have
+  processed ends as `error.ConnectionFailed`. It was sent again, up to three times, a `POST` too.
 
 ## [0.12.3] - 2026-12-22
 

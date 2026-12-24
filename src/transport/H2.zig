@@ -619,8 +619,9 @@ fn failed(h: *H2, st: *const Stream, shared: *const Shared) Error!void {
     if (st.refused) return error.Refused;
     if (st.reset_code) |code| return if (code == .refused_stream) error.Refused else error.ConnectionFailed;
     if (shared.failure) |f| return switch (f) {
-        .going_away => error.Refused,
-        .protocol => error.ConnectionFailed,
+        // What its GOAWAY did not count as unprocessed (`refused`) it may
+        // have acted on (RFC 9113 §6.8): such a stream does not go again.
+        .going_away, .protocol => error.ConnectionFailed,
         .io => |err| err,
     };
 }
