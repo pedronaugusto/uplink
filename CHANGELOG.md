@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- A shared `Cache` stores no response whose `Cache-Control` says `private`, whether it names fields (`private="Set-Cookie"`)
+  or not, and takes nothing of such a 304 into a stored one. One that named fields was stored whole and served to others,
+  those fields with it.
+
 ## [0.12.3] - 2026-12-22
 
 ### Changed

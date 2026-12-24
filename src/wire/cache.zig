@@ -101,9 +101,10 @@ fn apply(r: *Response, d: Directive) void {
         .@"s-maxage" => seconds(r, &r.s_maxage, d.value),
         .@"stale-while-revalidate" => seconds(r, &r.stale_while_revalidate, d.value),
         .@"stale-if-error" => seconds(r, &r.stale_if_error, d.value),
-        // `no-cache` and `private` may name fields (§5.2.2.4, §5.2.2.7): for
-        // a private cache either form means the same, and a shared one keeps
-        // the names.
+        // `no-cache` and `private` may name fields (§5.2.2.4, §5.2.2.7),
+        // kept as written. No cache here keeps part of a response: a private
+        // one takes either form alike, and a shared one stores nothing that
+        // says `private`, whatever it names.
         .@"no-store" => r.no_store = true,
         .@"no-cache" => {
             r.no_cache = true;
@@ -243,8 +244,9 @@ pub fn heuristicallyCacheable(status: u16) bool {
 /// Whether a response to a request may be stored (§3): a method this cache
 /// keeps (GET), a final status it understands and that answers for the
 /// resource, not for a condition or a range of the request (304, 412, 206
-/// and 416), no `no-store` either way, a shared cache not storing `private`
-/// or an authorized request without a directive allowing it (§3.5), and
+/// and 416), no `no-store` either way, a shared cache not storing `private`,
+/// with fields named or without, or an authorized request without a
+/// directive allowing it (§3.5), and
 /// something to go on: an explicit lifetime, a validator-free heuristic
 /// (`public` or a heuristically cacheable status), or `no-cache`'s
 /// keep-and-revalidate.
@@ -265,7 +267,7 @@ pub fn storable(kind: Kind, method_is_get: bool, status: u16, request: *const fi
     } else if (res.no_store) return false;
     if (!res.must_understand and !understood(status) and !res.public and res.max_age == null and res.s_maxage == null and response.get("expires") == null) return false;
     if (kind == .shared) {
-        if (res.private and res.private_fields == null) return false;
+        if (res.private) return false;
         if (request.get("authorization") != null and !(res.public or res.must_revalidate or res.s_maxage != null)) return false;
     }
     return res.public or res.max_age != null or res.no_cache or response.get("expires") != null or
@@ -448,6 +450,13 @@ test "what may be stored: GET, a final understood status, no no-store, a shared 
     const private = headersOf(&.{.{ .name = "Cache-Control", .value = "private, max-age=60" }});
     try testing.expect(storable(.private, true, 200, &none, &private));
     try testing.expect(!storable(.shared, true, 200, &none, &private));
+    // Named fields are for one user as the whole response would be, and a
+    // response is stored whole or not at all.
+    for ([_][]const u8{ "private=\"Set-Cookie\", max-age=60", "max-age=60, private=X-User", "public, private=\"\"" }) |value| {
+        const named = headersOf(&.{ .{ .name = "Set-Cookie", .value = "id=1" }, .{ .name = "Cache-Control", .value = value } });
+        try testing.expect(storable(.private, true, 200, &none, &named));
+        try testing.expect(!storable(.shared, true, 200, &none, &named));
+    }
     const auth = headersOf(&.{.{ .name = "Authorization", .value = "Bearer x" }});
     try testing.expect(!storable(.shared, true, 200, &auth, &plain));
     const public = headersOf(&.{.{ .name = "Cache-Control", .value = "public, max-age=60" }});
