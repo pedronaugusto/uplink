@@ -67,6 +67,15 @@ const Shared = struct {
     blocked: std.DoublyLinkedList = .{},
     /// Why the connection can carry nothing more.
     failure: ?Failure = null,
+    /// A write failed, which may have sent part of a frame: nothing more is
+    /// sent, and what the server said before is read (`hear`) until `failure`
+    /// says why.
+    mute: bool = false,
+
+    /// Whether nothing more may be sent.
+    fn over(shared: *const Shared) bool {
+        return shared.mute or shared.failure != null;
+    }
 
     fn listOf(shared: *Shared, waiter: *const Waiter) *std.DoublyLinkedList {
         return if (waiter.on == .room) &shared.blocked else &shared.waiting;
@@ -321,7 +330,7 @@ pub fn canOpen(h: *H2, io: Io) bool {
 /// Whether the connection can carry `exchanges` at once, as the server
 /// allows them.
 fn holds(shared: *const Shared, exchanges: usize) bool {
-    if (shared.failure != null or !shared.proto.opens()) return false;
+    if (shared.over() or !shared.proto.opens()) return false;
     const max = shared.proto.remote.max_concurrent_streams orelse Layout.streams;
     return exchanges <= @min(max, Layout.streams);
 }
@@ -392,7 +401,7 @@ pub fn usable(h: *H2, io: Io) bool {
     var held = h.shared.acquireUncancelable(io);
     defer held.deinit(io);
     const shared = held.value();
-    return shared.failure == null and shared.proto.opens();
+    return !shared.over() and shared.proto.opens();
 }
 
 /// Why an exchange's stream failed.
@@ -555,10 +564,12 @@ pub const Stream = struct {
 /// What was encoded goes: this task writes it, with the lock released while
 /// it does, unless another task is writing already, whose next round takes
 /// it. Called and returns with the lock held. A write that fails fails the
-/// connection. `Canceled` is this task's own cancel, which ended its write:
-/// the others hear that the connection failed.
+/// connection, once what the server said before is read (`hear`). `Canceled` is
+/// this task's own cancel, which ended its write: the others hear that the
+/// connection failed.
 fn post(h: *H2, io: Io, held: anytype) Io.Cancelable!void {
     if (!held.value().outbox.ready()) return;
+    if (held.value().mute) return h.hear(io, held);
     // The write may take its time: another task reads meanwhile.
     handOn(io, held.value());
     // Room in the outbox for the streams that wait for it.
@@ -567,16 +578,12 @@ fn post(h: *H2, io: Io, held: anytype) Io.Cancelable!void {
         while (shared.blocked.first) |node| wake(io, shared, Waiter.of(node));
     }
     if (Outbox.send(io, &h.shared, held, &h.sending, ConnSink{ .conn = h.conn })) return;
-    const canceled = h.conn.writeCanceled();
-    if (held.value().failure == null) {
-        // Said at once, and by its name once that is known.
-        held.value().failure = .{ .io = error.ConnectionFailed };
-        if (!canceled) {
-            const why = h.writeFailure(io, held);
-            held.value().failure = .{ .io = why };
-        }
+    held.value().mute = true;
+    if (h.conn.writeCanceled()) {
+        if (held.value().failure == null) held.value().failure = .{ .io = error.ConnectionFailed };
+        return error.Canceled;
     }
-    if (canceled) return error.Canceled;
+    return h.hear(io, held);
 }
 
 /// Let the lock go, leaving no one asleep that should not be.
@@ -635,29 +642,31 @@ fn wakeStream(io: Io, shared: *Shared, st: *Stream) void {
     }
 }
 
-/// Why a write just failed. A server that refused the client's certificate
-/// says so in an alert, which is there to read: this task reads it when no
-/// one is reading, with the reading token and the lock released, as every
-/// read is. A task that is reading already is left to it, and finds it.
+/// A write failed: the frames the server sent before it broke the connection
+/// are taken, so that each stream has the answer that came for it (RFC 9113
+/// §8.1), and an alert that refused the client's certificate is read. They come
+/// until the connection's end, or for `Connection.last_word`, and are taken by
+/// this task or by the one that is reading. Then the connection has failed.
 /// Called and returns with the lock held.
-fn writeFailure(h: *H2, io: Io, held: anytype) Connection.IoError {
-    if (held.value().reading) return h.conn.writeErrorUnread();
-    held.value().reading = true;
-    letGo(io, held);
-    h.conn.patience = .{ .silence = last_word };
-    const why = h.conn.writeError();
-    h.conn.patience = .{};
-    // A cancel that ended the look stays asked for at the task's next
-    // cancelation point.
-    if (h.conn.gaveUp()) |gave_up| if (gave_up == error.Canceled) io.recancel();
-    held.* = h.shared.acquireUncancelable(io);
-    held.value().reading = false;
-    return why;
+fn hear(h: *H2, io: Io, held: anytype) Io.Cancelable!void {
+    const until: Wait = .by(span.after(Io.Clock.awake.now(io), Connection.last_word));
+    // A time that ran out has ended the socket, and a write never made says
+    // nothing of the server.
+    const ended = switch (h.conn.failed()) {
+        .none, .broken => false,
+        .timed_out, .canceled, .unbounded => true,
+    };
+    var canceled = false;
+    while (!ended and held.value().failure == null) {
+        const turn = if (held.value().reading) awaitChange(io, held, .frame, null, until.end) else h.takeFrame(io, held, until);
+        turn catch |err| {
+            canceled = err == error.Canceled;
+            break;
+        };
+    }
+    if (held.value().failure == null) held.value().failure = .{ .io = h.conn.writeErrorUnread() };
+    if (canceled) return error.Canceled;
 }
-
-/// How long a task whose write failed looks for what the server said last:
-/// it came before the write failed, if at all.
-const last_word: Io.Duration = .fromMilliseconds(100);
 
 /// The connection, as the outbox writes to it.
 pub const ConnSink = struct {
@@ -711,7 +720,7 @@ pub fn open(h: *H2, io: Io, fields: []const hpack.Field, end_stream: bool, head:
     var held = h.shared.acquire(io) catch return error.Canceled;
     defer letGo(io, &held);
     const shared = held.value();
-    if (shared.failure != null) return error.ConnectionFailed;
+    if (shared.over()) return error.ConnectionFailed;
     if (!shared.proto.encoder.fitsIn(fields, shared.scratch.len)) return error.HeadTooLarge;
     const id = shared.proto.open() catch return error.Refused;
     errdefer shared.proto.release(id);
@@ -756,14 +765,18 @@ pub fn send(h: *H2, io: Io, st: *Stream, bytes: []const u8, end_stream: bool, de
     _ = try h.write(io, st, bytes, end_stream, deadline, .tunnel);
 }
 
-fn write(h: *H2, io: Io, st: *Stream, bytes: []const u8, end_stream: bool, deadline: ?Io.Timestamp, carries: enum { body, tunnel }) Error!Sent {
+/// What the bytes of a write are: a request's body, which an answer ends, or
+/// those of a stream that carries bytes both ways.
+const Carries = enum { body, tunnel };
+
+fn write(h: *H2, io: Io, st: *Stream, bytes: []const u8, end_stream: bool, deadline: ?Io.Timestamp, carries: Carries) Error!Sent {
     var held = h.shared.acquire(io) catch return error.Canceled;
     defer letGo(io, &held);
     var until = h.writeWait(io, st, deadline);
     var rest = bytes;
     while (true) {
         if (carries == .body and st.answered()) return .answered;
-        try h.failed(st, held.value());
+        h.failed(st, held.value()) catch |err| return cutShort(st, carries, err);
         if (held.value().outbox.backlog() >= Outbox.high_water) {
             // Room comes as the task writing takes what waits, or as this
             // one does when no one is writing.
@@ -805,8 +818,19 @@ fn write(h: *H2, io: Io, st: *Stream, bytes: []const u8, end_stream: bool, deadl
         if (moved) until = h.writeWait(io, st, deadline);
         // The window opens when a WINDOW_UPDATE is read: by this task if no
         // one else is reading.
-        if (shut) try h.pump(io, &held, .window, st, until);
+        if (shut) h.pump(io, &held, .window, st, until) catch |err| return cutShort(st, carries, err);
     }
+}
+
+/// What a write on `st` that nothing more goes on came to: the answer where a
+/// final head came, as for a body sent whole, else the failure. A time that ran
+/// out, or a cancel, is the writer's own.
+fn cutShort(st: *const Stream, carries: Carries, err: Error) Error!Sent {
+    if (carries == .tunnel or st.status == null) return err;
+    return switch (err) {
+        error.TimedOut, error.Canceled => err,
+        else => .answered,
+    };
 }
 
 /// Wait for the response's head on `st`, reading frames for every stream
@@ -904,18 +928,24 @@ fn awaitChange(io: Io, held: anytype, on: Awaited, st: ?*Stream, deadline: ?Io.T
 /// returns with the lock held, which its caller lets go by `letGo`.
 fn pump(h: *H2, io: Io, held: anytype, on: Awaited, st: ?*Stream, wait: Wait) Error!void {
     if (held.value().reading) return awaitChange(io, held, on, st, wait.end);
+    const handled = h.takeFrame(io, held, wait);
+    // What the frame asked to be written goes after the token is back. With
+    // nothing to write the lock stays held, and a caller with more to wait for
+    // takes the token again.
+    try h.post(io, held);
+    return handled;
+}
+
+/// Take the reading token, which is free, and one frame with it. The token
+/// goes back once the frame is handled and taken off the stream, so the next
+/// reader starts at the next frame. Called and returns with the lock held.
+fn takeFrame(h: *H2, io: Io, held: anytype, wait: Wait) Error!void {
     held.value().reading = true;
     held.deinit(io);
     const read = h.readFrame(io, wait);
     held.* = h.shared.acquireUncancelable(io);
-    const handled = h.handleFrame(io, held.value(), read);
-    // The token goes back once the frame is handled and taken off the
-    // stream, so the next reader starts at the next frame; what the frame
-    // asked to be written goes after. With nothing to write the lock stays
-    // held, and a caller with more to wait for takes the token again.
-    held.value().reading = false;
-    try h.post(io, held);
-    return handled;
+    defer held.value().reading = false;
+    return h.handleFrame(io, held.value(), read);
 }
 
 /// Hand a frame read to the protocol state and its event to the streams,
@@ -1108,7 +1138,7 @@ pub fn endAndFinish(h: *H2, io: Io, st: *Stream) void {
         var held = h.shared.acquireUncancelable(io);
         defer letGo(io, &held);
         const shared = held.value();
-        if (shared.failure == null and st.reset_code == null and !st.sent_end) {
+        if (!shared.over() and st.reset_code == null and !st.sent_end) {
             if (shared.proto.writeData(shared.outbox.writer(), st.id, "", true)) |_| {
                 st.sent_end = true;
             } else |err| switch (err) {
@@ -1129,7 +1159,7 @@ pub fn finish(h: *H2, io: Io, st: *Stream) void {
         var held = h.shared.acquireUncancelable(io);
         defer letGo(io, &held);
         const shared = held.value();
-        if (shared.failure == null and st.reset_code == null and !(st.recv_end and st.sent_end)) {
+        if (!shared.over() and st.reset_code == null and !(st.recv_end and st.sent_end)) {
             // A reset the outbox cannot take fails the connection, which ends
             // the stream too.
             shared.proto.reset(shared.outbox.writer(), st.id, .cancel) catch {

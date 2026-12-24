@@ -300,12 +300,13 @@ the lock, and say so where they are declared.
   no reason to stop, for the server may make it of the body as it goes. The rest
   of the body is dropped and the connection closed after the response.
 - **A write that failed leaves what the server said before it.** Any final head
-  is then the response, a success too, and the connection
+  is then the response, a success too, on either protocol, and the connection
   carries nothing more; with none the write's failure stands. What came before
   the peer broke the connection is there already, and a connection that ended
   ends the look at once, so only a write that failed on a connection still open
-  waits: 100 ms (`Connection.last_word`), or to the call's own deadline when that
-  is sooner. A peer's reset may make the system drop
+  waits: 100 ms (`Connection.last_word`), or over HTTP/1.1 to the call's own
+  deadline when that is sooner. Over HTTP/2 the frames are read for every stream
+  before the connection fails for all. A peer's reset may make the system drop
   what came and was not read, and that answer is lost.
 - **Every span uplink takes or reports is std's `Io.Duration`**: a timeout, a
   delay, a keepalive, a lifetime, and what the observer is told a step took. Any

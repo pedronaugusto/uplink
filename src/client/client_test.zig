@@ -2193,6 +2193,129 @@ test "a request whose HTTP/1.1 answer began is not sent again when the connectio
     }.inSim, .{});
 }
 
+/// An HTTP/2 server that answers the first request, says `last` to the second
+/// from its head alone and then reads nothing more of its connection, which
+/// stays open, and answers the third on a connection of its own.
+const Parting = struct {
+    last: Last,
+    asked: u32 = 0,
+    failure: ?anyerror = null,
+
+    const Last = enum {
+        /// A 413 whole.
+        refusal,
+        /// A 413 whole, and a reset that says the rest is not wanted (RFC 9113 §8.1).
+        refusal_reset,
+        /// A 413 whole, and a GOAWAY.
+        refusal_goaway,
+        /// A 200 whole.
+        success,
+        /// The head of a 200, and the stream's end never.
+        success_begun,
+        nothing,
+
+        fn status(last: Last) ?u10 {
+            return switch (last) {
+                .refusal, .refusal_reset, .refusal_goaway => 413,
+                .success, .success_begun => 200,
+                .nothing => null,
+            };
+        }
+    };
+
+    fn serve(s: *Parting, listener: *Io.net.Server) void {
+        s.converse(listener) catch |err| {
+            // The test's cancel ends it.
+            if (err != error.Canceled) s.failure = err;
+        };
+    }
+
+    fn converse(s: *Parting, listener: *Io.net.Server) !void {
+        // Windows that hold the whole body: the client has no reason to read.
+        const settings: RawServer.h2.Settings = .{ .initial_window_size = 4 << 20 };
+        var first: RawServer = undefined;
+        try first.accept(listener, settings);
+        defer first.close();
+        try first.respond(try first.request(), &.{.{ .name = ":status", .value = "200" }}, true);
+        const id = try first.request();
+        s.asked += 1;
+        switch (s.last) {
+            .refusal, .refusal_reset, .refusal_goaway => try first.respond(id, &.{.{ .name = ":status", .value = "413" }}, true),
+            .success, .success_begun => try first.respond(id, &.{.{ .name = ":status", .value = "200" }}, s.last == .success),
+            .nothing => {},
+        }
+        if (s.last == .refusal_reset) try first.proto.reset(&first.writer.interface, id, .no_error);
+        if (s.last == .refusal_goaway) try first.proto.goaway(&first.writer.interface, .no_error);
+        try first.writer.interface.flush();
+        var second: RawServer = undefined;
+        try second.accept(listener, settings);
+        defer second.close();
+        try second.respond(try second.request(), &.{.{ .name = ":status", .value = "200" }}, true);
+        try test_io.io().sleep(.fromSeconds(60 * 60), .awake);
+    }
+};
+
+test "an HTTP/2 answer that came before a write failed is the response, and with none the write's failure stands" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const base = test_io.io();
+            const gpa = testing.allocator;
+            const body = try gpa.alloc(u8, 1 << 20);
+            defer gpa.free(body);
+            @memset(body, 'x');
+            for (std.enums.values(Parting.Last)) |last| for ([_]bool{ false, true }) |streamed| {
+                errdefer std.debug.print("the server's last word: {t}, a body the caller writes: {}\n", .{ last, streamed });
+                var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(base, .{ .reuse_address = true });
+                defer listener.deinit(base);
+                var url_buf: [64]u8 = undefined;
+                const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
+                var server: Parting = .{ .last = last };
+                var serving = base.concurrent(Parting.serve, .{ &server, &listener }) catch return error.SkipZigTest;
+                defer serving.cancel(base);
+                var breaking: Breaking.L = .init(base, .{});
+                var seamed: test_io.Seamed = .{};
+                const io = seamed.over(breaking.io());
+                // No timeout is set: nothing but the client's own bound ends the wait.
+                var client: Client = .init(gpa, .{ .http2 = .prior_knowledge, .retries = .none });
+                defer client.deinit(io);
+                {
+                    // The server's windows are known from here on.
+                    var response = try client.send(io, .{ .url = url });
+                    defer response.deinit(io);
+                    try expect.equal(.ok, response.status);
+                }
+                // The head goes, and the write of the body's first frames fails.
+                breaking.state = .{ .writes = 0 };
+                const result = if (streamed) written: {
+                    var outgoing = try client.begin(io, .{ .method = .post, .url = url, .body = .{ .streamed = .{} } });
+                    defer outgoing.deinit(io);
+                    outgoing.writer().writeAll(body) catch |err| switch (err) {
+                        error.WriteFailed => {},
+                    };
+                    break :written outgoing.finish(io);
+                } else client.send(io, .{ .method = .post, .url = url, .body = .{ .bytes = body } });
+                breaking.state = .{};
+                if (last.status()) |status| {
+                    var response = try result;
+                    defer response.deinit(io);
+                    try expect.equal(status, @backingInt(response.status));
+                    if (last == .success_begun) {
+                        try expect.failure(error.ConnectionFailed, response.collect(gpa, io, .limited(16)));
+                    } else gpa.free(try response.collect(gpa, io, .limited(16)));
+                } else try expect.failure(error.ConnectionFailed, result);
+                {
+                    var response = try client.send(io, .{ .url = url });
+                    defer response.deinit(io);
+                    try expect.equal(.ok, response.status);
+                }
+                try expect.equal(@as(u32, 1), server.asked);
+                try expect.equal(@as(u64, 2), client.stats().connections_opened);
+                if (server.failure) |err| return err;
+            };
+        }
+    }.inSim, .{});
+}
+
 /// Answers the first connection's one request and closes it, with a GOAWAY
 /// before or without; answers the others' requests at their end.
 const Leaving = struct {
