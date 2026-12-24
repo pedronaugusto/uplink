@@ -49,9 +49,12 @@ const Found = struct {
 
 /// What the server's end found, once its handler has read a byte.
 var at_server: ?Found = null;
+/// Whether, once it has read the first of two bytes that came together, the
+/// second was there for it at once.
+var second_at_server: ?Timed.Readiness = null;
 
-/// Take the exchange over, wait for its first byte, and send it back after a
-/// time of quiet.
+/// Take the exchange over, wait for its first bytes, and send them back
+/// after a time of quiet.
 fn echoLate(io: Io, request: *Request, response: *Response) anyerror!void {
     if (request.version != .h2) {
         response.status = .switching_protocols;
@@ -60,13 +63,15 @@ fn echoLate(io: Io, request: *Request, response: *Response) anyerror!void {
     }
     const taken = try response.hijack(io);
     at_server = try Found.by(taken, io);
-    const byte = try taken.reader.takeByte();
+    const first = try taken.reader.takeByte();
+    second_at_server = try taken.awaitReadable(io, .{ .duration = .{ .raw = brief, .clock = .awake } });
+    const second = try taken.reader.takeByte();
     try io.sleep(quiet, .awake);
-    try taken.writer.writeByte(byte);
+    try taken.writer.writeAll(&.{ first, second });
     try taken.flush();
 }
 
-test "a wait for something to read ends after a span, at a deadline, or with none when something comes" {
+test "a wait for something to read ends after a span, at a deadline, or with none when something comes, what its reader holds included" {
     try test_io.simulated(struct {
         fn inSim() !void {
             const gpa = testing.allocator;
@@ -100,10 +105,14 @@ test "a wait for something to read ends after a span, at a deadline, or with non
                 try expect.equal(http2, upgraded.carrier == .stream);
                 // The server's waits that end do so before the byte goes.
                 try io.sleep(quiet, .awake);
-                try upgraded.writer(io).writeByte('x');
+                try upgraded.writer(io).writeAll("xy");
                 try upgraded.flush(io);
                 const at_client = try Found.by(&upgraded, io);
                 try expect.equal(@as(u8, 'x'), try upgraded.reader(io).takeByte());
+                // The other came with it, and is in the reader's buffer.
+                try expect.equal(Timed.Readiness.ready, try upgraded.awaitReadable(io, .{ .duration = .{ .raw = brief, .clock = .awake } }));
+                try expect.equal(Timed.Readiness.ready, second_at_server.?);
+                try expect.equal(@as(u8, 'y'), try upgraded.reader(io).takeByte());
                 try at_client.check();
                 try at_server.?.check();
             }

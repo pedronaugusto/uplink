@@ -508,9 +508,16 @@ pub const Stream = struct {
     pub fn arrived(st: *Stream, io: Io) Io.Cancelable!bool {
         var held = try st.h2.shared.acquire(io);
         defer held.deinit(io);
-        if (st.recv.len != 0 or st.recv_end) return true;
+        if (st.holds()) return true;
         st.h2.failed(st, held.value()) catch return true;
         return false;
+    }
+
+    /// Whether the next read is given something without a frame read for
+    /// it: data, in its reader's buffer or still in the stream's, or the
+    /// data's end. Under the connection's lock, by the reading task.
+    fn holds(st: *const Stream) bool {
+        return st.interface.bufferedLen() != 0 or st.recv.len != 0 or st.recv_end;
     }
 
     /// Whether data waits to be read, or the data's end; no frame is read for
@@ -518,7 +525,7 @@ pub const Stream = struct {
     pub fn waits(st: *Stream, io: Io) bool {
         var held = st.h2.shared.acquireUncancelable(io);
         defer letGo(io, &held);
-        return st.recv.len != 0 or st.recv_end;
+        return st.holds();
     }
 
     /// Wait up to `timeout` for data, the stream's end or its failure,
@@ -529,7 +536,7 @@ pub const Stream = struct {
         var held = h.shared.acquire(io) catch return error.Canceled;
         defer letGo(io, &held);
         const until: Wait = .by(span.ending(io, timeout));
-        while (st.recv.len == 0 and !st.recv_end) {
+        while (!st.holds()) {
             h.failed(st, held.value()) catch return .ready;
             h.pump(io, &held, .frame, st, until) catch |err| switch (err) {
                 error.TimedOut => return .timed_out,
