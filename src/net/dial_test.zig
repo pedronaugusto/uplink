@@ -368,6 +368,52 @@ test "an endpoint's hints are dialed when its name has no address" {
     }.inSim, .{});
 }
 
+test "an endpoint whose connect the system gives up on is passed over for the next" {
+    try test_io.simulated(struct {
+        /// The first record's port; the system's own timeout ends a connect
+        /// to it.
+        const silent = 9;
+
+        fn connect(_: ?*anyopaque, address: *const IpAddress, options: IpAddress.ConnectOptions) IpAddress.ConnectError!Io.net.Socket {
+            if (address.getPort() == silent) return error.Timeout;
+            const io = test_io.io();
+            return io.vtable.netConnectIp(io.userdata, address, options);
+        }
+
+        fn inSim() !void {
+            const zone = @import("../testing/zone.zig");
+            const Dns = @import("Dns.zig");
+            const io = test_io.io();
+            const gpa = testing.allocator;
+            var listener = try (try IpAddress.parse("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
+            defer listener.deinit(io);
+            var silent_port = zone.port(silent);
+            var port = zone.port(listener.socket.address.getPort());
+            const entries = [_]zone.Entry{
+                .{ .name = "two.test", .https = &.{
+                    .{ .priority = 1, .target = "silent.test", .params = &.{.{ .key = .port, .value = &silent_port }} },
+                    .{ .priority = 2, .target = "there.test", .params = &.{.{ .key = .port, .value = &port }} },
+                } },
+                .{ .name = "silent.test", .a = &.{.{ 127, 0, 0, 1 }} },
+                .{ .name = "there.test", .a = &.{.{ 127, 0, 0, 1 }} },
+            };
+            var z: zone.Zone = .{ .entries = &entries };
+            var d: Dns = .{ .transport = z.transport() };
+            const Giving = shakedown.Layer(u8, .{ .netConnectIp = connect });
+            var giving: Giving = .init(io, 0);
+            var seamed: test_io.Seamed = .{};
+            const over = seamed.over(giving.io());
+            // With no deadline, and with one that has not come.
+            for ([_]?Io.Duration{ null, .fromSeconds(5) }) |timeout| {
+                var got = try dialHttps(gpa, over, "two.test", 443, .{ .protocols = &.{"http/1.1"}, .ech = false }, .{ .resolver = d.resolver(), .timeout = timeout });
+                defer got.binding.?.deinit(gpa);
+                got.dialed.stream.deinit(io);
+                try testing.expectEqualStrings("there.test", got.record.?.target);
+            }
+        }
+    }.inSim, .{});
+}
+
 test "a cancel in an endpoint's lookup is the dial's, never a turn to its hints" {
     try test_io.simulated(struct {
         /// The zone's service records, and a lookup of the endpoint's

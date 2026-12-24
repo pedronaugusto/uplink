@@ -131,6 +131,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - An HTTP/2 peer that makes its header table smaller and larger again before the next header block is told both sizes (RFC 7541 §4.2), and the table size in an `h2c` upgrade's `HTTP2-Settings` holds from the first response. A peer that checks ended the connection.
 - `wire.multipart.boundaryFrom` returns null for a `Content-Type` that is not `multipart/`, whatever parameters it has.
 - `wire.multipart.Reader` reads a part's head line longer than the buffer of the reader it is given; the head buffer alone bounds a head, as `HeadTooLarge` says.
+- An `https` origin whose first HTTPS record names an endpoint the system gives up connecting to is tried at the next record, and then as it is. With no connect timeout set, or one still to come, the request failed `TimedOut` there.
 
 ## [0.12.3] - 2026-12-22
 

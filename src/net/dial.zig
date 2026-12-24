@@ -127,6 +127,15 @@ fn endOf(timeout: ?Io.Duration, started: Io.Timestamp) Io.Timeout {
     return .{ .deadline = .{ .raw = span.after(started, t), .clock = .awake } };
 }
 
+/// Whether `deadline`, as `endOf` made it, is behind.
+fn passed(io: Io, deadline: Io.Timeout) bool {
+    return switch (deadline) {
+        .none => false,
+        .deadline => |d| !span.before(Io.Clock.awake.now(io), d.raw),
+        .duration => aegis.assert.never("`endOf` makes a deadline of every limit"),
+    };
+}
+
 /// What an `https` origin's dial needs to know of the connection.
 pub const Https = struct {
     /// The protocols the connection may offer by ALPN: an endpoint that
@@ -169,8 +178,11 @@ pub fn dialHttps(gpa: Allocator, io: Io, host: []const u8, port: u16, https: Htt
         var hints: [max_addresses]IpAddress = undefined;
         const target_port = record.service.port() orelse port;
         var dialed = dialBy(io, record.target, target_port, hintsOf(record.service, target_port, &hints), options, deadline) catch |err| switch (err) {
-            error.Canceled, error.TimedOut => return err,
+            error.Canceled => return err,
             else => {
+                // The deadline is every record's; a connect the system gave
+                // up on by itself is this one's.
+                if (err == error.TimedOut and passed(io, deadline)) return err;
                 last = err;
                 continue;
             },
