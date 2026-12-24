@@ -707,6 +707,35 @@ test "a message that runs out of memory sends nothing, and the next is read whol
     }
 }
 
+test "with no memory to decompress a message, the connection closes, or skips it and reads the next" {
+    const io = test_io.io();
+    const gpa = testing.allocator;
+    // RFC 7692 §7.2.3.2's two messages, the second a reference into the
+    // first alone, and one that is not compressed.
+    const bytes = "\xc1\x07\xf2\x48\xcd\xc9\xc9\x07\x00" ++ "\xc1\x05\xf2\x00\x11\x00\x00" ++ "\x81\x02hi";
+    for ([_]bool{ true, false }) |closing| {
+        var failing: testing.FailingAllocator = .init(gpa, .{});
+        var frames: Frames = .{ .reader = undefined };
+        const conn = frames.open(bytes);
+        defer conn.deinit();
+        conn.gpa = failing.allocator();
+        conn.deflate = .{};
+        starve(&failing, true);
+        try expect.failure(error.OutOfMemory, conn.readMessage(io, gpa, .limited(64)));
+        if (closing) {
+            try conn.close(io, wire.ws.Close.normal, "");
+            continue;
+        }
+        try expect.failure(error.OutOfMemory, conn.readMessage(io, gpa, .limited(64)));
+        starve(&failing, false);
+        for ([_][]const u8{ "Hello", "hi" }) |want| {
+            _, const got = (try conn.readMessage(io, gpa, .limited(64))).?;
+            defer gpa.free(got);
+            try testing.expectEqualStrings(want, got);
+        }
+    }
+}
+
 test "after a message cut between its frames nothing goes but control frames" {
     const io = test_io.io();
     const content: [1000]u8 = @splat('x');
