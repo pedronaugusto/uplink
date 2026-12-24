@@ -3116,7 +3116,10 @@ test "a write that fails on a shared HTTP/2 connection leaves reading it to the 
             // The first request has gone, and its task reads for its answer.
             try base.sleep(.fromMilliseconds(500), .awake);
             counted.state.fail_write.store(true, .release);
-            try expect.failure(error.ConnectionFailed, statusOf(&client, io, .post, other_url));
+            // On Windows a reset may be how a refusal of the client's certificate
+            // shows, and is told as one where the server asked for it.
+            const told = if (@import("builtin").target.os.tag == .windows) error.ClientCertificateRejected else error.ConnectionFailed;
+            try expect.failure(told, statusOf(&client, io, .post, other_url));
             try expect.equal(@as(u32, 1), counted.state.most.load(.acquire));
             // It reads on, and what the server sends it is its own.
             Held.let_go.store(true, .release);
