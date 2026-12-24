@@ -705,6 +705,28 @@ fn upgradeUnanswered(kind: Kind) !void {
     try expectGot(try get(&f, io, url, &.{}), 200, .hit, "page");
 }
 
+test "a URL's fragment, its host's case and its bare host are no other resource to the cache" {
+    for (kinds) |kind| try oneResource(kind);
+}
+
+fn oneResource(kind: Kind) !void {
+    const io = test_io.io();
+    const server = try Server.start(testing.allocator, io, Server.fixed("HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\nContent-Length: 2\r\n\r\nok"));
+    defer server.stop();
+    var f: Fixture = undefined;
+    try f.init(io, kind);
+    defer f.deinit(io);
+    var bufs: [4][64]u8 = undefined;
+    const whole = server.url(&bufs[0], "/item");
+    const part = server.url(&bufs[1], "/item#a");
+    try expectGot(try get(&f, io, part, &.{}), 200, .miss, "ok");
+    try expectGot(try get(&f, io, whole, &.{}), 200, .hit, "ok");
+    try expectGot(try ask(&f.client, io, .{ .method = .post, .url = whole, .body = .{ .bytes = "x" } }), 200, .none, "ok");
+    try expectGot(try get(&f, io, part, &.{}), 200, .miss, "ok");
+    try expectGot(try get(&f, io, server.url(&bufs[2], ""), &.{}), 200, .miss, "ok");
+    try expectGot(try get(&f, io, server.url(&bufs[3], "/"), &.{}), 200, .hit, "ok");
+}
+
 test "a success to a body the caller wrote removes what is stored for its URL" {
     for (kinds) |kind| try writtenRemoves(kind);
 }

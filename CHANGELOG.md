@@ -98,6 +98,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A write on a client's WebSocket over HTTP/2 that is canceled fails with `error.Canceled`, as over HTTP/1.1. It failed with `error.ConnectionFailed`, and the cancel was lost.
 - `Upgraded.awaitReadable` and `server.Response.Hijacked.awaitReadable` say at once that there is something to read where the reader has it in its buffer already, over HTTP/2 as over HTTP/1.1. They waited for the next frame, for ever with `.none`.
 - A `GET` with an `Upgrade` field goes to the server whatever the client's cache holds, so a WebSocket opens at a URL whose page is stored, also through a `ReverseProxy`. It was answered with the page.
+- The client's cache keeps one entry for a resource, whatever fragment its URL is asked with and however its host is spelt. A `POST` to a URL left what was stored for the same URL with a `#fragment`, or without its closing `/`, to be served on.
 
 ## [0.12.3] - 2026-12-22
 

@@ -61,6 +61,19 @@ pub const Url = struct {
         return w.buffered();
     }
 
+    /// Write the whole URL as a request for it reads: the host without
+    /// case, a port only where it is not the scheme's own, the target as
+    /// `writeTarget` writes it. Two URLs a server cannot tell apart are
+    /// written the same.
+    pub fn write(u: Url, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.writeAll(if (u.secure) "https://" else "http://");
+        if (u.ipv6()) try w.writeByte('[');
+        for (u.host) |c| try w.writeByte(std.ascii.toLower(c));
+        if (u.ipv6()) try w.writeByte(']');
+        if (!u.defaultPort()) try w.print(":{d}", .{u.port});
+        try u.writeTarget(w);
+    }
+
     /// Write `host[:port]` as a `Host` field or an authority has it.
     pub fn writeAuthority(u: Url, w: *std.Io.Writer, always_port: bool) std.Io.Writer.Error!void {
         if (u.ipv6()) {
@@ -222,6 +235,20 @@ pub fn withHost(text: []const u8, u: Url, host: []const u8, out: []u8) error{NoS
     @memcpy(out[start..][0..host.len], host);
     @memcpy(out[start + host.len .. len], text[end..]);
     return out[0..len];
+}
+
+test "a URL is written as a request for it reads, without its fragment" {
+    for ([_][2][]const u8{
+        .{ "HTTP://Example.COM:80#top", "http://example.com/" },
+        .{ "https://h:8443/a%2f?q=\xc3\xa9#x", "https://h:8443/a%2f?q=%C3%A9" },
+        .{ "http://h?q", "http://h/?q" },
+        .{ "http://[2001:DB8::1]:81/", "http://[2001:db8::1]:81/" },
+    }) |case| {
+        var out: [64]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&out);
+        try (try parse(case[0])).write(&w);
+        try std.testing.expectEqualStrings(case[1], w.buffered());
+    }
 }
 
 test "a URL's host is replaced, the rest kept" {

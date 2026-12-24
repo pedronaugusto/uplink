@@ -1471,8 +1471,9 @@ fn fromCache(run: *Run, io: Io) Error!?Response {
     const asked = rules.readRequest(&request.headers);
     if (asked.no_store and !asked.only_if_cached) return null;
     var found: [Cache.max_variants]Cache.Entry = undefined;
+    const key = try storeKey(scratch.allocator(), run.url);
     // Store.lookup's contract (CacheStore.zig) writes out[0..n] it counts; a store is any implementor's, behind a function pointer
-    const n = cache.store.lookup(io, run.url_text, &found) catch |err| {
+    const n = cache.store.lookup(io, key, &found) catch |err| {
         run.cacheFailed(err);
         return null;
     };
@@ -1510,6 +1511,17 @@ fn fromCache(run: *Run, io: Io) Error!?Response {
             return null;
         },
     }
+}
+
+/// What a store keeps the responses of `u` under: the URL as the server is
+/// asked for it, so that one resource is one, whatever fragment, spelling of
+/// its host or default port a caller writes.
+fn storeKey(gpa: std.mem.Allocator, u: url_mod.Url) std.mem.Allocator.Error![]u8 {
+    var out: Io.Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    // An allocating writer fails only for want of memory.
+    u.write(&out.writer) catch return error.OutOfMemory;
+    return out.toOwnedSlice();
 }
 
 /// A stored variant served, `age` seconds old (§4, §5.1): its head `stored`
@@ -1674,7 +1686,11 @@ fn throughCache(run: *Run, io: Io, response: Response) Error!Response {
     };
     defer c.context.gpa.free(head);
     const meta: Cache.Meta = .{ .requested = run.requested_at, .received = span.calendar(io), .vary = vary };
-    const writing = cache.store.begin(io, run.url_text, meta, head) catch |err| {
+    const key = storeKey(arena.allocator(), run.url) catch {
+        run.cacheFailed(error.OutOfMemory);
+        return r;
+    };
+    const writing = cache.store.begin(io, key, meta, head) catch |err| {
         run.cacheFailed(err);
         return r;
     };
@@ -1733,18 +1749,21 @@ fn mergeHead(gpa: std.mem.Allocator, stored: *const Stored, answered: *const fie
 /// An unsafe method's success removes the stored responses of its URL, and
 /// of `Location` and `Content-Location` on the same origin (§4.4).
 fn invalidate(run: *Run, io: Io, cache: *Cache, r: *const Response) void {
-    cache.store.remove(io, run.url_text) catch |err| run.cacheFailed(err);
+    run.forget(io, cache, run.url);
     for ([_][]const u8{ "location", "content-location" }) |name| {
         const reference = r.headers.get(name) orelse continue;
         var buffer: [2048]u8 = undefined;
         // A reference that does not resolve, or does not parse, names no stored response to remove.
         const target = (url_mod.resolve(run.url_text, reference, &buffer) catch null) orelse continue;
         const parsed = (url_mod.parse(target) catch null) orelse continue;
-        if (!sameOrigin(run.url, parsed)) continue;
-        cache.store.remove(io, target) catch |err| run.cacheFailed(err);
+        if (url_mod.sameOrigin(run.url, parsed)) run.forget(io, cache, parsed);
     }
 }
 
-fn sameOrigin(a: url_mod.Url, b: url_mod.Url) bool {
-    return a.secure == b.secure and std.ascii.eqlIgnoreCase(a.host, b.host) and a.port == b.port;
+/// Remove what is stored for `u`.
+fn forget(run: *Run, io: Io, cache: *Cache, u: url_mod.Url) void {
+    const gpa = run.shared.context.gpa;
+    const key = storeKey(gpa, u) catch return run.cacheFailed(error.OutOfMemory);
+    defer gpa.free(key);
+    cache.store.remove(io, key) catch |err| run.cacheFailed(err);
 }
