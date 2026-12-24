@@ -259,7 +259,11 @@ fn begin(h: *H2, io: Io) error{ConnectionFailed}!void {
     defer held.deinit(io);
     const shared = held.value();
     shared.proto.start(shared.outbox.writer()) catch return error.ConnectionFailed;
-    if (!shared.outbox.sendAlone(ConnSink{ .conn = h.conn })) return error.ConnectionFailed;
+    if (!shared.outbox.sendAlone(ConnSink{ .conn = h.conn })) {
+        // A cancel stays asked for at the task's next cancelation point.
+        if (h.conn.writeCanceled()) io.recancel();
+        return error.ConnectionFailed;
+    }
 }
 
 /// Free what `allocate` took, the connection left to the caller: for one
@@ -284,6 +288,9 @@ fn freeStreams(h: *H2, shared: *Shared) void {
 /// what it held. No exchange may be using it.
 pub fn close(h: *H2, io: Io) void {
     const shared = h.shared.teardown();
+    // A cancel that ended the GOAWAY stays asked for once all is closed.
+    var canceled = false;
+    defer if (canceled) io.recancel();
     if (shared.failure == null) {
         h.conn.io = io;
         // The GOAWAY is a courtesy, and the socket closes whether or not it
@@ -292,7 +299,7 @@ pub fn close(h: *H2, io: Io) void {
         shared.proto.goaway(shared.outbox.writer(), .no_error) catch {
             shared.failure = cut_short;
         };
-        if (shared.failure == null) _ = shared.outbox.sendAlone(ConnSink{ .conn = h.conn });
+        if (shared.failure == null and !shared.outbox.sendAlone(ConnSink{ .conn = h.conn })) canceled = h.conn.writeCanceled();
     }
     h.freeStreams(shared);
     shared.outbox.deinit();
@@ -332,7 +339,7 @@ pub fn alive(h: *H2, io: Io) Io.Cancelable!bool {
         held.value().reading = true;
         defer {
             held.value().reading = false;
-            h.post(io, &held);
+            h.post(io, &held) catch io.recancel();
         }
         var frames: usize = 0;
         while (frames < look_frames and held.value().failure == null) : (frames += 1) {
@@ -491,7 +498,8 @@ pub const Stream = struct {
         shared.proto.giveBack(shared.outbox.writer(), st.id, n) catch {
             shared.failure = cut_short;
         };
-        h.post(io, &held);
+        // The bytes are the reader's already: the next read is canceled.
+        h.post(io, &held) catch io.recancel();
         return n;
     }
 
@@ -536,20 +544,28 @@ pub const Stream = struct {
 /// What was encoded goes: this task writes it, with the lock released while
 /// it does, unless another task is writing already, whose next round takes
 /// it. Called and returns with the lock held. A write that fails fails the
-/// connection.
-fn post(h: *H2, io: Io, held: anytype) void {
+/// connection. `Canceled` is this task's own cancel, which ended its write:
+/// the others hear that the connection failed.
+fn post(h: *H2, io: Io, held: anytype) Io.Cancelable!void {
     if (!held.value().outbox.ready()) return;
     // The write may take its time: another task reads meanwhile.
     handOn(io, held.value());
-    if (!Outbox.send(io, &h.shared, held, &h.sending, ConnSink{ .conn = h.conn }) and held.value().failure == null) {
+    // Room in the outbox for the streams that wait for it.
+    defer {
+        const shared = held.value();
+        while (shared.blocked.first) |node| wake(io, shared, Waiter.of(node));
+    }
+    if (Outbox.send(io, &h.shared, held, &h.sending, ConnSink{ .conn = h.conn })) return;
+    const canceled = h.conn.writeCanceled();
+    if (held.value().failure == null) {
         // Said at once, and by its name once that is known.
         held.value().failure = .{ .io = error.ConnectionFailed };
-        const why = h.writeFailure(io, held);
-        held.value().failure = .{ .io = why };
+        if (!canceled) {
+            const why = h.writeFailure(io, held);
+            held.value().failure = .{ .io = why };
+        }
     }
-    // Room in the outbox for the streams that wait for it.
-    const shared = held.value();
-    while (shared.blocked.first) |node| wake(io, shared, Waiter.of(node));
+    if (canceled) return error.Canceled;
 }
 
 /// Let the lock go, leaving no one asleep that should not be.
@@ -689,15 +705,16 @@ pub fn open(h: *H2, io: Io, fields: []const hpack.Field, end_stream: bool, head:
     const id = shared.proto.open() catch return error.Refused;
     errdefer shared.proto.release(id);
     const st = shared.spare.pop() orelse try h.ctx.gpa.create(Stream);
-    errdefer h.ctx.gpa.destroy(st);
     st.* = .{ .h2 = h, .id = id, .sent_end = end_stream, .expects_body = !head, .interface = .{ .vtable = &.{ .stream = Stream.streamRead }, .buffer = &.{}, .seek = 0, .end = 0 } };
+    // The task that reads may hand it frames while the head is written.
+    errdefer h.retire(io, shared, st);
     try shared.streams.append(h.ctx.gpa, st);
     errdefer forget(shared, st);
     shared.proto.writeHeaders(shared.outbox.writer(), id, fields, end_stream, shared.scratch) catch {
         shared.failure = cut_short;
         return error.ConnectionFailed;
     };
-    h.post(io, &held);
+    try h.post(io, &held);
     return st;
 }
 
@@ -739,7 +756,7 @@ fn write(h: *H2, io: Io, st: *Stream, bytes: []const u8, end_stream: bool, deadl
         if (held.value().outbox.backlog() >= Outbox.high_water) {
             // Room comes as the task writing takes what waits, or as this
             // one does when no one is writing.
-            h.post(io, &held);
+            try h.post(io, &held);
             if (held.value().outbox.backlog() >= Outbox.high_water) try awaitChange(io, &held, .room, st, until.end);
             continue;
         }
@@ -758,7 +775,7 @@ fn write(h: *H2, io: Io, st: *Stream, bytes: []const u8, end_stream: bool, deadl
             rest = rest[n..];
             if (rest.len == 0 and (n != 0 or !end_stream or bytes.len == 0)) {
                 if (end_stream) st.sent_end = true;
-                h.post(io, &held);
+                try h.post(io, &held);
                 return .whole;
             }
             if (n == 0) break true;
@@ -767,7 +784,7 @@ fn write(h: *H2, io: Io, st: *Stream, bytes: []const u8, end_stream: bool, deadl
         if (shared.outbox.ready()) {
             // The lock is let go for the write, and a window that opens
             // meanwhile wakes no one: looked at again before any wait.
-            h.post(io, &held);
+            try h.post(io, &held);
             continue;
         }
         // The window opens when a WINDOW_UPDATE is read: by this task if no
@@ -872,7 +889,7 @@ fn pump(h: *H2, io: Io, held: anytype, on: Awaited, st: ?*Stream, wait: Wait) Er
     // asked to be written goes after. With nothing to write the lock stays
     // held, and a caller with more to wait for takes the token again.
     held.value().reading = false;
-    h.post(io, held);
+    try h.post(io, held);
     return handled;
 }
 
@@ -1074,7 +1091,7 @@ pub fn endAndFinish(h: *H2, io: Io, st: *Stream) void {
                 error.WriteFailed => shared.failure = cut_short,
                 error.TooManyStreams, error.GoingAway => unreachable, // unreachable: only opening a stream is refused these
             }
-            h.post(io, &held);
+            h.post(io, &held) catch io.recancel();
         }
     }
     h.finish(io, st);
@@ -1102,15 +1119,21 @@ pub fn finish(h: *H2, io: Io, st: *Stream) void {
             shared.failure = cut_short;
         };
         forget(shared, st);
-        const buffers = &h.ctx.buffers;
-        if (st.head_buffer.len != 0) buffers.release(io, st.head_buffer);
-        if (st.trailer_buffer.len != 0) buffers.release(io, st.trailer_buffer);
-        st.recv.deinit(buffers, io);
-        // Kept for the next stream; one there is no room to keep is freed.
-        st.* = undefined;
-        shared.spare.append(h.ctx.gpa, st) catch h.ctx.gpa.destroy(st);
-        h.post(io, &held);
+        h.retire(io, shared, st);
+        h.post(io, &held) catch io.recancel();
         const now = held.value();
         if (now.streams.items.len == 0 and now.outbox.drained()) now.outbox.rest(&h.sending);
     }
+}
+
+/// `st` is done with, no frame handed to it any more, under the lock: its
+/// buffers go back, and it is kept for the next stream; one there is no room
+/// to keep is freed.
+fn retire(h: *H2, io: Io, shared: *Shared, st: *Stream) void {
+    const buffers = &h.ctx.buffers;
+    if (st.head_buffer.len != 0) buffers.release(io, st.head_buffer);
+    if (st.trailer_buffer.len != 0) buffers.release(io, st.trailer_buffer);
+    st.recv.deinit(buffers, io);
+    st.* = undefined;
+    shared.spare.append(h.ctx.gpa, st) catch h.ctx.gpa.destroy(st);
 }
