@@ -45,8 +45,8 @@ pub const Error = error{
     /// More query parameters or fields than `max_params` or `max_fields`,
     /// or a query longer than the signer holds.
     RequestTooLarge,
-    /// A field that cannot be sent, or `expires` past a week, which AWS
-    /// refuses.
+    /// A field that cannot be sent, a `Host` beside the URL's, or `expires`
+    /// past a week, which AWS refuses.
     InvalidRequest,
 } || Writer.Error;
 
@@ -264,7 +264,7 @@ const Canonical = struct {
     const Field = struct { name: []const u8, value: []const u8 };
 
     /// `Host` from the URL, the request's fields and `extra`, their names
-    /// lowercased, sorted by name.
+    /// lowercased, sorted by name; those of one name in the order given.
     fn addFields(c: *Canonical, request: Request, extra: []const std.http.Header) Error!void {
         // The host is kept in the scratch, which outlives this call.
         var hw: Writer = .fixed(c.scratch[c.used..]);
@@ -272,6 +272,7 @@ const Canonical = struct {
         c.used += hw.end;
         try c.addField("host", hw.buffered());
         for (request.headers) |h| {
+            if (std.ascii.eqlIgnoreCase(h.name, "host")) return error.InvalidRequest;
             if (fields.hasControl(h.name) or fields.hasControl(h.value)) return error.InvalidRequest;
             try c.addField(h.name, h.value);
         }
@@ -349,8 +350,15 @@ const Canonical = struct {
         return c.scratch[c.used..][0..len];
     }
 
+    /// Whether field `i` is sent with the name of the one before it: the two
+    /// are signed as one, their values joined by a comma.
+    fn repeats(c: *const Canonical, i: usize) bool {
+        return i != 0 and std.mem.eql(u8, c.names[i - 1].name, c.names[i].name);
+    }
+
     fn writeSignedNames(c: *const Canonical, w: *Writer) Writer.Error!void {
         for (c.names[0..c.field_count], 0..) |f, i| {
+            if (c.repeats(i)) continue;
             if (i != 0) try w.writeByte(';');
             try w.writeAll(f.name);
         }
@@ -400,13 +408,18 @@ const Canonical = struct {
             try w.writeAll(p.value);
         }
         try w.writeByte('\n');
-        for (c.names[0..c.field_count]) |f| {
-            try w.writeAll(f.name);
-            try w.writeByte(':');
+        for (c.names[0..c.field_count], 0..) |f, k| {
+            if (c.repeats(k)) {
+                try w.writeByte(',');
+            } else {
+                if (k != 0) try w.writeByte('\n');
+                try w.writeAll(f.name);
+                try w.writeByte(':');
+            }
             try writeTrimmed(w, f.value);
-            try w.writeByte('\n');
         }
-        try w.writeByte('\n');
+        // `host` is always there.
+        try w.writeAll("\n\n");
         try c.writeSignedNames(w);
         try w.writeByte('\n');
         try w.writeAll(payload);
@@ -527,6 +540,24 @@ test "a GET with a query is signed as AWS's example signs it" {
         .payload = empty_payload,
     }, example_time, &signed);
     try std.testing.expect(std.mem.endsWith(u8, signed.authorization(), "Signature=fea454ca298b7da1c68078a5d1bdbfbbe0d65c699e0f91ac7a200a0136783543"));
+}
+
+test "a field sent twice is signed once, its values joined; a Host of the caller's is refused" {
+    const url = try url_mod.parse("https://examplebucket.s3.amazonaws.com/key");
+    var twice: Signed = undefined;
+    try example.sign(.{ .method = "PUT", .url = url, .headers = &.{
+        .{ .name = "x-amz-meta-tag", .value = " b" },
+        .{ .name = "Range", .value = "bytes=0-9" },
+        .{ .name = "X-Amz-Meta-Tag", .value = "a " },
+    } }, example_time, &twice);
+    var joined: Signed = undefined;
+    try example.sign(.{ .method = "PUT", .url = url, .headers = &.{
+        .{ .name = "range", .value = "bytes=0-9" },
+        .{ .name = "x-amz-meta-tag", .value = "b,a" },
+    } }, example_time, &joined);
+    try std.testing.expectEqualStrings(joined.authorization(), twice.authorization());
+    try std.testing.expect(std.mem.find(u8, twice.authorization(), "SignedHeaders=host;range;x-amz-content-sha256;x-amz-date;x-amz-meta-tag,") != null);
+    try expect.failure(error.InvalidRequest, example.sign(.{ .method = "PUT", .url = url, .headers = &.{.{ .name = "Host", .value = "other" }} }, example_time, &twice));
 }
 
 test "a URL is presigned as AWS's example presigns it" {
