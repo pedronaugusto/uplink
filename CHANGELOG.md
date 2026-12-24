@@ -92,6 +92,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `net.Dns.System` keeps a name server written with its interface, `nameserver fe80::1%eth0`, as a router's link-local address is. It was passed over without a word, and every lookup failed where it was the only one.
 - `net.Dns.System` asks the local host where `/etc/resolv.conf` has no `nameserver` line, as the C library does and as it already did where the file is missing. Every lookup failed.
 - `net.Dns.Stub` asks the next name server where one answers SERVFAIL, NOTIMP or REFUSED, as the C library does; the answer stands where no server gives a better one. The first server's failure was the lookup's.
+- A DNS answer's CNAMEs are followed 16 deep and no further. A long answer whose aliases go in a circle was read once for each of its records, seconds of work that no timeout ended.
 
 ## [0.12.3] - 2026-12-22
 

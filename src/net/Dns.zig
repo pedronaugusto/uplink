@@ -219,6 +219,10 @@ fn ask(d: *const Dns, io: Io, name: []const u8, kind: dns.Type, port: u16, out: 
     return .{ .addresses = collect(answer, &m, name, kind, port, out) catch return error.NoAnswer };
 }
 
+/// How many CNAMEs of an answer are followed: more is a loop, or as good as
+/// one, and each is a pass over every record of the answer.
+const max_cnames = 16;
+
 /// The addresses the answer gives `name`, following its CNAMEs.
 fn collect(bytes: []const u8, m: *const dns.Message, name: []const u8, kind: dns.Type, port: u16, out: []IpAddress) dns.ParseError!usize {
     var owner_buf: [dns.max_name]u8 = undefined;
@@ -226,9 +230,7 @@ fn collect(bytes: []const u8, m: *const dns.Message, name: []const u8, kind: dns
     if (owner.len != 0 and owner[owner.len - 1] == '.') owner = owner[0 .. owner.len - 1];
     @memcpy(owner_buf[0..owner.len], owner);
     owner = owner_buf[0..owner.len];
-    // A chain no longer than the records in the answer.
-    var hops: usize = 0;
-    while (hops <= m.answers_count) : (hops += 1) {
+    for (0..max_cnames + 1) |_| {
         var records = m.records();
         var next: ?[]const u8 = null;
         var target_buf: [dns.max_name]u8 = undefined;
@@ -910,6 +912,48 @@ test "a configuration that names no server leaves the local host to ask" {
         try expect.equal(53, sys.servers[0].getPort());
         try expect.equalSlices(u8, &.{ 127, 0, 0, 1 }, &sys.servers[0].ip4.bytes);
     }
+}
+
+test "a chain of sixteen CNAMEs is followed, and a longer one gives no address" {
+    for ([_]u8{ max_cnames, max_cnames + 1 }) |links| {
+        // `n0.test` to `n<links>.test`, whose record is the only address.
+        var bytes: [2048]u8 = undefined;
+        const query = try dns.writeQuery(&bytes, 1, "n0.test", .a);
+        const asked = try dns.Message.parse(query);
+        var at = asked.answers_at;
+        for (0..links + 1) |i| {
+            at += writeLink(bytes[at..], i);
+            const last = i == links;
+            const kind: dns.Type = if (last) .a else .cname;
+            std.mem.writeInt(u16, bytes[at..][0..2], @backingInt(kind), .big);
+            std.mem.writeInt(u16, bytes[at + 2 ..][0..2], dns.class_in, .big);
+            std.mem.writeInt(u32, bytes[at + 4 ..][0..4], 60, .big);
+            const data = bytes[at + 10 ..];
+            const len: usize = if (last) ip: {
+                data[0..4].* = .{ 192, 0, 2, 1 };
+                break :ip 4;
+            } else writeLink(data, i + 1);
+            std.mem.writeInt(u16, bytes[at + 8 ..][0..2], @intCast(len), .big); // safe: a name of the test's
+            at += 10 + len;
+        }
+        std.mem.writeInt(u16, bytes[2..4], 0x8180, .big);
+        std.mem.writeInt(u16, bytes[6..8], links + 1, .big);
+        std.mem.writeInt(u16, bytes[10..12], 0, .big);
+        const m = try dns.Message.parse(bytes[0..at]);
+        var out: [4]IpAddress = undefined;
+        const found: usize = if (links == max_cnames) 1 else 0;
+        try expect.equal(found, try collect(bytes[0..at], &m, "n0.test", .a, 80, &out));
+    }
+}
+
+/// `n<i>.test` in its wire form at the front of `out`; its length.
+fn writeLink(out: []u8, i: usize) usize {
+    var text: [4]u8 = undefined;
+    const label = std.fmt.bufPrint(&text, "n{d}", .{i}) catch unreachable; // unreachable: the test's numbers have two digits
+    out[0] = @intCast(label.len); // safe: at most three
+    @memcpy(out[1..][0..label.len], label);
+    @memcpy(out[1 + label.len ..][0..6], "\x04test\x00");
+    return 1 + label.len + 6;
 }
 
 /// A name server on loopback for the tests, over UDP: `small.test` has an A
