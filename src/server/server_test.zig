@@ -451,6 +451,36 @@ test "a gzip request body is decoded, its checksum verified" {
     }.inSim, .{});
 }
 
+test "a coded HTTP/2 request body is decoded, also when all of it came before its handler ran" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            const warp = @import("warp");
+            const running = try Running.start(gpa, .{ .h2c = .alongside_http1 }, .of(echo));
+            defer running.stop();
+            var compressor: warp.Compressor = try .init(gpa, .{ .level = 6 });
+            defer compressor.deinit();
+            const frame: warp.Compressor.Frame = .{ .container = .gzip };
+            var coded: [256]u8 = undefined;
+            const n = try compressor.compress("a gzip request body", &coded, frame);
+            var client = h2Client(gpa);
+            defer client.deinit(io);
+            var buf: [64]u8 = undefined;
+            const headers = [_]std.http.Header{.{ .name = "Content-Encoding", .value = "gzip" }};
+            // The first opens the connection, and the second's body comes with
+            // its head.
+            for (0..2) |_| {
+                var response = try client.send(io, .{ .method = .post, .url = running.url(&buf, "/"), .headers = &headers, .body = .{ .bytes = coded[0..n] } });
+                defer response.deinit(io);
+                const body = try response.collect(gpa, io, .limited(1 << 10));
+                defer gpa.free(body);
+                try testing.expectEqualStrings("a gzip request body", body);
+            }
+        }
+    }.inSim, .{});
+}
+
 /// Answer with the body: as it came at `/raw`, its codings undone elsewhere.
 fn echoCoded(io: Io, request: *Request, response: *Response) anyerror!void {
     if (!std.mem.eql(u8, request.path, "/raw")) return echo(io, request, response);
@@ -4264,7 +4294,8 @@ test "an HTTP/2 answer known whole goes in one write, its head and its body" {
     var client: RawClient = undefined;
     try client.over(try listener.socket.address.connect(base, .{ .mode = .stream }), .{});
     const accepted = try listener.accept(base);
-    var server: Server = .init(testing.allocator, .of(inFull), .{ .h2c = .only });
+    // A write with a limit goes another way where there is no task to spare.
+    var server: Server = .init(testing.allocator, .of(inFull), .{ .h2c = .only, .timeouts = .{ .activity = null } });
     defer server.deinit(base);
     var serving = try base.concurrent(Server.serveConnection, .{ &server, serial.io(), accepted });
     defer serving.await(base);

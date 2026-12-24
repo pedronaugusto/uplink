@@ -235,7 +235,8 @@ fn answer(session: *Session, handler: *Handler, st: *Stream) void {
     if (context.options.max_body) |max| st.allowance = max.raw();
     // A body declared longer than the server takes is refused before it is read.
     const too_large = if (context.options.max_body) |max| aegis.units.Bytes(u64).fromRaw(head.content_length orelse 0).compare(max) == .gt else false;
-    if (context.options.decompress and body_coming and !too_large) request.readCodings(io) catch |err| return ended(st, io, err);
+    // Also a body that has all come: it is coded as one still to come is.
+    if (context.options.decompress and !st.bodiless and !too_large) request.readCodings(io) catch |err| return ended(st, io, err);
     var response: Response = .init(session.socket, head.method.eql(.head), false, request.headers.getKnown(.@"accept-encoding"));
     response.stream = st;
     defer response.release(io);

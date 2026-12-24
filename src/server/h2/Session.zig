@@ -527,7 +527,7 @@ pub fn startStream(s: *Session, shared: *Shared, id: u31, fields: []const hpack.
     if (shared.conn.stream(id)) |slot| slot.content_length = head.content_length;
     const st = shared.spare.pop() orelse try gpa.create(Stream);
     errdefer gpa.destroy(st);
-    st.* = .{ .session = s, .id = id, .head_buffer = buffer, .fields = kept, .recv_end = end_stream, .content_length = head.content_length, .interface = undefined };
+    st.* = .{ .session = s, .id = id, .head_buffer = buffer, .fields = kept, .recv_end = end_stream, .bodiless = end_stream, .content_length = head.content_length, .interface = undefined };
     // The body reader has what the head left of its buffer, as an HTTP/1.1
     // request's has: a kilobyte or more, by the class asked for, and no
     // more than a taken-over stream's own buffer (`Response.hijack`).
@@ -614,6 +614,8 @@ pub const Stream = struct {
     /// Received data, no more of it than the stream's window.
     recv: Ring = .{},
     recv_end: bool = false,
+    /// The request's head ended its stream: it has no body.
+    bodiless: bool = false,
     /// The length the request's head declared, which the connection holds
     /// its data to.
     content_length: ?u64 = null,

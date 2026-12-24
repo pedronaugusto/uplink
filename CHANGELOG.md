@@ -59,6 +59,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A compressed HTTP/2 request body is decoded whenever it comes. One that had all come before its handler ran was handed over as it was sent, as if it had been decoded.
 - Any span or timeout may be given, `std.Io.Duration.max` included, to an option, a request's `timeout`, `Request.gone` or a wait for something to read: one below zero is zero, one past 584 years is that, and no deadline overflows.
 - A handler that fails partway through a body of no declared length to an HTTP/1.0 client over TCP ends the connection with a reset, with TLS and without: the client's read fails, and the cut body is not read as a whole one.
 - `server.Files` on Windows answers a path that names a device, in any directory and with any extension (`NUL`, `com1.txt`, `a/aux`), with a 404, as it does one with a segment that ends in a dot or a space.
