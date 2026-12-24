@@ -155,7 +155,8 @@ pub fn length(boundary: []const u8, parts: []const Sized) u64 {
 /// The boundary of a `multipart/*` `Content-Type`, or null.
 pub fn boundaryFrom(content_type: []const u8) ?[]const u8 {
     var it = std.mem.splitScalar(u8, content_type, ';');
-    _ = it.next();
+    const media = std.mem.trim(u8, it.next() orelse return null, " \t");
+    if (!std.ascii.startsWithIgnoreCase(media, "multipart/")) return null;
     while (it.next()) |raw| {
         const param = std.mem.trim(u8, raw, " \t");
         if (param.len < "boundary=".len or !std.ascii.eqlIgnoreCase(param[0.."boundary=".len], "boundary=")) continue;
@@ -563,6 +564,8 @@ test "a body is read part by part as it arrives, whatever the pieces it comes in
     }
     try testing.expectEqualStrings("AaB03x", boundaryFrom("multipart/form-data; boundary=\"AaB03x\"").?);
     try expect.equal(null, boundaryFrom("text/plain"));
+    try expect.equal(null, boundaryFrom("application/json; boundary=x"));
+    try testing.expectEqualStrings("x", boundaryFrom("Multipart/Mixed ; boundary=x").?);
 }
 
 test "a part read in small pieces is searched for its end once" {
