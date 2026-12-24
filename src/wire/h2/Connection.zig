@@ -599,7 +599,8 @@ fn headerBlock(c: *Connection, w: *Io.Writer, id: u31) Error!?Event {
     const decoded = c.decoder.decode(c.block[0..c.block_len], c.field_bytes[0..list_limit], c.fields);
     const fields = decoded catch |err| switch (err) {
         error.Compression => return c.connectionError(w, .compression_error),
-        // Too large to keep: the stream is refused, the connection kept.
+        // Too large to keep: the stream goes no further, the connection is
+        // kept.
         error.HeaderListTooLarge, error.TooManyFields => null,
     };
     if (c.passedOver(id)) {
@@ -610,7 +611,9 @@ fn headerBlock(c: *Connection, w: *Io.Writer, id: u31) Error!?Event {
         // Trailers, or a response after its interim ones.
         if (!receives(s.state)) return if (s.state == .closed) c.streamError(w, id, .stream_closed) else c.connectionError(w, .stream_closed);
         if (s.headers_received and c.role == .server and !end_stream) return c.streamError(w, id, .protocol_error);
-        const f = fields orelse return c.streamError(w, id, .refused_stream);
+        // Never `refused_stream`, which says nothing of the stream was
+        // processed: some of it was (RFC 9113 §8.7).
+        const f = fields orelse return c.streamError(w, id, .enhance_your_calm);
         s.headers_received = true;
         // An end that comes in a header block ends the data as one in a
         // DATA frame does: at the length declared (RFC 9113 §8.1.1).
@@ -1069,6 +1072,26 @@ test "a header list past the limit refuses its stream, and the next one's fields
     try expect.equal(@as(usize, 1), got.len);
     try testing.expectEqualStrings("x-last", got[0].name);
     try testing.expectEqualStrings("v", got[0].value);
+}
+
+test "a header list past the limit on a stream under way ends it without saying it was not processed" {
+    var p: Pair = undefined;
+    p.init(.{});
+    const many: [33]hpack.Field = @splat(.{ .name = "x-a", .value = "1" });
+    // A trailer section, and a response.
+    const id = try p.request();
+    try p.client.writeHeaders(&p.sent, id, &many, true, &p.scratch);
+    const events = try p.serve();
+    try expect.equal(ErrorCode.enhance_your_calm, events[1].?.reset_sent.code);
+    p.out.end = 0;
+    const answered = try p.request();
+    _ = try p.serve();
+    try p.server.writeHeaders(&p.out, answered, &many, true, &p.scratch);
+    var back: [64]u8 = undefined;
+    var ignored: Io.Writer = .fixed(&back);
+    var got: [4]?Event = undefined;
+    try expect.equal(@as(usize, 1), try feed(&p.client, &ignored, p.out.buffered(), &got));
+    try expect.equal(ErrorCode.enhance_your_calm, got[0].?.reset_sent.code);
 }
 
 test "a head its scratch has no room for is refused with the connection as it was" {

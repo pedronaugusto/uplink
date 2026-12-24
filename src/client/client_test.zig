@@ -1514,6 +1514,42 @@ test "a request an HTTP/2 server says it did not process goes again, whatever it
     }.inSim, .{});
 }
 
+/// Answers every request with a head of more fields than the client takes;
+/// counts them.
+const ManyFields = struct {
+    var asked: u32 = 0;
+
+    fn on(c: *H2Server.Conn, event: RawH2.h2.Connection.Event) anyerror!bool {
+        if (event != .headers) return true;
+        asked += 1;
+        var head: [300]RawH2.hpack.Field = @splat(.{ .name = "x-one", .value = "1" });
+        head[0] = .{ .name = ":status", .value = "200" };
+        var scratch: [8 << 10]u8 = undefined;
+        try c.proto.writeHeaders(c.w, event.headers.stream, &head, true, &scratch);
+        return true;
+    }
+};
+
+test "a request whose HTTP/2 response has too many fields to take is not sent again" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            const Request = @import("Request.zig");
+            const Case = struct { method: @FieldType(Request, "method"), body: Request.Body = .none };
+            for ([_]Case{ .{ .method = .post, .body = .{ .bytes = "whole" } }, .{ .method = .get } }) |case| {
+                const server = try H2Server.start(testing.allocator, io, .{ .on = ManyFields.on });
+                defer server.stop();
+                ManyFields.asked = 0;
+                var client: Client = .init(testing.allocator, .{ .http2 = .prior_knowledge, .retries = .none });
+                defer client.deinit(io);
+                var url_buf: [64]u8 = undefined;
+                try expect.failure(error.ConnectionFailed, client.send(io, .{ .method = case.method, .url = server.url(&url_buf, "/"), .body = case.body }));
+                try expect.equal(@as(u32, 1), ManyFields.asked);
+            }
+        }
+    }.inSim, .{});
+}
+
 /// Answers every request with a GOAWAY for an error of its own that counts
 /// the request among those it may have processed; counts them.
 const FailedOver = struct {

@@ -16,6 +16,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   had been written to.
 - A request in progress when an HTTP/2 server fails with a GOAWAY that counts it among those the server may have
   processed ends as `error.ConnectionFailed`. It was sent again, up to three times, a `POST` too.
+- A request whose HTTP/2 response has more fields, or longer ones, than the client takes ends as
+  `error.ConnectionFailed`. It was sent again, up to three times, a `POST` too. The server resets a stream whose
+  trailer section is too large with `ENHANCE_YOUR_CALM`, no longer with `REFUSED_STREAM`, which says it did nothing.
 
 ## [0.12.3] - 2026-12-22
 
