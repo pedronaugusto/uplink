@@ -937,11 +937,14 @@ fn single(parts: []const []const u8, splat: usize) ?[]const u8 {
     return only;
 }
 
-/// Close: send a close with `code` and `reason`, then wait for the peer's,
+/// Close: send a close with `code` and `reason`, UTF-8 text cut at the
+/// last whole character of its first 123 bytes, then wait for the peer's,
 /// skipping what comes before it, all within `close_timeout`. Call it while
 /// no other task reads; one that writes a frame meanwhile is waited for, and
 /// where the time ends first is its caller's to stop. A stream that fails ends the close; a cancel
-/// ends it as `error.Canceled`.
+/// ends it as `error.Canceled`. A code no close carries (`wire.ws.Close`'s
+/// `sendable`), as the one a peer that gave none is reported with, goes as
+/// a close with no code or reason.
 pub fn close(c: *Conn, io: Io, code: u16, reason: []const u8) Io.Cancelable!void {
     const until = span.after(Io.Clock.awake.now(io), c.options.close_timeout);
     c.sendClose(io, code, reason, c.options.close_timeout) catch |err| switch (err) {
@@ -988,15 +991,27 @@ fn sendControl(c: *Conn, io: Io, opcode: ws.Opcode, payload: []const u8, limit: 
 fn sendClose(c: *Conn, io: Io, code: u16, reason: []const u8, time: Io.Duration) WriteError!void {
     const limit: span.Patience = .{ .until = span.after(Io.Clock.awake.now(io), time) };
     var payload: [125]u8 = undefined;
-    std.mem.writeInt(u16, payload[0..2], code, .big);
-    const n = @min(reason.len, 123);
-    @memcpy(payload[2..][0..n], reason[0..n]);
+    var len: usize = 0;
+    if (ws.Close.sendable(code)) {
+        std.mem.writeInt(u16, payload[0..2], code, .big);
+        const said = reason[0..wholeWithin(reason, payload.len - 2)];
+        @memcpy(payload[2..][0..said.len], said);
+        len = 2 + said.len;
+    }
     const w = try c.takeTurn(io, limit);
     defer c.turn.post(io);
     if (c.close_sent.swap(.set, .acq_rel) == .set) return error.Closed;
     if (w.broken) |why| return goneFor(why);
-    try c.frame(io, w, .{ .opcode = .close, .len = 2 + n }, payload[0 .. 2 + n]);
+    try c.frame(io, w, .{ .opcode = .close, .len = len }, payload[0..len]);
     c.transport.flushFn(&c.transport, io) catch return c.cutOff(w);
+}
+
+/// How many bytes of `text`, UTF-8, are whole characters within `max`.
+fn wholeWithin(text: []const u8, max: usize) usize {
+    if (text.len <= max) return text.len;
+    var n = max;
+    while (n != 0 and text[n] & 0xc0 == 0x80) n -= 1;
+    return n;
 }
 
 /// Write one frame, masked when this end is a client. Out of memory, none

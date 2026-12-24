@@ -1113,6 +1113,32 @@ test "a message whose destination fails is counted and checked once, and the nex
     try testing.expectEqualStrings("ok", out[0..n]);
 }
 
+test "a close's reason is cut at a whole character, and a code never sent goes as none" {
+    const io = test_io.io();
+    // The 123rd byte is the first half of a character.
+    var reason: [124]u8 = undefined;
+    for (0..reason.len / 2) |i| reason[2 * i ..][0..2].* = "\u{e9}".*;
+    var whole: [2 + 122]u8 = undefined;
+    whole[0..2].* = "\x03\xe8".*;
+    @memcpy(whole[2..], reason[0..122]);
+    const cases = [_]struct { u16, []const u8, []const u8 }{
+        .{ 1000, &reason, &whole },
+        .{ 1000, reason[0..122], &whole },
+        .{ wire.ws.Close.no_status, "", "" },
+        .{ wire.ws.Close.abnormal, "gone", "" },
+    };
+    for (cases) |case| {
+        var frames: Frames = .{ .reader = undefined };
+        const conn = frames.open("");
+        defer conn.deinit();
+        conn.role = .server;
+        try conn.close(io, case[0], case[1]);
+        const sent = frames.writer.buffered();
+        try expect.equalSlices(u8, &.{ 0x88, @intCast(case[2].len) }, sent[0..2]);
+        try expect.equalSlices(u8, case[2], sent[2..]);
+    }
+}
+
 test "a whole message too long for its limit leaves the connection reading the next" {
     const io = test_io.io();
     var bytes: [2 + 100 + 4]u8 = undefined;
