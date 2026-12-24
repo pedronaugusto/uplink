@@ -1,7 +1,7 @@
 //! uplink: HTTP for Zig. A client with keep-alive and per-route limits,
 //! HTTP/2 multiplexed, proxies of every common kind, TLS with client
-//! certificates, timeouts and deadlines that need no task per connection,
-//! redirects, retries, cookies, authentication, decompression and its own
+//! certificates, timeouts and deadlines, kept in the kernel on reactor's
+//! runtime, redirects, retries, cookies, authentication, decompression and its own
 //! DNS when asked; a server with routing, files and compression; WebSocket
 //! on both; a reverse proxy; and the codecs they are built from.
 

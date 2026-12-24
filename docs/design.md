@@ -102,8 +102,10 @@ the lock, and say so where they are declared.
   longer promises `io.async` runs beside its caller, so a wait on it can be a
   wait on nothing. Work another task waits on is started with `io.concurrent`
   or done inline.
-- **No task per connection.** Deadlines, idle expiry and waiting use at most one
-  task per client, and none on a reactor runtime, where the kernel keeps them.
+- **No task per client connection.** An idle one has none, on any `Io`: idle
+  expiry is judged when a connection is taken or kept, and a wait is its
+  caller's. An operation with a deadline costs none on a reactor runtime, where
+  the kernel keeps it, and one while it lasts on any other `Io`.
 - **A warm exchange allocates nothing.** On a kept HTTP/1.1 connection,
   cookies and a kept answer to a challenge included, a small exchange takes
   buffers from the client's pool, writes with one `writev`, reads once and
@@ -252,10 +254,9 @@ the lock, and say so where they are declared.
   read of its body, retries and redirects included. The nearest deadline of an
   operation goes to reactor's `Deadlines` with the operation. On a reactor
   runtime it is the kernel's: the operation ends at its deadline and no task
-  watches. On any other `Io` it is an atomic store on the connection, and one
-  task per client shuts the socket of one that is past it; the task ticks at a
-  tenth of the shortest timeout while anything is armed and parks otherwise, so
-  an idle client costs no wakeups. Either way an operation with no deadline
+  watches. On any other `Io` the operation runs in a task of its own, raced
+  against its deadline and canceled by it, so an idle client costs no task and
+  no wakeups. Either way an operation with no deadline
   reads no clock.
 - **Why a task on other `Io`s.** Zig 0.17's `Io.Threaded` cannot bound a socket
   operation everywhere: on Windows a timed read or write is refused, on POSIX
@@ -264,9 +265,10 @@ the lock, and say so where they are declared.
   not implemented on any system. reactor's connect keeps its timeout in the
   kernel on a runtime and, on any other `Io`, abandons the attempt by canceling
   the task it runs on.
-- **Without a task to spare nothing runs unbounded**: reads and writes are
-  bounded by `Io.operateTimeout` where the `Io` can, and refused with
-  `ConcurrencyUnavailable` where it cannot; a lookup, a service binding's
+- **Without a task to spare nothing runs unbounded**: a socket's reads and
+  writes are bounded on the calling thread, by `Io.operateTimeout` where the
+  `Io` can and by reactor where it cannot; a pipe's the `Io` cannot bound are
+  refused with `ConcurrencyUnavailable`; a lookup, a service binding's
   lookup and a Unix socket's connect, which only a task can bound, are
   refused so too, and so is a connect with a timeout.
 - **An answer ends the body it did not wait for** (RFC 9112 §9.5, RFC 9113
@@ -345,7 +347,8 @@ the lock, and say so where they are declared.
   address) is asked of `socketStream()`, and a pipe goes without. reactor
   opens the pipe overlapped and keeps its deadlines on its runtime; on any
   other `Io` an operation runs in a task its deadline ends, and with no task
-  to spare it is refused with `ConcurrencyUnavailable`, as a socket's is.
+  to spare it is refused with `ConcurrencyUnavailable`.
+
 ### Policy
 
 - **Redirects are followed, up to ten, and the default is the safe one.**

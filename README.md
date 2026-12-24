@@ -6,7 +6,7 @@ redirects, tries failed requests again where that is safe, answers servers'
 and proxies' challenges, keeps cookies, and goes through HTTP, HTTPS and SOCKS
 proxies with TLS to the server inside the tunnel. It presents client
 certificates, keeps connect, handshake, activity, low-speed and per-request
-deadlines without a task per connection, races a name's addresses by Happy
+deadlines, in the kernel on an evented runtime, races a name's addresses by Happy
 Eyeballs, sends a host in Unicode as IDNA's ASCII form, and decodes gzip, deflate, zstd and Brotli bodies with
 [warp](https://github.com/pedronaugusto/warp), every checksum they carry verified. The
 server reads requests strictly, pipelined ones in order, keeps every wait to a
@@ -204,17 +204,16 @@ that moves too little over a window while a request waits on it. A request's
 own `timeout` covers everything from waiting for a connection to the last
 read of its body, retries and redirects included. The deadlines are
 reactor's. On its runtime each socket operation carries its deadline into the
-kernel and no task watches. On any other `Io` a connection stores its
-operation's nearest deadline in an atomic, and one task per client shuts the
-socket of an operation past it; the task ticks at a tenth of the shortest
-timeout while operations are armed and parks when none are, so an idle
-client costs no wakeups. Either way an operation with no deadline reads no
-clock. `Io.Threaded` needs the task because it cannot bound a socket
+kernel and no task watches. On any other `Io` an operation with a deadline
+runs in a task of its own, which the deadline cancels, so an idle client
+costs no task and no wakeups. Either way an operation with no deadline reads
+no clock. `Io.Threaded` needs the task because it cannot bound a socket
 operation by itself: on Windows it refuses a timed socket read, on POSIX a
 timed write waits only for the socket to take bytes, and its connect timeout
-is not implemented anywhere. With no task to spare, reads and writes are
-bounded by `Io.operateTimeout` where the `Io` can and refused with
-`ConcurrencyUnavailable` where it cannot, as a lookup and a connect are.
+is not implemented anywhere. With no task to spare a socket's reads and
+writes are bounded on the calling thread. What only a task can bound, a
+connect, a lookup, or a named pipe's read, is refused with
+`ConcurrencyUnavailable`, and nothing runs unbounded.
 
 **Names.** A name is looked up through a `Resolver`: the system's by default,
 or `Resolver.Static` for chosen names, as a pinned address does, and a
@@ -442,10 +441,9 @@ when asked, set before a client's connect, and SO_NOSIGPIPE where the system
 has it. A refused option is returned by name, never passed over. `Dial`
 also takes a local address (only the name's addresses of its family are
 then tried) and an interface. On
-Windows, with no task to spare, a read timeout cannot be kept: `Io.Threaded`
-refuses a timed socket read there, and the read is refused with
-`ConcurrencyUnavailable`. For the same reason a request with `expect_continue`
-sends its body there at once instead of waiting for the go-ahead. On
+Windows `Io.Threaded` refuses a timed socket read, so there a request with
+`expect_continue` sends its body at once instead of waiting for the go-ahead,
+and a WebSocket's `ping_interval` is refused with `ConcurrencyUnavailable`. On
 reactor's runtime both are kept on every system.
 
 ## Built with

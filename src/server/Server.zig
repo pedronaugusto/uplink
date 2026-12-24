@@ -14,8 +14,8 @@
 //! Every wait has a limit (`Timeouts`): the whole of a request's head
 //! (slowloris), the time between requests, each read and write while a
 //! request is answered, the TLS handshake. Like the client's, they are kept
-//! by reactor's deadlines, in the kernel on a reactor runtime and by one
-//! task on any other `Io`, never a task per connection.
+//! by reactor's deadlines, in the kernel on a reactor runtime and on any
+//! other `Io` by running the operation in a task that the deadline cancels.
 //!
 //! The grammar is strict, as a server's must be: a bare LF or a folded
 //! field is a 400, a request with both `Transfer-Encoding` and

@@ -706,12 +706,6 @@ test "with no task to spare, reads are bounded by the Io where it can" {
             var client: Client = .init(testing.allocator, .{ .timeouts = .{ .activity = .fromMilliseconds(100) } });
             defer client.deinit(io);
             var buf: [64]u8 = undefined;
-            if (builtin.target.os.tag == .windows) {
-                // Zig 0.17's Threaded refuses a timed socket read on Windows: the
-                // request would wait for ever, so it is not sent; the refusal is
-                // proved by the transport's own test.
-                return error.SkipZigTest;
-            }
             try expect.failure(error.TimedOut, client.send(io, .{ .url = server.url(&buf, "/") }));
         }
     }.inSim, .{});
