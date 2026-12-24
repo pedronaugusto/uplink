@@ -17,6 +17,8 @@ const Response = @import("Response.zig");
 const url_mod = @import("uplink.wire").url;
 const Held = @import("uplink.wire").cache.Kind;
 const Server = @import("../testing/Server.zig");
+const policy = @import("policy.zig");
+const Diagnostics = @import("../transport/Diagnostics.zig");
 
 /// The stores every exchange below runs over.
 const Kind = enum { memory, disk };
@@ -834,6 +836,22 @@ fn onlyIfCached(kind: Kind) !void {
     var buf: [64]u8 = undefined;
     try expectGot(try get(&f, io, server.url(&buf, "/none"), &.{.{ .name = "Cache-Control", .value = "only-if-cached" }}), 504, .synthesized, "");
     try expect.equal(@as(u64, 0), server.requests.load(.monotonic).raw());
+}
+
+test "the cache's own 504 is not tried again, whatever the retries cover" {
+    const io = test_io.io();
+    var f: Fixture = undefined;
+    try f.init(io, .memory);
+    defer f.deinit(io);
+    f.client.shared.options.retries = .{ .statuses = policy.Retries.transient, .base = .fromMilliseconds(1) };
+    var diagnostics: Diagnostics = .{};
+    const got = try ask(&f.client, io, .{
+        .url = "http://127.0.0.1:9/none",
+        .headers = &.{.{ .name = "Cache-Control", .value = "only-if-cached" }},
+        .diagnostics = &diagnostics,
+    });
+    try expectGot(got, 504, .synthesized, "");
+    try expect.equal(0, diagnostics.retries);
 }
 
 /// An origin that answers once, then fails.

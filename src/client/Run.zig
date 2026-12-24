@@ -999,7 +999,11 @@ fn judge(run: *Run, io: Io, response: *Response) Error!Next {
         response.readForStore(io);
         return .again;
     }
-    return run.retryStatus(io, response);
+    return switch (response.cache) {
+        .none, .miss => run.retryStatus(io, response),
+        // The cache would say the same again, and no server was at fault.
+        .hit, .stale, .revalidated, .synthesized => .done,
+    };
 }
 
 /// A 407 from an HTTP proxy the request went to whole: answered, and the

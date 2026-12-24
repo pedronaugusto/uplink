@@ -100,6 +100,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A `GET` with an `Upgrade` field goes to the server whatever the client's cache holds, so a WebSocket opens at a URL whose page is stored, also through a `ReverseProxy`. It was answered with the page.
 - The client's cache keeps one entry for a resource, whatever fragment its URL is asked with and however its host is spelt. A `POST` to a URL left what was stored for the same URL with a `#fragment`, or without its closing `/`, to be served on.
 - A redirect the client follows is stored with its body, where its fields allow it and the body ends within the pool's `drain`. Only one without a body was, and any other was asked for again each time.
+- The 504 a client's cache makes for `only-if-cached`, as any response from the cache, is given at once where `Retries.statuses` covers it. It came after every backoff.
 
 ## [0.12.3] - 2026-12-22
 
