@@ -419,8 +419,9 @@ pub const Stream = struct {
     status: ?u10 = null,
     head_buffer: BufferPool.Buffer = &.{},
     fields: []const Field = &.{},
-    /// Interim heads seen and dropped.
-    interim: u8 = 0,
+    /// A 100 came: the server waits for the body. Other interim heads are
+    /// dropped.
+    go_ahead: bool = false,
     /// A frame of the response came, taken or refused.
     heard: bool = false,
     /// Received data, no more of it than the window.
@@ -822,12 +823,13 @@ pub fn heard(h: *H2, io: Io, st: *const Stream) bool {
 }
 
 /// Wait until `deadline` for a word on a request that asked
-/// `Expect: 100-continue`: an interim head, or the final one, which then
-/// is the answer. Nothing coming in time is no error.
+/// `Expect: 100-continue`: a 100, or the final head, which then is the
+/// answer. Nothing coming in time, or no more than another interim head, is
+/// no error.
 pub fn awaitInterim(h: *H2, io: Io, st: *Stream, deadline: Io.Timestamp) Error!void {
     var held = h.shared.acquire(io) catch return error.Canceled;
     defer letGo(io, &held);
-    while (st.status == null and st.interim == 0) {
+    while (st.status == null and !st.go_ahead) {
         try h.failed(st, held.value());
         h.pump(io, &held, .frame, st, .by(deadline)) catch |err| switch (err) {
             error.TimedOut => return,
@@ -995,7 +997,7 @@ fn dispatch(h: *H2, io: Io, shared: *Shared, event: h2.Connection.Event) Allocat
                 if (head.status / 100 == 1) {
                     h.ctx.buffers.release(io, buffer);
                     if (hd.end_stream) return malformed(shared, st);
-                    st.interim +|= 1;
+                    st.go_ahead = st.go_ahead or head.status == 100;
                     return;
                 }
                 const has_body = st.expects_body and head.status != 204 and head.status != 304;

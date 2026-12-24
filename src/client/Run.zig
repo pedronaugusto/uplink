@@ -716,30 +716,35 @@ fn fromStream(run: *const Run, io: Io, h: *H2, st: *H2.Stream) error{OutOfMemory
 }
 
 /// After a head that asked `Expect: 100-continue`: wait for the server's
-/// word. Null to send the body — a 100 came, or nothing came in time;
-/// else the server's final answer, sent before the body, which then is
-/// never sent and the connection never reused.
+/// word. Null to send the body — a 100 came, or no answer came in time,
+/// whatever other interim head did; else the server's final answer, sent
+/// before the body, which then is never sent and the connection never
+/// reused.
 pub fn awaitContinue(run: *Run, io: Io, conn: *Connection) Error!?Response {
-    if (!try conn.readable(io, span.within(run.shared.options.expect_continue_timeout))) return null;
-    var interim = try run.receive(io, conn, true);
-    if (interim.status == .@"continue") {
+    const until = span.after(Io.Clock.awake.now(io), run.shared.options.expect_continue_timeout);
+    while (try conn.readable(io, .{ .deadline = .{ .raw = until, .clock = .awake } })) {
+        var answer = try run.receive(io, conn, true);
+        if (@backingInt(answer.status) / 100 != 1 or answer.status == .switching_protocols) {
+            answer.keep_alive = false;
+            return answer;
+        }
         // The head is given back and nothing else: the connection stays with
         // the request that waits on it.
-        aegis.assert.invariant(interim.decoder == null, "interim.decoder == null");
-        run.shared.context.buffers.release(io, interim.head_buffer);
-        return null;
+        aegis.assert.invariant(answer.decoder == null, "answer.decoder == null");
+        run.shared.context.buffers.release(io, answer.head_buffer);
+        if (answer.status == .@"continue") return null;
     }
-    interim.keep_alive = false;
-    return interim;
+    return null;
 }
 
 /// Read the response's head, telling the observer the request went and
-/// how long its answer took; `want_continue` reads the go-ahead a request
-/// waits for before its body, which is not yet the request sent.
-pub fn receive(run: *Run, io: Io, conn: *Connection, want_continue: bool) Error!Response {
+/// how long its answer took; `want_interim` reads what comes to a request
+/// that waits for a go-ahead before its body, which is not yet the request
+/// sent.
+pub fn receive(run: *Run, io: Io, conn: *Connection, want_interim: bool) Error!Response {
     const c = run.shared;
     if (c.context.observer) |o| {
-        if (!want_continue) o.emit(.{ .sent = .{ .method = run.method.name, .url = run.url_text } });
+        if (!want_interim) o.emit(.{ .sent = .{ .method = run.method.name, .url = run.url_text } });
         run.sent_at = Io.Clock.awake.now(io);
     }
     const response = try receiveResponse(io, &c.context, &c.pool, conn, .{
@@ -748,7 +753,7 @@ pub fn receive(run: *Run, io: Io, conn: *Connection, want_continue: bool) Error!
         .decompress = run.decodes(),
         .diagnostics = run.diagnostics(),
         .progress = &run.progress,
-        .want_continue = want_continue,
+        .want_interim = want_interim,
     });
     if (c.context.observer) |o| o.emit(.{ .head = .{ .status = @backingInt(response.status), .wait = span.since(io, run.sent_at.?) } });
     return response;
@@ -762,7 +767,7 @@ fn receiveResponse(io: Io, ctx: *Context, pool: *Pool, conn: *Connection, option
         var head = try receiving.receiveHead(io, ctx, conn, options);
         errdefer ctx.buffers.release(io, head.buffer);
         const code = @backingInt(head.head.status);
-        if (code / 100 == 1 and code != 101 and !(code == 100 and options.want_continue)) {
+        if (code / 100 == 1 and code != 101 and !options.want_interim) {
             ctx.buffers.release(io, head.buffer);
             continue;
         }

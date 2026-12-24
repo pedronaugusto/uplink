@@ -103,6 +103,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A redirect the client follows is stored with its body, where its fields allow it and the body ends within the pool's `drain`. Only one without a body was, and any other was asked for again each time.
 - The 504 a client's cache makes for `only-if-cached`, as any response from the cache, is given at once where `Retries.statuses` covers it. It came after every backoff.
 - `Client.begin` refuses a request with a `protocol` as `Client.send` does, with `error.ExtendedConnectUnsupported` and nothing sent, on an HTTP/1.1 connection and to an HTTP/2 server whose settings take none. It sent the `CONNECT`.
+- A request that waits for `100 Continue` sends its body once `expect_continue_timeout` is over, whatever other interim answer came, a `103 Early Hints` or a `102`. Over HTTP/1.1 it waited for the 100 without end; over HTTP/2 it sent the body at the 103.
 
 ## [0.12.3] - 2026-12-22
 

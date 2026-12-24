@@ -43,9 +43,9 @@ pub const ReceiveOptions = struct {
     diagnostics: ?*Diagnostics,
     /// Set once a byte of the response has arrived.
     progress: *bool,
-    /// Return a `100 Continue` rather than skipping it: the request waits
-    /// for one before its body.
-    want_continue: bool = false,
+    /// Return an interim response rather than skipping it: the request
+    /// waits for a `100 Continue` before its body.
+    want_interim: bool = false,
 };
 
 /// The decoder for a body whose codings are all gzip, deflate, zstd or

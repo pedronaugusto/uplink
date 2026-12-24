@@ -649,13 +649,13 @@ test "Expect: 100-continue sends the body on the go-ahead, or never when refused
             const gpa = testing.allocator;
             const io = test_io.io();
             var buf: [64]u8 = undefined;
-            for ([_]Server.Expect{ .go_ahead, .ignore, .refuse }) |expectation| {
+            for ([_]Server.Expect{ .go_ahead, .ignore, .hints, .refuse }) |expectation| {
                 // Windows' Io cannot wait a bounded time on a socket: the body goes
                 // at once, into a connection the server may have closed.
                 if (expectation == .refuse and builtin.target.os.tag == .windows) continue;
                 const server = try Server.start(gpa, io, .{ .answer = redirecting, .expect = expectation });
                 defer server.stop();
-                var client: Client = .init(gpa, .{ .expect_continue_timeout = .fromMilliseconds(50) });
+                var client: Client = .init(gpa, .{ .expect_continue_timeout = .fromMilliseconds(50), .timeouts = .{ .activity = .fromSeconds(5) } });
                 defer client.deinit(io);
                 var response = try client.send(io, .{ .method = .put, .url = server.url(&buf, "/echo"), .body = .{ .bytes = "payload" }, .expect_continue = true });
                 defer response.deinit(io);

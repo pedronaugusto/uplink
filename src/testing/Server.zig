@@ -42,6 +42,8 @@ pub const Expect = enum {
     ignore,
     /// Send `100 Continue`, then read the body.
     go_ahead,
+    /// Send `103 Early Hints`, then read the body when it comes.
+    hints,
     /// Answer `417 Expectation Failed` and close, the body never read.
     refuse,
 };
@@ -162,6 +164,10 @@ fn handle(s: *Server, stream: Io.net.Stream) void {
             .ignore => {},
             .go_ahead => {
                 w.interface.writeAll("HTTP/1.1 100 Continue\r\n\r\n") catch return;
+                w.interface.flush() catch return;
+            },
+            .hints => {
+                w.interface.writeAll("HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n") catch return;
                 w.interface.flush() catch return;
             },
             .refuse => {
