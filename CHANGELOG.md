@@ -60,8 +60,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Over HTTP/2 a body is handed to the caller's writer with the connection's lock let go, on the client and on the server. A handler that writes the request's body into its own response as it reads it finishes, where it waited for ever, and a reader whose writer is slow holds up no other stream of the connection.
 - An HTTP/2 connection that no request uses is closed once it is past `Pool.Options.idle_timeout`, also when requests keep going to another connection. It stayed open until the client was freed.
 - An HTTP/2 connection that no request uses counts against `Pool.Options.max_idle`, and the connection idle longest is closed for a new one, whichever protocol it speaks. A client of many HTTP/2 servers kept one connection to each until its `idle_timeout`, however many there were, and with `.max_idle = 0` too.
-### Fixed
-
 - A shared `Cache` stores no response whose `Cache-Control` says `private`, whether it names fields (`private="Set-Cookie"`)
   or not, and takes nothing of such a 304 into a stored one. One that named fields was stored whole and served to others,
   those fields with it.

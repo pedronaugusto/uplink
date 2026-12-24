@@ -1070,7 +1070,7 @@ test "a canceled serve returns once its accept loop has stopped, though shutdown
             const io = test_io.io();
             var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
             defer listener.deinit(io);
-            var server: Server = .init(testing.allocator, .{}, .of(hello));
+            var server: Server = .init(testing.allocator, .of(hello), .{});
             defer server.deinit(io);
             var serving = io.concurrent(Server.serve, .{ &server, io, &listener }) catch return error.SkipZigTest;
             // serve ends with its cancel; what the test checks is when
@@ -3520,7 +3520,7 @@ test "with no task to spare an HTTP/2 connection ends when its handler ends with
                 try client.over(stream, .{});
                 defer client.close();
                 const accepted = try listener.accept(base);
-                var server: Server = .init(testing.allocator, .{ .h2c = .only }, .of(canceling));
+                var server: Server = .init(testing.allocator, .of(canceling), .{ .h2c = .only });
                 defer server.deinit(base);
                 var serving = base.concurrent(Server.serveConnection, .{ &server, seamed.over(serial.io()), accepted }) catch return error.SkipZigTest;
                 defer serving.cancel(base);

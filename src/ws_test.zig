@@ -823,17 +823,17 @@ test "with no memory to decompress a message, the connection closes, or skips it
         conn.gpa = failing.allocator();
         conn.deflate = .{};
         starve(&failing, true);
-        try expect.failure(error.OutOfMemory, conn.readMessage(io, gpa, .limited(64)));
+        try expect.failure(error.OutOfMemory, conn.readMessage(gpa, io, .limited(64)));
         if (closing) {
             try conn.close(io, wire.ws.Close.normal, "");
             continue;
         }
-        try expect.failure(error.OutOfMemory, conn.readMessage(io, gpa, .limited(64)));
+        try expect.failure(error.OutOfMemory, conn.readMessage(gpa, io, .limited(64)));
         starve(&failing, false);
         for ([_][]const u8{ "Hello", "hi" }) |want| {
-            _, const got = (try conn.readMessage(io, gpa, .limited(64))).?;
-            defer gpa.free(got);
-            try testing.expectEqualStrings(want, got);
+            const got = (try conn.readMessage(gpa, io, .limited(64))).?;
+            defer gpa.free(got.bytes);
+            try testing.expectEqualStrings(want, got.bytes);
         }
     }
 }

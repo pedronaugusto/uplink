@@ -199,7 +199,7 @@ fn ended(st: *Stream, io: Io, err: anyerror) void {
     session.socket.noteCanceled();
     var held = session.shared.acquireUncancelable(io);
     defer held.deinit(io);
-    held.value().closed = true;
+    session.hangUp(held.value());
 }
 
 /// Answer the request on `st` with the handler, then forget the stream.
