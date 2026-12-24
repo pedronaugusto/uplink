@@ -1,6 +1,7 @@
 # uplink design
 
-uplink is an HTTP/1.1 client and server with the codecs they are built from. This page says
+uplink is an HTTP client and server, HTTP/1.1, HTTP/2 and WebSocket, with the
+codecs they are built from. This page says
 how it is put together and why: the layers, who owns which state, what always
 holds, and the decisions that shaped it. The README says what it does and how
 to use it.
@@ -8,6 +9,8 @@ to use it.
 ## Layers
 
 ```
+ ws         WebSocket over what a client or a server hands over; ReverseProxy,
+            a server's handler over a client
  server     Server, its connections, Request, Response, Handler; Router and the
             comptime routes; Files
  client     Client, Request, Response, Outgoing; the policy: redirects, retries,
@@ -15,17 +18,20 @@ to use it.
  pool       which connection serves which exchange: idle sets, route limits, waiters
  coding     warp's decoders and encoders, a body's codings undone or applied
  transport  one connection: TCP, then TLS to a proxy, a CONNECT or SOCKS tunnel,
-            TLS to the server; deadlines; the buffers connections borrow; a
-            body as its framing delimits it; a head gathered from a socket
- net        names and sockets: lookup, resolvers, Happy Eyeballs, socket options
+            TLS to the server; HTTP/2 connections shared by requests; the
+            buffers connections borrow; a body as its framing delimits it; a
+            head gathered from a socket
+ net        names and sockets: lookup, resolvers, DNS, Happy Eyeballs, socket
+            options, an operation and its deadline
  tls        how connections use cloak's TLS: client options, what an alert says
             about a client certificate, the shape of the buffers
- wire       sans-I/O codecs: HTTP/1.1 heads and bodies, fields, dates, cookies,
-            auth challenges, SOCKS, SSE, form, multipart, URLs
+ wire       sans-I/O codecs: HTTP/1.1 heads and bodies, HTTP/2 and HPACK,
+            WebSocket frames, fields, dates, ranges, cookies, cache rules, auth
+            challenges, SigV4, netrc, DNS, SOCKS, SSE, form, multipart, URLs
 ```
 
 Each layer imports only the ones below it. `wire` imports `std` and aegis;
-`tls` imports `std` and cloak, the family's TLS; `net` and `transport` import
+`tls` imports `std` and cloak, the TLS engine; `net` and `transport` import
 reactor, the evented `std.Io`, for the sockets' deadlines, name lookup and
 connecting. `net` and `tls` are siblings: neither knows the other. The rule is not a
 convention: `ci/layers.zig` gives every production source one place in an
@@ -76,15 +82,15 @@ because a module's tests run only from the build that has it as root.
 | A socket, its layers, its buffers while busy | `transport.Connection`, held by an exchange while busy and by the pool while idle |
 | Which connection serves which request; idle sets; per-route counts and waiters | `pool.Pool`, and nothing else |
 | The I/O buffers connections and exchanges borrow | `transport.BufferPool` |
-| Read and write deadlines | reactor's `net.Deadlines`, held by `transport.Context`: a connection hands it each operation's nearest deadline |
+| Read and write deadlines | `net.Timed`, one for each socket, over reactor's `net.Deadlines`: a connection hands it each operation's nearest deadline |
 | The proxies, and their answers to challenges | `transport.Context` (the proxies), `transport.ProxyAuth` (one answer per proxy, shared by its connections) |
 | Answers to servers' 401s | `client.OriginAuth`: per origin, counted by the requests using them, told to `Credentials` once |
 | Trusted authorities | cloak's `Trust.Snapshot`, immutable and shared between clients; the system's one is `transport.Context.SystemTrust`'s |
 | Cookies | `CookieJar`, the caller's, shareable between clients |
 | Name answers | `net.Resolver.Cache` (a client's own) around the caller's or the system's resolver |
-| Body framing state | the exchange's `client.Body` |
+| Body framing state | the exchange's `transport.Body` |
 | Everything a request of one client shares | `client.Shared` |
-| What a server's connections share: options, buffers, encoders, deadlines, counters, the live list | `server.Context` |
+| What a server's connections share: options, buffers, encoders, counters, the live list | `server.Context` |
 | One served connection's socket, TLS session and wait | `server.Socket` |
 | The patterns and their tree | `server.Router` |
 
@@ -154,7 +160,7 @@ the lock, and say so where they are declared.
 
 ### URIs
 
-- **`wire.uri` is the family's one strict URI recognizer**: RFC 3986's generic
+- **`wire.uri` is the strict URI recognizer**: RFC 3986's generic
   syntax with every component's grammar (IPv6 in all its forms, IPvFuture,
   IPv4 dec-octets) and RFC 3987's IRIs (`ucschar` everywhere, `iprivate` in
   the query). It is sans-I/O, allocates nothing, and reads nothing past its
@@ -204,8 +210,8 @@ the lock, and say so where they are declared.
   TLS the bytes may be a ticket or a close, and only the session can tell: each
   session takes in the records that came (`Session.takeArrived`), a proxy's
   before the target's and a tunnel's stream before both, and the connection is
-  used when none closed and nothing is there to read. On Windows the look is a
-  read through the `Io` that does not wait. The old way, noticing a stale
+  used when none closed and nothing is there to read. On Windows the look asks
+  the system whether the socket has something, without waiting, and reads it. The old way, noticing a stale
   connection at the write and sending again, misses the streaming `begin`, and
   costs a failed write; the look is the fast path and a single resend stays for
   the race between the look and the write, which every HTTP client has, allowed
@@ -236,13 +242,23 @@ the lock, and say so where they are declared.
   body reader share one buffer, and a decoder with its window another. The
   pool keeps a bounded number of each size, threaded through the free buffers
   themselves.
-- **`Pool.Kind` is a union** with one arm, HTTP/1.1; the pool's rules (routes,
-  limits, waiters) do not depend on the protocol. `wire.Version` names `h2` and
-  `h3` so that a `switch` over it is exhaustive.
+- **`Pool.Kind` is a union** of an HTTP/1.1 connection, held by one exchange at
+  a time, and an HTTP/2 one, shared; routes, limits and waiters are the same for
+  both. `wire.Version` names `h3` too, so that a `switch` over it is exhaustive.
 - **Layers on a connection are what the route needs, in order**: TLS to an
   `https` proxy, a `CONNECT` tunnel or a SOCKS negotiation, TLS to the server.
   A request to an `http` server through an HTTP proxy goes in absolute form
   instead. SOCKS4 refuses an IPv6 host; 4a and 5h leave resolving to the proxy.
+- **A tunnel over HTTP/2 is one stream on a proxy connection of its own**
+  (`Proxy.http2`, `transport.H2Tunnel`; RFC 9113 §8.5). The target's connection
+  runs over the stream as another's over a socket, owns the proxy connection
+  under it, and closes both. Sharing one proxy connection between tunnels would
+  tie routes that know nothing of each other to one window and one failure. A
+  proxy that does not speak HTTP/2 is refused (`ProxyProtocolError`) and not
+  asked again over HTTP/1.1: a caller who asked for it gets it or hears why not.
+  A 407 is answered on a new connection, twice at the most, the second for a
+  Digest nonce gone stale. An `http` target still goes in absolute form over
+  HTTP/1.1, which needs no tunnel.
 
 ### Time
 
@@ -326,7 +342,9 @@ the lock, and say so where they are declared.
 - **Resolvers stack.** A `Resolver` is a context and a function; `Static`
   answers chosen names, as a pinned address does, and passes the rest on;
   `Cache` keeps answers for a minute and wraps another. A client keeps a cache by
-  default.
+  default. The time is the cache's option, the same for every name: the records'
+  own are not carried through the `Resolver`, whose system lookup has none to
+  tell.
 - **A socket's options are reactor's** (`reactor.net.SocketOptions`): the
   client's are set before its connect (`Dial.socket`), where the buffers fix
   the window scale; a server's on each accepted socket (`setOptions`).
@@ -390,6 +408,38 @@ the lock, and say so where they are declared.
   suffix list is a seam (`Options.public_suffix`), not a table in the package;
   without one a cookie for a domain of one label is refused.
 
+### The cache
+
+- **The cache sits in the run** (`client/Cache.zig`, RFC 9111): each hop of a
+  request asks it, so a redirect's 301 is cached as its target is. A response
+  goes into the store as the caller reads it, content-coded as it came (one
+  decoder for the network and the store), and is kept only when its body ended
+  whole. A store that fails costs the cache, never the request
+  (`cache_failed`). No ranges: a 206 is not stored, nor a 304, 412 or 416,
+  which answer the condition or range of one request. What `Vary` names, and
+  whether a shared cache may keep an answer to credentials, is judged by the
+  request as sent: the caller's fields, and the client's own (the origin's
+  answer, the jar's cookies, a `Prepare` hook's). A store keeps a digest where
+  the value is a credential.
+- **A store on disk is one file per variant** (`client/CacheDisk.zig`): named by
+  the key's hash and the `Vary` values' hash, a header with the times and
+  lengths, the key, the values, the head, the body as it came and a trailer
+  with the body's length. airlock writes it under a temp name and renames it
+  over the variant it replaces, the directory synced after (`Options.level`),
+  so a crash leaves the old variant or the whole new one. A 304 changes a
+  variant's head and times and nothing else, so they go in a small head file
+  beside it and its body is not written again. That file names its variant by a
+  digest and ends with one of its own bytes: a torn or stray one is passed over
+  and the variant's own head stands, so it is written without a sync. Evicting
+  syncs nothing either: a file that comes back is counted at the next `open`.
+  The index (sizes,
+  least recently used order) is held in memory and rebuilt from the
+  directory's names at `open`, newest first by write time; a crash's temps go
+  then. What a file says is read once, at one boundary (`Framing.parse`), and
+  a file that is not a variant of the key asked for is never served: the
+  lookup fails by name and the file goes. A holder reads its body from the
+  file it opened, so an eviction or a replacement leaves it readable.
+
 ### The server
 
 - **The server is a DAG of its own.** `Context` holds what connections share
@@ -399,8 +449,9 @@ the lock, and say so where they are declared.
   `Server` accepts. Nothing imports upward, so the response cannot reach the
   accept loop and the context cannot reach a handler.
 - **One way to time an operation.** The client's connections and the
-  server's share `transport.Timed`: an operation and its deadline, kept by
-  reactor's `Deadlines` or the `Io`'s own timeout, or counted as unkept.
+  server's share `net.Timed`: an operation and its deadline, kept by reactor's
+  `Deadlines` or the `Io`'s own timeout, or refused. It lives in `net`, since a
+  deadline is a socket's concern and the DNS stub needs it too.
   Each side only decides which deadline: the client the nearest of its
   limits, the server the wait it is in (handshake, idle, head, answer).
 - **One way to read a head.** `transport.Head` gathers a head into a pooled
@@ -430,7 +481,11 @@ the lock, and say so where they are declared.
   server shuts its sending side and reads and drops what the client still
   sends until the client ends its side or `timeouts.linger` runs out: closed
   with bytes unread, a socket is reset, and a reset can reach the client
-  before the server's last bytes do (on Windows it always takes them).
+  before the server's last bytes do (on Windows it always takes them). An idle
+  connection past its time ends so too, where the `Io` can wait a bounded time
+  for the next request and leave the socket as it was when none comes: a
+  deadline that fired would end it with a reset, which on Windows took the last
+  response along.
 - **Shutdown knows which connections are idle.** The live list marks a
   connection idle under its lock while it waits for a request; `shutdown`
   ends those sockets at once and gives the rest their grace.
@@ -513,7 +568,7 @@ the lock, and say so where they are declared.
 
 ### Reverse proxy
 
-- **A handler above both, as `ws` is.** `proxy.Proxy` is a server
+- **A handler above both, as `ws` is.** `ReverseProxy` is a server
   `Handler` that sends each request on through a `Client` and writes back
   what came; neither knows it. Go's `httputil.ReverseProxy` is the model,
   without what Go keeps for compatibility (`Director`, `X-Forwarded-*`).
@@ -550,8 +605,9 @@ the lock, and say so where they are declared.
   URL and fields instead.
 - **The client is the caller's, and keeps nothing of its own.** A cookie
   jar would add cookies to requests that came without, and credentials
-  would answer the upstream's 401s for someone else: `Proxy.init` refuses
-  a client with either. A cache is the caller's choice.
+  would answer the upstream's 401s for someone else, and a `User-Agent` of
+  its own would name it where the request named none: `ReverseProxy.init`
+  refuses a client with any of them. A cache is the caller's choice.
 - **An upgrade passes through.** A request asking an HTTP/1.1 connection
   to switch is sent with its `Upgrade` (never `h2c`, the hop's own); the
   upstream's 101 to the same protocol is the client's 101, and each
@@ -741,13 +797,17 @@ point. The shape is in the README; what the design depends on is:
 - **Time is moved by the test.** Timeouts, the delay between attempts and the
   stepped clock a certificate is checked at all run on shakedown's `Clock`.
 - **Concurrency is varied.** Every timeout runs with a task to spare and
-  without. The whole suite runs twice, on `Io.Threaded` and on a reactor
-  runtime with worker threads of its own, so what is proved of the client is
-  proved of both. The codecs, which take no `Io`, run once, as the root of
-  their own build.
+  without. The client's and the server's suites run on shakedown's simulated
+  network, once; what only the system's sockets show, and a round trip of every
+  feature, runs on `Io.Threaded` and on a reactor runtime with worker threads of
+  its own, for each kernel backend. The codecs, which take no `Io`, run once, as
+  the root of their own build.
 - **Peers are real where they are the proof**: `openssl s_server` for TLS 1.3
   and 1.2 and every key kind and format, with certificates made per run in a
-  scratch `HOME`; a proxy and a server of the test tree for the rest.
+  scratch `HOME`, X.509 v3 ones for clients too, which `x509 -req` makes only
+  with an extension file and cloak asks for; a proxy and a server of the test
+  tree for the rest.
+- **Autobahn takes about 45 minutes a mode**, and one mode runs at a time.
 - **Hostile input is a table**, not luck: framing smuggling cases, oversized
   heads, chunk sizes that overflow, folded and bare-LF heads in both modes.
 
@@ -763,37 +823,7 @@ point. The shape is in the README; what the design depends on is:
 - **No client pipelining.** Head-of-line blocking and broken intermediaries.
 - **No JSON.** JSON belongs to the JSON library, and uplink hands over
   readers and bytes.
-- **The cache sits in the run** (`client/Cache.zig`, RFC 9111): each hop of a
-  request asks it, so a redirect's 301 is cached as its target is. A response
-  goes into the store as the caller reads it, content-coded as it came (one
-  decoder for the network and the store), and is kept only when its body ended
-  whole. A store that fails costs the cache, never the request
-  (`cache_failed`). No ranges: a 206 is not stored, nor a 304, 412 or 416,
-  which answer the condition or range of one request. What `Vary` names, and
-  whether a shared cache may keep an answer to credentials, is judged by the
-  request as sent: the caller's fields, and the client's own (the origin's
-  answer, the jar's cookies, a `Prepare` hook's). A store keeps a digest where
-  the value is a credential.
-- **A store on disk is one file per variant** (`client/CacheDisk.zig`): named by
-  the key's hash and the `Vary` values' hash, a header with the times and
-  lengths, the key, the values, the head, the body as it came and a trailer
-  with the body's length. airlock writes it under a temp name and renames it
-  over the variant it replaces, the directory synced after (`Options.level`),
-  so a crash leaves the old variant or the whole new one. A 304 changes a
-  variant's head and times and nothing else, so they go in a small head file
-  beside it and its body is not written again. That file names its variant by a
-  digest and ends with one of its own bytes: a torn or stray one is passed over
-  and the variant's own head stands, so it is written without a sync. Evicting
-  syncs nothing either: a file that comes back is counted at the next `open`.
-  The index (sizes,
-  least recently used order) is held in memory and rebuilt from the
-  directory's names at `open`, newest first by write time; a crash's temps go
-  then. What a file says is read once, at one boundary (`Framing.parse`), and
-  a file that is not a variant of the key asked for is never served: the
-  lookup fails by name and the file goes. A holder reads its body from the
-  file it opened, so an eviction or a replacement leaves it readable.
-- **No `.netrc`**, no bandwidth limit (the caller throttles its reader or
-  writer), no IDNA (callers pass punycode).
+- **No bandwidth limit**: the caller throttles its reader or writer.
 - **No event loop of its own.** uplink makes only `Io` calls on sockets, apart
   from the socket options, and runs on the `Io` it is given. reactor's runtime
   is the evented one: std 0.17's `Uring` and `Dispatch` cannot open a TCP

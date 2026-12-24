@@ -76,9 +76,10 @@ pub const Options = struct {
     tls: ?tls.ServerOptions = null,
     /// HTTP/2 to a client that asks for it by ALPN, over TLS.
     http2: bool = true,
-    /// HTTP/2 over plain TCP, by prior knowledge (RFC 9113 §3.3): off by
-    /// default, as plain HTTP/2 is for clients that know the server, such
-    /// as a proxy in front of it.
+    /// HTTP/2 over plain TCP, by prior knowledge (RFC 9113 §3.3), and beside
+    /// HTTP/1.1 also for a request's `Upgrade: h2c`: off by default, as plain
+    /// HTTP/2 is for clients that know the server, such as a proxy in front
+    /// of it.
     h2c: H2c = .off,
     /// Decode a request body under gzip, deflate, zstd or Brotli, as the client
     /// decodes a response's, its checksums verified. Reading a body under any

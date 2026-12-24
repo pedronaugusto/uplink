@@ -366,7 +366,8 @@ var server: uplink.Server = .init(gpa, &proxy.handler, .{});
 ```
 
 **HTTP/2.** The server speaks HTTP/2 by ALPN over TLS, and over plain TCP by
-prior knowledge when `Options.h2c` says so. Its frames, HPACK and the
+prior knowledge when `Options.h2c` says so, where `.alongside_http1` answers a
+request's `Upgrade: h2c` too. Its frames, HPACK and the
 protocol state are sans-I/O in `wire.h2` and `wire.hpack`; the connection's
 one reading task feeds them, and each stream's handler runs on a task of its
 own through the same `Request` and `Response` as HTTP/1.1. Flow control
@@ -379,7 +380,8 @@ leaves unread. h2spec passes every case it runs, strict mode
 included.
 
 The client speaks HTTP/2 when `Options.http2` allows it: by ALPN over TLS,
-and over plain TCP by prior knowledge when it says `.prior_knowledge`.
+and over plain TCP by prior knowledge when it says `.prior_knowledge`, or by
+asking the server to switch (`Upgrade: h2c`) when it says `.upgrade`.
 Requests to one route share one connection, each a stream of its own. No
 task reads on its own: a request waiting for its head or its data reads the
 next frame for whichever stream it carries, and the others wait their turn,
@@ -404,7 +406,9 @@ space is a 404 too.
 picks a proxy for a URL from an environment the caller passes, by one of two
 sets of rules (`Proxy.Rules`), which differ in their variables, their default
 port and what `no_proxy` can name; uplink never reads the process
-environment itself.
+environment itself. `Proxy.http2` asks an HTTP or HTTPS proxy for its tunnels
+over HTTP/2, one proxy connection each, and a proxy that does not speak it is
+refused.
 
 ## Scope
 
@@ -474,9 +478,12 @@ gives uplink's own development and a project that depends on uplink never sees.
 
 Development runs through bay.
 
-`bay test` runs the unit suite and the example. The suite runs twice,
-on `Io.Threaded` and on a reactor runtime; the codecs, which take no `Io`, run
-once. They are tested rule by rule and fuzzed: the response parser is held to a reference written
+`bay test` runs the unit suite and the example. The client's and the server's
+tests run on shakedown's simulated network, in virtual time. What meets the
+system's sockets (a round trip of every feature, pipes, timed reads and
+connects, interop with `openssl` and curl) runs on `Io.Threaded` and on a
+reactor runtime, once for each kernel backend the system has. The codecs, which
+take no `Io`, run once. They are tested rule by rule and fuzzed: the response parser is held to a reference written
 from RFC 9112's grammar on fixed and random heads, references are resolved as
 RFC 3986's examples resolve, dates read back as they are written, and events
 and chunked bodies decode the same in any pieces. The client runs against a
@@ -493,7 +500,7 @@ server is driven by the client and by raw bytes: kept and pipelined
 connections, every refusal of the smuggling class and every limit, `HEAD`,
 handlers failing before and after their head, request bodies decoded and
 responses compressed, TLS with a required client certificate, the head,
-idle and shutdown timeouts on real sockets, an upgrade, trailers both ways,
+idle and shutdown timeouts, an upgrade, trailers both ways,
 the connection limit, the router's precedence, conflicts, 405s and redirects,
 comptime routes, and files with every condition and range. Two tests
 count what an exchange costs on a warm client: no allocation, with cookies and
