@@ -115,11 +115,15 @@ fn paramValue(arena: Allocator, value: []const u8, at: usize) ParseError!struct 
     return .{ value[start..i], i };
 }
 
+/// Whether `text` starts with a parameter, whitespace around its `=` or not
+/// (RFC 9110 §5.6.3), and is no token68, which `=` ends alone.
 fn looksLikeParam(text: []const u8) bool {
     const eq = std.mem.findScalar(u8, text, '=') orelse return false;
-    if (eq == 0) return false;
-    for (text[0..eq]) |c| if (!fields.isTokenChar(c)) return false;
-    return eq + 1 < text.len and text[eq + 1] != '=';
+    const key = std.mem.trimEnd(u8, text[0..eq], " \t");
+    if (key.len == 0) return false;
+    for (key) |c| if (!fields.isTokenChar(c)) return false;
+    const value = std.mem.trimStart(u8, text[eq + 1 ..], " \t");
+    return value.len != 0 and value[0] != '=';
 }
 
 fn finish(arena: Allocator, name: []const u8, params: *std.ArrayList(Param)) Allocator.Error!Challenge {
@@ -420,6 +424,10 @@ test "challenges are read as a server writes them, several to a header" {
     try expect.failure(error.MalformedChallenge, parse(a, "Digest realm=\"open"));
     const token68 = try parse(a, "Negotiate abc==");
     try testing.expectEqualStrings("abc==", token68[0].param("").?);
+    const spaced = try parse(a, "Digest realm = \"r\", nonce\t=\t\"n\", Basic realm =\"b\"");
+    try testing.expectEqualStrings("r", spaced[0].param("realm").?);
+    try testing.expectEqualStrings("n", spaced[0].param("nonce").?);
+    try testing.expectEqualStrings("b", spaced[1].param("realm").?);
 }
 
 test "a long list of offered schemes is cut at the buffer, never past it" {
