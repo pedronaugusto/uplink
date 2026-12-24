@@ -993,6 +993,43 @@ test "shutdown lets an answer under way finish, telling its client the connectio
     }.inSim, .{});
 }
 
+test "a canceled serve returns once its accept loop has stopped, though shutdown is ending it" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
+            defer listener.deinit(io);
+            var server: Server = .init(testing.allocator, .{}, .of(hello));
+            defer server.deinit(io);
+            var serving = io.concurrent(Server.serve, .{ &server, io, &listener }) catch return error.SkipZigTest;
+            // serve ends with its cancel; what the test checks is when
+            defer serving.cancel(io) catch {};
+            try io.sleep(.fromMilliseconds(50), .awake);
+            // `shutdown`, as far as taking the accept loop to cancel it.
+            server.context.stopping.store(.set, .release);
+            try expect.equal(.clear, server.acceptor_taken.swap(.set, .acq_rel));
+            const Canceling = struct {
+                fn run(s: *Server, future: *Io.Future(Server.ServeError!void), stopped: *bool) void {
+                    const at = test_io.io();
+                    // its cancel, as above
+                    future.cancel(at) catch {};
+                    var held = s.accepting_done.acquireUncancelable(at);
+                    defer held.deinit(at);
+                    stopped.* = held.value().*;
+                }
+            };
+            var stopped = false;
+            var ending = io.concurrent(Canceling.run, .{ &server, &serving, &stopped }) catch return error.SkipZigTest;
+            defer ending.await(io);
+            try io.sleep(.fromMilliseconds(50), .awake);
+            // The rest of it.
+            server.acceptor.cancel(io);
+            ending.await(io);
+            try testing.expect(stopped);
+        }
+    }.inSim, .{});
+}
+
 const server_ns = @import("../server.zig");
 
 fn file(io: Io, _: *Request, response: *Response, captures: server_ns.Captures("GET /files/{name}/{rest...}")) anyerror!void {

@@ -149,6 +149,9 @@ fn serveFrom(s: *Server, io: Io, listener: Listener) ServeError!void {
     };
     s.awaitAccepting(io) catch |err| {
         s.reapAcceptor(io);
+        // Where `shutdown` took the loop, it may still be ending it: `result`
+        // is the loop's until it has stopped.
+        s.awaitAcceptingUncancelable(io);
         return err;
     };
     s.reapAcceptor(io);
@@ -169,6 +172,16 @@ fn awaitAccepting(s: *Server, io: Io) Io.Cancelable!void {
         error.Canceled => return error.Canceled,
         // No deadline, and no limit on the waiters.
         error.Timeout, error.WaiterLimit => unreachable,
+    };
+}
+
+/// Wait for the accept loop to stop, once it was told to: a cancel waits
+/// for it too.
+fn awaitAcceptingUncancelable(s: *Server, io: Io) void {
+    var held = s.accepting_done.acquireUncancelable(io);
+    defer held.deinit(io);
+    while (!held.value().*) held.waitUncancelable(&s.accepting_ended, io, .none) catch |err| switch (err) {
+        error.Timeout, error.WaiterLimit => aegis.assert.never("no deadline, and no limit on the waiters"),
     };
 }
 
