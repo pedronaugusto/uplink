@@ -61,9 +61,12 @@ socket: *Socket,
 body: Body,
 /// Private: the HTTP/2 stream the request came on, if it did.
 stream: ?*Session.Stream = null,
-/// Private: the body's codings undone, when the server decodes them.
+/// Private: the body's codings undone, when the server decodes them, or why
+/// it cannot, which `reader` fails for; its failing reader.
 decoder: ?Decoder = null,
 decoded: ?*Io.Reader = null,
+unreadable: ?wire.coding.Codings.Error = null,
+refusing: Io.Reader = .failing,
 /// Private: whether the body reader was asked for, and which.
 started: bool = false,
 raw: bool = false,
@@ -146,7 +149,8 @@ pub const ReadError = error{
     Canceled,
     /// Chunk framing that does not parse.
     HttpProtocolError,
-    /// A coded body that does not decode, or whose checksum is wrong.
+    /// A coded body that does not decode, or whose checksum is wrong, or
+    /// one in a coding the server does not know.
     BadContentEncoding,
     /// The connection ended before the body did.
     BodyIncomplete,
@@ -175,10 +179,26 @@ pub fn captureBuffer(r: *Request, io: Io, len: usize) error{OutOfMemory}![]u8 {
     return buffer[at..][0..len];
 }
 
+/// Private: make ready to undo the body's codings, as the head names them,
+/// should `reader` be asked for. One the server cannot undo is not refused
+/// here: a handler that forwards the body reads it as it came.
+pub fn readCodings(r: *Request, io: Io) error{OutOfMemory}!void {
+    const context = r.socket.context;
+    const codings = wire.coding.Codings.of(&r.headers) catch |err| {
+        r.unreadable = err;
+        return;
+    };
+    if (codings.len != 0 and Decoder.decodes(codings.slice()))
+        r.decoder = try .init(io, context.gpa, &context.buffers, &context.windows, codings.slice());
+}
+
 /// Private: give back the request's buffers.
 pub fn release(r: *Request, io: Io) void {
-    r.scratch.release(&r.socket.context.buffers, io);
-    r.captured.release(&r.socket.context.buffers, io);
+    const context = r.socket.context;
+    if (r.decoder) |*d| d.deinit(io, context.gpa, &context.buffers, &context.windows);
+    r.decoder = null;
+    r.scratch.release(&context.buffers, io);
+    r.captured.release(&context.buffers, io);
     r.captured_len = 0;
 }
 
@@ -187,9 +207,12 @@ pub fn param(r: *const Request, name: []const u8) ?[]const u8 {
     return r.params.get(name);
 }
 
-/// The body, decoded per `Content-Encoding` when the server decompresses
-/// and every coding is gzip, deflate or zstd; under any other it is handed
-/// over as it came. The first call sends `100 Continue` to a client
+/// The body, decoded per `Content-Encoding` when the server decompresses:
+/// gzip, deflate, zstd and Brotli. Under any other coding its first read
+/// fails with `BadContentEncoding`, and a handler that ends with that has the
+/// client told 415 (`bodyFault`): a coded body is never handed on as if it
+/// were decoded. `rawReader` gives such a body, and so does this with the
+/// server's `decompress` off. The first call sends `100 Continue` to a client
 /// waiting for it, unless the response's head went first: an interim answer
 /// comes before the final one or not at all.
 pub fn reader(r: *Request, io: Io) *Io.Reader {
@@ -210,7 +233,11 @@ fn open(r: *Request, io: Io, decode: bool) *Io.Reader {
         r.started = true;
         r.raw = !decode;
         const responded = if (r.stream) |st| st.responded else r.socket.responded;
-        if (r.expects_continue and !responded) {
+        if (r.unread()) {
+            // The body is not asked for.
+            r.refusing.buffer = raw.buffer;
+            r.decoded = &r.refusing;
+        } else if (r.expects_continue and !responded) {
             r.continued = true;
             if (r.stream) |st| {
                 // A client that cannot hear the 100 sends its body after its
@@ -230,11 +257,17 @@ fn open(r: *Request, io: Io, decode: bool) *Io.Reader {
     return r.decoded orelse raw;
 }
 
+/// Whether `reader` was asked for a body whose codings the server cannot
+/// undo.
+fn unread(r: *const Request) bool {
+    return r.started and !r.raw and r.unreadable != null;
+}
+
 /// The whole body, at most `limit` bytes, in `gpa`: one allocation where the
 /// head declared its length, 1 MiB of it before the body has come.
 pub fn collect(r: *Request, gpa: Allocator, io: Io, limit: Io.Limit) CollectError![]u8 {
     // The length declared is the body's as it is sent, and all of it.
-    const said = if (r.started or r.decoder != null) null else r.length();
+    const said = if (r.started or r.decoder != null or r.unreadable != null) null else r.length();
     return collecting.collect(r.reader(io), gpa, limit, said) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.StreamTooLong => error.StreamTooLong,
@@ -244,6 +277,7 @@ pub fn collect(r: *Request, gpa: Allocator, io: Io, limit: Io.Limit) CollectErro
 
 /// Why the last read of the body failed.
 pub fn failure(r: *const Request) ReadError {
+    if (r.unread()) return error.BadContentEncoding;
     if (r.stream) |st| return if (st.read_failure) |e| switch (e) {
         error.StreamClosed => error.ConnectionFailed,
         error.BodyTooLarge => error.BodyTooLarge,
@@ -272,9 +306,11 @@ pub fn cookie(r: *const Request, name: []const u8) ?[]const u8 {
 
 /// The status a request is answered with when its handler failed on a
 /// body that was the client's fault: 400 for framing or a coding that
-/// does not parse, 413 for a body past `Options.max_body`; null when the
-/// body was not at fault.
+/// does not parse, 413 for a body past `Options.max_body`, 415 for one in a
+/// coding the server does not know (RFC 9110 §8.4.1); null when the body was
+/// not at fault.
 pub fn bodyFault(r: *const Request) ?std.http.Status {
+    if (r.unread()) return .unsupported_media_type;
     if (r.stream) |st| {
         if (st.read_failure) |err| if (err == error.BodyTooLarge) return .payload_too_large;
     } else switch (r.body.state.current()) {

@@ -410,6 +410,41 @@ test "coded bodies pass as they came, both ways, whatever either end decodes" {
     }.inSim, .{});
 }
 
+test "a body in a coding the proxy's server does not know passes as it came, and one under a transfer coding is not passed on" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            var f: Fixture = undefined;
+            f.upstream = try Running.start(gpa, .{ .decompress = false }, .of(coded));
+            f.client = .init(gpa, .{});
+            f.proxy = try .init(gpa, &f.client, .{ .upstream = f.upstream.url(&f.upstream_url, "") });
+            f.front = try Running.start(gpa, .{ .h2c = .alongside_http1 }, &f.proxy.handler);
+            defer f.stop();
+            var url_buf: [64]u8 = undefined;
+            for ([_]Client.Options{ .{ .decompress = false }, .{ .decompress = false, .http2 = .prior_knowledge } }) |options| {
+                var client: Client = .init(gpa, options);
+                defer client.deinit(io);
+                var response = try client.send(io, .{
+                    .method = .post,
+                    .url = f.front.url(&url_buf, "/"),
+                    .headers = &.{.{ .name = "Content-Encoding", .value = "snappy" }},
+                    .body = .{ .bytes = "abc" },
+                });
+                defer response.deinit(io);
+                try expect.equal(std.http.Status.ok, response.status);
+                try testing.expectEqualStrings("snappy", response.headers.get("content-encoding").?);
+                const back = try response.collect(gpa, io, .limited(1 << 10));
+                defer gpa.free(back);
+                try testing.expectEqualStrings("abc", back);
+            }
+            const got = try f.front.raw(gpa, "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip, chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n0\r\n\r\n");
+            defer gpa.free(got);
+            try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 501 "));
+        }
+    }.inSim, .{});
+}
+
 fn redirect(io: Io, _: *Request, response: *Response) anyerror!void {
     response.status = .found;
     try response.header("Location", "/elsewhere");

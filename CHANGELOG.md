@@ -107,6 +107,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `CookieJar.load` reads a cookie whose value has a tab as `save` wrote it; it was passed over. `save` leaves out a cookie with a tab in its name or path, which the file's format cannot hold.
 - `wire.sse.Parser.lastId` is the id of the last event that came whole. It was that of one cut off by the stream's end, which no caller was given and a server asked to go on after it never sent again.
 - A body under both a transfer coding and another content coding (`Transfer-Encoding: gzip, chunked` with `Content-Encoding: br`) is decoded, the transfer coding undone first. It failed with `error.BadContentEncoding`.
+- A request body in a coding the server does not know reaches the handler: `server.Request.rawReader` gives it as it came, so a `ReverseProxy` sends it on. `server.Request.reader` and `server.Request.collect` fail with `error.BadContentEncoding` on it, and a handler that ends with that has its client told 415. With `Server.Options.decompress`, which is on by default, every such request was answered 415 before the handler saw it.
+- A `ReverseProxy` answers 501 to a request whose body came under a transfer coding besides `chunked`, which it does not undo. It sent the coded bytes on without a word of their coding.
 
 ## [0.12.3] - 2026-12-22
 

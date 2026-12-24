@@ -17,7 +17,6 @@ const hpack = wire.hpack;
 const Field = wire.fields.Field;
 const aegis = @import("aegis");
 const span = @import("../../span.zig");
-const Decoder = @import("../../coding/Decoder.zig");
 const Context = @import("../Context.zig");
 const Socket = @import("../Socket.zig");
 const Request = @import("../Request.zig");
@@ -234,25 +233,15 @@ fn answer(session: *Session, handler: *Handler, st: *Stream) void {
     };
     defer request.release(io);
     if (context.options.max_body) |max| st.allowance = max.raw();
-    // A body declared longer than the server takes is refused before it is read,
-    // and so is one coded in a way the server cannot read (RFC 9110, section
-    // 8.4.1), never handed on as if it were decoded.
+    // A body declared longer than the server takes is refused before it is read.
     const too_large = if (context.options.max_body) |max| aegis.units.Bytes(u64).fromRaw(head.content_length orelse 0).compare(max) == .gt else false;
-    const unreadable: ?wire.coding.Codings.Error = if (context.options.decompress and body_coming and !too_large) codings: {
-        const headers: wire.fields.Headers = .init(head.fields);
-        const codings = wire.coding.Codings.of(&headers) catch |err| break :codings err;
-        if (codings.len != 0 and Decoder.decodes(codings.slice()))
-            request.decoder = Decoder.init(io, context.gpa, &context.buffers, &context.windows, codings.slice()) catch |err| return ended(st, io, err);
-        break :codings null;
-    } else null;
-    defer if (request.decoder) |*d| d.deinit(io, context.gpa, &context.buffers, &context.windows);
+    if (context.options.decompress and body_coming and !too_large) request.readCodings(io) catch |err| return ended(st, io, err);
     var response: Response = .init(session.socket, head.method.eql(.head), false, request.headers.getKnown(.@"accept-encoding"));
     response.stream = st;
     defer response.release(io);
     sync.bump(&context.counters.requests);
     if (host == null) return refuse(st, io, context, &response, .bad_request, "host");
     if (too_large) return refuse(st, io, context, &response, .payload_too_large, "body too large");
-    if (unreadable) |err| return refuse(st, io, context, &response, .unsupported_media_type, codingRefusal(err));
     // For the observer alone.
     const arrived: Io.Timestamp = if (context.options.observer != null) Io.Clock.awake.now(io) else .zero;
     handler.handle(io, &request, &response) catch |err| {
@@ -311,12 +300,4 @@ fn finish(session: *Session, st: *Stream) void {
         session.retire(shared, st);
         session.settle(shared);
     }
-}
-
-/// Why a request's codings were refused, for the observer.
-fn codingRefusal(err: wire.coding.Codings.Error) []const u8 {
-    return switch (err) {
-        error.UnknownCoding => "unknown content coding",
-        error.TooManyCodings => "too many codings",
-    };
 }

@@ -81,8 +81,9 @@ pub const Options = struct {
     /// as a proxy in front of it.
     h2c: H2c = .off,
     /// Decode a request body under gzip, deflate, zstd or Brotli, as the client
-    /// decodes a response's, its checksums verified; a body under any other
-    /// coding is handed over as it came.
+    /// decodes a response's, its checksums verified. Reading a body under any
+    /// other coding fails, and its client is told 415; `Request.rawReader`
+    /// gives any body as it came. Off, every body is handed over so.
     decompress: bool = true,
     /// The largest zstd window a request body may ask for.
     max_zstd_window: aegis.units.Bytes(u32) = .literal("8MiB"),

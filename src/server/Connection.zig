@@ -11,11 +11,9 @@ const Endpoint = @import("../net/stream.zig").Endpoint;
 const wire = @import("uplink.wire");
 const h1 = wire.h1;
 const hpack = wire.hpack;
-const coding = wire.coding;
 const span = @import("../span.zig");
 const BufferPool = @import("../transport/BufferPool.zig");
 const Head = @import("../transport/Head.zig");
-const Decoder = @import("../coding/Decoder.zig");
 const Context = @import("Context.zig");
 const Socket = @import("Socket.zig");
 const Request = @import("Request.zig");
@@ -189,17 +187,7 @@ fn serveOne(c: *Connection) bool {
     request.body.trailer_io = io;
     if (options.max_body) |max| request.body.cap(max.raw());
     defer if (request.body.trailer.len != 0) s.buffers.release(io, request.body.trailer);
-    if (options.decompress and framing != .none) {
-        // A body coded in a way the server cannot read is refused (RFC 9110, section 8.4.1),
-        // never handed on as if it were decoded.
-        const codings = coding.Codings.of(&rh.headers) catch |err| return c.refuse(.unsupported_media_type, switch (err) {
-            error.UnknownCoding => "unknown content coding",
-            error.TooManyCodings => "too many codings",
-        });
-        if (codings.len != 0 and Decoder.decodes(codings.slice()))
-            request.decoder = Decoder.init(io, s.gpa, &s.buffers, &s.windows, codings.slice()) catch return c.refuse(.service_unavailable, "out of memory");
-    }
-    defer if (request.decoder) |*d| d.deinit(io, s.gpa, &s.buffers, &s.windows);
+    if (options.decompress and framing != .none) request.readCodings(io) catch return c.refuse(.service_unavailable, "out of memory");
 
     var response: Response = .init(&c.socket, rh.method.eql(.head), rh.version == .http1_0, rh.headers.getKnown(.@"accept-encoding"));
     defer response.release(io);

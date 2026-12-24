@@ -300,9 +300,10 @@ it has its connection cut, so its client sees a truncation and never a short
 success. An HTTP/1.0 client sent a body of no declared length has only the
 connection's end to go by, so over TCP a handler that fails partway ends it with
 a reset: the client's read fails, where a whole body ends with a FIN. `100 Continue` goes out when the handler first reads the body.
-Request bodies under gzip, deflate or zstd are decoded, their checksums
-verified, and responses of a compressible type are compressed when the client
-accepts one the server offers (`Options.compression`, its codecs named at compile time by `Server.offer`, so a server that compresses nothing compiles no encoder). Every wait is bounded: the whole
+Request bodies under gzip, deflate, zstd or Brotli are decoded, their checksums
+verified; a handler that reads one in any other coding has its client told 415, and
+`Request.rawReader` gives a body as it came. Responses of a compressible type are compressed when the client
+accepts a coding the server offers (`Options.compression`, its codecs named at compile time by `Server.offer`, so a server that compresses nothing compiles no encoder). Every wait is bounded: the whole
 of a request's head (10 seconds, however slowly it trickles in), the time
 between requests (60), each read and write while answering (30), the TLS
 handshake (10), by the same reactor deadlines the client keeps. `shutdown`

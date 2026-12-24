@@ -445,17 +445,38 @@ test "a gzip request body is decoded, its checksum verified" {
     }.inSim, .{});
 }
 
-test "a request body in a coding the server cannot read is refused with 415, never handed on as if decoded" {
+/// Answer with the body: as it came at `/raw`, its codings undone elsewhere.
+fn echoCoded(io: Io, request: *Request, response: *Response) anyerror!void {
+    if (!std.mem.eql(u8, request.path, "/raw")) return echo(io, request, response);
+    const body = try request.rawReader(io).allocRemaining(testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(body);
+    try response.send(io, body);
+}
+
+test "a request body in a coding the server cannot read is handed over as it came, and 415 to a handler that wants it decoded" {
     try test_io.simulated(struct {
         fn inSim() !void {
             const gpa = testing.allocator;
-            const running = try Running.start(gpa, .{}, .of(echo));
+            const io = test_io.io();
+            const running = try Running.start(gpa, .{ .h2c = .alongside_http1 }, .of(echoCoded));
             defer running.stop();
-            const got = try running.raw(gpa, "POST / HTTP/1.1\r\nHost: x\r\nContent-Encoding: snappy\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc");
-            defer gpa.free(got);
-            testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 415 ")) catch |err| {
-                std.debug.print("got {any}\n", .{got});
-                return err;
+            var buf: [64]u8 = undefined;
+            for ([_]bool{ false, true }) |h2| for ([_][]const u8{ "snappy", "gzip, br, zstd, deflate, gzip" }) |codings| {
+                errdefer std.debug.print("HTTP/2: {}, {s}\n", .{ h2, codings });
+                var client: Client = if (h2) h2Client(gpa) else .init(gpa, .{});
+                defer client.deinit(io);
+                const headers = [_]std.http.Header{.{ .name = "Content-Encoding", .value = codings }};
+                {
+                    var response = try client.send(io, .{ .method = .post, .url = running.url(&buf, "/"), .headers = &headers, .body = .{ .bytes = "abc" } });
+                    defer response.deinit(io);
+                    try expect.equal(std.http.Status.unsupported_media_type, response.status);
+                }
+                var response = try client.send(io, .{ .method = .post, .url = running.url(&buf, "/raw"), .headers = &headers, .body = .{ .bytes = "abc" } });
+                defer response.deinit(io);
+                try expect.equal(std.http.Status.ok, response.status);
+                const body = try response.collect(gpa, io, .limited(1 << 10));
+                defer gpa.free(body);
+                try testing.expectEqualStrings("abc", body);
             };
         }
     }.inSim, .{});

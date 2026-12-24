@@ -133,6 +133,9 @@ fn handle(h: *Handler, io: Io, request: *Request, response: *Response) anyerror!
 /// Send `request` upstream and answer it with what came back.
 pub fn forward(p: *const ReverseProxy, io: Io, request: *Request, response: *Response) Error!void {
     if (request.method.eql(.connect)) return answer(io, response, .not_implemented);
+    // A transfer coding is this hop's alone, and its bytes would go on with
+    // nothing to say what they are.
+    if (transferCoded(&request.headers)) return answer(io, response, .not_implemented);
     var scratch: Scratch = undefined;
     try scratch.init(io, &p.client.shared.context.buffers, .small, p.gpa);
     defer scratch.deinit(io);
@@ -475,6 +478,13 @@ fn hopByHop(h: *const fields.Headers, name: []const u8) bool {
     for (always) |n| if (std.ascii.eqlIgnoreCase(name, n)) return true;
     var named = h.values("connection");
     while (named.next()) |n| if (std.ascii.eqlIgnoreCase(name, n)) return true;
+    return false;
+}
+
+/// Whether the body came under a transfer coding besides `chunked`.
+fn transferCoded(h: *const fields.Headers) bool {
+    var codings = h.values("transfer-encoding");
+    while (codings.next()) |c| if (!std.ascii.eqlIgnoreCase(c, "chunked")) return true;
     return false;
 }
 
