@@ -181,7 +181,8 @@ pub const Observer = struct {
         answered: struct { method: []const u8, path: []const u8, status: u16, took: Io.Duration },
         /// A request was refused before a handler saw it.
         refused: struct { status: u16, reason: []const u8 },
-        /// A handler failed.
+        /// A handler failed, or left a response that cannot be ended: a
+        /// body its status has none of, or short of its declared length.
         failed: struct { method: []const u8, path: []const u8, error_name: []const u8, head_sent: bool },
         /// A connection waited past a timeout and was closed.
         timed_out: struct { phase: Timeout },

@@ -244,8 +244,14 @@ fn answer(session: *Session, handler: *Handler, st: *Stream) void {
     if (too_large) return refuse(st, io, context, &response, .payload_too_large, "body too large");
     // For the observer alone.
     const arrived: Io.Timestamp = if (context.options.observer != null) Io.Clock.awake.now(io) else .zero;
-    handler.handle(io, &request, &response) catch |err| {
-        if (context.options.observer) |o| o.emit(.{ .failed = .{ .method = head.method.name, .path = target.path, .error_name = @errorName(err), .head_sent = response.headSent() } });
+    const handled = handler.handle(io, &request, &response);
+    // A handler that did not end its response has it ended now; one that
+    // cannot be ended is the handler's failure, as its own error is.
+    const answered: anyerror!void = if (handled) |_| response.end(io) else |err| err;
+    answered catch |err| {
+        // The end of a stream taken over is its own protocol's.
+        const failed = if (handled) |_| response.state.current() != .hijacked else |_| true;
+        if (failed) if (context.options.observer) |o| o.emit(.{ .failed = .{ .method = head.method.name, .path = target.path, .error_name = @errorName(err), .head_sent = response.headSent() } });
         if (response.headSent()) return ended(st, io, err);
         // A canceled task answers nothing more: the stream is reset.
         if (err == error.Canceled) return ended(st, io, err);
@@ -255,7 +261,6 @@ fn answer(session: *Session, handler: *Handler, st: *Stream) void {
         response.send(io, "") catch |e| return ended(st, io, e);
         return st.refuseRest(io);
     };
-    response.end(io) catch |err| return ended(st, io, err);
     if (context.options.observer) |o| o.emit(.{ .answered = .{ .method = head.method.name, .path = target.path, .status = @backingInt(response.status), .took = span.since(io, arrived) } });
     // A request body the handler left: the client is told to stop sending.
     st.refuseRest(io);

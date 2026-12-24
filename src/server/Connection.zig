@@ -199,14 +199,17 @@ fn serveOne(c: *Connection) bool {
     const handled = c.handler.handle(io, &request, &response);
     // The `Io` the handler answered with may have been its own, gone with it.
     c.socket.adopt(io);
-    handled catch |err| {
+    // A handler that did not end its response has it ended now; one that
+    // cannot be ended is the handler's failure, as its own error is.
+    const answered: anyerror!void = if (handled) |_| ended: {
+        if (c.socket.hijacked) return false;
+        break :ended response.end(io);
+    } else |err| err;
+    answered catch |err| {
         if (options.observer) |o| o.emit(.{ .failed = .{ .method = rh.method.name, .path = target.path, .error_name = @errorName(err), .head_sent = response.headSent() } });
         c.handlerFailed(&request, &response, err);
         return false;
     };
-    if (c.socket.hijacked) return false;
-    // A handler that did not end its response has it ended now.
-    response.end(io) catch return false;
     if (options.observer) |o| o.emit(.{ .answered = .{ .method = rh.method.name, .path = target.path, .status = @backingInt(response.status), .took = span.since(io, arrived) } });
     if (!response.keepsConnection() or c.socket.failed() != .none or c.socket.timed.fired()) return false;
     return c.finishBody(&request);

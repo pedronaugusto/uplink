@@ -1818,6 +1818,56 @@ const Seen = struct {
     }
 };
 
+/// Write a body no 204 has, and leave its end to the server.
+fn bodyUnderNoContent(io: Io, _: *Request, response: *Response) anyerror!void {
+    response.status = .no_content;
+    try (try response.writer(io)).writeAll("x");
+}
+
+const SeenFailure = struct {
+    name: ?[]const u8 = null,
+    head_sent: bool = false,
+    others: u32 = 0,
+    observing: Server.Observer = .{ .eventFn = event },
+
+    fn event(o: *Server.Observer, e: Server.Observer.Event) void {
+        const seen: *SeenFailure = @alignCast(@fieldParentPtr("observing", o));
+        switch (e) {
+            .failed => |f| {
+                seen.name = f.error_name;
+                seen.head_sent = f.head_sent;
+            },
+            .answered => seen.others += 1,
+            else => {},
+        }
+    }
+};
+
+test "a response the server cannot end is answered 500, and the observer is told" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            for ([_]Client.Options{ .{ .http2 = .off }, .{ .http2 = .prior_knowledge } }) |options| {
+                var seen: SeenFailure = .{};
+                const running = try Running.start(gpa, .{ .h2c = .alongside_http1, .observer = &seen.observing }, .of(bodyUnderNoContent));
+                {
+                    defer running.stop();
+                    var client: Client = .init(gpa, options);
+                    defer client.deinit(io);
+                    var buf: [64]u8 = undefined;
+                    var response = try client.send(io, .{ .url = running.url(&buf, "/") });
+                    defer response.deinit(io);
+                    try expect.equal(std.http.Status.internal_server_error, response.status);
+                }
+                try testing.expectEqualStrings("BodyNotAllowed", seen.name.?);
+                try testing.expect(!seen.head_sent);
+                try expect.equal(@as(u32, 0), seen.others);
+            }
+        }
+    }.inSim, .{});
+}
+
 test "the observer is told each answer and each refusal" {
     try test_io.simulated(struct {
         fn inSim() !void {
