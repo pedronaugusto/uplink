@@ -675,6 +675,36 @@ fn unsafeRemoves(kind: Kind) !void {
     try expect.equal(@as(u64, 3), server.requests.load(.monotonic).raw());
 }
 
+/// A page, and a protocol of its own to a request that asks to switch.
+fn switching(_: ?*anyopaque, request: Server.Request) Server.Answer {
+    if (std.mem.find(u8, request.head, "Upgrade: echo") != null) return .{ .bytes = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n", .echo = true };
+    return .{ .bytes = "HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\nContent-Length: 4\r\n\r\npage" };
+}
+
+test "a request that asks to upgrade goes to the server, whatever is stored for its URL" {
+    for (kinds) |kind| try upgradeUnanswered(kind);
+}
+
+fn upgradeUnanswered(kind: Kind) !void {
+    const io = test_io.io();
+    const server = try Server.start(testing.allocator, io, .{ .answer = switching });
+    defer server.stop();
+    var f: Fixture = undefined;
+    try f.init(io, kind);
+    defer f.deinit(io);
+    var buf: [64]u8 = undefined;
+    const url = server.url(&buf, "/both");
+    try expectGot(try get(&f, io, url, &.{}), 200, .miss, "page");
+    {
+        var response = try f.client.send(io, .{ .url = url, .headers = &.{ .{ .name = "Connection", .value = "Upgrade" }, .{ .name = "Upgrade", .value = "echo" } } });
+        defer response.deinit(io);
+        try expect.equal(.switching_protocols, response.status);
+        var upgraded = try response.upgrade(io);
+        upgraded.close(io);
+    }
+    try expectGot(try get(&f, io, url, &.{}), 200, .hit, "page");
+}
+
 test "a success to a body the caller wrote removes what is stored for its URL" {
     for (kinds) |kind| try writtenRemoves(kind);
 }

@@ -1447,6 +1447,13 @@ fn conditional(run: *const Run) bool {
     return false;
 }
 
+/// Whether the cache has a part in the request: a `GET` that asks for the
+/// URL's content, not for its connection to change hands, which no stored
+/// response can do.
+fn cacheable(run: *const Run) bool {
+    return run.method.eql(.get) and !named(run.headers, "upgrade");
+}
+
 /// A response the cache gives for the current URL without going to the
 /// network, or null to go: then, for a stale variant with validators,
 /// `revalidating` holds it and the attempt asks the origin about it.
@@ -1454,7 +1461,7 @@ fn fromCache(run: *Run, io: Io) Error!?Response {
     const c = run.shared;
     const cache = c.options.cache orelse return null;
     run.dropCookie();
-    if (!run.method.eql(.get)) return null;
+    if (!run.cacheable()) return null;
     run.endRevalidating(io);
     try run.takeCookie(io);
     var scratch: Scratch = undefined;
@@ -1583,7 +1590,7 @@ fn throughCache(run: *Run, io: Io, response: Response) Error!Response {
     const cache = c.options.cache orelse return response;
     var r = response;
     const status = @backingInt(r.status);
-    if (!run.method.eql(.get)) return r;
+    if (!run.cacheable()) return r;
     r.cache = .miss;
     if (run.revalidating) |*v| {
         const now = span.calendar(io);

@@ -97,6 +97,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Server.shutdown` gives a connection the accept loop serves itself, where the `Io` had no other task for it, the time to finish that every other has. It was cut at once.
 - A write on a client's WebSocket over HTTP/2 that is canceled fails with `error.Canceled`, as over HTTP/1.1. It failed with `error.ConnectionFailed`, and the cancel was lost.
 - `Upgraded.awaitReadable` and `server.Response.Hijacked.awaitReadable` say at once that there is something to read where the reader has it in its buffer already, over HTTP/2 as over HTTP/1.1. They waited for the next frame, for ever with `.none`.
+- A `GET` with an `Upgrade` field goes to the server whatever the client's cache holds, so a WebSocket opens at a URL whose page is stored, also through a `ReverseProxy`. It was answered with the page.
 
 ## [0.12.3] - 2026-12-22
 
