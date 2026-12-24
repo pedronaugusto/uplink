@@ -293,7 +293,8 @@ the lock, and say so where they are declared.
   refused so too, and so is a connect with a timeout.
 - **An answer ends the body it did not wait for** (RFC 9112 §9.5, RFC 9113
   §8.1). Over HTTP/1.1 a final head of 300 or above is looked for past the
-  body's first 64 KiB, before each write and while one waits: the write is then in a task
+  body's first 64 KiB (4 KiB over a Unix socket or a named pipe, whose buffers
+  take less), before each write and while one waits: the write is then in a task
   of its own, so that it can be given up, on a socket and on a proxy's HTTP/2
   stream. With no task to spare a write that waits is not watched. A success is
   no reason to stop, for the server may make it of the body as it goes. The rest

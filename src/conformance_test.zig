@@ -139,6 +139,48 @@ test "HTTP/1.1 over a Unix socket" {
     try testing.expectEqualStrings("ok", body);
 }
 
+/// Answers a request on `listener` from its head alone with a 413, and reads
+/// nothing more: the connection stays open until the test's cancel.
+fn refuseAtHead(io: Io, listener: *Io.net.Server) void {
+    const stream = listener.accept(io) catch return;
+    defer stream.close(io);
+    var read_buffer: [1024]u8 = undefined;
+    var in = stream.reader(io, &read_buffer);
+    while (std.mem.find(u8, in.interface.buffered(), "\r\n\r\n") == null) in.interface.fillMore() catch return;
+    var write_buffer: [256]u8 = undefined;
+    var out = stream.writer(io, &write_buffer);
+    out.interface.writeAll("HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n") catch return;
+    out.interface.flush() catch return;
+    io.sleep(.fromSeconds(60 * 60), .awake) catch return;
+}
+
+test "an answer over a Unix socket ends a small body its server stopped reading" {
+    const gpa = testing.allocator;
+    const io = test_io.io();
+    if (!Io.net.has_unix_sockets) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try std.mem.print(&path_buf, "{s}/d.sock", .{dir});
+    if (path.len >= 104) return error.SkipZigTest;
+    var listener = (try Io.net.UnixAddress.init(path)).listen(io, .{}) catch return error.SkipZigTest;
+    defer listener.deinit(io);
+    var serving = io.concurrent(refuseAtHead, .{ io, &listener }) catch return error.SkipZigTest;
+    defer serving.cancel(io);
+    // A body that waits for a server that reads no more fails here.
+    var client: Client = .init(gpa, .{ .dial = .{ .unix_socket = path }, .timeouts = .{ .activity = .fromSeconds(10) } });
+    defer client.deinit(io);
+    // More than a Unix socket holds on macOS, and less than TCP does.
+    const body = try gpa.alloc(u8, 40 << 10);
+    defer gpa.free(body);
+    @memset(body, 'x');
+    var response = try client.send(io, .{ .method = .post, .url = "http://unix.local/", .body = .{ .bytes = body } });
+    defer response.deinit(io);
+    try expect.equal(std.http.Status.payload_too_large, response.status);
+}
+
 test "HTTP/2 by prior knowledge and by an h2c upgrade: two requests on one connection" {
     const io = test_io.io();
     var running: Running = undefined;

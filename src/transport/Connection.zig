@@ -1053,8 +1053,12 @@ fn perform(conn: *Connection, op: Io.Operation) error{Failed}!Io.Operation.Resul
 }
 
 /// The most of a body that is written with nothing watched: about what the
-/// sockets' buffers take from a server that reads nothing.
-const unwatched = 64 << 10;
+/// buffers take from a server that reads nothing, which a Unix socket or a
+/// named pipe has far less of than TCP, 8 KiB on macOS.
+fn unwatched(conn: *const Connection) usize {
+    const dial_options = &conn.ctx.dial;
+    return if (dial_options.unix_socket != null or dial_options.named_pipe != null) 4 << 10 else 64 << 10;
+}
 
 /// How long a write of a body waits before the answer is looked for.
 const look_every: Io.Duration = .fromMilliseconds(100);
@@ -1370,7 +1374,7 @@ const SocketWriter = struct {
     /// Write some of the `all` bytes there are; null once the server answered
     /// without them.
     fn send(conn: *Connection, header: []const u8, data: []const []const u8, splat: usize, all: usize) error{ EndOfStream, Failed }!?usize {
-        const watch = conn.upload == .body and conn.uploaded +| all > unwatched;
+        const watch = conn.upload == .body and conn.uploaded +| all > conn.unwatched();
         switch (conn.bottom) {
             .endpoint => |*owned| {
                 const op = owned.borrow().writeOp(header, data, splat);
