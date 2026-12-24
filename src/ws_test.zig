@@ -742,6 +742,41 @@ test "a stream that failed for a cancelation says so on reads and writes, and on
     }
 }
 
+/// Take the connection over and read nothing of it for a while.
+fn deaf(io: Io, request: *Request, response: *Response) anyerror!void {
+    var accepted: ws.Accepted = undefined;
+    try ws.accept(&accepted, testing.allocator, io, request, response, .{});
+    defer accepted.deinit();
+    try io.sleep(.fromSeconds(3), .awake);
+}
+
+fn sendBinary(conn: *ws.Conn, io: Io, payload: []const u8) anyerror!void {
+    return conn.send(io, .binary, payload);
+}
+
+test "a send canceled at its stream's window is canceled over HTTP/2" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            const running = try Running.startWith(gpa, .{ .h2c = .alongside_http1 }, .of(deaf));
+            defer running.stop();
+            var client: Client = .init(gpa, .{ .http2 = .prior_knowledge });
+            defer client.deinit(io);
+            var opened: ws.Opened = undefined;
+            try open(running, &client, &opened, .{ .compression = null });
+            defer opened.deinit(io);
+            // More than any window the server gives.
+            const payload = try gpa.alloc(u8, 4 << 20);
+            defer gpa.free(payload);
+            @memset(payload, 'x');
+            var sending = io.concurrent(sendBinary, .{ &opened.conn, io, payload }) catch return error.SkipZigTest;
+            try io.sleep(.fromMilliseconds(200), .awake);
+            try expect.failure(error.Canceled, sending.cancel(io));
+        }
+    }.inSim, .{});
+}
+
 /// A client's transport over frames a server already wrote.
 const Frames = struct {
     reader: Io.Reader,

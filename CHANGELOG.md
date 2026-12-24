@@ -95,6 +95,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A DNS answer's CNAMEs are followed 16 deep and no further. A long answer whose aliases go in a circle was read once for each of its records, seconds of work that no timeout ended.
 - `Server.serve` returns without an error when the server is shut down while it has `max_connections` open. It returned `error.Canceled`.
 - `Server.shutdown` gives a connection the accept loop serves itself, where the `Io` had no other task for it, the time to finish that every other has. It was cut at once.
+- A write on a client's WebSocket over HTTP/2 that is canceled fails with `error.Canceled`, as over HTTP/1.1. It failed with `error.ConnectionFailed`, and the cancel was lost.
 
 ## [0.12.3] - 2026-12-22
 

@@ -384,7 +384,7 @@ fn readableOpened(t: *Conn.Transport, io: Io, timeout: Io.Timeout) Io.Cancelable
 }
 
 fn canceledOpened(t: *Conn.Transport) bool {
-    return openedOf(t).stream.readFailure() == error.Canceled;
+    return openedOf(t).stream.canceled();
 }
 
 fn readOpenedBy(t: *Conn.Transport, until: ?Io.Timestamp) void {
