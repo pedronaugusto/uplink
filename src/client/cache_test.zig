@@ -15,6 +15,7 @@ const Prepare = @import("Prepare.zig");
 const Request = @import("Request.zig");
 const Response = @import("Response.zig");
 const url_mod = @import("uplink.wire").url;
+const Held = @import("uplink.wire").cache.Kind;
 const Server = @import("../testing/Server.zig");
 
 /// The stores every exchange below runs over.
@@ -316,6 +317,71 @@ fn conditionAlone(kind: Kind) !void {
     defer testing.allocator.free(seen);
     try expect.equal(@as(usize, 1), std.mem.count(u8, seen, "If-None-Match: \"A\"\r\n"));
     try expect.equal(@as(usize, 2), std.mem.count(u8, seen, "If-None-Match: \"B\"\r\n"));
+}
+
+/// An origin whose response names a field of it as one user's.
+fn oneUsers(_: ?*anyopaque, request: Server.Request) Server.Answer {
+    return .{ .bytes = if (request.number == 0)
+        "HTTP/1.1 200 OK\r\nCache-Control: private=\"X-User\", max-age=60\r\nX-User: ann\r\nContent-Length: 3\r\n\r\none"
+    else
+        "HTTP/1.1 200 OK\r\nCache-Control: private=\"X-User\", max-age=60\r\nX-User: bob\r\nContent-Length: 3\r\n\r\ntwo" };
+}
+
+test "a shared cache stores no response that names fields as private, and a private cache does" {
+    for (kinds) |kind| for ([_]Held{ .shared, .private }) |held| try namedPrivate(kind, held);
+}
+
+fn namedPrivate(kind: Kind, held: Held) !void {
+    const io = test_io.io();
+    const server = try Server.start(testing.allocator, io, .{ .answer = oneUsers });
+    defer server.stop();
+    var f: Fixture = undefined;
+    try f.init(io, kind);
+    defer f.deinit(io);
+    f.cache.options.kind = held;
+    var buf: [64]u8 = undefined;
+    const url = server.url(&buf, "/");
+    try expectGot(try get(&f, io, url, &.{}), 200, .miss, "one");
+    var response = try f.client.send(io, .{ .url = url });
+    defer response.deinit(io);
+    try expect.equal(if (held == .shared) Response.CacheStatus.miss else .hit, response.cache);
+    try testing.expectEqualStrings(if (held == .shared) "bob" else "ann", response.headers.get("x-user").?);
+}
+
+/// An origin whose 304s, good for a minute, name a field of theirs as one
+/// user's.
+fn oneUsersCheck(_: ?*anyopaque, request: Server.Request) Server.Answer {
+    if (Server.headerValue(request.head, "if-none-match") != null)
+        return .{ .bytes = "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nCache-Control: private=\"X-User\", max-age=60\r\nX-User: ann\r\n\r\n" };
+    return .{ .bytes = "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nCache-Control: max-age=0\r\nContent-Length: 3\r\n\r\none" };
+}
+
+test "a 304 that names fields as private brings no stored response up to date in a shared cache" {
+    for (kinds) |kind| try namedPrivateCheck(kind);
+}
+
+fn namedPrivateCheck(kind: Kind) !void {
+    const io = test_io.io();
+    const server = try Server.start(testing.allocator, io, .{ .answer = oneUsersCheck });
+    defer server.stop();
+    var f: Fixture = undefined;
+    try f.init(io, kind);
+    defer f.deinit(io);
+    f.cache.options.kind = .shared;
+    var buf: [64]u8 = undefined;
+    const url = server.url(&buf, "/");
+    try expectGot(try get(&f, io, url, &.{}), 200, .miss, "one");
+    // Each is given its own 304's fields, and the next asks again.
+    for (0..2) |_| {
+        var response = try f.client.send(io, .{ .url = url });
+        defer response.deinit(io);
+        try expect.equal(Response.CacheStatus.revalidated, response.cache);
+        try testing.expectEqualStrings("ann", response.headers.get("x-user").?);
+        const body = try response.collect(testing.allocator, io, .limited(64));
+        defer testing.allocator.free(body);
+        try testing.expectEqualStrings("one", body);
+    }
+    try expect.equal(@as(u64, 3), server.requests.load(.monotonic).raw());
 }
 
 /// An origin that answers only a request with an `Authorization`.

@@ -1594,7 +1594,11 @@ fn throughCache(run: *Run, io: Io, response: Response) Error!Response {
             };
             defer c.context.gpa.free(merged);
             const meta: Cache.Meta = .{ .requested = run.requested_at, .received = now, .vary = v.entry.meta.vary };
-            cache.store.update(io, &v.entry, meta, merged) catch |err| run.cacheFailed(err);
+            // What a shared cache may not store of a 200 it may not take
+            // from a 304 either: this request is given the fields, and the
+            // variant stays as it was, to be asked about again.
+            if (cache.options.kind == .private or !rules.readResponse(&r.headers).private)
+                cache.store.update(io, &v.entry, meta, merged) catch |err| run.cacheFailed(err);
             if (run.conditional()) {
                 run.endRevalidating(io);
                 run.cacheSaid(.miss);
