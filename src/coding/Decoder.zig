@@ -5,9 +5,10 @@
 //! What a coding promises is checked: gzip's CRC-32 and length and zlib's
 //! Adler-32 at the end of each stream, zstd's content checksum where a
 //! frame carries one (Brotli carries none), a gzip body of several members
-//! read whole, and a stream cut short refused rather than ended. HTTP's `deflate` is zlib,
-//! and a raw DEFLATE stream, which some servers send under that name, is
-//! read too.
+//! read whole, and a stream cut short refused rather than ended. A body of
+//! no bytes at all is an empty one, whatever its codings. HTTP's `deflate`
+//! is zlib, and a raw DEFLATE stream, which some servers send under that
+//! name, is read too.
 //!
 //! A gzip or deflate layer lives in one large buffer of the pool, its
 //! history and then its decoder's state; a zstd or Brotli layer in a
@@ -27,6 +28,7 @@ const ContentCoding = wire.coding.ContentCoding;
 const Codings = wire.coding.Codings;
 const BufferPool = @import("../transport/BufferPool.zig");
 const Windows = @import("windows.zig").Windows;
+const Opening = @import("opening.zig").Opening;
 
 const Decoder = @This();
 
@@ -40,7 +42,7 @@ const Layer = struct {
     buffer: []align(64) u8,
 };
 
-const Flate = warp.Inflate.Reader;
+const Flate = Opening(warp.Inflate.Reader);
 
 /// Why a coded body does not decode.
 pub const Error = error{
@@ -112,18 +114,21 @@ pub fn start(d: *Decoder, source: *Io.Reader, windows: *const Windows) *Io.Reade
         in = switch (l.coding) {
             .zstd => zstd: {
                 const room, const state = windows.zstd.split(l.buffer);
-                state.* = .init(in, room, .{});
-                break :zstd &state.interface;
+                state.reader = .init(in, room, .{});
+                state.start();
+                break :zstd &state.reader.interface;
             },
             .br => brotli: {
                 const room, const state = windows.brotli.split(l.buffer);
-                state.* = .init(in, room, .{});
-                break :brotli &state.interface;
+                state.reader = .init(in, room, .{});
+                state.start();
+                break :brotli &state.reader.interface;
             },
             else => flate: {
                 const state = flateOf(l);
-                state.* = Flate.init(in, l.buffer[0..flateSplit(l.buffer.len).history], .{ .accept = accept(l.coding) }) catch aegis.assert.never("a large buffer's history holds the window and its lookahead (checked at comptime above), and the options name a container");
-                break :flate &state.interface;
+                state.reader = warp.Inflate.Reader.init(in, l.buffer[0..flateSplit(l.buffer.len).history], .{ .accept = accept(l.coding) }) catch aegis.assert.never("a large buffer's history holds the window and its lookahead (checked at comptime above), and the options name a container");
+                state.start();
+                break :flate &state.reader.interface;
             },
         };
     }
@@ -151,9 +156,9 @@ pub fn failure(d: *const Decoder, windows: *const Windows) ?Error {
         i -= 1;
         const l = &d.layers[i];
         const err: ?Error = switch (l.coding) {
-            .zstd => if (windows.zstd.split(l.buffer)[1].err()) |e| zstdError(e) else null,
-            .br => if (windows.brotli.split(l.buffer)[1].err()) |e| brotliError(e) else null,
-            else => if (flateOf(l).err()) |e| flateError(e) else null,
+            .zstd => if (windows.zstd.split(l.buffer)[1].reader.err()) |e| zstdError(e) else null,
+            .br => if (windows.brotli.split(l.buffer)[1].reader.err()) |e| brotliError(e) else null,
+            else => if (flateOf(l).reader.err()) |e| flateError(e) else null,
         };
         if (err) |e| return e;
     }
@@ -180,7 +185,7 @@ fn brotliError(e: warp.brotli.Decompress.Error) Error {
     };
 }
 
-fn flateError(e: Flate.ReadError) Error {
+fn flateError(e: warp.Inflate.Reader.ReadError) Error {
     return switch (e) {
         error.InvalidStream => error.InvalidStream,
         error.ChecksumMismatch => error.ChecksumMismatch,
@@ -280,6 +285,17 @@ test "gzip, deflate as zlib and raw, zstd and Brotli are decoded, and a chain of
     const chained = try decoded(gpa, &.{ .gzip, .zstd }, outer);
     defer gpa.free(chained);
     try testing.expectEqualStrings(text, chained);
+}
+
+test "a body of no bytes is empty under any coding, and one cut short after its first is refused" {
+    const gpa = testing.allocator;
+    for ([_][]const ContentCoding{ &.{.gzip}, &.{.deflate}, &.{.zstd}, &.{.br}, &.{ .gzip, .br }, &.{ .zstd, .gzip } }) |codings| {
+        const body = try decoded(gpa, codings, "");
+        defer gpa.free(body);
+        try expect.equal(@as(usize, 0), body.len);
+    }
+    try expect.failure(error.Truncated, decoded(gpa, &.{.gzip}, "\x1f"));
+    try expect.failure(error.Truncated, decoded(gpa, &.{.zstd}, "\x28"));
 }
 
 test "a gzip body of two members is read whole" {

@@ -88,6 +88,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `error.ConnectionFailed` and could be sent again, or waited for as long as the server did. The rest of the body is not
   sent, and the connection is not kept. A write past a body's first 64 KiB runs in a task of its own where one can be
   had; with none, a server that stops reading and closes nothing is waited for as before.
+- A body of no bytes labelled with a coding, as an answer an intermediary emptied or a server's empty file comes, reads as an empty body on the client and on the server. It failed with `error.BadContentEncoding`.
 
 ## [0.12.3] - 2026-12-22
 

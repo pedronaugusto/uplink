@@ -17,5 +17,6 @@ pub const Encoder = @import("coding/Encoder.zig");
 test {
     _ = Decoder;
     _ = windows;
+    _ = @import("coding/opening.zig");
     _ = Encoder;
 }

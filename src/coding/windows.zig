@@ -15,6 +15,7 @@ const place = @import("../place.zig");
 const aegis = @import("aegis");
 const warp = @import("warp");
 const Allocator = std.mem.Allocator;
+const Opening = @import("opening.zig").Opening;
 
 /// The room a decoder reads into before its window: each `State.init` keeps
 /// it for the reader's own buffering.
@@ -25,10 +26,10 @@ const reader_room = 4096;
 const zstd_block_max = 128 << 10;
 
 /// The buffers a zstd body is decoded in.
-pub const ZstdBuffer = Windowed(warp.zstd.Decompress.Reader, zstd_block_max);
+pub const ZstdBuffer = Windowed(Opening(warp.zstd.Decompress.Reader), zstd_block_max);
 /// The buffers a Brotli body is decoded in: its decoder needs nothing beside
 /// the window.
-pub const BrotliBuffer = Windowed(warp.brotli.Decompress.Reader, 0);
+pub const BrotliBuffer = Windowed(Opening(warp.brotli.Decompress.Reader), 0);
 
 /// What a client or a server decodes bodies in.
 pub const Windows = struct {
