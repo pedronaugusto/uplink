@@ -75,6 +75,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   trailer section is too large with `ENHANCE_YOUR_CALM`, no longer with `REFUSED_STREAM`, which says it did nothing.
 - A handler that returns `error.Canceled` over HTTP/2 for a cancel its own task never had, such as that of a task it
   ended when its client left, ends its stream alone. The server panicked.
+- A `serve` canceled while `shutdown` runs returns once its accept loop has stopped. It could return before, and the
+  loop then wrote to memory that was no longer its own.
 
 ## [0.12.3] - 2026-12-22
 
