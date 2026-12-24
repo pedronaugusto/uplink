@@ -25,6 +25,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   loop then wrote to memory that was no longer its own.
 - A request's body reader has a buffer over HTTP/2 as over HTTP/1.1, a kilobyte or more, so `takeByte`, `peek`, a line
   at a time and `wire.multipart.Reader` work on it. It had none, and each of them panicked.
+- A write that fails on an HTTP/2 connection leaves reading the connection to the task that reads it. Where the server
+  asks for a client certificate, the task whose write failed read the connection's TLS too, at the same time as the other.
 
 ## [0.12.3] - 2026-12-22
 

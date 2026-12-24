@@ -761,13 +761,7 @@ fn flushFrom(conn: *Connection, top: usize) Io.Writer.Error!void {
 
 /// Why a read failed, by name.
 pub fn readError(conn: *Connection) IoError {
-    switch (conn.failed()) {
-        .timed_out => return error.TimedOut,
-        .canceled => return error.Canceled,
-        .unbounded => return error.ConcurrencyUnavailable,
-        .none, .broken => {},
-    }
-    if (conn.timed.fired()) return conn.timedOut(conn.armed.load(.monotonic));
+    if (conn.recorded()) |err| return err;
     for (&conn.sessions, conn.session_on) |*s, on| {
         if (!on) continue;
         const err = s.failure() orelse continue;
@@ -798,15 +792,10 @@ pub fn readError(conn: *Connection) IoError {
     return error.ConnectionFailed;
 }
 
-/// Why a write failed, by name.
+/// Why a write failed, by name, for the task whose turn it is to read: it
+/// may read what the server said last.
 pub fn writeError(conn: *Connection) IoError {
-    switch (conn.failed()) {
-        .timed_out => return error.TimedOut,
-        .canceled => return error.Canceled,
-        .unbounded => return error.ConcurrencyUnavailable,
-        .none, .broken => {},
-    }
-    if (conn.timed.fired()) return conn.timedOut(conn.armed.load(.monotonic));
+    if (conn.recorded()) |err| return err;
     // A server that refused the client's certificate after a TLS 1.3
     // handshake the client thinks is done has sent its alert and closed:
     // the write that failed is the request, and the alert is there to read.
@@ -821,6 +810,27 @@ pub fn writeError(conn: *Connection) IoError {
     }
     if (conn.missingCertificateReset()) return error.ClientCertificateRejected;
     return error.ConnectionFailed;
+}
+
+/// `writeError` while another task reads a shared connection: what the
+/// server said last is that task's to find.
+pub fn writeErrorUnread(conn: *Connection) IoError {
+    if (conn.recorded()) |err| return err;
+    if (conn.missingCertificateReset()) return error.ClientCertificateRejected;
+    return error.ConnectionFailed;
+}
+
+/// What the connection itself keeps of why an operation failed; null when
+/// that is only that it broke.
+fn recorded(conn: *Connection) ?IoError {
+    switch (conn.failed()) {
+        .timed_out => return error.TimedOut,
+        .canceled => return error.Canceled,
+        .unbounded => return error.ConcurrencyUnavailable,
+        .none, .broken => {},
+    }
+    if (conn.timed.fired()) return conn.timedOut(conn.armed.load(.monotonic));
+    return null;
 }
 
 fn timedOut(conn: *Connection, kind: Diagnostics.Timeout) IoError {
