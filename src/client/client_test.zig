@@ -7,6 +7,7 @@ const testing = std.testing;
 const expect = @import("shakedown").expect;
 const test_io = @import("../testing/io.zig");
 const Client = @import("Client.zig");
+const Response = @import("Response.zig");
 const Server = @import("../testing/Server.zig");
 const H2Server = @import("../testing/H2Server.zig");
 const Diagnostics = @import("../transport/Diagnostics.zig");
@@ -1972,6 +1973,186 @@ test "an HTTP/1.1 answer that comes before the request's body went is the respon
                 // None of the connections is kept: part of a body is on each.
                 try expect.equal(@as(u64, 4), client.stats().connections_opened);
             }
+        }
+    }.inSim, .{});
+}
+
+/// A server of HTTP/1.1 that answers a `GET` whole, and any other request from
+/// its head alone, a piece at a time with a wait before each. Then it reads
+/// nothing more, and the connection stays open.
+const Deaf = struct {
+    pieces: []const []const u8,
+    wait: Io.Duration,
+    /// Requests other than a `GET`.
+    asked: u32 = 0,
+    group: Io.Group = .init,
+
+    fn serve(s: *Deaf, listener: *Io.net.Server) void {
+        const io = test_io.io();
+        defer s.group.cancel(io);
+        while (true) {
+            const stream = listener.accept(io) catch return;
+            s.group.concurrent(io, converse, .{ s, stream }) catch stream.close(io);
+        }
+    }
+
+    fn converse(s: *Deaf, stream: Io.net.Stream) void {
+        defer stream.close(test_io.io());
+        // Ended by the client's close, or by the test's cancel.
+        s.answer(stream) catch return;
+    }
+
+    fn answer(s: *Deaf, stream: Io.net.Stream) !void {
+        const io = test_io.io();
+        var read_buffer: [4096]u8 = undefined;
+        var in = stream.reader(io, &read_buffer);
+        var write_buffer: [256]u8 = undefined;
+        var out = stream.writer(io, &write_buffer);
+        const r = &in.interface;
+        const w = &out.interface;
+        while (true) {
+            const end = while (true) {
+                if (std.mem.find(u8, r.buffered(), "\r\n\r\n")) |at| break at + 4;
+                try r.fillMore();
+            };
+            if (!std.mem.startsWith(u8, r.buffered(), "GET ")) break;
+            r.toss(end);
+            try w.writeAll(ok_answer);
+            try w.flush();
+        }
+        s.asked += 1;
+        for (s.pieces) |piece| {
+            try io.sleep(s.wait, .awake);
+            try w.writeAll(piece);
+            try w.flush();
+        }
+        try io.sleep(.fromSeconds(60 * 60), .awake);
+    }
+};
+
+/// How a request's body is given to the client.
+const Given = enum {
+    bytes,
+    /// Written by the caller, in chunks.
+    chunked,
+    /// Written by the caller, with its length.
+    length,
+
+    /// A `PUT` of `body` to `url`. A write that fails is `finish`'s to name.
+    fn put(given: Given, client: *Client, io: Io, url: []const u8, body: []const u8) !Response {
+        const length: ?u64 = switch (given) {
+            .bytes => return client.send(io, .{ .method = .put, .url = url, .body = .{ .bytes = body } }),
+            .chunked => null,
+            .length => body.len,
+        };
+        var outgoing = try client.begin(io, .{ .method = .put, .url = url, .body = .{ .streamed = .{ .length = length } } });
+        defer outgoing.deinit(io);
+        outgoing.writer().writeAll(body) catch |err| switch (err) {
+            error.WriteFailed => {},
+        };
+        return outgoing.finish(io);
+    }
+};
+
+test "an HTTP/1.1 answer that comes in pieces ends the body it did not wait for" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            const gpa = testing.allocator;
+            const body = try gpa.alloc(u8, 4 << 20);
+            defer gpa.free(body);
+            @memset(body, 'x');
+            var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
+            defer listener.deinit(io);
+            var url_buf: [64]u8 = undefined;
+            const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
+            // Each piece is there for a look or two before the next.
+            var server: Deaf = .{ .wait = .fromMilliseconds(250), .pieces = &.{
+                "HTTP/1.1 103 Early Hints\r\nLink: </a>",
+                "\r\n\r\nHTTP/1.1 4",
+                "13 Content Too Large\r\nContent-Length: 4\r\n",
+                "\r\nmuch",
+            } };
+            var serving = io.concurrent(Deaf.serve, .{ &server, &listener }) catch return error.SkipZigTest;
+            defer serving.cancel(io);
+            // A body that waits for a server that reads no more fails here.
+            var client: Client = .init(gpa, .{ .timeouts = .{ .activity = .fromSeconds(10) } });
+            defer client.deinit(io);
+            for (std.enums.values(Given), 1..) |given, n| {
+                errdefer std.debug.print("a body given as {t}\n", .{given});
+                {
+                    var response = try given.put(&client, io, url, body);
+                    defer response.deinit(io);
+                    try expect.equal(413, @backingInt(response.status));
+                    const said = try response.collect(gpa, io, .limited(16));
+                    defer gpa.free(said);
+                    try testing.expectEqualStrings("much", said);
+                }
+                try expect.equal(@as(u32, @intCast(n)), server.asked);
+                // Part of a body is on that connection: the next request has another.
+                gpa.free(try get(&client, io, url));
+                try expect.equal(@as(u64, n + 1), client.stats().connections_opened);
+            }
+        }
+    }.inSim, .{});
+}
+
+test "a final HTTP/1.1 answer is the response though a write of the body failed, and with none the write's failure stands" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const base = test_io.io();
+            const gpa = testing.allocator;
+            const body = try gpa.alloc(u8, 1 << 20);
+            defer gpa.free(body);
+            @memset(body, 'x');
+            // The write fails 50 ms after the request's start.
+            const Case = struct { pieces: []const []const u8, wait: Io.Duration, status: ?u10 };
+            for ([_]Case{
+                .{ .pieces = &.{"HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n"}, .wait = .fromMilliseconds(20), .status = 413 },
+                // A success is final too.
+                .{ .pieces = &.{"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"}, .wait = .fromMilliseconds(20), .status = 200 },
+                // Begun before the failure, and whole after it.
+                .{ .pieces = &.{ "HTTP/1.1 4", "13 Content Too Large\r\nContent-Length: 0\r\n\r\n" }, .wait = .fromMilliseconds(40), .status = 413 },
+                // On its way when the write failed.
+                .{ .pieces = &.{"HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n"}, .wait = .fromMilliseconds(90), .status = 413 },
+                // Never there.
+                .{ .pieces = &.{}, .wait = .zero, .status = null },
+                // Later than an answer is waited for.
+                .{ .pieces = &.{"HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n"}, .wait = .fromSeconds(5), .status = null },
+            }, 0..) |case, number| for (std.enums.values(Given)) |given| {
+                errdefer std.debug.print("case {d}, a body given as {t}\n", .{ number, given });
+                var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(base, .{ .reuse_address = true });
+                defer listener.deinit(base);
+                var url_buf: [64]u8 = undefined;
+                const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
+                var server: Deaf = .{ .pieces = case.pieces, .wait = case.wait };
+                var serving = base.concurrent(Deaf.serve, .{ &server, &listener }) catch return error.SkipZigTest;
+                defer serving.cancel(base);
+                var breaking: Breaking.L = .init(base, .{});
+                var seamed: test_io.Seamed = .{};
+                const io = seamed.over(breaking.io());
+                // No timeout is set: nothing but the client's own bound ends the wait.
+                // The request goes once, so that what it came to is one write's.
+                var client: Client = .init(gpa, .{ .retries = .none });
+                defer client.deinit(io);
+                breaking.state = .{ .writes = 0 };
+                const started = Io.Clock.awake.now(base);
+                const result = given.put(&client, io, url, body);
+                const took = started.durationTo(Io.Clock.awake.now(base));
+                breaking.state = .{};
+                if (case.status) |status| {
+                    var response = try result;
+                    defer response.deinit(io);
+                    try expect.equal(status, @backingInt(response.status));
+                } else {
+                    try expect.failure(error.ConnectionFailed, result);
+                    try testing.expect(took.nanoseconds < Io.Duration.fromSeconds(1).nanoseconds);
+                }
+                try expect.equal(@as(u32, 1), server.asked);
+                // Part of a body is on that connection: the next request has another.
+                gpa.free(try get(&client, io, url));
+                try expect.equal(@as(u64, 2), client.stats().connections_opened);
+            };
         }
     }.inSim, .{});
 }

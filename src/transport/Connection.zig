@@ -218,6 +218,10 @@ pub const Carrier = struct {
         look: *const fn (c: *Carrier, io: Io) Io.Cancelable!Look,
         close: *const fn (c: *Carrier, io: Io) void,
     };
+
+    fn write(c: *Carrier, io: Io, header: []const u8, data: []const []const u8, splat: usize, deadline: ?Io.Timestamp) Error!usize {
+        return c.vtable.write(c, io, header, data, splat, deadline);
+    }
 };
 
 /// What `open` needs besides the route.
@@ -694,9 +698,10 @@ pub fn reusable(conn: *const Connection) bool {
 /// A request's body is written from here on, over HTTP/1.1. The server may
 /// answer without it and read no more (RFC 9112 §9.5): once a final head
 /// that is no success is seen, the rest of the body is dropped as it is
-/// written, and the answer is there to read. It is looked for when a write
-/// fails, and past the first of the body before each write and while one
-/// waits.
+/// written, and the answer is there to read. It is looked for past the first
+/// of the body, before each write and while one waits. When a write fails any
+/// final head will do, a success too, and one still on its way has
+/// `last_word` to come.
 pub fn heedAnswer(conn: *Connection) void {
     conn.upload = .body;
     conn.uploaded = 0;
@@ -712,21 +717,95 @@ pub fn answeredEarly(conn: *const Connection) bool {
     return conn.upload == .answered;
 }
 
-/// Whether what came so far, looked at without waiting, is the head of a
-/// final answer that is no success. Interim heads before it are dropped.
-fn answerCame(conn: *Connection) Io.Cancelable!bool {
-    while (try conn.takeArrived(conn.io) == .waiting) {
-        const r = conn.reader();
+/// What the server has said while a request's body is written.
+const Said = enum {
+    /// Nothing yet that tells: no bytes, or the start of a head.
+    little,
+    /// A final head of 300 or above.
+    refusal,
+    /// A final head of a success, which may be made of the body as it goes.
+    success,
+    /// What is no final answer: a 101, or no HTTP/1.
+    other,
+};
+
+/// What the bytes that came say, looked at where they are. Interim heads
+/// before the final one are dropped.
+fn said(conn: *Connection) Said {
+    const r = conn.reader();
+    const version = "HTTP/1.";
+    const line = version ++ "1 ";
+    while (true) {
         const bytes = r.buffered();
-        const line = "HTTP/1.1 ";
-        if (bytes.len < line.len + 3 or !std.mem.startsWith(u8, bytes, "HTTP/1.")) return false;
-        const status = std.fmt.parseInt(u10, bytes[line.len..][0..3], 10) catch return false;
-        if (status >= 300) return true;
-        if (status < 100 or status >= 200 or status == 101) return false;
-        const end = std.mem.find(u8, bytes, "\r\n\r\n") orelse return false;
+        if (!std.mem.startsWith(u8, bytes, version[0..@min(bytes.len, version.len)])) return .other;
+        if (bytes.len < line.len + 3) return .little;
+        const status = std.fmt.parseInt(u10, bytes[line.len..][0..3], 10) catch return .other;
+        if (status >= 300) return .refusal;
+        if (status >= 200) return .success;
+        if (status < 100 or status == 101) return .other;
+        const end = std.mem.find(u8, bytes, "\r\n\r\n") orelse return .little;
         r.toss(end + 4);
     }
-    return false;
+}
+
+/// Whether the server's answer is there in place of the rest of the body. While
+/// the body goes, `until` is null: what came is looked at without waiting, and
+/// a refusal alone will do. Once a write has failed any final answer will, and
+/// one not there yet is waited for until `until`.
+fn answerCame(conn: *Connection, until: ?Io.Timestamp) Io.Cancelable!bool {
+    while (true) switch (conn.said()) {
+        .refusal => return true,
+        .success => return until != null,
+        .other => return false,
+        .little => if (!try conn.takeMore(until)) return false,
+    };
+}
+
+/// Take in what came behind the bytes the top layer's reader holds, waiting
+/// for it until `until` when there is one: whether anything did. It ends
+/// nothing, and no layer is asked to write.
+fn takeMore(conn: *Connection, until: ?Io.Timestamp) Io.Cancelable!bool {
+    const r = conn.reader();
+    const buffer = r.buffer;
+    const held = r.bufferedLen();
+    if (held == buffer.len) return false;
+    // Every look fills an empty reader: this one is lent the room behind what
+    // it holds.
+    @memmove(buffer[0..held], r.buffered());
+    r.buffer = buffer[held..];
+    r.seek = 0;
+    r.end = 0;
+    defer {
+        aegis.assert.invariant(r.seek == 0, "r.seek == 0");
+        r.buffer = buffer;
+        r.end += held;
+    }
+    while (true) {
+        if (until) |at| if (!span.before(Io.Clock.awake.now(conn.io), at)) return false;
+        switch (try conn.takeArrived(conn.io)) {
+            .waiting => return true,
+            .ended => return false,
+            .idle => {},
+        }
+        const at = until orelse return false;
+        // Bytes a session leaves where they are wait on more than the socket.
+        if (conn.input.interface.bufferedLen() != 0) return false;
+        if (try conn.awaitReadable(conn.io, .{ .deadline = .{ .raw = at, .clock = .awake } }) != .ready) return false;
+    }
+}
+
+/// How long an answer has to come once a write has failed. One the server sent
+/// before it broke the connection is there already, for a connection that ended
+/// brings nothing more and ends the wait at once; only a write that failed on a
+/// connection still open waits, for what was on its way.
+pub const last_word: Io.Duration = .fromMilliseconds(100);
+
+/// When the wait for an answer ends that starts now: after `last_word`, or at
+/// the exchange's own deadline.
+fn lastWordBy(conn: *const Connection) Io.Timestamp {
+    const soon = span.after(Io.Clock.awake.now(conn.io), last_word);
+    const deadline = conn.deadline orelse return soon;
+    return if (span.before(deadline, soon)) deadline else soon;
 }
 
 /// The reader of the top layer.
@@ -857,7 +936,7 @@ pub fn readError(conn: *Connection) IoError {
 }
 
 /// Why a write failed, by name, for the task whose turn it is to read: it
-/// may read what the server said last.
+/// may read what the server said last, for `last_word`.
 pub fn writeError(conn: *Connection) IoError {
     if (conn.recorded()) |err| return err;
     // A server that refused the client's certificate after a TLS 1.3
@@ -865,19 +944,16 @@ pub fn writeError(conn: *Connection) IoError {
     // the write that failed is the request, and the alert is there to read.
     for (&conn.sessions, conn.session_on) |*s, on| {
         if (!on or !s.diagnostics().certificate_requested) continue;
-        // The read takes the alert in: a read that fails puts its cause in
-        // the session's failure.
-        const alerted = if (s.reader().peekByte()) |_| false else |err| switch (err) {
-            error.EndOfStream, error.ReadFailed => s.failure() != null,
-        };
-        if (alerted) return conn.readError();
+        // An alert taken in is the session's failure.
+        _ = conn.takeMore(conn.lastWordBy()) catch return error.Canceled;
+        if (s.failure() != null) return conn.readError();
     }
     if (conn.missingCertificateReset()) return error.ClientCertificateRejected;
     return error.ConnectionFailed;
 }
 
-/// `writeError` while another task reads a shared connection: what the
-/// server said last is that task's to find.
+/// `writeError` on a shared connection, which reads nothing: what the server
+/// said last is for the task with the reading token to find.
 pub fn writeErrorUnread(conn: *Connection) IoError {
     if (conn.recorded()) |err| return err;
     if (conn.missingCertificateReset()) return error.ClientCertificateRejected;
@@ -984,40 +1060,52 @@ const unwatched = 64 << 10;
 const look_every: Io.Duration = .fromMilliseconds(100);
 
 /// `perform` for a write of a body whose server may answer without reading
-/// it: the write runs in a task of its own, and while it waits this one looks
-/// for the answer. Null once that is there, the write given up. With no task
-/// to spare the write is performed as any other.
+/// it: null once the answer is there (`answeredBefore`).
 fn performWatched(conn: *Connection, op: Io.Operation) error{Failed}!?Io.Operation.Result {
     if (conn.failed() == .canceled) return error.Failed;
     const io = conn.io;
-    if (conn.answerCame() catch return conn.fail(.canceled)) return null;
     const limit = conn.operationLimit(io, false);
     if (limit) |l| conn.armed.store(l.kind, .monotonic);
     const at: ?Io.Timestamp = if (limit) |l| l.at else null;
-    var done: aegis.Signal(void) = .init();
-    var writing = io.concurrent(performIn, .{ &conn.timed, io, op, at, &done }) catch
-        return try conn.settled(conn.timed.perform(io, op, at), limit, false);
-    while (true) {
-        const came = if (done.waitTimeout(io, .{ .duration = .{ .raw = look_every, .clock = .awake } })) |_| break else |err| switch (err) {
-            error.Timeout => conn.answerCame(),
-            error.Canceled => error.Canceled,
-        };
-        const over = came catch {
-            // glint-ignore: Z026 -- the task was told to stop: how its write ended is no matter
-            if (writing.cancel(io)) |_| {} else |_| {}
-            return conn.fail(.canceled);
-        };
-        if (!over) continue;
-        // glint-ignore: Z026 -- the answer is there: how the write given up ended is no matter
-        if (writing.cancel(io)) |_| {} else |_| {}
-        return null;
-    }
-    return try conn.settled(writing.await(io), limit, false);
+    var result: Timed.Error!Io.Operation.Result = undefined;
+    if (conn.answeredBefore(Timed.perform, .{ &conn.timed, io, op, at }, &result) catch return conn.fail(.canceled)) return null;
+    return try conn.settled(result, limit, false);
 }
 
-fn performIn(timed: *Timed, io: Io, op: Io.Operation, at: ?Io.Timestamp, done: *aegis.Signal(void)) Timed.Error!Io.Operation.Result {
-    defer _ = done.set(io, {});
-    return timed.perform(io, op, at);
+/// `write` called with `args` in a task of its own, while this one looks for
+/// the server's answer: whether that came first, the write given up; if not,
+/// `result` is what the write returned. With no task to spare it is called as
+/// any other. A cancel gives the write up too.
+fn answeredBefore(conn: *Connection, comptime write: anytype, args: anytype, result: anytype) Io.Cancelable!bool {
+    const io = conn.io;
+    if (try conn.answerCame(null)) return true;
+    const Result = @typeInfo(@TypeOf(result)).pointer.child;
+    const Args = @TypeOf(args);
+    const Writing = struct {
+        fn run(done: *aegis.Signal(void), within: Io, given: Args) Result {
+            defer _ = done.set(within, {});
+            return @call(.auto, write, given);
+        }
+    };
+    var done: aegis.Signal(void) = .init();
+    var writing = io.concurrent(Writing.run, .{ &done, io, args }) catch {
+        result.* = @call(.auto, write, args);
+        return false;
+    };
+    while (true) {
+        const came = if (done.waitTimeout(io, .{ .duration = .{ .raw = look_every, .clock = .awake } })) |_| break else |err| switch (err) {
+            error.Timeout => conn.answerCame(null),
+            error.Canceled => error.Canceled,
+        };
+        if (came) |there| {
+            if (!there) continue;
+        } else |_| {}
+        // glint-ignore: Z026 -- the answer is there, or the task was told to stop: how the write given up ended is no matter
+        if (writing.cancel(io)) |_| {} else |_| {}
+        return came;
+    }
+    result.* = writing.await(io);
+    return false;
 }
 
 /// An operation's result, a failure recorded as `perform` says.
@@ -1256,11 +1344,13 @@ const SocketWriter = struct {
         if (conn.cut != .none) return error.WriteFailed;
         const all = w.end + Io.Writer.countSplat(data, splat);
         if (conn.answeredEarly()) return w.consume(all);
+        // What comes after a write that failed partway is no part of a message.
+        if (conn.failed() == .broken) return error.WriteFailed;
         const sent = send(conn, w.buffered(), data, splat, all) catch failed: {
             // A server that answered and closed breaks the write; its answer
             // came before that.
             if (conn.upload != .body or conn.failed() != .broken) return error.WriteFailed;
-            const came = conn.answerCame() catch {
+            const came = conn.answerCame(conn.lastWordBy()) catch {
                 // The cancel stays asked for at the task's next cancelation point.
                 conn.io.recancel();
                 return error.WriteFailed;
@@ -1280,14 +1370,20 @@ const SocketWriter = struct {
     /// Write some of the `all` bytes there are; null once the server answered
     /// without them.
     fn send(conn: *Connection, header: []const u8, data: []const []const u8, splat: usize, all: usize) error{ EndOfStream, Failed }!?usize {
+        const watch = conn.upload == .body and conn.uploaded +| all > unwatched;
         switch (conn.bottom) {
             .endpoint => |*owned| {
                 const op = owned.borrow().writeOp(header, data, splat);
-                const watched = conn.upload == .body and conn.uploaded +| all > unwatched;
-                const result = if (watched) (try conn.performWatched(op)) orelse return null else try conn.perform(op);
+                const result = if (watch) (try conn.performWatched(op)) orelse return null else try conn.perform(op);
                 return stream_owner.Endpoint.writeCount(result) catch return conn.fail(.broken);
             },
-            .carrier => |carrier| return try conn.carried(carrier.vtable.write(carrier, conn.io, header, data, splat, conn.limitAt(false)), false),
+            .carrier => |carrier| {
+                const args = .{ carrier, conn.io, header, data, splat, conn.limitAt(false) };
+                if (!watch) return try conn.carried(@call(.auto, Carrier.write, args), false);
+                var wrote: Carrier.Error!usize = undefined;
+                if (conn.answeredBefore(Carrier.write, args, &wrote) catch return conn.fail(.canceled)) return null;
+                return try conn.carried(wrote, false);
+            },
         }
     }
 };

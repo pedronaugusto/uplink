@@ -923,3 +923,121 @@ test "a record of TLS's own leaves a kept connection usable, and a close behind 
         }
     }.inSim, .{});
 }
+
+/// A TLS server of HTTP/1.1 that answers a `GET` whole, and any other request
+/// from its head alone, with a 413 in two records. Then it reads nothing more,
+/// and the connection stays open.
+const DeafTls = struct {
+    credentials: []const cloak.tls.Credential,
+    asked: std.atomic.Value(u32) = .init(0),
+    group: Io.Group = .init,
+
+    fn serve(s: *DeafTls, io: Io, listener: *Io.net.Server) void {
+        defer s.group.cancel(io);
+        while (true) {
+            const stream = listener.accept(io) catch return;
+            s.group.concurrent(io, converse, .{ s, io, stream }) catch stream.close(io);
+        }
+    }
+
+    fn converse(s: *DeafTls, io: Io, stream: Io.net.Stream) void {
+        defer stream.close(io);
+        // Ended by the client's close, or by the test's cancel.
+        s.answer(io, stream) catch return;
+    }
+
+    fn answer(s: *DeafTls, io: Io, stream: Io.net.Stream) !void {
+        const gpa = testing.allocator;
+        const n = tls.record_buffer_len;
+        const buffers = try gpa.alloc(u8, 4 * n);
+        defer gpa.free(buffers);
+        var socket_in = stream.reader(io, buffers[0..n]);
+        var socket_out = stream.writer(io, buffers[n..][0..n]);
+        var session: cloak.tls.Session = undefined;
+        try session.accept(gpa, io, .fromStream(&socket_in), .fromStream(&socket_out), buffers[2 * n ..][0..n], buffers[3 * n ..][0..n], .{ .credentials = s.credentials });
+        defer session.deinit();
+        const in = session.reader();
+        const out = session.writer();
+        while (true) {
+            const end = while (true) {
+                if (std.mem.find(u8, in.buffered(), "\r\n\r\n")) |at| break at + 4;
+                try in.fillMore();
+            };
+            if (!std.mem.startsWith(u8, in.buffered(), "GET ")) break;
+            in.toss(end);
+            try out.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nbody");
+            try out.flush();
+            try socket_out.interface.flush();
+        }
+        _ = s.asked.fetchAdd(1, .monotonic);
+        for ([_][]const u8{ "HTTP/1.1 4", "13 Content Too Large\r\nContent-Length: 0\r\n\r\n" }) |piece| {
+            // Each record is there for a look or two before the next.
+            try io.sleep(.fromMilliseconds(250), .awake);
+            try out.writeAll(piece);
+            try out.flush();
+            try socket_out.interface.flush();
+        }
+        try io.sleep(.fromSeconds(60 * 60), .awake);
+    }
+};
+
+test "an answer over TLS ends the body its server stopped reading, direct and through an HTTP/2 proxy" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            var pki: Pki = undefined;
+            try pki.init();
+            defer pki.deinit();
+            const body = try gpa.alloc(u8, 8 << 20);
+            defer gpa.free(body);
+            @memset(body, 'x');
+            for ([_]bool{ false, true }) |tunneled| {
+                errdefer std.debug.print("through an HTTP/2 proxy: {}\n", .{tunneled});
+                var tunnels: H2Proxy = .{};
+                var proxying: H2Proxy.Running = undefined;
+                try proxying.startOn(gpa, io, .{ .tls = .{ .credentials = &pki.credentials } }, &tunnels.handler);
+                defer proxying.stop(io);
+                var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
+                defer listener.deinit(io);
+                var server: DeafTls = .{ .credentials = &pki.credentials };
+                // Ended before the proxy, whose tunnels wait on it.
+                var serving_task = io.concurrent(DeafTls.serve, .{ &server, io, &listener }) catch return error.SkipZigTest;
+                defer serving_task.cancel(io);
+                var arena_state: std.heap.ArenaAllocator = .init(gpa);
+                defer arena_state.deinit();
+                var proxy_url_buf: [64]u8 = undefined;
+                var proxy = try Proxy.parse(arena_state.allocator(), try std.mem.print(&proxy_url_buf, "https://127.0.0.1:{d}", .{proxying.port}), .lowercase);
+                proxy.http2 = true;
+                // A body that waits for a server that reads no more fails here.
+                var options: Client.Options = .{ .tls = .{ .trust = pki.trust }, .timeouts = .{ .activity = .fromSeconds(10) } };
+                if (tunneled) options.proxy = .{ .fixed = proxy };
+                var client: Client = .init(gpa, options);
+                defer client.deinit(io);
+                var url_buf: [64]u8 = undefined;
+                const url = try std.mem.print(&url_buf, "https://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
+                {
+                    var response = try client.send(io, .{ .method = .put, .url = url, .body = .{ .bytes = body } });
+                    defer response.deinit(io);
+                    try expect.equal(413, @backingInt(response.status));
+                }
+                const opened = client.stats().connections_opened;
+                {
+                    var outgoing = try client.begin(io, .{ .method = .post, .url = url });
+                    defer outgoing.deinit(io);
+                    try outgoing.writer().writeAll(body);
+                    var response = try outgoing.finish(io);
+                    defer response.deinit(io);
+                    try expect.equal(413, @backingInt(response.status));
+                }
+                // Part of a body is on each connection: the next request has another.
+                const page = try fetch(gpa, io, &client, listener.socket.address.getPort(), null);
+                defer gpa.free(page);
+                try testing.expectEqualStrings("body", page);
+                try expect.equal(3 * opened, client.stats().connections_opened);
+                try expect.equal(@as(u32, 2), server.asked.load(.monotonic));
+                try expect.equal(@as(u32, if (tunneled) 3 else 0), tunnels.connects.load(.monotonic));
+            }
+        }
+    }.inSim, .{});
+}

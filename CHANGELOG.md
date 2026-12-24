@@ -94,6 +94,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `error.ConnectionFailed` and could be sent again, or waited for as long as the server did. The rest of the body is not
   sent, and the connection is not kept. A write past a body's first 64 KiB runs in a task of its own where one can be
   had; with none, a server that stops reading and closes nothing is waited for as before.
+  Such an answer is taken however many pieces it comes in, and through a proxy's HTTP/2 tunnel. Once a write of the body
+  has failed any final answer is the response, a success too, whether it was there by then or comes within 100 ms or the
+  request's deadline, the sooner of the two.
 - A body of no bytes labelled with a coding, as an answer an intermediary emptied or a server's empty file comes, reads as an empty body on the client and on the server. It failed with `error.BadContentEncoding`.
 - `net.Dns.System` keeps a name server written with its interface, `nameserver fe80::1%eth0`, as a router's link-local address is. It was passed over without a word, and every lookup failed where it was the only one.
 - `net.Dns.System` asks the local host where `/etc/resolv.conf` has no `nameserver` line, as the C library does and as it already did where the file is missing. Every lookup failed.

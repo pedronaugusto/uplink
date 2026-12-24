@@ -292,11 +292,20 @@ the lock, and say so where they are declared.
   lookup and a Unix socket's connect, which only a task can bound, are
   refused so too, and so is a connect with a timeout.
 - **An answer ends the body it did not wait for** (RFC 9112 §9.5, RFC 9113
-  §8.1). Over HTTP/1.1 a final head of 300 or above is looked for when a write
-  of the body fails and, past its first 64 KiB, before each write and while one
-  waits: the write is then in a task of its own, so that it can be given up.
-  With no task to spare a write that waits is not watched. The rest of the
-  body is dropped and the connection closed after the response.
+  §8.1). Over HTTP/1.1 a final head of 300 or above is looked for past the
+  body's first 64 KiB, before each write and while one waits: the write is then in a task
+  of its own, so that it can be given up, on a socket and on a proxy's HTTP/2
+  stream. With no task to spare a write that waits is not watched. A success is
+  no reason to stop, for the server may make it of the body as it goes. The rest
+  of the body is dropped and the connection closed after the response.
+- **A write that failed leaves what the server said before it.** Any final head
+  is then the response, a success too, and the connection
+  carries nothing more; with none the write's failure stands. What came before
+  the peer broke the connection is there already, and a connection that ended
+  ends the look at once, so only a write that failed on a connection still open
+  waits: 100 ms (`Connection.last_word`), or to the call's own deadline when that
+  is sooner. A peer's reset may make the system drop
+  what came and was not read, and that answer is lost.
 - **Every span uplink takes or reports is std's `Io.Duration`**: a timeout, a
   delay, a keepalive, a lifetime, and what the observer is told a step took. Any
   value may be written: one below zero is zero, and one longer than 584 years is
