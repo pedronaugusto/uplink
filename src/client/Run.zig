@@ -995,7 +995,10 @@ fn judge(run: *Run, io: Io, response: *Response) Error!Next {
         run.origin_entry = null;
         c.origin_auth.settle(io, e, c.options.credentials, true);
     }
-    if (try run.followRedirect(io, response)) return .again;
+    if (try run.followRedirect(io, response)) {
+        response.readForStore(io);
+        return .again;
+    }
     return run.retryStatus(io, response);
 }
 

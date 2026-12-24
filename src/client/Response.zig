@@ -425,6 +425,41 @@ pub fn deinit(r: *Response, io: Io) void {
     r.* = undefined;
 }
 
+/// Private: read a body no one will read, on its way into the store, to its
+/// end within the pool's `drain`, so that the store keeps it: a redirect's
+/// that the client follows. Called in place of `reader`, before `deinit`.
+pub fn readForStore(r: *Response, io: Io) void {
+    const t = if (r.tee) |*tee| tee else return;
+    if (r.body.state.current() != .reading) return;
+    const budget = r.pool.options.drain;
+    var left: usize = budget.bytes.raw();
+    // As in `drain`: a known length past the budget is not worth reading.
+    if (r.body.framing == .length and r.body.remaining > left) return;
+    // It is stored as it came.
+    if (r.decoder) |*d| d.deinit(io, r.ctx.gpa, &r.ctx.buffers, &r.ctx.windows);
+    r.decoder = null;
+    r.readUntil(span.after(Io.Clock.awake.now(io), budget.time));
+    const in = r.reader(io);
+    const before = r.canceled();
+    while (left != 0 and !t.dropped) {
+        // The body's end, or a failure, which leaves it unended: `deinit`
+        // looks which.
+        in.fillMore() catch break;
+        left -|= in.bufferedLen();
+        in.tossBuffered();
+    }
+    if (!before and r.canceled()) io.recancel();
+}
+
+/// End every read of the body from here on at `until`, where the exchange's
+/// own deadline does not come first.
+fn readUntil(r: *Response, until: Io.Timestamp) void {
+    if (r.conn) |c| c.drainBy(until);
+    if (r.stream) |st| if (st.read_deadline == null or span.before(until, st.read_deadline.?)) {
+        st.read_deadline = until;
+    };
+}
+
 /// A coding may end before the framing that carries it does, and its
 /// decoder then reads no further: read on through the tee to the body's
 /// end, within the drain's time, once the decoder is at its own.
@@ -433,11 +468,7 @@ fn readFramingEnd(r: *Response, io: Io, t: *Tee) void {
     if (r.body.state.current() != .reading) return;
     // A known length ends with its last byte: there is more of this one.
     if (r.body.framing == .length) return;
-    const until = span.after(Io.Clock.awake.now(io), r.pool.options.drain.time);
-    if (r.conn) |c| c.drainBy(until);
-    if (r.stream) |st| if (st.read_deadline == null or span.before(until, st.read_deadline.?)) {
-        st.read_deadline = until;
-    };
+    r.readUntil(span.after(Io.Clock.awake.now(io), r.pool.options.drain.time));
     const before = r.canceled();
     // A byte from the decoder, or one after its stream, and the body was
     // read in part; a read that fails leaves it unended too. Either way the

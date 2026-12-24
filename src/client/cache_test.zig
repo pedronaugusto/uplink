@@ -727,6 +727,31 @@ fn oneResource(kind: Kind) !void {
     try expectGot(try get(&f, io, server.url(&bufs[3], "/"), &.{}), 200, .hit, "ok");
 }
 
+/// `/a` moved to `/b` for good, and says so in a body; `/b` is not stored.
+fn moved(_: ?*anyopaque, request: Server.Request) Server.Answer {
+    if (std.mem.startsWith(u8, request.head, "GET /a ")) return .{ .bytes = "HTTP/1.1 301 Moved Permanently\r\nLocation: /b\r\nCache-Control: max-age=60\r\nTransfer-Encoding: chunked\r\n\r\n10\r\nIt has moved on.\r\n0\r\n\r\n" };
+    return .{ .bytes = "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nContent-Length: 4\r\n\r\nhere" };
+}
+
+test "a redirect that is followed is stored with its body, and answers the next request" {
+    for (kinds) |kind| try redirectStored(kind);
+}
+
+fn redirectStored(kind: Kind) !void {
+    const io = test_io.io();
+    const server = try Server.start(testing.allocator, io, .{ .answer = moved });
+    defer server.stop();
+    var f: Fixture = undefined;
+    try f.init(io, kind);
+    defer f.deinit(io);
+    var buf: [64]u8 = undefined;
+    const url = server.url(&buf, "/a");
+    for (0..2) |_| try expectGot(try get(&f, io, url, &.{}), 200, .miss, "here");
+    // Both for `/b`, and `/a` once.
+    try expect.equal(@as(u64, 3), server.requests.load(.monotonic).raw());
+    try expectGot(try ask(&f.client, io, .{ .url = url, .redirects = .none }), 301, .hit, "It has moved on.");
+}
+
 test "a success to a body the caller wrote removes what is stored for its URL" {
     for (kinds) |kind| try writtenRemoves(kind);
 }
