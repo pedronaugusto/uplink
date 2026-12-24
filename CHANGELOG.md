@@ -85,6 +85,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   The other requests on the connection ended so too, though no one had canceled them; they end as
   `error.ConnectionFailed`, or with their answer when that still comes. A cancel in a look at a connection that goes
   through an HTTP/2 proxy ends no other request.
+- An HTTP/1.1 answer of 300 or above that comes before the request's body has gone is the response, as over HTTP/2: a
+  413 to a large upload, whether the server then closes the connection or only stops reading. The request failed with
+  `error.ConnectionFailed` and could be sent again, or waited for as long as the server did. The rest of the body is not
+  sent, and the connection is not kept. A write past a body's first 64 KiB runs in a task of its own where one can be
+  had; with none, a server that stops reading and closes nothing is waited for as before.
 
 ## [0.12.3] - 2026-12-22
 

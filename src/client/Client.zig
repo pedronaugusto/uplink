@@ -110,6 +110,7 @@ pub fn begin(c: *Client, io: Io, request: Request) SendError!Outgoing {
                 conn.flush() catch return conn.writeError();
                 if (try run.awaitContinue(io, conn)) |refused| return .refused(run, refused, buffer);
             }
+            if ((length orelse 1) != 0) conn.heedAnswer();
             return .init(run, conn, buffer, length);
         },
         .h2 => |h| {
