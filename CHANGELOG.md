@@ -111,6 +111,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A request body in a coding the server does not know reaches the handler: `server.Request.rawReader` gives it as it came, so a `ReverseProxy` sends it on. `server.Request.reader` and `server.Request.collect` fail with `error.BadContentEncoding` on it, and a handler that ends with that has its client told 415. With `Server.Options.decompress`, which is on by default, every such request was answered 415 before the handler saw it.
 - A `ReverseProxy` answers 501 to a request whose body came under a transfer coding besides `chunked`, which it does not undo. It sent the coded bytes on without a word of their coding.
 - Bodies that wait to be read over HTTP/2 hold up no other stream of their connection, on the client and on the server. Once more than 8 MiB waited on one connection, nine responses not read yet or thirty-three uploads, the others came to a stop, for ever where no timeout was set. What may wait on a connection is a stream's window for each open stream: 256 KiB at the server, 1 MiB at the client.
+- Both routers redirect a path that names a subtree without its `/` where a wider pattern matches the path too, as Go does: with `/` and `/files/` routed, `/files` goes to `/files/`. The wider one answered it. A pattern for the path itself, `/files`, answers it as before.
 
 ## [0.12.3] - 2026-12-22
 

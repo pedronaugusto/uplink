@@ -232,6 +232,16 @@ pub fn matchPath(p: *const Pattern, path: []const u8, values: *[max_wildcards][]
     return if (!slash and rest.len == 0) n else null;
 }
 
+/// Whether the pattern, which matches `path`, matches it with no rest: its
+/// last segment is no `{name...}` or trailing `/`, or the path ends where
+/// that begins, as `/a/` does for `/a/` and not for `/`.
+pub fn exact(p: *const Pattern, path: []const u8) bool {
+    if (p.segments[p.segments.len - 1].kind != .multi) return true;
+    // A path that ends in `/` has as many segments as `/`s, the empty one after
+    // the last among them.
+    return path[path.len - 1] == '/' and p.segments.len == std.mem.count(u8, path, "/");
+}
+
 /// Whether the pattern's method takes `method`: its own, `GET`'s for a
 /// `HEAD`, or any for a pattern with none.
 pub fn takesMethod(p: *const Pattern, method: []const u8) bool {
@@ -416,7 +426,7 @@ test "a path is matched segment by segment, its captures in order" {
     const end = try parse("/a/{$}", &seg, &scratch);
     try expect.equal(@as(?u8, 0), end.matchPath("/a/", &values));
     try expect.equal(null, end.matchPath("/a/b", &values));
-    const exact = try parse("/a", &seg, &scratch);
-    try expect.equal(@as(?u8, 0), exact.matchPath("/a", &values));
-    try expect.equal(null, exact.matchPath("/a/", &values));
+    const one = try parse("/a", &seg, &scratch);
+    try expect.equal(@as(?u8, 0), one.matchPath("/a", &values));
+    try expect.equal(null, one.matchPath("/a/", &values));
 }

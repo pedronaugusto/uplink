@@ -87,6 +87,56 @@ test "two route tables with two contexts" {
     }.inSim, .{});
 }
 
+/// Handlers that answer with the pattern they are routed by.
+fn Says(comptime pattern: []const u8) type {
+    return struct {
+        fn routed(io: Io, _: *Request, response: *Response) anyerror!void {
+            try response.send(io, pattern);
+        }
+
+        fn typed(io: Io, _: *Request, response: *Response, _: Captures(pattern)) anyerror!void {
+            try response.send(io, pattern);
+        }
+    };
+}
+
+test "a path that names a subtree without its slash goes to it, and not to a wider one that matches the path" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            @setEvalBranchQuota(20_000);
+            const table = .{
+                .{ "/", Says("/").typed },
+                .{ "/a/", Says("/a/").typed },
+                .{ "/a/b/", Says("/a/b/").typed },
+                .{ "/a/b/c", Says("/a/b/c").typed },
+                .{ "/a/b/c/", Says("/a/b/c/").typed },
+                .{ "/end/{$}", Says("/end/{$}").typed },
+                .{ "/users/{id}/{rest...}", Says("/users/{id}/{rest...}").typed },
+            };
+            var routes: Routes(void, table) = .init({});
+            var router: Router = .init(testing.allocator);
+            defer router.deinit();
+            inline for (table) |route| try router.add(route[0], .of(Says(route[0]).routed));
+            for ([_]*Handler{ router.handler(), routes.handler() }) |handler| {
+                for ([_]struct { []const u8, []const u8 }{
+                    .{ "/a", "/a/" },
+                    .{ "/a/b", "/a/b/" },
+                    .{ "/end", "/end/{$}" },
+                    .{ "/users/7", "/users/{id}/{rest...}" },
+                    // A pattern names the path itself, or none its subtree.
+                    .{ "/a/b/c", "/a/b/c" },
+                    .{ "/a/x", "/a/" },
+                    .{ "/end/x", "/" },
+                    .{ "/users", "/" },
+                }) |case| {
+                    errdefer std.debug.print("{s}\n", .{case[0]});
+                    try answers(handler, case[0], case[1]);
+                }
+            }
+        }
+    }.inSim, .{});
+}
+
 test "one function routed for two contexts answers from each, beside one of another type" {
     try test_io.simulated(struct {
         fn inSim() !void {

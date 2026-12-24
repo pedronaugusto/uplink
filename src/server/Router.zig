@@ -343,6 +343,11 @@ pub fn find(r: *const Router, method: Method, host: []const u8, path: []const u8
     return r.match(method, host, path, allowed);
 }
 
+/// Private: the pattern `found` is a match of.
+pub fn patternOf(_: *const Router, found: Match) *const Pattern {
+    return &found.route.pattern;
+}
+
 /// Private: call the handler `found` names, its captures in `request.params`.
 pub fn run(_: *const Router, found: Match, io: Io, request: *Request, response: *Response) anyerror!void {
     try capture(io, request, found.route.pattern.segments, found.values[0..found.len]);
@@ -356,10 +361,10 @@ pub fn notFound(r: *const Router, io: Io, request: *Request, response: *Response
 }
 
 /// Private: answer `request` as a router does, whichever router `table` is: a
-/// value with `find`, `run` and `notFound` as `Router` has them. A path
-/// that is not clean is redirected to its clean form, one with a broken
+/// value with `find`, `patternOf`, `run` and `notFound` as `Router` has them. A
+/// path that is not clean is redirected to its clean form, one with a broken
 /// escape is a 400, one that names a subtree without its `/` is
-/// redirected to it, one that matches only under other methods is a 405
+/// redirected to it unless a pattern names the path itself, one that matches only under other methods is a 405
 /// with `Allow`, and one nothing matches is the table's `notFound`.
 pub fn dispatch(table: anytype, io: Io, request: *Request, response: *Response) anyerror!void {
     const path = request.path;
@@ -377,15 +382,19 @@ pub fn dispatch(table: anytype, io: Io, request: *Request, response: *Response) 
         return redirect(io, request, response, clean(path, buffer));
     }
     var allowed: Allowed = .{};
-    if (table.find(request.method, request.host, path, &allowed)) |found| return table.run(found, io, request, response);
-    if (path[path.len - 1] != '/') {
+    const found = table.find(request.method, request.host, path, &allowed);
+    // A wider subtree's match, `/`'s say, does not hide the one the path names.
+    const named = if (found) |f| table.patternOf(f).exact(path) else false;
+    if (!named and path[path.len - 1] != '/') {
         const buffer = try request.scratchBuffer(io, path.len + 1);
         @memcpy(buffer[0..path.len], path);
         buffer[path.len] = '/';
         var ignored: Allowed = .{};
-        if (table.find(request.method, request.host, buffer[0 .. path.len + 1], &ignored) != null)
-            return redirect(io, request, response, buffer[0 .. path.len + 1]);
+        const slashed = buffer[0 .. path.len + 1];
+        if (table.find(request.method, request.host, slashed, &ignored)) |f| if (table.patternOf(f).exact(slashed))
+            return redirect(io, request, response, slashed);
     }
+    if (found) |f| return table.run(f, io, request, response);
     if (allowed.len != 0) {
         // The Allow list holds the methods that fit its 256 bytes, each whole.
         var list_buf: [256]u8 = undefined;

@@ -170,6 +170,12 @@ pub fn Routes(comptime Context: type, comptime table: anytype) type {
             return null;
         }
 
+        /// Private: the pattern `hit` is a match of.
+        pub fn patternOf(_: *const Self, hit: Hit) *const Pattern {
+            inline for (0..count) |i| if (hit.index == i) return comptime &patterns[i];
+            unreachable; // unreachable: `find` names a route of the table
+        }
+
         /// Private: call the function `hit` names.
         pub fn run(self: *const Self, hit: Hit, io: Io, request: *Request, response: *Response) anyerror!void {
             inline for (0..count) |i| if (hit.index == i) {
