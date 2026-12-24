@@ -87,9 +87,10 @@ fn quality(params: []const u8) u16 {
     return 1000;
 }
 
-/// The codings a body was put under, in the order they were applied:
-/// transfer codings before `chunked`, then content codings. `identity` is
-/// left out. At most `max` of them.
+/// The codings a body was put under, in the order they were applied: its
+/// content codings, which are the representation's own, then the transfer
+/// codings the message was sent under (RFC 9112 §7), but for `chunked`.
+/// `identity` is left out. At most `max` of them.
 pub const Codings = struct {
     items: [max]ContentCoding = undefined,
     len: u8 = 0,
@@ -104,18 +105,18 @@ pub const Codings = struct {
         TooManyCodings,
     };
 
-    /// The codings `headers` name: `Transfer-Encoding` without its final
-    /// `chunked`, then `Content-Encoding`.
+    /// The codings `headers` name: `Content-Encoding`, then
+    /// `Transfer-Encoding` without its final `chunked`.
     pub fn of(headers: *const Headers) Error!Codings {
         var c: Codings = .{};
+        var ce = headers.values("content-encoding");
+        while (ce.next()) |element| try c.add(element);
         var te = headers.values("transfer-encoding");
         while (te.next()) |element| {
             const name_end = std.mem.findScalar(u8, element, ';') orelse element.len;
             if (std.ascii.eqlIgnoreCase(std.mem.trimEnd(u8, element[0..name_end], " \t"), "chunked")) continue;
             try c.add(element);
         }
-        var ce = headers.values("content-encoding");
-        while (ce.next()) |element| try c.add(element);
         return c;
     }
 
@@ -139,11 +140,12 @@ const Field = @import("fields.zig").Field;
 test "codings are read in the order they were applied, identity left out" {
     const fields = [_]Field{
         .{ .name = "Transfer-Encoding", .value = "gzip, chunked" },
-        .{ .name = "Content-Encoding", .value = "identity, X-GZIP;q=1" },
+        .{ .name = "Content-Encoding", .value = "identity, X-GZIP;q=1, br" },
     };
     const h: Headers = .init(&fields);
     const c = try Codings.of(&h);
-    try expect.equalSlices(ContentCoding, &.{ .gzip, .gzip }, c.slice());
+    // A transfer coding goes on last, over the content's own.
+    try expect.equalSlices(ContentCoding, &.{ .gzip, .br, .gzip }, c.slice());
     const unknown = [_]Field{.{ .name = "Content-Encoding", .value = "snappy" }};
     try expect.failure(error.UnknownCoding, Codings.of(&Headers.init(&unknown)));
     const many = [_]Field{.{ .name = "Content-Encoding", .value = "gzip, br, zstd, deflate, gzip" }};
