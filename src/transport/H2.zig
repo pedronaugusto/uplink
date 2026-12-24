@@ -112,6 +112,10 @@ pub const Failure = union(enum) {
     going_away,
 };
 
+/// The outbox had no memory for a frame, which may be cut short in it:
+/// nothing after it could be read.
+const cut_short: Failure = .{ .io = error.ConnectionFailed };
+
 /// How long a reader without a deadline waits for a frame at a time.
 const idle_wait: Io.Duration = .fromSeconds(std.time.s_per_hour);
 
@@ -286,7 +290,7 @@ pub fn close(h: *H2, io: Io) void {
         // went: one the outbox cannot take fails the connection, and is not
         // sent.
         shared.proto.goaway(shared.outbox.writer(), .no_error) catch {
-            shared.failure = .{ .io = h.conn.writeError() };
+            shared.failure = cut_short;
         };
         if (shared.failure == null) _ = shared.outbox.sendAlone(ConnSink{ .conn = h.conn });
     }
@@ -485,7 +489,7 @@ pub const Stream = struct {
         try written;
         const shared = held.value();
         shared.proto.giveBack(shared.outbox.writer(), st.id, n) catch {
-            shared.failure = .{ .io = h.conn.writeError() };
+            shared.failure = cut_short;
         };
         h.post(io, &held);
         return n;
@@ -537,9 +541,11 @@ fn post(h: *H2, io: Io, held: anytype) void {
     if (!held.value().outbox.ready()) return;
     // The write may take its time: another task reads meanwhile.
     handOn(io, held.value());
-    if (!Outbox.send(io, &h.shared, held, &h.sending, ConnSink{ .conn = h.conn })) {
-        const shared = held.value();
-        if (shared.failure == null) shared.failure = .{ .io = h.conn.writeError() };
+    if (!Outbox.send(io, &h.shared, held, &h.sending, ConnSink{ .conn = h.conn }) and held.value().failure == null) {
+        // Said at once, and by its name once that is known.
+        held.value().failure = .{ .io = error.ConnectionFailed };
+        const why = h.writeFailure(io, held);
+        held.value().failure = .{ .io = why };
     }
     // Room in the outbox for the streams that wait for it.
     const shared = held.value();
@@ -601,6 +607,30 @@ fn wakeStream(io: Io, shared: *Shared, st: *Stream) void {
         }
     }
 }
+
+/// Why a write just failed. A server that refused the client's certificate
+/// says so in an alert, which is there to read: this task reads it when no
+/// one is reading, with the reading token and the lock released, as every
+/// read is. A task that is reading already is left to it, and finds it.
+/// Called and returns with the lock held.
+fn writeFailure(h: *H2, io: Io, held: anytype) Connection.IoError {
+    if (held.value().reading) return h.conn.writeErrorUnread();
+    held.value().reading = true;
+    letGo(io, held);
+    h.conn.patience = .{ .silence = last_word };
+    const why = h.conn.writeError();
+    h.conn.patience = .{};
+    // A cancel that ended the look stays asked for at the task's next
+    // cancelation point.
+    if (h.conn.gaveUp()) |gave_up| if (gave_up == error.Canceled) io.recancel();
+    held.* = h.shared.acquireUncancelable(io);
+    held.value().reading = false;
+    return why;
+}
+
+/// How long a task whose write failed looks for what the server said last:
+/// it came before the write failed, if at all.
+const last_word: Io.Duration = .fromMilliseconds(100);
 
 /// The connection, as the outbox writes to it.
 pub const ConnSink = struct {
@@ -664,7 +694,7 @@ pub fn open(h: *H2, io: Io, fields: []const hpack.Field, end_stream: bool, head:
     try shared.streams.append(h.ctx.gpa, st);
     errdefer forget(shared, st);
     shared.proto.writeHeaders(shared.outbox.writer(), id, fields, end_stream, shared.scratch) catch {
-        shared.failure = .{ .io = h.conn.writeError() };
+        shared.failure = cut_short;
         return error.ConnectionFailed;
     };
     h.post(io, &held);
@@ -722,7 +752,7 @@ fn write(h: *H2, io: Io, st: *Stream, bytes: []const u8, end_stream: bool, deadl
             const piece = rest[0..@min(rest.len, Outbox.high_water)];
             const n = shared.proto.writeData(shared.outbox.writer(), st.id, piece, end_stream and piece.len == rest.len) catch |err| {
                 // A frame cut short in the outbox: nothing after it could be read.
-                if (err == error.WriteFailed) shared.failure = .{ .io = h.conn.writeError() };
+                if (err == error.WriteFailed) shared.failure = cut_short;
                 return error.ConnectionFailed;
             };
             rest = rest[n..];
@@ -925,22 +955,22 @@ fn dispatch(h: *H2, io: Io, shared: *Shared, event: h2.Connection.Event) Allocat
         .headers => |hd| {
             const st = find(shared, hd.stream) orelse return;
             defer wakeStream(io, shared, st);
-            const class = BufferPool.Class.fitting(h2.message.copySize(hd.fields)) orelse return h.malformed(shared, st);
+            const class = BufferPool.Class.fitting(h2.message.copySize(hd.fields)) orelse return malformed(shared, st);
             const buffer = h.ctx.buffers.acquire(io, class) catch return error.OutOfMemory;
             const kept = place.fields(buffer, hd.fields) orelse aegis.assert.never("the class fits the fields");
             if (st.status == null) {
                 const head = h2.message.checkResponse(kept) orelse {
                     h.ctx.buffers.release(io, buffer);
-                    return h.malformed(shared, st);
+                    return malformed(shared, st);
                 };
                 // No upgrade over HTTP/2 (RFC 9113 §8.6).
                 if (head.status == 101) {
                     h.ctx.buffers.release(io, buffer);
-                    return h.malformed(shared, st);
+                    return malformed(shared, st);
                 }
                 if (head.status / 100 == 1) {
                     h.ctx.buffers.release(io, buffer);
-                    if (hd.end_stream) return h.malformed(shared, st);
+                    if (hd.end_stream) return malformed(shared, st);
                     st.interim +|= 1;
                     return;
                 }
@@ -948,7 +978,7 @@ fn dispatch(h: *H2, io: Io, shared: *Shared, event: h2.Connection.Event) Allocat
                 // A length declared for a body that has already ended (RFC 9113 §8.1.1).
                 if (has_body and hd.end_stream and (head.content_length orelse 0) != 0) {
                     h.ctx.buffers.release(io, buffer);
-                    return h.malformed(shared, st);
+                    return malformed(shared, st);
                 }
                 st.head_buffer = buffer;
                 st.fields = head.fields;
@@ -960,7 +990,7 @@ fn dispatch(h: *H2, io: Io, shared: *Shared, event: h2.Connection.Event) Allocat
             } else {
                 if (!hd.end_stream or !h2.message.checkTrailers(kept)) {
                     h.ctx.buffers.release(io, buffer);
-                    return h.malformed(shared, st);
+                    return malformed(shared, st);
                 }
                 st.trailer_buffer = buffer;
                 st.trailers = kept;
@@ -971,7 +1001,7 @@ fn dispatch(h: *H2, io: Io, shared: *Shared, event: h2.Connection.Event) Allocat
             const st = find(shared, d.stream) orelse {
                 // No one is left to read it: given back.
                 shared.proto.giveBack(shared.outbox.writer(), d.stream, d.bytes.len) catch {
-                    shared.failure = .{ .io = h.conn.writeError() };
+                    shared.failure = cut_short;
                 };
                 return;
             };
@@ -1006,10 +1036,10 @@ fn dispatch(h: *H2, io: Io, shared: *Shared, event: h2.Connection.Event) Allocat
 
 /// A response the client cannot take: its stream is reset (RFC 9113
 /// §8.1.1) and its exchange fails.
-fn malformed(h: *H2, shared: *Shared, st: *Stream) void {
+fn malformed(shared: *Shared, st: *Stream) void {
     // A reset that cannot be written: the connection has failed, which ends the stream too.
     shared.proto.reset(shared.outbox.writer(), st.id, .protocol_error) catch {
-        shared.failure = .{ .io = h.conn.writeError() };
+        shared.failure = cut_short;
     };
     st.reset_code = .protocol_error;
 }
@@ -1041,7 +1071,7 @@ pub fn endAndFinish(h: *H2, io: Io, st: *Stream) void {
                 st.sent_end = true;
             } else |err| switch (err) {
                 error.StreamClosed => {},
-                error.WriteFailed => shared.failure = .{ .io = h.conn.writeError() },
+                error.WriteFailed => shared.failure = cut_short,
                 error.TooManyStreams, error.GoingAway => unreachable, // unreachable: only opening a stream is refused these
             }
             h.post(io, &held);
@@ -1062,14 +1092,14 @@ pub fn finish(h: *H2, io: Io, st: *Stream) void {
             // A reset the outbox cannot take fails the connection, which ends
             // the stream too.
             shared.proto.reset(shared.outbox.writer(), st.id, .cancel) catch {
-                shared.failure = .{ .io = h.conn.writeError() };
+                shared.failure = cut_short;
             };
         }
         shared.proto.release(st.id);
         // Data the exchange left unread: no one will take it, and the
         // connection's window is the other streams' too.
         if (st.recv.len != 0 and shared.failure == null) shared.proto.giveBack(shared.outbox.writer(), null, st.recv.len) catch {
-            shared.failure = .{ .io = h.conn.writeError() };
+            shared.failure = cut_short;
         };
         forget(shared, st);
         const buffers = &h.ctx.buffers;

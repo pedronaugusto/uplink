@@ -2841,6 +2841,102 @@ const ServerTls = struct {
     }
 };
 
+/// Counts the reads of a socket under way at once, and fails one write when
+/// asked to.
+const OneReader = struct {
+    reading: std.atomic.Value(u32) = .init(0),
+    most: std.atomic.Value(u32) = .init(0),
+    fail_write: std.atomic.Value(bool) = .init(false),
+
+    const L = @import("shakedown").Layer(OneReader, .{ .operate = operate, .batchAwaitConcurrent = batchAwaitConcurrent });
+
+    fn begun(o: *OneReader) void {
+        _ = o.most.fetchMax(o.reading.fetchAdd(1, .acq_rel) + 1, .acq_rel);
+    }
+
+    fn over(o: *OneReader) void {
+        _ = o.reading.fetchSub(1, .acq_rel);
+    }
+
+    fn operate(userdata: ?*anyopaque, op: Io.Operation) Io.Cancelable!Io.Operation.Result {
+        const l = L.of(userdata);
+        if (op == .net_write and l.state.fail_write.swap(false, .acq_rel)) return .{ .net_write = error.ConnectionResetByPeer };
+        if (op == .net_read) l.state.begun();
+        defer if (op == .net_read) l.state.over();
+        return l.base.vtable.operate(l.base.userdata, op);
+    }
+
+    fn batchAwaitConcurrent(userdata: ?*anyopaque, b: *Io.Batch, timeout: Io.Timeout) Io.Batch.AwaitConcurrentError!void {
+        const l = L.of(userdata);
+        // One operation with a time to end by, as `operateTimeout` asks.
+        const reads = b.storage.len == 1 and b.submitted.head != .none and b.storage[0].submission.operation == .net_read;
+        if (reads) l.state.begun();
+        defer if (reads) l.state.over();
+        return l.base.vtable.batchAwaitConcurrent(l.base.userdata, b, timeout);
+    }
+};
+
+const Held = struct {
+    var let_go: std.atomic.Value(bool) = .init(false);
+};
+
+/// Answer `/held` once `Held.let_go` says so, or after ten seconds, and
+/// anything else at once.
+fn heldBack(io: Io, request: *Request, response: *Response) anyerror!void {
+    if (std.mem.eql(u8, request.path, "/held")) {
+        var waited: u32 = 0;
+        while (!Held.let_go.load(.acquire) and waited < 1000) : (waited += 1) try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    response.status = .no_content;
+    return response.send(io, "");
+}
+
+fn statusOf(client: *Client, io: Io, url: []const u8) Client.SendError!std.http.Status {
+    var response = try client.send(io, .{ .url = url });
+    defer response.deinit(io);
+    return response.status;
+}
+
+test "a write that fails on a shared HTTP/2 connection leaves reading it to the task that reads" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const base = test_io.io();
+            const t = try ServerTls.make(gpa);
+            defer t.destroy(gpa);
+            Held.let_go.store(false, .release);
+            // A server that asks for a certificate may refuse the client
+            // after its handshake: why a write failed is then looked for in
+            // what it sent.
+            const running = try Running.start(gpa, .{ .tls = .{ .credentials = &t.credentials, .client_certificate = .optional, .client_trust = t.servers } }, .of(heldBack));
+            defer running.stop();
+            var counted: OneReader.L = .init(base, .{});
+            var seamed: test_io.Seamed = .{};
+            const io = seamed.over(counted.io());
+            var client: Client = .init(gpa, .{ .tls = .{ .trust = t.servers }, .retries = .none });
+            defer client.deinit(io);
+            var held_buf: [64]u8 = undefined;
+            const held_url = try std.mem.print(&held_buf, "https://127.0.0.1:{d}/held", .{running.port});
+            var other_buf: [64]u8 = undefined;
+            const other_url = try std.mem.print(&other_buf, "https://127.0.0.1:{d}/other", .{running.port});
+
+            var waiting = io.concurrent(statusOf, .{ &client, io, held_url }) catch return error.SkipZigTest;
+            // Only so a test that failed ends; after `await` it does nothing.
+            defer if (waiting.cancel(io)) |_| {} else |_| {};
+            // The first request has gone, and its task reads for its answer.
+            try base.sleep(.fromMilliseconds(500), .awake);
+            counted.state.fail_write.store(true, .release);
+            try expect.failure(error.ConnectionFailed, statusOf(&client, io, other_url));
+            try expect.equal(@as(u32, 1), counted.state.most.load(.acquire));
+            // It reads on, and what the server sends it is its own.
+            Held.let_go.store(true, .release);
+            try expect.equal(std.http.Status.no_content, try waiting.await(io));
+            try expect.equal(@as(u32, 1), counted.state.most.load(.acquire));
+            try expect.equal(@as(u64, 1), client.stats().connections_opened);
+        }
+    }.inSim, .{});
+}
+
 /// Counts the client's TLS handshakes with the target, resumed and with ECH.
 const Handshakes = struct {
     full: std.atomic.Value(u32) = .init(0),
