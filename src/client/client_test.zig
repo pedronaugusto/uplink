@@ -1858,7 +1858,13 @@ test "an HTTP/2 answer that comes before the request's body went is the response
                 {
                     var outgoing = try client.begin(io, .{ .method = .post, .url = url, .body = .{ .streamed = .{ .length = body.len } } });
                     defer outgoing.deinit(io);
-                    try outgoing.writer().writeAll(body);
+                    try expect.equal(false, outgoing.answered());
+                    // A caller that stops once it is answered, short of the
+                    // length it declared.
+                    var written: usize = 0;
+                    while (written < body.len and !outgoing.answered()) : (written += 16 << 10) try outgoing.writer().writeAll(body[written..][0 .. 16 << 10]);
+                    try expect.equal(true, outgoing.answered());
+                    try std.testing.expect(written < body.len);
                     var response = try outgoing.finish(io);
                     defer response.deinit(io);
                     try expect.equal(413, @backingInt(response.status));
@@ -1964,7 +1970,13 @@ test "an HTTP/1.1 answer that comes before the request's body went is the respon
                     breaking.state = .{ .writes = writes };
                     var outgoing = try client.begin(io, .{ .method = .put, .url = url, .body = .{ .streamed = .{ .length = body.len } } });
                     defer outgoing.deinit(io);
-                    try outgoing.writer().writeAll(body);
+                    try expect.equal(false, outgoing.answered());
+                    // A caller that stops once it is answered, short of the
+                    // length it declared.
+                    var written: usize = 0;
+                    while (written < body.len and !outgoing.answered()) : (written += 16 << 10) try outgoing.writer().writeAll(body[written..][0 .. 16 << 10]);
+                    try expect.equal(true, outgoing.answered());
+                    try std.testing.expect(written < body.len);
                     var response = try outgoing.finish(io);
                     defer response.deinit(io);
                     try expect.equal(413, @backingInt(response.status));

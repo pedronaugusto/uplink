@@ -24,6 +24,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `client.Outgoing.answered`: whether the server answered without the rest of a body the caller writes, who may then stop writing and call `finish` for the answer.
 - `server.Router.addFor` routes a pattern to a function together with the context it takes first, of any type.
 - `ws.Conn.Transport.boundWritesFn` and `timedOutFn`, `client.Upgraded.boundWrites` and `timedOut`, and `server.Response.Hijacked.boundWrites` and `timedOut`: a stream taken over has its writes bounded as its reads are, by a silence and by a moment.
 

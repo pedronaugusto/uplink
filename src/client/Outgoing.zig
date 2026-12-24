@@ -197,6 +197,19 @@ pub fn writer(o: *Outgoing) *Io.Writer {
     };
 }
 
+/// Whether the server answered without the rest of the body. What is
+/// written from here on goes nowhere, so a caller for whom the rest is work
+/// may stop, short of a declared length too, and call `finish` for the
+/// answer. The writer holds what its buffer has room for: an answer is seen
+/// by the writes that go past it.
+pub fn answered(o: *const Outgoing) bool {
+    return switch (o.body) {
+        .length, .chunked => if (o.conn) |conn| conn.answeredEarly() else false,
+        .dropped => true,
+        .data => |*d| d.answered,
+    };
+}
+
 /// End the body, read the response, and follow the policy. On success the
 /// connection belongs to the response.
 pub fn finish(o: *Outgoing, io: Io) FinishError!Response {

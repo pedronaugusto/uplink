@@ -131,9 +131,9 @@ std.debug.assert(std.mem.eql(u8, body, "from ping: hello"));
 
 A body can also come from a reader, with its length or in chunks, or be
 written by the caller: `client.begin` returns an `Outgoing` whose `writer`
-takes it and whose `finish` reads the response. `response.reader(io)` streams
-a body instead of collecting it; `wire.sse.Reader` reads Server-Sent Events
-from it.
+takes it and whose `finish` reads the response; `answered` says when the
+server wants no more of it. `response.reader(io)` streams a body instead of
+collecting it; `wire.sse.Reader` reads Server-Sent Events from it.
 
 ## Design
 
