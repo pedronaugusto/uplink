@@ -511,18 +511,14 @@ fn loadLine(jar: *CookieJar, io: Io, line: []const u8, now: i64) Allocator.Error
         http_only = true;
         text = text["#HttpOnly_".len..];
     } else if (text.len == 0 or text[0] == '#') return;
-    var parts: [7][]const u8 = @splat("");
+    var parts: [6][]const u8 = undefined;
     var it = std.mem.splitScalar(u8, text, '\t');
-    var n: usize = 0;
-    while (it.next()) |p| : (n += 1) {
-        if (n == parts.len) return;
-        parts[n] = p;
-    }
-    if (n < 6) return;
+    for (&parts) |*p| p.* = it.next() orelse return;
     const domain_raw = if (parts[0].len != 0 and parts[0][0] == '.') parts[0][1..] else parts[0];
     if (domain_raw.len == 0 or domain_raw.len > Io.net.HostName.max_len) return;
     const name = parts[5];
-    const value = parts[6];
+    // The last, to the line's end: a value may hold a tab.
+    const value = it.rest();
     if (name.len + value.len > cookie.max_name_value) return;
     if (fields.hasControl(name) or fields.hasControl(value) or std.mem.findScalar(u8, name, ';') != null or std.mem.findScalar(u8, value, ';') != null) return;
     const path = parts[2];
@@ -604,7 +600,9 @@ pub const SaveOptions = struct {
     session: bool = false,
 };
 
-/// Write the unexpired cookies as a Netscape cookie file, oldest first.
+/// Write the unexpired cookies as a Netscape cookie file, oldest first. One
+/// with a tab in its name or its path is left out: the file has tabs between
+/// its columns, and could not say where they end.
 pub fn save(jar: *CookieJar, io: Io, w: *Io.Writer, options: SaveOptions) Io.Writer.Error!void {
     const now = nowOf(io);
     var held = jar.state.acquireUncancelable(io);
@@ -617,6 +615,7 @@ pub fn save(jar: *CookieJar, io: Io, w: *Io.Writer, options: SaveOptions) Io.Wri
         s.look();
         // One with no domain is left out, as curl leaves it out.
         if (c.expired(now) or (c.expires == null and !options.session) or c.domain.len == 0) continue;
+        if (std.mem.findScalar(u8, c.name, '\t') != null or std.mem.findScalar(u8, c.path, '\t') != null) continue;
         try w.print("{s}{s}{s}\t{s}\t{s}\t{s}\t{d}\t{s}\t{s}\n", .{
             if (c.http_only) "#HttpOnly_" else "",
             if (c.host_only) "" else ".",
@@ -841,6 +840,27 @@ test "the Netscape file is read and written in its tab-separated form" {
     try expect.equal(@as(u32, 2), jar.count());
     jar.clear(io);
     try expect.equal(@as(u32, 0), jar.count());
+}
+
+test "a value with a tab goes through a cookie file, and a name or a path with one stays out of it" {
+    var clock: shakedown.Clock = .init(test_io.io(), .{});
+    const io = clock.io();
+    var jar: CookieJar = .init(testing.allocator, .{});
+    defer jar.deinit(io);
+    const from = try url_mod.parse("http://h.test/");
+    try jar.store(io, from, "s=a\tb; Max-Age=60");
+    try jar.store(io, from, "n\tn=1; Max-Age=60");
+    try jar.store(io, from, "p=1; Path=/a\tb; Max-Age=60");
+    var buf: [512]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    try jar.save(io, &w, .{});
+    try expect.equal(@as(usize, 3), std.mem.count(u8, w.buffered(), "\n"));
+    var other: CookieJar = .init(testing.allocator, .{});
+    defer other.deinit(io);
+    var in: Io.Reader = .fixed(w.buffered());
+    try other.load(io, &in);
+    try expect.equal(@as(u32, 1), other.count());
+    try testing.expectEqualStrings("Cookie: s=a\tb\r\n", try field(&other, io, "http://h.test/"));
 }
 
 test "a cookie file's Set-Cookie lines are read as curl 8.5 reads them" {
