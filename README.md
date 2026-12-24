@@ -246,7 +246,7 @@ runs beside it; a source rule refuses the spelling.
 
 **Messages.** Heads are parsed in place: lines are found thirty-two bytes at
 a time, values checked for control characters sixteen at a time, and the
-twenty names the client reads are indexed once. Responses are read leniently,
+names uplink itself reads are indexed once. Responses are read leniently,
 as RFC 9112 allows: a bare LF ends a line, and a folded value is unfolded into
 spaces. Framing follows RFC 9112 §6.3 in its order, and a response that names
 both `Transfer-Encoding` and `Content-Length`, or differing lengths, is never

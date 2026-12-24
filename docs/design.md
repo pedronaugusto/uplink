@@ -41,7 +41,8 @@ upward or has no place. A second rule bans the spelling of `io.async` and
 
 `wire` is public, and it is a module of its own, `uplink.wire`. A program that
 wants HTTP's syntax without a client, or a stack of its own, takes the codecs;
-none of them takes an `Io`, opens a socket or allocates per message.
+none of them takes an `Io` or opens a socket, and the few that allocate take the
+allocator in the call.
 
 ## Modules
 
@@ -101,9 +102,11 @@ the lock, and say so where they are declared.
 
 ## What always holds
 
-- **`Io` is never stored.** Every call that can block takes `io` right after
-  `self`; a `Client`, a pool, a jar or a cache keeps an allocator at most. The
-  two readers and writers a connection hands out are std's own adapters.
+- **`Io` is an argument.** Every call that can block takes `io` right after
+  `self`; a `Client`, a pool, a jar or a cache keeps an allocator at most.
+  std's `Io.Reader` and `Io.Writer` take no `Io` in a call, so what reads or
+  writes through one (a connection, a body's reader or writer) holds the `Io` of
+  the exchange it is in, and of no other after.
 - **No uplink task waits on work started with `io.async`.** Zig 0.17 no
   longer promises `io.async` runs beside its caller, so a wait on it can be a
   wait on nothing. Work another task waits on is started with `io.concurrent`
@@ -127,10 +130,11 @@ the lock, and say so where they are declared.
   `Authorization`, `Cookie` and `Proxy-Authorization`. Secrets live in aegis
   secret owners and are wiped before they are freed.
 - **A client does not move once it has made a request, nor a response once
-  its reader has been asked for.** Connections, the timer and the resolver
-  point into them. The doc comment of each says so.
-- **Every function has a named error set**, and a failable end leaves its
-  value valid; `deinit` never fails.
+  its reader has been asked for.** Connections and readers point into
+  them. The doc comment of each says so.
+- **Every function has a named error set**, but a handler and what stands in for
+  one (`Files`, the routers, a `Rewrite`), which fail with any error; a failable
+  end leaves its value valid; `deinit` never fails.
 
 ## Decisions
 
@@ -143,7 +147,7 @@ the lock, and say so where they are declared.
   at most sixteen hex digits, a chunk extension is skipped under a cap
   (4 KiB), and a head is capped (64 KiB). Heads are parsed in place, lines found
   thirty-two bytes at a time, values checked for control characters sixteen at
-  a time, and the twenty names the client reads indexed once, so a lookup of
+  a time, and the names uplink itself reads indexed once, so a lookup of
   `content-length` is a field read. The response parser is held, on fixed and
   random heads, to a reference written from the RFC's grammar.
 - **Strict in what it writes, lenient in what it reads.** Requests are
