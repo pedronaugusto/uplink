@@ -75,12 +75,16 @@ pub const layers: []const gantry.rules.Layer = &.{
         "src/transport/Proxy.zig",
         "src/transport/Diagnostics.zig",
         "src/transport/BufferPool.zig",
+        "src/transport/Ring.zig",
+        "src/transport/Scratch.zig",
+        "src/transport/collect.zig",
         "src/transport/Observer.zig",
         "src/transport/Body.zig",
         "src/transport/Head.zig",
         "src/transport/Outbox.zig",
     } },
     .{ .name = "coding", .patterns = &.{
+        "src/coding/opening.zig",
         "src/coding/windows.zig",
         "src/coding/Decoder.zig",
         "src/coding/Encoder.zig",
@@ -110,6 +114,7 @@ pub const layers: []const gantry.rules.Layer = &.{
     } },
     .{ .name = "client values", .patterns = &.{
         "src/client/policy.zig",
+        "src/client/ascii_host.zig",
         "src/client/Credentials.zig",
         "src/client/Prepare.zig",
     } },
@@ -142,6 +147,9 @@ pub const layers: []const gantry.rules.Layer = &.{
     } },
     .{ .name = "server patterns", .patterns = &.{
         "src/server/Pattern.zig",
+    } },
+    .{ .name = "ws compressor", .patterns = &.{
+        "src/ws/Compressor.zig",
     } },
     .{ .name = "server context", .patterns = &.{
         "src/server/Context.zig",
