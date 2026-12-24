@@ -341,8 +341,6 @@ pub const max_aliases = 8;
 /// The most ServiceMode records `https` keeps for one name.
 pub const max_records = 16;
 
-/// The configured name servers, asked over UDP and over TCP when an answer
-/// is truncated: each in turn, `attempts` rounds, each wait `timeout`.
 /// The server a query starts at on its turn: the turns go round the
 /// servers, whatever the count has reached.
 fn turnOf(turn: sync.Events, servers: usize) usize {
@@ -351,6 +349,11 @@ fn turnOf(turn: sync.Events, servers: usize) usize {
     return aegis.int.cast(usize, round.raw()) catch aegis.assert.never("a turn is below the number of servers, a usize");
 }
 
+/// The configured name servers, asked over UDP and over TCP when an answer
+/// is truncated: each in turn, `attempts` rounds, each wait `timeout`. A
+/// server that answers that it failed, does not serve the question or
+/// refuses it has the next one asked, as one that does not answer has; its
+/// answer is the query's where no server gives a better one.
 pub const Stub = struct {
     servers: []const IpAddress,
     timeout: Io.Duration = .fromSeconds(5),
@@ -397,9 +400,11 @@ pub const Stub = struct {
         const first: usize = if (s.rotate) turnOf(s.turn.fetchAddWrapping(.fromRaw(1), .monotonic), s.servers.len) else 0;
         // Why the last server asked gave no answer: what the query fails with.
         var failure: ExchangeFailure = error.TimedOut;
+        // The flags of the last answer that was a server's own failure.
+        var failed: ?[2]u8 = null;
         for (0..s.attempts) |_| for (0..s.servers.len) |i| {
             const server = s.servers[(first + i) % s.servers.len];
-            const got = s.overUdp(io, server, query, answer) catch |err| switch (err) {
+            const got = s.askServer(io, server, query, answer) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
                 error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
                 else => |e| {
@@ -407,22 +412,40 @@ pub const Stub = struct {
                     continue;
                 },
             };
-            // An answer that does not parse is no answer: the next server is asked.
-            const message = dns.Message.parse(got) catch {
-                failure = error.BadAnswer;
-                continue;
-            };
-            if (!message.flags.truncated) return got;
-            return s.overTcp(io, server, query, answer) catch |err| switch (err) {
-                error.Canceled => return error.Canceled,
-                error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
-                else => |e| {
-                    failure = e;
-                    continue;
-                },
-            };
+            if (!serversOwn(got)) return got;
+            failed = got[2..4].*;
         };
-        return failure;
+        // What the servers asked since left in `answer` is not that one's:
+        // the query's question under its flags is all it said.
+        const flags = failed orelse return failure;
+        const asked = dns.Message.parse(query) catch return error.InvalidQuery;
+        const head = query[0..asked.answers_at];
+        if (answer.len < head.len) return error.BadAnswer;
+        @memcpy(answer[0..head.len], head);
+        answer[2] = flags[0] & ~@as(u8, 0x02); // whole, not truncated
+        answer[3] = flags[1];
+        // No records in any section.
+        @memset(answer[6..12], 0);
+        return answer[0..head.len];
+    }
+
+    /// Whether `answer`, which parses, says its server could not answer:
+    /// SERVFAIL, NOTIMP or REFUSED, where another may.
+    fn serversOwn(answer: []const u8) bool {
+        const message = dns.Message.parse(answer) catch return true;
+        return switch (message.flags.rcode) {
+            .server_failure, .not_implemented, .refused => true,
+            else => false,
+        };
+    }
+
+    /// One server's answer: over UDP, and over TCP when that is truncated.
+    fn askServer(s: *Stub, io: Io, server: IpAddress, query: []const u8, answer: []u8) TryError![]u8 {
+        const got = try s.overUdp(io, server, query, answer);
+        // An answer that does not parse is no answer: the next server is asked.
+        const message = dns.Message.parse(got) catch return error.BadAnswer;
+        if (!message.flags.truncated or serversOwn(got)) return got;
+        return s.overTcp(io, server, query, answer);
     }
 
     /// Why one server gave no answer, or why the query ended.
@@ -665,6 +688,39 @@ test "a lookup's failure is named by what the server said" {
     try expect.failure(error.NameServerFailure, r.lookup(io, "refused.test", 80, null, &out, .none));
 }
 
+test "a server that fails or refuses a question leaves it to the next, and its answer stands where none does better" {
+    const io = @import("../testing/io.zig").io();
+    var good: FakeServer = undefined;
+    try good.start(io);
+    defer good.stop(io);
+    // A server that says nothing: a socket no one reads.
+    const loopback = try IpAddress.parse("127.0.0.1", 0);
+    const mute = try loopback.bind(io, .{ .mode = .dgram });
+    defer mute.close(io);
+    // SERVFAIL, NOTIMP and REFUSED.
+    for ([_]u4{ 2, 4, 5 }) |code| {
+        var bad: FakeServer = undefined;
+        try bad.startFailing(io, code);
+        defer bad.stop(io);
+        const servers = [_]IpAddress{ bad.address, good.address };
+        var stub: Stub = .init(&servers, .{ .timeout = .fromSeconds(2), .attempts = 1 });
+        var d: Dns = .{ .transport = stub.transport() };
+        var out: [8]IpAddress = undefined;
+        try expect.equal(2, (try d.resolver().lookup(io, "small.test", 80, null, &out, .none)).len);
+        // The next server says nothing: what the first said is the answer.
+        const last_mute = [_]IpAddress{ bad.address, mute.address };
+        stub.servers = &last_mute;
+        stub.timeout = .fromMilliseconds(100);
+        var query_buf: [dns.max_name + 64]u8 = undefined;
+        const query = try dns.writeQuery(&query_buf, 7, "small.test", .a);
+        var answer: [dns.max_message]u8 = undefined;
+        const said = try dns.Message.parse(try stub.transport().exchange(io, query, &answer));
+        try expect.equal(code, @backingInt(said.flags.rcode));
+        try std.testing.expect(try said.answers(7, "small.test", .a));
+        try expect.equal(0, said.answers_count);
+    }
+}
+
 test "one family's failure leaves the other's addresses, and is the answer when it has none" {
     const io = @import("../testing/io.zig").io();
     var fake: FakeServer = undefined;
@@ -867,8 +923,16 @@ const FakeServer = struct {
     udp: Io.net.Socket,
     address: IpAddress,
     udp_task: Io.Future(void),
+    /// The code every query is answered with, where it is not null.
+    fails: ?u4,
 
     fn start(f: *FakeServer, io: Io) !void {
+        try f.startFailing(io, null);
+    }
+
+    /// A server that answers every query with `code`.
+    fn startFailing(f: *FakeServer, io: Io, code: ?u4) !void {
+        f.fails = code;
         const loopback = try IpAddress.parse("127.0.0.1", 0);
         f.udp = try loopback.bind(io, .{ .mode = .dgram });
         errdefer f.udp.close(io);
@@ -889,6 +953,7 @@ const FakeServer = struct {
             // cancels it.
             const message = f.udp.receive(io, &buf) catch |err| return std.log.debug("fake name server: UDP ended: {t}", .{err});
             const reply = answer(message.data, &out, true) orelse continue;
+            if (f.fails) |code| reply[3] = reply[3] & 0xf0 | code;
             f.udp.send(io, &message.from, reply) catch |err| return std.log.debug("fake name server: UDP ended: {t}", .{err});
         }
     }
