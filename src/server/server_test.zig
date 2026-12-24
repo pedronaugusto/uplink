@@ -3413,7 +3413,7 @@ const RawClient = struct {
     taken: usize = 0,
     /// What the server's GOAWAY said, once it came.
     told: ?h2.ErrorCode = null,
-    streams: [8]h2.Connection.Stream = @splat(.{}),
+    streams: [128]h2.Connection.Stream = @splat(.{}),
     block: [4096]u8 = undefined,
     field_bytes: [4096]u8 = undefined,
     fields: [32]hpack.Field = undefined,
@@ -3697,6 +3697,40 @@ test "bodies no handler reads leave an HTTP/2 connection its whole window" {
                 try expect.equal(@as(u10, 404), (try client.answer(id)).status);
                 client.proto.release(id);
             }
+            const id = try client.request("POST", "/echo", &.{}, false);
+            try client.data(id, body, true);
+            const answer = try client.answer(id);
+            try expect.equal(@as(u10, 200), answer.status);
+            try expect.equal(body.len, answer.len);
+        }
+    }.inSim, .{});
+}
+
+/// Echo a body at `/echo`; elsewhere leave it unread until the client is gone.
+fn echoOrLeave(io: Io, request: *Request, response: *Response) anyerror!void {
+    if (std.mem.eql(u8, request.path, "/echo")) return h2Echo(io, request, response);
+    _ = try request.stream.?.awaitGone(io, .none);
+}
+
+test "bodies that wait for their handlers stop their own HTTP/2 streams, and no other" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const running = try Running.start(testing.allocator, .{ .h2c = .only }, .of(echoOrLeave));
+            defer running.stop();
+            var client: RawClient = undefined;
+            try client.connect(running, .{});
+            defer client.close();
+            while (client.proto.send_window == 65535 or !client.proto.remote_known) _ = try client.next();
+            // Every byte the connection's window lets go at once, a stream's
+            // whole window each, and none of it read.
+            const body = try testing.allocator.alloc(u8, client.proto.remote.initial_window_size);
+            defer testing.allocator.free(body);
+            @memset(body, 'x');
+            const window: usize = @intCast(client.proto.send_window);
+            for (0..window / body.len) |_| {
+                try client.data(try client.request("POST", "/none", &.{}, false), body, false);
+            }
+            while (client.proto.send_window < body.len) _ = try client.next();
             const id = try client.request("POST", "/echo", &.{}, false);
             try client.data(id, body, true);
             const answer = try client.answer(id);

@@ -1107,8 +1107,7 @@ pub fn endAndFinish(h: *H2, io: Io, st: *Stream) void {
 }
 
 /// The exchange on `st` is done: a stream still open is reset (CANCEL),
-/// the data no one read is given back to the connection's window, and the
-/// stream's memory goes back.
+/// and the stream's memory goes back, the data no one read with it.
 pub fn finish(h: *H2, io: Io, st: *Stream) void {
     {
         var held = h.shared.acquireUncancelable(io);
@@ -1122,11 +1121,6 @@ pub fn finish(h: *H2, io: Io, st: *Stream) void {
             };
         }
         shared.proto.release(st.id);
-        // Data the exchange left unread: no one will take it, and the
-        // connection's window is the other streams' too.
-        if (st.recv.len != 0 and shared.failure == null) shared.proto.giveBack(shared.outbox.writer(), null, st.recv.len) catch {
-            shared.failure = cut_short;
-        };
         forget(shared, st);
         h.retire(io, shared, st);
         h.post(io, &held) catch io.recancel();

@@ -564,8 +564,9 @@ the lock, and say so where they are declared.
   returns events. The server's driver is one reading task, one sending task
   and a task per stream; nothing in the codec knows which.
 - **A stream's data waits in a buffer no larger than its window.** The
-  window is given back as the handler reads, so a slow handler slows its own
-  stream and no other.
+  window is given back as the handler reads, the connection's as the data comes,
+  so a slow handler slows its own stream and no other, and what waits on a
+  connection is at most a stream's window for each stream.
 - **Every limit is a test of the attack it stops.** Streams at once,
   header-block bytes across CONTINUATION frames, the decoded header list,
   resets (the peer's and those its errors draw), SETTINGS, PINGs and empty

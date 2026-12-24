@@ -18,6 +18,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Upgraded.awaitReadable`, `server.Response.Hijacked.awaitReadable`, `ws.Conn.Transport.readableFn` and `net.Timed.awaitReadable` take an `Io.Timeout` in place of an `Io.Duration`: write `.{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } }` for `.fromSeconds(1)`. A deadline is one too, and `.none` waits until something comes.
 - `ws.Conn.readMessage` takes `gpa` before `io`, and what it returns has a name: `ws.Conn.WholeMessage`, with the fields `kind` and `bytes`. What it fails with is `ws.Conn.ReadMessageError`.
 - `tls.ServerOptions.ech_keys` takes cloak's checked keys: make each once with `cloak.tls.ech.Key.init(gpa, config, secret)` in place of `.{ .config = config, .secret = secret }`, and release it with `deinit` once the server is done with it. A config and a secret that are no pair fail there, with `error.InvalidConfig`, and no connection checks them again.
+- `wire.h2.Connection.giveBack` takes the stream the data was read from, never null: the connection's window is given back by `wire.h2.Connection.receive`, as the data comes.
 
 ### Added
 
@@ -109,6 +110,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A body under both a transfer coding and another content coding (`Transfer-Encoding: gzip, chunked` with `Content-Encoding: br`) is decoded, the transfer coding undone first. It failed with `error.BadContentEncoding`.
 - A request body in a coding the server does not know reaches the handler: `server.Request.rawReader` gives it as it came, so a `ReverseProxy` sends it on. `server.Request.reader` and `server.Request.collect` fail with `error.BadContentEncoding` on it, and a handler that ends with that has its client told 415. With `Server.Options.decompress`, which is on by default, every such request was answered 415 before the handler saw it.
 - A `ReverseProxy` answers 501 to a request whose body came under a transfer coding besides `chunked`, which it does not undo. It sent the coded bytes on without a word of their coding.
+- Bodies that wait to be read over HTTP/2 hold up no other stream of their connection, on the client and on the server. Once more than 8 MiB waited on one connection, nine responses not read yet or thirty-three uploads, the others came to a stop, for ever where no timeout was set. What may wait on a connection is a stream's window for each open stream: 256 KiB at the server, 1 MiB at the client.
 
 ## [0.12.3] - 2026-12-22
 

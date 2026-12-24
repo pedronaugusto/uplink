@@ -66,7 +66,7 @@ fields: []hpack.Field,
 /// Flow control of the connection as a whole.
 send_window: i64 = 65535,
 recv_window: i64 = 65535,
-/// Bytes received and handed over that no WINDOW_UPDATE has given back.
+/// Bytes received that no WINDOW_UPDATE has given back.
 recv_unacked: u64 = 0,
 /// The highest stream the peer opened, and the next this end opens.
 last_peer_stream: u31 = 0,
@@ -120,8 +120,9 @@ pub const Limits = struct {
     /// CONTINUATION) per window.
     max_empty: u32 = 100,
     /// The connection's receive window, raised to at `start`, at most
-    /// 2^31-1 bytes (RFC 9113 §6.9.1); a stream's is the local SETTINGS'
-    /// `initial_window_size`.
+    /// 2^31-1 bytes (RFC 9113 §6.9.1): how much may be on its way at once. A
+    /// stream's is the local SETTINGS' `initial_window_size`, and that bounds
+    /// what waits to be read.
     connection_window: Bytes = .literal("16MiB"),
 
     pub const Bytes = aegis.units.Bytes(u32);
@@ -552,13 +553,13 @@ fn data(c: *Connection, w: *Io.Writer, h: Head, payload: []const u8) Error!?Even
         error.ProtocolError => .protocol_error,
         error.FrameSizeError => .frame_size_error,
     });
-    // The padding is given back at once.
-    c.recv_unacked += payload.len - body.len;
-    const s = c.stream(h.stream) orelse return c.dataError(w, h.stream, .stream_closed, body.len);
-    if (!receives(s.state)) return c.dataError(w, h.stream, .stream_closed, body.len);
-    if (!s.headers_received) return c.dataError(w, h.stream, .protocol_error, body.len);
+    try c.giveBackAll(w, payload.len);
+    const s = c.stream(h.stream) orelse return c.streamError(w, h.stream, .stream_closed);
+    if (!receives(s.state)) return c.streamError(w, h.stream, .stream_closed);
+    if (!s.headers_received) return c.streamError(w, h.stream, .protocol_error);
     s.recv_window -= @intCast(payload.len); // safe: a frame is under 2^24 bytes
-    if (s.recv_window < 0) return c.dataError(w, h.stream, .flow_control_error, body.len);
+    if (s.recv_window < 0) return c.streamError(w, h.stream, .flow_control_error);
+    // The padding is given back at once.
     s.recv_unacked += payload.len - body.len;
     if (body.len == 0 and !h.has(Flags.end_stream)) {
         c.empty += 1;
@@ -566,17 +567,23 @@ fn data(c: *Connection, w: *Io.Writer, h: Head, payload: []const u8) Error!?Even
     }
     s.data_received += body.len;
     const end = h.has(Flags.end_stream);
-    if (s.content_length) |n| if (s.data_received > n or (end and s.data_received != n)) return c.dataError(w, h.stream, .protocol_error, body.len);
+    if (s.content_length) |n| if (s.data_received > n or (end and s.data_received != n)) return c.streamError(w, h.stream, .protocol_error);
     if (end) c.endRemote(s);
     return .{ .data = .{ .stream = h.stream, .bytes = body, .end_stream = end } };
 }
 
-/// Reset stream `id` for an error in its data, or pass over data that comes
-/// after its reset: no one takes the frame's `n` bytes, which go back to the
-/// connection's window.
-fn dataError(c: *Connection, w: *Io.Writer, id: u31, code: ErrorCode, n: usize) Error!?Event {
-    try c.giveBack(w, null, n);
-    return c.streamError(w, id, code);
+/// `n` bytes of data came: given back to the connection's window at once,
+/// whoever they are for, a WINDOW_UPDATE sent once half of it is owed. What
+/// waits to be read is held to each stream's own window, so data no one
+/// reads yet stops its stream and no other.
+fn giveBackAll(c: *Connection, w: *Io.Writer, n: usize) Error!void {
+    c.recv_unacked += n;
+    // Twice what is owed fits: it is within a window, under 2^31 bytes.
+    const owed_twice = aegis.units.Bytes(u64).fromRaw(c.recv_unacked).mul(2) catch aegis.assert.never("twice what is owed fits a u64");
+    if (owed_twice.compare(c.limits.connection_window.convert(u64)) == .lt) return;
+    windowUpdate(w, 0, @intCast(c.recv_unacked)) catch return error.WriteFailed;
+    c.recv_window += @intCast(c.recv_unacked);
+    c.recv_unacked = 0;
 }
 
 fn endRemote(c: *Connection, s: *Stream) void {
@@ -677,19 +684,11 @@ fn localSettings(c: *const Connection) h2.Settings {
     return c.local_pending orelse c.local;
 }
 
-/// The data the application took off `id` (null for data no stream
-/// keeps): given back to the windows, a WINDOW_UPDATE sent once half a
-/// window is owed.
-pub fn giveBack(c: *Connection, w: *Io.Writer, id: ?u31, n: usize) Error!void {
-    c.recv_unacked += n;
-    // Twice what is owed fits: it is within a window, under 2^31 bytes.
-    const owed_twice = aegis.units.Bytes(u64).fromRaw(c.recv_unacked).mul(2) catch aegis.assert.never("twice what is owed fits a u64");
-    if (owed_twice.compare(c.limits.connection_window.convert(u64)) != .lt) {
-        windowUpdate(w, 0, @intCast(c.recv_unacked)) catch return error.WriteFailed;
-        c.recv_window += @intCast(c.recv_unacked);
-        c.recv_unacked = 0;
-    }
-    const s = c.stream(id orelse return) orelse return;
+/// The application took `n` bytes of data off `id`: given back to the
+/// stream's window, a WINDOW_UPDATE sent once half of it is owed. The
+/// connection's was given back as the data came.
+pub fn giveBack(c: *Connection, w: *Io.Writer, id: u31, n: usize) Error!void {
+    const s = c.stream(id) orelse return;
     s.recv_unacked += n;
     if (!receives(s.state)) return;
     if (s.recv_unacked >= c.localSettings().initial_window_size / 2) {
@@ -978,6 +977,27 @@ test "data no stream takes is given back to the connection's window, its padding
     server.release(1);
     _ = try feedOne(&server, &out, .{ .len = 0, .type = .data, .flags = Flags.padded, .stream = 1 }, padded);
     try expect.equal(total, server.recv_window + @as(i64, @intCast(server.recv_unacked)));
+}
+
+test "data that waits to be read takes from its stream's window, and nothing from the connection's" {
+    var p: Pair = undefined;
+    p.init(.{ .connection_window = .fromRaw(4096) });
+    const id = try p.request();
+    const data_bytes: [3000]u8 = @splat('x');
+    _ = try p.client.writeData(&p.sent, id, &data_bytes, false);
+    const total = p.server.recv_window;
+    const stream_total = p.server.localSettings().initial_window_size;
+    _ = try p.serve();
+    // Half of it has come, and none was read: the whole is open again.
+    const update = h2.Head.parse(p.out.buffered()[0..h2.head_len]);
+    try expect.equal(h2.FrameType.window_update, update.type);
+    try expect.equal(@as(u31, 0), update.stream);
+    try expect.equal(total, p.server.recv_window);
+    try expect.equal(@as(i64, stream_total) - data_bytes.len, p.server.stream(id).?.recv_window);
+    // Read, it goes back to the stream, and not to the connection again.
+    try p.server.giveBack(&p.out, id, data_bytes.len);
+    try expect.equal(total, p.server.recv_window + @as(i64, @intCast(p.server.recv_unacked)));
+    try expect.equal(@as(u64, data_bytes.len), p.server.stream(id).?.recv_unacked);
 }
 
 test "resets drawn by the peer's errors count against its limit, on streams open or not" {

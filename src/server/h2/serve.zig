@@ -276,8 +276,7 @@ fn requestExpect(fields: []const Field) []const u8 {
 }
 
 /// Forget `st`: off the session's list, its slot freed once it is closed
-/// both ways, the data its handler left given back to the connection's
-/// window, its buffers back.
+/// both ways, its buffers back.
 fn finish(session: *Session, st: *Stream) void {
     const io = session.socket.io;
     {
@@ -290,12 +289,6 @@ fn finish(session: *Session, st: *Stream) void {
         };
         if (shared.conn.stream(st.id)) |s| {
             if (s.state == .closed) shared.conn.release(st.id) else if (st.recv_end or st.reset_code != null) shared.conn.release(st.id);
-        }
-        // Data the handler left unread: no one will take it, and the
-        // connection's window is the other streams' too.
-        if (st.recv.len != 0 and !shared.closed) {
-            shared.conn.giveBack(Session.out(shared), null, st.recv.len) catch session.hangUp(shared);
-            session.post(shared);
         }
         session.retire(shared, st);
         session.settle(shared);
