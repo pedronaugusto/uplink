@@ -255,6 +255,12 @@ the lock, and say so where they are declared.
   `ConcurrencyUnavailable` where it cannot; a lookup, a service binding's
   lookup and a Unix socket's connect, which only a task can bound, are
   refused so too, and so is a connect with a timeout.
+- **An answer ends the body it did not wait for** (RFC 9112 §9.5, RFC 9113
+  §8.1). Over HTTP/1.1 a final head of 300 or above is looked for when a write
+  of the body fails and, past its first 64 KiB, before each write and while one
+  waits: the write is then in a task of its own, so that it can be given up.
+  With no task to spare a write that waits is not watched. The rest of the
+  body is dropped and the connection closed after the response.
 - **Every span uplink takes or reports is aegis's** (`Duration`, nanoseconds,
   never negative): a timeout, a delay, a keepalive, a lifetime, and what the
   observer is told a step took. It reads and writes the same text a command

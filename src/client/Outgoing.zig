@@ -212,13 +212,14 @@ pub fn finish(o: *Outgoing, io: Io) FinishError!Response {
             // A write that failed left the body short: why it failed is the
             // answer, a cancel among the reasons.
             if (lw.failed) return conn.writeError();
-            if (lw.remaining != 0) return error.BodyIncomplete;
+            if (lw.remaining != 0 and !conn.answeredEarly()) return error.BodyIncomplete;
         },
         .chunked => |*cw| cw.end() catch return conn.writeError(),
         .dropped => unreachable, // unreachable: a dropped body has its answer in `early`, taken above
         .data => unreachable, // unreachable: a stream's body ends in `finishStream`
     }
     conn.flush() catch return conn.writeError();
+    conn.bodyOver();
     var first = try o.run.receive(io, conn, false);
     // The response holds the connection now, and the run the response.
     o.conn = null;

@@ -1715,6 +1715,113 @@ test "an HTTP/2 answer that comes before the request's body went is the response
     }.inSim, .{});
 }
 
+/// A server of HTTP/1.1 that answers a request once it has its head, reads
+/// nothing more, and closes the connection a second later.
+const HeadOnly = struct {
+    requests: u32 = 0,
+
+    fn serve(s: *HeadOnly, listener: *Io.net.Server) void {
+        // Ended by the test's cancel.
+        while (true) s.one(listener) catch return;
+    }
+
+    fn one(s: *HeadOnly, listener: *Io.net.Server) !void {
+        const io = test_io.io();
+        const stream = try listener.accept(io);
+        defer stream.close(io);
+        var read_buffer: [4096]u8 = undefined;
+        var in = stream.reader(io, &read_buffer);
+        while (std.mem.find(u8, in.interface.buffered(), "\r\n\r\n") == null) try in.interface.fillMore();
+        s.requests += 1;
+        try io.sleep(.fromMilliseconds(20), .awake);
+        var write_buffer: [256]u8 = undefined;
+        var out = stream.writer(io, &write_buffer);
+        try out.interface.writeAll("HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n");
+        try out.interface.flush();
+        try io.sleep(.fromSeconds(1), .awake);
+    }
+};
+
+/// Fails the second write after `state` was set, as a connection does whose
+/// server has answered and gone.
+const Breaking = struct {
+    writes: ?u32 = null,
+
+    const L = shakedown.Layer(Breaking, .{ .operate = operate });
+
+    fn operate(userdata: ?*anyopaque, op: Io.Operation) Io.Cancelable!Io.Operation.Result {
+        const l = L.of(userdata);
+        if (op == .net_write) if (l.state.writes) |*n| {
+            n.* += 1;
+            if (n.* == 2) {
+                try l.base.sleep(.fromMilliseconds(50), .awake);
+                return .{ .net_write = error.ConnectionResetByPeer };
+            }
+        };
+        return l.base.vtable.operate(l.base.userdata, op);
+    }
+};
+
+test "an HTTP/1.1 answer that comes before the request's body went is the response" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const base = test_io.io();
+            const gpa = testing.allocator;
+            const body = try gpa.alloc(u8, 4 << 20);
+            defer gpa.free(body);
+            @memset(body, 'x');
+            var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(base, .{ .reuse_address = true });
+            defer listener.deinit(base);
+            var url_buf: [64]u8 = undefined;
+            const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
+            // The writes wait on a server that reads nothing, or one fails.
+            for ([_]?u32{ null, 0 }) |writes| {
+                var server: HeadOnly = .{};
+                var serving = base.concurrent(HeadOnly.serve, .{ &server, &listener }) catch return error.SkipZigTest;
+                defer serving.cancel(base);
+                var breaking: Breaking.L = .init(base, .{});
+                var seamed: test_io.Seamed = .{};
+                const io = seamed.over(breaking.io());
+                // A body that waits for a server that reads no more fails here.
+                var client: Client = .init(gpa, .{ .timeouts = .{ .activity = .literal("10s") } });
+                defer client.deinit(io);
+                {
+                    // One that could go again, and must not.
+                    // The server is done with the connection before.
+                    try base.sleep(.fromMilliseconds(1_100), .awake);
+                    breaking.state = .{ .writes = writes };
+                    var response = try client.send(io, .{ .method = .put, .url = url, .body = .{ .bytes = body } });
+                    defer response.deinit(io);
+                    try expect.equal(413, @backingInt(response.status));
+                }
+                for ([_]?u64{ null, body.len }) |length| {
+                    // The server is done with the connection before.
+                    try base.sleep(.fromMilliseconds(1_100), .awake);
+                    breaking.state = .{ .writes = writes };
+                    var source: Io.Reader = .fixed(body);
+                    var response = try client.send(io, .{ .method = .put, .url = url, .body = .{ .reader = .{ .reader = &source, .length = length } } });
+                    defer response.deinit(io);
+                    try expect.equal(413, @backingInt(response.status));
+                }
+                {
+                    // The server is done with the connection before.
+                    try base.sleep(.fromMilliseconds(1_100), .awake);
+                    breaking.state = .{ .writes = writes };
+                    var outgoing = try client.begin(io, .{ .method = .put, .url = url, .body = .{ .streamed = .{ .length = body.len } } });
+                    defer outgoing.deinit(io);
+                    try outgoing.writer().writeAll(body);
+                    var response = try outgoing.finish(io);
+                    defer response.deinit(io);
+                    try expect.equal(413, @backingInt(response.status));
+                }
+                try expect.equal(@as(u32, 4), server.requests);
+                // None of the connections is kept: part of a body is on each.
+                try expect.equal(@as(u64, 4), client.stats().connections_opened);
+            }
+        }
+    }.inSim, .{});
+}
+
 /// Answers the first connection's one request and closes it, with a GOAWAY
 /// before or without; answers the others' requests at their end.
 const Leaving = struct {

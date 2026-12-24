@@ -445,12 +445,14 @@ fn exchange(run: *Run, io: Io, lease: *Lease, r: Context.Route) H2Error!Response
         conn.flush() catch return conn.writeError();
         if (try run.awaitContinue(io, conn)) |refused| return refused;
     }
+    if (has_body) conn.heedAnswer();
     switch (run.body) {
         .none, .streamed => {},
         .bytes => |b| conn.writer().writeAll(b) catch return conn.writeError(),
         .reader => |rd| try run.writeReader(io, conn, rd.reader, rd.length),
     }
     conn.flush() catch return conn.writeError();
+    conn.bodyOver();
     var response = try run.receive(io, conn, false);
     if (!switches(r, &response)) return response;
     return run.switchToH2(io, &response, lease);
@@ -747,12 +749,14 @@ pub fn prepareAttempt(run: *Run, io: Io) Error!void {
     run.has_prepared = true;
 }
 
-/// A body from a reader: exactly `length` bytes, or in chunks to its end.
+/// A body from a reader: exactly `length` bytes, or in chunks to its end; no
+/// more of it is read once the server answered without it.
 fn writeReader(run: *Run, io: Io, conn: *Connection, source: *Io.Reader, length: ?u64) Error!void {
     const w = conn.writer();
     if (length) |n| {
         if (n != 0) run.body_taken = true;
-        source.streamExact64(w, n) catch |err| return switch (err) {
+        var left = n;
+        while (left != 0 and !conn.answeredEarly()) left -= source.stream(w, .limited64(left)) catch |err| return switch (err) {
             error.ReadFailed => error.BodyReadFailed,
             error.EndOfStream => error.BodyIncomplete,
             error.WriteFailed => conn.writeError(),
@@ -763,9 +767,10 @@ fn writeReader(run: *Run, io: Io, conn: *Connection, source: *Io.Reader, length:
     defer run.shared.context.buffers.release(io, buffer);
     var chunked: h1.ChunkedWriter = .init(w, buffer);
     run.body_taken = true;
-    _ = source.streamRemaining(&chunked.interface) catch |err| return switch (err) {
-        error.ReadFailed => error.BodyReadFailed,
-        error.WriteFailed => conn.writeError(),
+    while (!conn.answeredEarly()) _ = source.stream(&chunked.interface, .unlimited) catch |err| switch (err) {
+        error.EndOfStream => break,
+        error.ReadFailed => return error.BodyReadFailed,
+        error.WriteFailed => return conn.writeError(),
     };
     chunked.end() catch return conn.writeError();
 }

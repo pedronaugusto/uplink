@@ -96,6 +96,10 @@ given_up: bool = false,
 /// Private: whether a cancel ended a write of a shared connection. The one
 /// task that writes at a time has it.
 cut: Cut = .none,
+/// Private: how the request's body stands (`heedAnswer`).
+upload: Upload = .none,
+/// Private: the bytes written since `heedAnswer`.
+uploaded: usize = 0,
 /// The exchange this connection serves, for its failure details; null
 /// between exchanges.
 diagnostics: ?*Diagnostics = null,
@@ -126,6 +130,16 @@ const Cut = enum {
     canceled,
     /// That task has heard (`writeCanceled`).
     told,
+};
+
+/// How the request's body stands, over HTTP/1.1.
+const Upload = enum {
+    /// None is written.
+    none,
+    /// It is written, with an eye to an answer that comes first.
+    body,
+    /// The server answered without the rest of it, which goes nowhere.
+    answered,
 };
 
 /// Why an operation failed.
@@ -676,10 +690,48 @@ pub fn speaksH2(conn: *const Connection) bool {
     return std.mem.eql(u8, info.alpn, "h2");
 }
 
-/// Whether the connection may carry another exchange: no operation failed
-/// and no deadline fired.
+/// Whether the connection may carry another exchange: no operation failed,
+/// no deadline fired and no body was left unsent.
 pub fn reusable(conn: *const Connection) bool {
-    return conn.failed() == .none and !conn.timed.fired();
+    return conn.failed() == .none and !conn.timed.fired() and !conn.answeredEarly();
+}
+
+/// A request's body is written from here on, over HTTP/1.1. The server may
+/// answer without it and read no more (RFC 9112 §9.5): once a final head
+/// that is no success is seen, the rest of the body is dropped as it is
+/// written, and the answer is there to read. It is looked for when a write
+/// fails, and past the first of the body before each write and while one
+/// waits.
+pub fn heedAnswer(conn: *Connection) void {
+    conn.upload = .body;
+    conn.uploaded = 0;
+}
+
+/// The body has been written, or dropped.
+pub fn bodyOver(conn: *Connection) void {
+    if (conn.upload == .body) conn.upload = .none;
+}
+
+/// Whether the server answered without the whole body.
+pub fn answeredEarly(conn: *const Connection) bool {
+    return conn.upload == .answered;
+}
+
+/// Whether what came so far, looked at without waiting, is the head of a
+/// final answer that is no success. Interim heads before it are dropped.
+fn answerCame(conn: *Connection) Io.Cancelable!bool {
+    while (try conn.takeArrived(conn.io) == .waiting) {
+        const r = conn.reader();
+        const bytes = r.buffered();
+        const line = "HTTP/1.1 ";
+        if (bytes.len < line.len + 3 or !std.mem.startsWith(u8, bytes, "HTTP/1.")) return false;
+        const status = std.fmt.parseInt(u10, bytes[line.len..][0..3], 10) catch return false;
+        if (status >= 300) return true;
+        if (status < 100 or status >= 200 or status == 101) return false;
+        const end = std.mem.find(u8, bytes, "\r\n\r\n") orelse return false;
+        r.toss(end + 4);
+    }
+    return false;
 }
 
 /// The reader of the top layer.
@@ -926,7 +978,56 @@ fn perform(conn: *Connection, op: Io.Operation) error{Failed}!Io.Operation.Resul
     const reading = stream_owner.Endpoint.isRead(op);
     const limit = conn.operationLimit(io, reading);
     if (limit) |l| conn.armed.store(l.kind, .monotonic);
-    return conn.timed.perform(io, op, if (limit) |l| l.at else null) catch |err| switch (err) {
+    return conn.settled(conn.timed.perform(io, op, if (limit) |l| l.at else null), limit, reading);
+}
+
+/// The most of a body that is written with nothing watched: about what the
+/// sockets' buffers take from a server that reads nothing.
+const unwatched = 64 << 10;
+
+/// How long a write of a body waits before the answer is looked for.
+const look_every = span.toIo(.literal("100ms"));
+
+/// `perform` for a write of a body whose server may answer without reading
+/// it: the write runs in a task of its own, and while it waits this one looks
+/// for the answer. Null once that is there, the write given up. With no task
+/// to spare the write is performed as any other.
+fn performWatched(conn: *Connection, op: Io.Operation) error{Failed}!?Io.Operation.Result {
+    if (conn.failed() == .canceled) return error.Failed;
+    const io = conn.io;
+    if (conn.answerCame() catch return conn.fail(.canceled)) return null;
+    const limit = conn.operationLimit(io, false);
+    if (limit) |l| conn.armed.store(l.kind, .monotonic);
+    const at: ?Io.Timestamp = if (limit) |l| l.at else null;
+    var done: aegis.Signal(void) = .init();
+    var writing = io.concurrent(performIn, .{ &conn.timed, io, op, at, &done }) catch
+        return try conn.settled(conn.timed.perform(io, op, at), limit, false);
+    while (true) {
+        const came = if (done.waitTimeout(io, .{ .duration = .{ .raw = look_every, .clock = .awake } })) |_| break else |err| switch (err) {
+            error.Timeout => conn.answerCame(),
+            error.Canceled => error.Canceled,
+        };
+        const over = came catch {
+            // glint-ignore: Z026 -- the task was told to stop: how its write ended is no matter
+            if (writing.cancel(io)) |_| {} else |_| {}
+            return conn.fail(.canceled);
+        };
+        if (!over) continue;
+        // glint-ignore: Z026 -- the answer is there: how the write given up ended is no matter
+        if (writing.cancel(io)) |_| {} else |_| {}
+        return null;
+    }
+    return try conn.settled(writing.await(io), limit, false);
+}
+
+fn performIn(timed: *Timed, io: Io, op: Io.Operation, at: ?Io.Timestamp, done: *aegis.Signal(void)) Timed.Error!Io.Operation.Result {
+    defer _ = done.set(io, {});
+    return timed.perform(io, op, at);
+}
+
+/// An operation's result, a failure recorded as `perform` says.
+fn settled(conn: *Connection, result: Timed.Error!Io.Operation.Result, limit: ?Limit, reading: bool) error{Failed}!Io.Operation.Result {
+    return result catch |err| switch (err) {
         error.TimedOut => {
             conn.noteTimedOut(limit.?.kind);
             return error.Failed;
@@ -1162,18 +1263,41 @@ const SocketWriter = struct {
         const sw: *SocketWriter = @alignCast(@fieldParentPtr("interface", w)); // safe: this vtable is installed only on a SocketWriter's interface
         const conn: *Connection = @alignCast(@fieldParentPtr("output", sw)); // safe: a SocketWriter lives only in a Connection's `output`
         if (conn.cut != .none) return error.WriteFailed;
-        const n = switch (conn.bottom) {
-            .endpoint => |*owned| counted: {
-                const result = conn.perform(owned.borrow().writeOp(w.buffered(), data, splat)) catch return error.WriteFailed;
-                break :counted stream_owner.Endpoint.writeCount(result) catch {
-                    conn.note(.broken);
-                    return error.WriteFailed;
-                };
-            },
-            .carrier => |carrier| conn.carried(carrier.vtable.write(carrier, conn.io, w.buffered(), data, splat, conn.limitAt(false)), false) catch return error.WriteFailed,
+        const all = w.end + Io.Writer.countSplat(data, splat);
+        if (conn.answeredEarly()) return w.consume(all);
+        const sent = send(conn, w.buffered(), data, splat, all) catch failed: {
+            // A server that answered and closed breaks the write; its answer
+            // came before that.
+            if (conn.upload != .body or conn.failed() != .broken) return error.WriteFailed;
+            const came = conn.answerCame() catch {
+                // The cancel stays asked for at the task's next cancelation point.
+                conn.io.recancel();
+                return error.WriteFailed;
+            };
+            if (!came) return error.WriteFailed;
+            break :failed null;
         };
+        const n = sent orelse {
+            conn.upload = .answered;
+            return w.consume(all);
+        };
+        if (conn.upload == .body) conn.uploaded +|= n;
         conn.moved(n, false);
         return w.consume(n);
+    }
+
+    /// Write some of the `all` bytes there are; null once the server answered
+    /// without them.
+    fn send(conn: *Connection, header: []const u8, data: []const []const u8, splat: usize, all: usize) error{ EndOfStream, Failed }!?usize {
+        switch (conn.bottom) {
+            .endpoint => |*owned| {
+                const op = owned.borrow().writeOp(header, data, splat);
+                const watched = conn.upload == .body and conn.uploaded +| all > unwatched;
+                const result = if (watched) (try conn.performWatched(op)) orelse return null else try conn.perform(op);
+                return stream_owner.Endpoint.writeCount(result) catch return conn.fail(.broken);
+            },
+            .carrier => |carrier| return try conn.carried(carrier.vtable.write(carrier, conn.io, header, data, splat, conn.limitAt(false)), false),
+        }
     }
 };
 
