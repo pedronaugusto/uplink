@@ -1017,6 +1017,47 @@ test "a SOCKS negotiation that stalls is given up on at the connect timeout, and
     }.inSim, .{});
 }
 
+/// A resolver that never answers.
+const Unanswering = struct {
+    const Resolver = @import("../net/Resolver.zig");
+
+    resolving: Resolver.Interface = .{ .lookupFn = lookup },
+
+    fn lookup(io: Io, _: *Resolver.Interface, _: []const u8, _: u16, _: ?Io.net.IpAddress.Family, _: []Io.net.IpAddress) Resolver.LookupError![]Io.net.IpAddress {
+        io.sleep(.fromSeconds(60), .awake) catch return error.Canceled;
+        return error.UnknownHostName;
+    }
+};
+
+test "a SOCKS proxy's target looked up here is given up on at the limit there is, by its name" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            var arena: std.heap.ArenaAllocator = .init(gpa);
+            defer arena.deinit();
+            const proxy = try TestProxy.start(gpa, io, .{ .kind = .socks });
+            defer proxy.stop();
+            var url_buf: [64]u8 = undefined;
+            const through = try Proxy.parse(arena.allocator(), try std.mem.print(&url_buf, "socks5://127.0.0.1:{d}", .{proxy.port}), .lowercase);
+            const limit: Io.Duration = .fromMilliseconds(50);
+            const cases = [_]struct { Timeouts, Io.Timeout, Diagnostics.Timeout }{
+                .{ .{ .connect = limit }, .none, .connect },
+                .{ .{ .connect = null, .handshake = limit }, .none, .handshake },
+                .{ .{ .connect = null, .handshake = null }, .{ .duration = .{ .raw = limit, .clock = .awake } }, .deadline },
+            };
+            for (cases) |case| {
+                var names: Unanswering = .{};
+                var client: Client = .init(gpa, .{ .proxy = .{ .fixed = through }, .resolver = .{ .interface = &names.resolving }, .timeouts = case[0] });
+                defer client.deinit(io);
+                var diagnostics: Diagnostics = .{};
+                try expect.failure(error.TimedOut, client.send(io, .{ .url = "http://git.test/", .timeout = case[1], .diagnostics = &diagnostics }));
+                try expect.equal(@as(?Diagnostics.Timeout, case[2]), diagnostics.timeout);
+            }
+        }
+    }.inSim, .{});
+}
+
 /// One HTTP/2 client's memory, for a test's raw peer.
 const RawH2 = struct {
     const wire = @import("uplink.wire");

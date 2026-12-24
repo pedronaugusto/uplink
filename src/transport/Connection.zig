@@ -1558,8 +1558,9 @@ fn socksLookup(conn: *Connection, ipv4: bool, until: ?Io.Timestamp) OpenError!Io
     return address orelse error.ProxyHostUnreachable;
 }
 
+/// The proxy's negotiation ran out of time: the bound it had is named.
 fn timedOutOpen(conn: *Connection) OpenError {
-    conn.noteTimedOut(.connect);
+    conn.noteTimedOut(conn.handshake_bound);
     return error.TimedOut;
 }
 

@@ -19,6 +19,7 @@ const fields = wire.fields;
 const span = @import("../span.zig");
 const Connection = @import("Connection.zig");
 const Context = @import("Context.zig");
+const Diagnostics = @import("Diagnostics.zig");
 const H2 = @import("H2.zig");
 const Outbox = @import("Outbox.zig");
 const ProxyAuth = @import("ProxyAuth.zig");
@@ -125,16 +126,28 @@ fn connect(ctx: *Context, io: Io, h: *H2, route: Context.Route, slot: *Context.P
     const n = h2_message.appendLines(&list, 2, lines_buf[0..lw.end]) catch return error.ProxyProtocolError;
 
     var until = options.deadline;
+    var bound: Diagnostics.Timeout = .deadline;
     if (ctx.timeouts.handshake) |limit| {
-        const bound = span.after(Io.Clock.awake.now(io), limit);
-        if (until == null or span.before(bound, until.?)) until = bound;
+        const handshake = span.after(Io.Clock.awake.now(io), limit);
+        if (until == null or span.before(handshake, until.?)) {
+            until = handshake;
+            bound = .handshake;
+        }
     }
     const st = h.open(io, list[0..n], false, false) catch |err| return switch (err) {
         error.HeadTooLarge => error.ProxyProtocolError,
         else => |e| streamError(e),
     };
     errdefer h.finish(io, st);
-    h.awaitHead(io, st, until) catch |err| return streamError(err);
+    h.awaitHead(io, st, until) catch |err| {
+        // The connection beneath is shared, and tells no one request: the
+        // limit that ran out is named here.
+        if (err == error.TimedOut) if (options.diagnostics) |d| {
+            const spent = until != null and !span.before(Io.Clock.awake.now(io), until.?);
+            d.timeout = if (spent) bound else .activity;
+        };
+        return streamError(err);
+    };
     const status = st.status.?;
     if (status / 100 == 2) {
         // What the stream carries keeps its own time, as the connection over it says.

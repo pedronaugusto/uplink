@@ -305,6 +305,8 @@ const H2Proxy = struct {
     connects: std.atomic.Value(u32) = .init(0),
     authorized: std.atomic.Value(u32) = .init(0),
     require: ?[]const u8 = null,
+    /// It takes a `CONNECT`, and answers after this long.
+    late: Io.Duration = .zero,
     handler: serving.Server.Handler = .{ .handleFn = handle },
 
     fn handle(handler: *serving.Server.Handler, io: Io, request: *serving.Request, response: *serving.Response) anyerror!void {
@@ -314,6 +316,7 @@ const H2Proxy = struct {
             return response.end(io);
         }
         _ = p.connects.fetchAdd(1, .monotonic);
+        try io.sleep(p.late, .awake);
         if (p.require) |want| {
             const shown = request.headers.get("proxy-authorization") orelse "";
             if (!std.mem.eql(u8, shown, want)) {
@@ -468,6 +471,41 @@ test "a proxy named http2 that does not speak it fails, and is not asked again o
             const log = try http1.lines(gpa);
             defer gpa.free(log);
             try expect.equal(@as(?usize, null), std.mem.find(u8, log, "CONNECT"));
+        }
+    }.inSim, .{});
+}
+
+test "an HTTP/2 proxy that does not answer a CONNECT is given up on at the limit there is, by its name" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            var h2_proxy: H2Proxy = .{ .late = .fromSeconds(5) };
+            var running: H2Proxy.Running = undefined;
+            try H2Proxy.Running.start(gpa, io, &h2_proxy, &running);
+            defer running.stop(io);
+            var arena_state: std.heap.ArenaAllocator = .init(gpa);
+            defer arena_state.deinit();
+            var url_buf: [64]u8 = undefined;
+            var proxy = try Proxy.parse(arena_state.allocator(), try std.mem.print(&url_buf, "http://127.0.0.1:{d}", .{running.port}), .lowercase);
+            proxy.http2 = true;
+            const limit: Io.Duration = .fromMilliseconds(200);
+            const cases = [_]struct { Client.Options, Io.Timeout, Diagnostics.Timeout }{
+                .{ .{ .timeouts = .{ .handshake = limit } }, .none, .handshake },
+                .{ .{ .timeouts = .{ .handshake = null } }, .{ .duration = .{ .raw = limit, .clock = .awake } }, .deadline },
+                .{ .{ .timeouts = .{ .handshake = null, .activity = limit } }, .none, .activity },
+            };
+            for (cases) |case| {
+                var options = case[0];
+                options.proxy = .{ .fixed = proxy };
+                options.tls = .{ .verify = .none };
+                var client: Client = .init(gpa, options);
+                defer client.deinit(io);
+                var diagnostics: Diagnostics = .{};
+                try expect.failure(error.TimedOut, client.send(io, .{ .url = "https://127.0.0.1:1/", .timeout = case[1], .diagnostics = &diagnostics }));
+                try expect.equal(Diagnostics.Stage.tunnel, diagnostics.stage);
+                try expect.equal(@as(?Diagnostics.Timeout, case[2]), diagnostics.timeout);
+            }
         }
     }.inSim, .{});
 }
