@@ -326,27 +326,30 @@ pub const Reader = struct {
         var len: usize = 0;
         var head: PartHead = .{};
         while (true) {
-            const line_end = while (true) {
+            const start = len;
+            // Kept as it comes: a line may be longer than `in`'s buffer.
+            while (true) {
                 const buffered = r.in.buffered();
-                if (std.mem.findScalar(u8, buffered, '\n')) |i| break i;
-                if (buffered.len >= r.in.buffer.len) return error.HeadTooLarge;
+                const newline = std.mem.findScalar(u8, buffered, '\n');
+                if (newline) |i| if (i == 0 or buffered[i - 1] != '\r') return error.Malformed;
+                // A CR at the end of what came waits for its LF.
+                const held = newline == null and buffered.len != 0 and buffered[buffered.len - 1] == '\r';
+                const piece = buffered[0..if (newline) |i| i - 1 else buffered.len - @intFromBool(held)];
+                if (piece.len > r.head_buffer.len - len) return error.HeadTooLarge;
+                @memcpy(r.head_buffer[len..][0..piece.len], piece);
+                len += piece.len;
+                if (newline) |i| {
+                    r.in.toss(i + 1);
+                    break;
+                }
+                r.in.toss(piece.len);
                 r.in.fillMore() catch |err| return switch (err) {
                     error.EndOfStream => error.Malformed,
                     error.ReadFailed => error.ReadFailed,
                 };
-            };
-            const raw = r.in.buffered()[0 .. line_end + 1];
-            if (raw.len < 2 or raw[raw.len - 2] != '\r') return error.Malformed;
-            const line = raw[0 .. raw.len - 2];
-            if (line.len == 0) {
-                r.in.toss(raw.len);
-                return head;
             }
-            if (len + line.len > r.head_buffer.len) return error.HeadTooLarge;
-            const kept = r.head_buffer[len..][0..line.len];
-            @memcpy(kept, line);
-            len += line.len;
-            r.in.toss(raw.len);
+            const kept = r.head_buffer[start..len];
+            if (kept.len == 0) return head;
             const colon = std.mem.findScalar(u8, kept, ':') orelse return error.Malformed;
             const name = kept[0..colon];
             if (!fields.isToken(name)) return error.Malformed;
@@ -566,6 +569,27 @@ test "a body is read part by part as it arrives, whatever the pieces it comes in
     try expect.equal(null, boundaryFrom("text/plain"));
     try expect.equal(null, boundaryFrom("application/json; boundary=x"));
     try testing.expectEqualStrings("x", boundaryFrom("Multipart/Mixed ; boundary=x").?);
+}
+
+test "a part's head line may be longer than the buffer it is read through" {
+    const name = "a-photo-from-my-holiday-2026.jpg";
+    const body = "--b\r\nContent-Disposition: form-data; name=\"files\"; filename=\"" ++ name ++ "\"\r\nContent-Type: image/jpeg\r\n\r\nxy\r\n--b--\r\n";
+    // Every size, so that a line's CR and its LF come apart in some.
+    for (5..81) |size| {
+        var source: Io.Reader = .fixed(body);
+        var small: [80]u8 = undefined;
+        var limited = source.limited(.unlimited, small[0..size]);
+        var head_buf: [128]u8 = undefined;
+        var part_buf: [16]u8 = undefined;
+        var r: Reader = .init(&limited.interface, "b", &head_buf, &part_buf);
+        const part = (try r.next()).?;
+        try testing.expectEqualStrings(name, part.filename.?);
+        try testing.expectEqualStrings("image/jpeg", part.content_type.?);
+        var data: [8]u8 = undefined;
+        const n = try r.body().readSliceShort(&data);
+        try testing.expectEqualStrings("xy", data[0..n]);
+        try expect.equal(null, try r.next());
+    }
 }
 
 test "a part read in small pieces is searched for its end once" {

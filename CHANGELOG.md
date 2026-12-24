@@ -130,6 +130,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Timeouts.activity` bounds the wait for an HTTP/2 server's window from the last byte written. It was counted from before the write, so an upload on a slow link ended `TimedOut` as its bytes were moving.
 - An HTTP/2 peer that makes its header table smaller and larger again before the next header block is told both sizes (RFC 7541 §4.2), and the table size in an `h2c` upgrade's `HTTP2-Settings` holds from the first response. A peer that checks ended the connection.
 - `wire.multipart.boundaryFrom` returns null for a `Content-Type` that is not `multipart/`, whatever parameters it has.
+- `wire.multipart.Reader` reads a part's head line longer than the buffer of the reader it is given; the head buffer alone bounds a head, as `HeadTooLarge` says.
 
 ## [0.12.3] - 2026-12-22
 
