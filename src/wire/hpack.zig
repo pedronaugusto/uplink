@@ -62,33 +62,48 @@ const static_table = [_]struct { []const u8, []const u8 }{
 /// one after another.
 const StaticName = struct { first: u8, count: u8 };
 
-/// The static table's names by their length, each length's from `starts`.
-const static_names = blk: {
-    @setEvalBranchQuota(20_000);
-    var longest = 0;
+/// The longest of the static table's names.
+const longest_static_name = blk: {
+    var longest: usize = 0;
     for (static_table) |entry| longest = @max(longest, entry[0].len);
-    var names: [static_table.len]StaticName = undefined;
-    var starts: [longest + 2]u8 = undefined;
+    break :blk longest;
+};
+
+/// The static table's names by their length: those of length `n` are `names`
+/// from `starts[n]` to `starts[n + 1]`.
+const StaticNames = struct {
+    /// As many as there are entries, which is more than there are names: the
+    /// last ones are no name, and `starts` reaches none of them.
+    names: [static_table.len]StaticName,
+    starts: [longest_static_name + 2]u8,
+};
+
+/// Its type is named because it is read at an index known only at run time.
+/// An anonymous literal's fields are comptime fields, which have no place in
+/// the value, and Zig 0.17.1 takes the address of a slice of one from zero.
+const static_names: StaticNames = blk: {
+    @setEvalBranchQuota(20_000);
+    var by_length: StaticNames = .{ .names = @splat(.{ .first = 0, .count = 0 }), .starts = undefined };
     var n = 0;
-    for (0..longest + 1) |len| {
-        starts[len] = n;
+    for (0..longest_static_name + 1) |len| {
+        by_length.starts[len] = n;
         for (static_table, 0..) |entry, i| {
             if (entry[0].len != len) continue;
             if (i != 0 and std.mem.eql(u8, static_table[i - 1][0], entry[0])) {
-                names[n - 1].count += 1;
+                by_length.names[n - 1].count += 1;
                 continue;
             }
-            names[n] = .{ .first = i, .count = 1 };
+            by_length.names[n] = .{ .first = i, .count = 1 };
             n += 1;
         }
     }
-    starts[longest + 1] = n;
-    break :blk .{ .names = names[0..n].*, .starts = starts };
+    by_length.starts[longest_static_name + 1] = n;
+    break :blk by_length;
 };
 
 /// Where `name` is in the static table; null where it is not.
 fn staticName(name: []const u8) ?StaticName {
-    if (name.len + 1 >= static_names.starts.len) return null;
+    if (name.len > longest_static_name) return null;
     for (static_names.names[static_names.starts[name.len]..static_names.starts[name.len + 1]]) |s| {
         if (same(static_table[s.first][0], name)) return s;
     }
