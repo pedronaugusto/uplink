@@ -341,12 +341,19 @@ pub fn responseFraming(method: Method, head: *const ResponseHead) FramingError!R
 }
 
 /// RFC 9112 §6.3 for a request, with the smuggling rules: a request whose
-/// last coding is not `chunked`, or that names both `Transfer-Encoding` and
-/// `Content-Length`, is refused.
+/// last coding is not `chunked`, whose `chunked` has parameters, or that
+/// names both `Transfer-Encoding` and `Content-Length`, is refused.
 pub fn requestFraming(head: *const RequestHead) FramingError!Framing {
     if (head.headers.getKnown(.@"transfer-encoding") != null) {
         if (head.headers.getKnown(.@"content-length") != null) return error.InvalidTransferEncoding;
         if (head.version == .http1_0) return error.InvalidTransferEncoding;
+        // `chunked` has no parameters (RFC 9112 §7.1): a reader that knows it
+        // by its name alone and one that does not would end the body apart.
+        var codings = head.headers.values("transfer-encoding");
+        while (codings.next()) |coding| {
+            const name = codingName(coding);
+            if (std.ascii.eqlIgnoreCase(name, "chunked") and name.len != coding.len) return error.InvalidTransferEncoding;
+        }
         if (!try chunkedLast(&head.headers)) return error.InvalidTransferEncoding;
         return .chunked;
     }
@@ -1029,6 +1036,8 @@ test "request framing refuses the smuggling patterns" {
         .{ "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\n", error.InvalidTransferEncoding },
         .{ "POST / HTTP/1.1\r\nTransfer-Encoding: chunked, gzip\r\n\r\n", error.InvalidTransferEncoding },
         .{ "POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n", error.InvalidTransferEncoding },
+        .{ "POST / HTTP/1.1\r\nTransfer-Encoding: chunked;x=y\r\n\r\n", error.InvalidTransferEncoding },
+        .{ "POST / HTTP/1.1\r\nTransfer-Encoding: gzip, chunked ;x\r\n\r\n", error.InvalidTransferEncoding },
         .{ "POST / HTTP/1.1\r\nContent-Length: 3\r\nContent-Length: 4\r\n\r\n", error.ConflictingContentLength },
     }) |case| {
         var bytes = case[0].*;
