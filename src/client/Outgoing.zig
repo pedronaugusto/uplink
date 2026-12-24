@@ -78,6 +78,8 @@ pub const DataWriter = struct {
 
     fn put(dw: *DataWriter, bytes: []const u8) Io.Writer.Error!void {
         if (bytes.len == 0) return;
+        // Part of the write that failed may have gone.
+        if (dw.failure != null) return error.WriteFailed;
         if (dw.remaining) |*left| {
             if (bytes.len > left.*) {
                 dw.overflowed = true;

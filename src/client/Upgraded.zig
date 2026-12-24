@@ -34,7 +34,8 @@ tunnel_buffer: BufferPool.Buffer = &.{},
 /// Private: the buffer a stream is read through, as a connection's
 /// reader has one.
 tunnel_in: BufferPool.Buffer = &.{},
-/// Private: the task writing, and why its last write failed.
+/// Private: the task writing, and why a write failed: part of it may have
+/// gone, and nothing more does.
 write_io: Io = undefined,
 write_failure: ?H2.Error = null,
 
@@ -85,6 +86,7 @@ pub fn flush(u: *Upgraded, io: Io) Error!void {
         },
         .stream => {
             u.write_io = io;
+            if (u.write_failure) |err| return ioError(err);
             u.tunnel.flush() catch return ioError(u.write_failure orelse error.ConnectionFailed);
         },
     }
@@ -141,14 +143,14 @@ pub fn readBy(u: *Upgraded, until: ?Io.Timestamp) void {
 }
 
 /// Close the stream; TLS close_notify is sent as a courtesy. A stream of
-/// an HTTP/2 connection is ended, or reset when its peer has not ended
-/// its side, and the connection goes on for the others.
+/// an HTTP/2 connection is ended, or reset when a write of it failed or its
+/// peer has not ended its side, and the connection goes on for the others.
 pub fn close(u: *Upgraded, io: Io) void {
     _ = u.ctx.counters.in_use.fetchSubWrapping(.fromRaw(1), .monotonic);
     switch (u.carrier) {
         .conn => |conn| u.pool.close(io, .{ .h1 = conn }),
         .stream => |s| {
-            s.h2.endAndFinish(io, s.stream);
+            if (u.write_failure == null) s.h2.endAndFinish(io, s.stream) else s.h2.finish(io, s.stream);
             u.pool.unshare(io, s.h2);
             for ([_]BufferPool.Buffer{ u.tunnel_buffer, u.tunnel_in }) |b| if (b.len != 0) u.ctx.buffers.release(io, b);
         },
@@ -172,6 +174,7 @@ fn drainTunnel(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.
     const u: *Upgraded = @alignCast(@fieldParentPtr("tunnel", w)); // safe: this vtable is installed only on an Upgraded's `tunnel`
     const s = u.carrier.stream;
     const io = u.write_io;
+    if (u.write_failure != null) return error.WriteFailed;
     if (w.end != 0) {
         s.h2.send(io, s.stream, w.buffered(), false, null) catch |err| return u.tunnelFailed(err);
         w.end = 0;

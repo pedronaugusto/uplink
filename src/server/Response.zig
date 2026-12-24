@@ -71,8 +71,9 @@ has_content_encoding: bool = false,
 compressible: bool = false,
 /// Private: a write failed; the connection is closed after.
 broken: bool = false,
-/// Private: a write failed for the writing task's cancelation.
-canceled: bool = false,
+/// Private: why a write on the HTTP/2 stream failed: part of it may have
+/// gone, and nothing more does.
+cut: ?Session.WriteError = null,
 /// Private: the trailer's fields, for a chunked body.
 trailer_buffer: BufferPool.Buffer = &.{},
 trailer_len: usize = 0,
@@ -287,6 +288,7 @@ pub fn end(r: *Response, io: Io) Error!void {
             // A taken-over stream ends with the handler, as a connection
             // taken over closes.
             if (r.stream) |st| if (!st.ended) {
+                if (r.cut != null) return r.failure();
                 // The handler is done: what is left to say keeps the
                 // server's time again.
                 st.unbound = false;
@@ -320,6 +322,7 @@ pub fn end(r: *Response, io: Io) Error!void {
 /// End a body written through its framing: what its encoder still holds, the
 /// trailer, and the end.
 fn endBody(r: *Response) Error!void {
+    if (r.cut != null) return r.failure();
     if (r.encoder) |e| {
         e.finish() catch return r.fail();
         r.framed.flush() catch return r.fail();
@@ -594,14 +597,19 @@ fn tunnelFailed(r: *Response, err: Session.WriteError) error{WriteFailed} {
 
 fn noteStream(r: *Response, err: Session.WriteError) void {
     r.broken = true;
-    if (err == error.Canceled) r.canceled = true;
+    if (r.cut == null) r.cut = err;
 }
 
 /// Why the last write failed, the body writer's included (it says
 /// `error.WriteFailed` alone): `error.Canceled` when the writing task was
 /// canceled, or the connection's task.
 pub fn failure(r: *const Response) error{ WriteFailed, Canceled } {
-    return if (r.canceled or r.socket.failed() == .canceled) error.Canceled else error.WriteFailed;
+    return if (r.writeCanceled() or r.socket.failed() == .canceled) error.Canceled else error.WriteFailed;
+}
+
+fn writeCanceled(r: *const Response) bool {
+    const err = r.cut orelse return false;
+    return err == error.Canceled;
 }
 
 /// Whether the status carries a body at all.
@@ -800,6 +808,7 @@ fn bodyBytes(r: *Response, data: []const []const u8, splat: usize) Error!void {
 /// Bytes onto the connection as the framing says.
 fn frame(r: *Response, data: []const []const u8, splat: usize, total: u64) Error!void {
     if (r.stream) |st| {
+        if (r.cut != null) return r.failure();
         const io = r.socket.io;
         var room: [1024]u8 = undefined;
         var pieces: Outbox.Pieces = .init(data, splat, &room);
@@ -834,6 +843,7 @@ fn drainTunnel(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.
     const r: *Response = @alignCast(@fieldParentPtr("tunnel", w)); // safe: this vtable is installed only on a Response's `tunnel`
     const st = r.stream.?;
     const io = r.socket.io;
+    if (r.cut != null) return error.WriteFailed;
     st.writeData(io, w.buffered(), false) catch |err| return r.tunnelFailed(err);
     w.end = 0;
     var pieces: Outbox.Pieces = .init(data, splat, w.buffer);

@@ -734,7 +734,15 @@ test "a stream that failed for a cancelation says so on reads and writes, and on
         var buffer: [64]u8 = undefined;
         try expect.failure(want, conn.next(io, &buffer));
         try expect.failure(want, conn.send(io, .text, "hello"));
-        // A message written in pieces keeps why a frame it drained failed.
+        // The cancel was that send's: the next finds the connection gone.
+        try expect.failure(error.ConnectionFailed, conn.send(io, .text, "hello"));
+    }
+    // A message written in pieces keeps why a frame it drained failed.
+    for ([_]bool{ true, false }) |canceled| {
+        var failed: Failed = .{ .canceled = canceled };
+        const conn = failed.open();
+        defer conn.deinit();
+        const want: anyerror = if (canceled) error.Canceled else error.ConnectionFailed;
         var piece: [4]u8 = undefined;
         var mw = conn.writer(io, .binary, &piece);
         try expect.failure(error.WriteFailed, mw.interface.writeAll("more than four bytes"));
@@ -773,6 +781,87 @@ test "a send canceled at its stream's window is canceled over HTTP/2" {
             var sending = io.concurrent(sendBinary, .{ &opened.conn, io, payload }) catch return error.SkipZigTest;
             try io.sleep(.fromMilliseconds(200), .awake);
             try expect.failure(error.Canceled, sending.cancel(io));
+        }
+    }.inSim, .{});
+}
+
+/// Send more than the peer's windows and buffers take, cancel it once they are shut, and
+/// then a ping: what each came to.
+fn cutSend(conn: *ws.Conn, io: Io) ![2]?anyerror {
+    const payload = try testing.allocator.alloc(u8, 12 << 20);
+    defer testing.allocator.free(payload);
+    @memset(payload, 'x');
+    var sending = io.concurrent(sendBinary, .{ conn, io, payload }) catch return error.SkipZigTest;
+    try io.sleep(.fromMilliseconds(200), .awake);
+    var got: [2]?anyerror = .{ null, null };
+    sending.cancel(io) catch |err| {
+        got[0] = err;
+    };
+    conn.ping(io, "after") catch |err| {
+        got[1] = err;
+    };
+    return got;
+}
+
+/// What `cutting` came to, and what the server read of a message its client
+/// cut.
+const Cut = struct {
+    var server: [2]?anyerror = .{ null, null };
+    var read: ?anyerror = null;
+
+    /// `/`: read a message, late. `/send`: send one that is cut.
+    fn handle(io: Io, request: *Request, response: *Response) anyerror!void {
+        var accepted: ws.Accepted = undefined;
+        try ws.accept(&accepted, testing.allocator, io, request, response, .{ .compression = null });
+        defer accepted.deinit();
+        if (std.mem.eql(u8, request.path, "/send")) {
+            server = try cutSend(&accepted.conn, io);
+            return;
+        }
+        try io.sleep(.fromMilliseconds(500), .awake);
+        const message = accepted.conn.readMessage(testing.allocator, io, .unlimited) catch |err| {
+            read = err;
+            return;
+        };
+        if (message) |m| testing.allocator.free(m.bytes);
+    }
+};
+
+test "after a send canceled partway nothing goes, where it would be read as the rest of the frame" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            Cut.server = .{ null, null };
+            Cut.read = null;
+            const running = try Running.startWith(gpa, .{ .h2c = .alongside_http1 }, .of(Cut.handle));
+            var stopped = false;
+            defer if (!stopped) running.stop();
+            for ([_]Client.Options{ .{ .http2 = .off }, .{ .http2 = .prior_knowledge } }) |options| {
+                var client: Client = .init(gpa, options);
+                defer client.deinit(io);
+                var buf: [64]u8 = undefined;
+                {
+                    var opened: ws.Opened = undefined;
+                    try ws.connect(&opened, &client, gpa, io, running.url(&buf, "/"), .{ .compression = null });
+                    defer opened.deinit(io);
+                    const got = try cutSend(&opened.conn, io);
+                    try expect.equal(error.Canceled, got[0].?);
+                    try expect.equal(error.ConnectionFailed, got[1].?);
+                    try opened.conn.close(io, wire.ws.Close.normal, "");
+                }
+                var opened: ws.Opened = undefined;
+                try ws.connect(&opened, &client, gpa, io, running.url(&buf, "/send"), .{ .compression = null });
+                defer opened.deinit(io);
+                // The server's windows and buffers fill, and then open.
+                try io.sleep(.fromMilliseconds(500), .awake);
+                try testing.expect(std.meta.isError(opened.conn.readMessage(gpa, io, .unlimited)));
+                try expect.equal(error.Canceled, Cut.server[0].?);
+                try expect.equal(error.ConnectionFailed, Cut.server[1].?);
+            }
+            running.stop();
+            stopped = true;
+            try testing.expect(Cut.read != null);
         }
     }.inSim, .{});
 }

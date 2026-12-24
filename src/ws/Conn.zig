@@ -189,6 +189,9 @@ pub const Inflater = struct {
 };
 
 const Writing = struct {
+    /// A write of the stream failed, and a frame may have gone in part:
+    /// whatever went after it would be read as the rest of that frame.
+    broken: bool = false,
     deflate: ?*Compressor = null,
     /// A message's compressed bytes, before they go.
     compressed: std.ArrayList(u8) = .empty,
@@ -676,6 +679,7 @@ pub fn send(c: *Conn, io: Io, kind: Kind, payload: []const u8) WriteError!void {
     defer held.deinit(io);
     const w = held.value();
     if (c.close_sent.load(.acquire) == .set) return error.Closed;
+    if (w.broken) return error.ConnectionFailed;
     if (c.cut.load(.acquire) == .set) return error.ConnectionFailed;
     defer w.settle(c.gpa);
     errdefer c.unsent(io, w);
@@ -686,7 +690,13 @@ pub fn send(c: *Conn, io: Io, kind: Kind, payload: []const u8) WriteError!void {
     } else {
         try c.frame(io, w, .{ .opcode = opcode, .len = payload.len }, payload);
     }
-    c.transport.flushFn(&c.transport, io) catch return c.streamFailed();
+    c.transport.flushFn(&c.transport, io) catch return c.cutOff(w);
+}
+
+/// A write of the stream failed: nothing more goes on it.
+fn cutOff(c: *Conn, w: *Writing) error{ ConnectionFailed, Canceled } {
+    w.broken = true;
+    return c.streamFailed();
 }
 
 /// What the compressor took did not go: the next message does not reach
@@ -806,6 +816,7 @@ fn fragment(c: *Conn, io: Io, mw: *MessageWriter, parts: []const []const u8, spl
     defer held.deinit(io);
     const w = held.value();
     if (c.close_sent.load(.acquire) == .set) return error.Closed;
+    if (w.broken) return error.ConnectionFailed;
     if (c.cut.load(.acquire) == .set) return error.ConnectionFailed;
     defer w.settle(c.gpa);
     errdefer c.unsent(io, w);
@@ -820,10 +831,10 @@ fn fragment(c: *Conn, io: Io, mw: *MessageWriter, parts: []const []const u8, spl
         if (c.role == .server) {
             const out = c.transport.writer;
             var head_buf: [ws.Header.max_len]u8 = undefined;
-            out.writeAll(ws.writeHeader(&head_buf, head)) catch return c.streamFailed();
+            out.writeAll(ws.writeHeader(&head_buf, head)) catch return c.cutOff(w);
             for (parts, 0..) |part, i| {
                 if (part.len == 0) continue;
-                out.splatBytesAll(part, if (i == parts.len - 1) splat else 1) catch return c.streamFailed();
+                out.splatBytesAll(part, if (i == parts.len - 1) splat else 1) catch return c.cutOff(w);
             }
         } else {
             // A client masks one payload.
@@ -831,7 +842,7 @@ fn fragment(c: *Conn, io: Io, mw: *MessageWriter, parts: []const []const u8, spl
         }
     }
     mw.opcode = .continuation;
-    if (last) c.transport.flushFn(&c.transport, io) catch return c.streamFailed();
+    if (last) c.transport.flushFn(&c.transport, io) catch return c.cutOff(w);
 }
 
 /// The bytes of `parts`, the last repeated `splat` times.
@@ -904,9 +915,11 @@ fn sendControl(c: *Conn, io: Io, opcode: ws.Opcode, payload: []const u8) WriteEr
     if (payload.len > 125) return error.PayloadTooLarge;
     var held = c.writing.acquire(io) catch return error.Canceled;
     defer held.deinit(io);
+    const w = held.value();
     if (c.close_sent.load(.acquire) == .set) return error.Closed;
-    try c.frame(io, held.value(), .{ .opcode = opcode, .len = payload.len }, payload);
-    c.transport.flushFn(&c.transport, io) catch return c.streamFailed();
+    if (w.broken) return error.ConnectionFailed;
+    try c.frame(io, w, .{ .opcode = opcode, .len = payload.len }, payload);
+    c.transport.flushFn(&c.transport, io) catch return c.cutOff(w);
 }
 
 fn sendClose(c: *Conn, io: Io, code: u16, reason: []const u8) WriteError!void {
@@ -916,9 +929,11 @@ fn sendClose(c: *Conn, io: Io, code: u16, reason: []const u8) WriteError!void {
     @memcpy(payload[2..][0..n], reason[0..n]);
     var held = c.writing.acquire(io) catch return error.Canceled;
     defer held.deinit(io);
+    const w = held.value();
     if (c.close_sent.swap(.set, .acq_rel) == .set) return error.Closed;
-    try c.frame(io, held.value(), .{ .opcode = .close, .len = 2 + n }, payload[0 .. 2 + n]);
-    c.transport.flushFn(&c.transport, io) catch return c.streamFailed();
+    if (w.broken) return error.ConnectionFailed;
+    try c.frame(io, w, .{ .opcode = .close, .len = 2 + n }, payload[0 .. 2 + n]);
+    c.transport.flushFn(&c.transport, io) catch return c.cutOff(w);
 }
 
 /// Write one frame, masked when this end is a client. Out of memory, none
@@ -927,8 +942,8 @@ fn frame(c: *Conn, io: Io, w: *Writing, head: ws.Header, payload: []const u8) Wr
     const out = c.transport.writer;
     var head_buf: [ws.Header.max_len]u8 = undefined;
     if (c.role == .server) {
-        out.writeAll(ws.writeHeader(&head_buf, head)) catch return c.streamFailed();
-        out.writeAll(payload) catch return c.streamFailed();
+        out.writeAll(ws.writeHeader(&head_buf, head)) catch return c.cutOff(w);
+        out.writeAll(payload) catch return c.cutOff(w);
         return;
     }
     // The caller's bytes stay as they were: a masked copy goes, made in the
@@ -939,7 +954,7 @@ fn frame(c: *Conn, io: Io, w: *Writing, head: ws.Header, payload: []const u8) Wr
     h.mask = key;
     const start = ws.writeHeader(&head_buf, h);
     if (start.len + payload.len <= out.buffer.len) {
-        const room = out.writableSlice(start.len + payload.len) catch return c.streamFailed();
+        const room = out.writableSlice(start.len + payload.len) catch return c.cutOff(w);
         @memcpy(room[0..start.len], start);
         @memcpy(room[start.len..], payload);
         ws.mask(key, 0, room[start.len..]);
@@ -950,13 +965,13 @@ fn frame(c: *Conn, io: Io, w: *Writing, head: ws.Header, payload: []const u8) Wr
         try w.scratch.resize(c.gpa, @min(payload.len, kept_len));
         break :piece w.scratch.items;
     };
-    out.writeAll(start) catch return c.streamFailed();
+    out.writeAll(start) catch return c.cutOff(w);
     var at: usize = 0;
     while (at < payload.len) {
         const masked = piece[0..@min(piece.len, payload.len - at)];
         @memcpy(masked, payload[at..][0..masked.len]);
         ws.mask(key, at, masked);
-        out.writeAll(masked) catch return c.streamFailed();
+        out.writeAll(masked) catch return c.cutOff(w);
         at += masked.len;
     }
 }
