@@ -7,8 +7,8 @@ and proxies' challenges, keeps cookies, and goes through HTTP, HTTPS and SOCKS
 proxies with TLS to the server inside the tunnel. It presents client
 certificates, keeps connect, handshake, activity, low-speed and per-request
 deadlines without a task per connection, races a name's addresses by Happy
-Eyeballs, sends a host in Unicode as IDNA's ASCII form, and decodes gzip, deflate and zstd bodies with
-[warp](https://github.com/pedronaugusto/warp), every checksum verified. The
+Eyeballs, sends a host in Unicode as IDNA's ASCII form, and decodes gzip, deflate, zstd and Brotli bodies with
+[warp](https://github.com/pedronaugusto/warp), every checksum they carry verified. The
 server reads requests strictly, pipelined ones in order, keeps every wait to a
 timeout, terminates TLS, compresses responses, serves files with their
 validators and ranges, and routes by Go 1.22's patterns at run time or at
@@ -417,9 +417,8 @@ environment itself.
   no request trailer, and takes no WebSocket over HTTP/2 or `CONNECT`.
 - A file is sent through the response's writer, read and written with the
   activity timeout kept: no `sendfile`, which no `Io` bounds by a deadline yet.
-- No Brotli decoding: such a body is handed over as it came, with its
-  `Content-Encoding`, and a client offers no Brotli for certificates unless
-  given a decoder of its own. A server compresses no certificates.
+- A client offers no Brotli for certificates unless given a decoder of its
+  own. A server compresses no certificates.
 - HTTPS records are read for an `https` origin dialed directly: an `http`
   URL is not upgraded by one (RFC 9460 §9.5), and through a proxy, which
   finds the target itself, none is asked for.
@@ -460,7 +459,7 @@ reactor's runtime both are kept on every system.
 - [reactor](https://github.com/pedronaugusto/reactor) is the evented `std.Io`,
   and owns the sockets' deadlines, name lookup and connecting.
 - [warp](https://github.com/pedronaugusto/warp) decodes and encodes gzip,
-  deflate and zstd, every checksum verified.
+  deflate, zstd and Brotli, every checksum they carry verified.
 - [xenoglyph](https://github.com/pedronaugusto/xenoglyph) maps a URL's host to
   the name DNS has (UTS #46 ToASCII, `Bücher.de` to `xn--bcher-kva.de`).
 - [airlock](https://github.com/pedronaugusto/airlock) writes the disk cache's

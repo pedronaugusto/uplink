@@ -83,8 +83,8 @@ pub const ClientOptions = struct {
         none,
         /// The caller's decoders, its preference first; borrowed for as long
         /// as the client is used. `Decoder` holds warp's, so a caller can
-        /// offer them beside one of its own (brotli, which uplink does not
-        /// decode).
+        /// offer them beside one of its own (Brotli, for which uplink
+        /// gives none).
         codecs: []const *Codec,
     };
 

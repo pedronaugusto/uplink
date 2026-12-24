@@ -281,7 +281,7 @@ the lock, and say so where they are declared.
   that, held to it by aegis's `clampSpan` where a span meets a clock
   (`span.after`) and by `clampTimeout` for an `Io.Timeout`, so no deadline
   overflows. Sizes are aegis's `Bytes` (`max_head`, `drain.bytes`, the zstd
-  window). A value of the wire (`wire.sse.Retry`, `wire.cookie.MaxAge`,
+  and Brotli windows). A value of the wire (`wire.sse.Retry`, `wire.cookie.MaxAge`,
   `wire.date.Second`) keeps the unit its field is counted in.
 - **Instants on the awake clock are a type of their own** (`transport.awake`),
   stored as `i64` nanoseconds in the pool's idle list. A time
@@ -372,17 +372,17 @@ the lock, and say so where they are declared.
   for each. `Observer` is told every step with its timing. Neither can change
   what the client owns.
 - **Compression is warp's, and every check it offers is made.** gzip,
-  deflate and zstd are decoded by warp's streaming decoders (`coding`):
+  deflate, zstd and Brotli are decoded by warp's streaming decoders (`coding`):
   gzip's CRC-32 and length, zlib's Adler-32 and zstd's content checksum are
-  verified, a gzip body of several members is read whole, a stream cut short
+  verified (Brotli carries none), a gzip body of several members is read whole, a stream cut short
   is refused, and a body under several codings is undone last first. HTTP's
   `deflate` is zlib, and a raw stream sent under the name is read too. std's
   decoders were not enough: they read gzip's and zlib's checksums without
-  comparing them, and zstd's not at all. The zstd window is capped by an
-  option; one buffer sized for the cap is kept for the next zstd body, taken
-  and given back with one atomic swap. `Accept-Encoding` is set from what is
-  enabled. Brotli is not decoded: such a body is handed over as it came, with
-  its `Content-Encoding`.
+  comparing them, and zstd's not at all. The zstd and Brotli windows are
+  each capped by an option; one buffer of each is kept for the next such body,
+  taken and given back under a lock held for no more than that.
+  `Accept-Encoding` offers the four, and nothing when decoding is off. A body in any other coding is handed over
+  as it came, with its `Content-Encoding`.
 - **Cookies follow RFC 6265bis** and the Netscape cookie file. The public
   suffix list is a seam (`Options.public_suffix`), not a table in the package;
   without one a cookie for a domain of one label is refused.
