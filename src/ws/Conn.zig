@@ -262,6 +262,10 @@ pub fn next(c: *Conn, io: Io, buffer: []u8) ReadError!?*Message {
         c.message.interface.buffer = &c.read_buffer;
         c.message.interface.seek = 0;
         c.message.interface.end = 0;
+        // A message whose decoder there was no memory for is skipped once
+        // there is, through the decoder all the same: the messages after it
+        // may reach back into it.
+        if (c.reading.compressed and c.reading.inflate == null) try c.startInflate();
         var discard: [512]u8 = undefined;
         var r = &c.message.interface;
         while (true) {
@@ -286,12 +290,14 @@ pub fn next(c: *Conn, io: Io, buffer: []u8) ReadError!?*Message {
                 c.reading.ended = false;
                 c.reading.clear = 0;
                 c.reading.failed = null;
-                if (h.rsv1) try c.startInflate();
+                // Set before anything here can fail: a message left open is
+                // skipped through it.
                 c.message = .{
                     .kind = c.reading.kind,
                     .conn = c,
                     .interface = .{ .vtable = &.{ .stream = streamMessage }, .buffer = buffer, .seek = 0, .end = 0 },
                 };
+                if (h.rsv1) try c.startInflate();
                 return &c.message;
             },
             .continuation => return c.fail(io, ws.Close.protocol_error),
