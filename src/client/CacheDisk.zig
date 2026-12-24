@@ -533,7 +533,7 @@ fn read(d: *Disk, io: Io, key: []const u8, name: Name, has_head: bool) Error!?En
         try d.forget(io, name);
         return error.StoreFailed;
     }
-    const raw = if (has_head) try d.readHead(io, name) else &.{};
+    const raw: []u8 = if (has_head) try d.readHead(io, name) else &.{};
     held.* = .{ .handle = .{ .store = &d.storing }, .file = undefined, .framing = framing, .text = text, .newer = raw };
     file.moveInto(&held.file);
     const open_file = held.file.borrow().*;
