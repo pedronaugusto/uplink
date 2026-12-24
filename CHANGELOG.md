@@ -126,6 +126,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A request whose `Transfer-Encoding` gives `chunked` parameters (`chunked;x=y`) is a 400. It was read as `chunked`, which something in front of the server may not do.
 - A client whose proxy refuses its Digest answer without saying the nonce is stale, as one that restarted may, is asked again at its next request. Every later request gave the refused answer again and failed, until a new `Client`.
 - `Diagnostics.timeout` names the limit that ran out of a `CONNECT` over an HTTP/2 proxy, and of a SOCKS proxy's target being looked up here. The first left it null and the second said `connect` whatever the limit was.
+- `Timeouts.activity` bounds the wait for an HTTP/2 server's window from the last byte written. It was counted from before the write, so an upload on a slow link ended `TimedOut` as its bytes were moving.
 
 ## [0.12.3] - 2026-12-22
 

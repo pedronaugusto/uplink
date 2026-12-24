@@ -767,7 +767,9 @@ fn write(h: *H2, io: Io, st: *Stream, bytes: []const u8, end_stream: bool, deadl
         if (held.value().outbox.backlog() >= Outbox.high_water) {
             // Room comes as the task writing takes what waits, or as this
             // one does when no one is writing.
+            const writes = held.value().outbox.ready();
             try h.post(io, &held);
+            if (writes) until = h.writeWait(io, st, deadline);
             if (held.value().outbox.backlog() >= Outbox.high_water) try awaitChange(io, &held, .room, st, until.end);
             continue;
         }
@@ -791,13 +793,16 @@ fn write(h: *H2, io: Io, st: *Stream, bytes: []const u8, end_stream: bool, deadl
             }
             if (n == 0) break true;
         } else false;
-        if (rest.len != before) until = h.writeWait(io, st, deadline);
+        const moved = rest.len != before;
         if (shared.outbox.ready()) {
             // The lock is let go for the write, and a window that opens
             // meanwhile wakes no one: looked at again before any wait.
             try h.post(io, &held);
+            // A write may take longer than any wait, and is none.
+            if (moved) until = h.writeWait(io, st, deadline);
             continue;
         }
+        if (moved) until = h.writeWait(io, st, deadline);
         // The window opens when a WINDOW_UPDATE is read: by this task if no
         // one else is reading.
         if (shut) try h.pump(io, &held, .window, st, until);

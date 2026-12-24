@@ -1292,6 +1292,51 @@ test "an HTTP/2 response that declares a body and ends without it fails its requ
     }.inSim, .{});
 }
 
+test "an HTTP/2 body whose bytes go slowly is not given up on as its window shuts" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
+            defer listener.deinit(io);
+            var client: Client = .init(testing.allocator, .{ .http2 = .prior_knowledge, .retries = .none, .timeouts = .{ .activity = .fromSeconds(1) } });
+            defer client.deinit(io);
+            var buf: [64]u8 = undefined;
+            const url = try std.mem.print(&buf, "http://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
+            const window = 512 << 10;
+            const body = try testing.allocator.alloc(u8, window + (100 << 10));
+            defer testing.allocator.free(body);
+            @memset(body, 'x');
+            var sent: Sending = .{};
+            var sending = io.concurrent(Sending.run, .{ &sent, &client, .{ .url = url, .method = .post, .body = .{ .bytes = body } } }) catch return error.SkipZigTest;
+            defer sending.cancel(io);
+            const server = try testing.allocator.create(RawServer);
+            defer testing.allocator.destroy(server);
+            try server.acceptWithin(&listener, .{ .initial_window_size = window }, .{});
+            defer server.close();
+            const id = try server.request();
+
+            // Read by the piece from here on, forty KiB in a second: a write
+            // of what the client gathers takes longer than its wait may.
+            const socket_buffer = 256 << 10; // the simulated network's
+            var piece: [8 << 10]u8 = undefined;
+            var from = server.stream.reader(io, &.{});
+            var read: usize = server.reader.interface.bufferedLen() - server.taken;
+            // The rest of the window is in the buffer when this much is
+            // read, and the client waits for more of it, half a second.
+            while (read < window - socket_buffer + (24 << 10)) {
+                try io.sleep(.fromMilliseconds(200), .awake);
+                read += try from.interface.readSliceShort(&piece);
+            }
+            try server.frame(.window_update, 0, id, &.{ 0, 16, 0, 0 });
+            while (read < body.len) read += try from.interface.readSliceShort(piece[0..@min(piece.len, body.len - read)]);
+            try server.respond(id, &.{.{ .name = ":status", .value = "200" }}, true);
+            sending.await(io);
+            try expect.equal(@as(?anyerror, null), sent.failure);
+            try expect.equal(std.http.Status.ok, sent.status.?);
+        }
+    }.inSim, .{});
+}
+
 test "an HTTP/2 request canceled while its body is written is Canceled alone" {
     try test_io.simulated(struct {
         fn inSim() !void {
