@@ -19,6 +19,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A request whose HTTP/2 response has more fields, or longer ones, than the client takes ends as
   `error.ConnectionFailed`. It was sent again, up to three times, a `POST` too. The server resets a stream whose
   trailer section is too large with `ENHANCE_YOUR_CALM`, no longer with `REFUSED_STREAM`, which says it did nothing.
+- A handler that returns `error.Canceled` over HTTP/2 for a cancel its own task never had, such as that of a task it
+  ended when its client left, ends its stream alone. The server panicked.
 
 ## [0.12.3] - 2026-12-22
 
