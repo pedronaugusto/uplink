@@ -701,7 +701,11 @@ fn sendHeadWith(r: *Response, want: Framing, coded: ?Encoder.Coding, whole: []co
     if (r.declared) |n| r.remaining = n;
     if (coded orelse streamed) |c| w.print("Content-Encoding: {s}\r\n", .{c.name()}) catch return r.fail();
     if (r.compressible and !r.has_content_encoding) w.writeAll("Vary: Accept-Encoding\r\n") catch return r.fail();
-    if (r.closing and code != 101) w.writeAll("Connection: close\r\n") catch return r.fail();
+    // An HTTP/1.0 client that asked for its connection to be kept reads to
+    // the end unless it is told that it was (RFC 9112 §C.2.2).
+    if (r.closing and code != 101) {
+        w.writeAll("Connection: close\r\n") catch return r.fail();
+    } else if (r.http1_0) w.writeAll("Connection: keep-alive\r\n") catch return r.fail();
     w.writeAll(r.fields_buffer[0..r.fields_len]) catch return r.fail();
     w.writeAll("\r\n") catch return r.fail();
     r.socket.responded = true;

@@ -1203,6 +1203,27 @@ test "comptime routes serve with typed captures, their escapes undone" {
     }.inSim, .{});
 }
 
+test "an HTTP/1.0 client that asks for its connection to be kept is told whether it is" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const running = try Running.start(gpa, .{}, .of(hello));
+            defer running.stop();
+            const ask = "GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n";
+            // The second is answered on the connection the first was told is
+            // kept, and a body no length is known for ends with it.
+            const got = try running.raw(gpa, ask ++ ask ++ "GET /stream HTTP/1.0\r\nConnection: keep-alive\r\n\r\n");
+            defer gpa.free(got);
+            try expect.equal(@as(usize, 3), std.mem.count(u8, got, "HTTP/1.1 200 "));
+            try expect.equal(@as(usize, 2), std.mem.count(u8, got, "\r\nConnection: keep-alive\r\n"));
+            try expect.equal(@as(usize, 1), std.mem.count(u8, got, "\r\nConnection: close\r\n"));
+            const once = try running.raw(gpa, "GET / HTTP/1.0\r\n\r\n");
+            defer gpa.free(once);
+            try testing.expect(std.mem.find(u8, once, "\r\nConnection: close\r\n") != null);
+        }
+    }.inSim, .{});
+}
+
 test "a redirect keeps the whole of a query as long as a head may be" {
     try test_io.simulated(struct {
         fn inSim() !void {

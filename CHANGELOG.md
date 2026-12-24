@@ -118,6 +118,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A byte or a short piece written many times over (`splatByteAll`, padding) to an HTTP/2 body or to a stream taken over goes in whole frames. Each time went as a frame of its own, ten bytes for each byte of padding.
 - A WebSocket on which a write failed partway sends nothing more: a ping, a message or a close after it is refused with `ConnectionFailed`. Over HTTP/2, where the stream outlives a canceled write, they went, and the peer read them as the rest of the frame that was cut. A stream taken over (`client.Upgraded`, `server.Response.hijack`) and a body written over HTTP/2 fail for good after a failed write likewise, and such a stream is reset, not ended.
 - `ws.Conn` keeps `ping_interval` and `close_timeout` against a peer that stops reading. A write it takes nothing of for twice the interval ends the connection, the reading task with it, and `close` gives up in its time though its own frame cannot go or another task is writing one. Both waited for the write, for as long as the peer kept the connection open.
+- A server answers an HTTP/1.0 client that asked for its connection to be kept with `Connection: keep-alive`. It kept the connection and did not say so, and a client that takes silence for a close, as `ab -k` does, waited out the idle timeout.
 
 ## [0.12.3] - 2026-12-22
 
