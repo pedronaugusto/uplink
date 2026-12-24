@@ -113,12 +113,39 @@ test "an extended CONNECT on a connection in HTTP/1.1 is refused with nothing se
             defer client.deinit(io);
             var buf: [64]u8 = undefined;
             try expect.failure(error.ExtendedConnectUnsupported, client.send(io, .{ .method = .connect, .url = server.url(&buf, "/"), .protocol = "websocket" }));
+            try expect.failure(error.ExtendedConnectUnsupported, client.begin(io, .{ .method = .connect, .url = server.url(&buf, "/"), .protocol = "websocket" }));
             try expect.failure(error.InvalidHeader, client.send(io, .{ .url = server.url(&buf, "/"), .protocol = "websocket" }));
             try expect.failure(error.InvalidHeader, client.send(io, .{ .method = .connect, .url = server.url(&buf, "/"), .protocol = "web socket" }));
             const body = try get(&client, io, server.url(&buf, "/"));
             defer testing.allocator.free(body);
             try testing.expectEqualStrings("ok", body);
             try expect.equal(@as(u64, 1), server.requests.load(.monotonic).raw());
+            try expect.equal(@as(u64, 1), client.stats().connections_opened);
+        }
+    }.inSim, .{});
+}
+
+/// Notes whether a request's head came, and answers none.
+fn noteHead(_: *H2Server.Conn, event: RawH2.h2.Connection.Event) anyerror!bool {
+    head_came = head_came or event == .headers;
+    return true;
+}
+var head_came = false;
+
+test "an extended CONNECT to an HTTP/2 server whose settings take none is refused with nothing sent" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            head_came = false;
+            const server = try H2Server.start(testing.allocator, io, .{ .on = noteHead });
+            defer server.stop();
+            var client: Client = .init(testing.allocator, .{ .http2 = .prior_knowledge });
+            defer client.deinit(io);
+            var buf: [64]u8 = undefined;
+            const request: @import("Request.zig") = .{ .method = .connect, .url = server.url(&buf, "/"), .protocol = "websocket" };
+            try expect.failure(error.ExtendedConnectUnsupported, client.send(io, request));
+            try expect.failure(error.ExtendedConnectUnsupported, client.begin(io, request));
+            try testing.expect(!head_came);
             try expect.equal(@as(u64, 1), client.stats().connections_opened);
         }
     }.inSim, .{});

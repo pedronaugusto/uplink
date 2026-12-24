@@ -258,12 +258,25 @@ fn absoluteForm(r: Context.Route) bool {
 /// of an HTTP/2 one.
 pub const Lease = struct { kind: Pool.Kind, reused: bool };
 
+/// Whether the request may go on `lease`: an extended `CONNECT` on an
+/// HTTP/2 connection whose server's settings take one (RFC 8441 §3), and on
+/// no other. Asked before anything of it is sent.
+pub fn mayGoOn(run: *Run, io: Io, lease: Lease) H2Error!void {
+    if (run.request.protocol == null) return;
+    const settings = switch (lease.kind) {
+        .h1 => return error.ExtendedConnectUnsupported,
+        .h2 => |h| h.awaitSettings(io, run.deadline) catch |err| return run.h2Failure(io, err),
+    };
+    if (!settings.enable_connect_protocol) return error.ExtendedConnectUnsupported;
+}
+
 /// Give back a lease whose exchange failed: an HTTP/1.1 connection is
-/// closed, a share of an HTTP/2 one returned.
+/// closed, or kept when nothing of the request went on it; a share of an
+/// HTTP/2 one is returned.
 pub fn releaseFailed(run: *Run, io: Io, lease: Lease) void {
     const c = run.shared;
     switch (lease.kind) {
-        .h1 => |conn| receiving.release(io, &c.context, &c.pool, conn, false),
+        .h1 => |conn| receiving.release(io, &c.context, &c.pool, conn, !run.sent),
         .h2 => |h| receiving.releaseShared(io, &c.context, &c.pool, h),
     }
 }
@@ -392,14 +405,12 @@ fn attempt(run: *Run, io: Io) Error!Response {
         run.progress = false;
         run.releaseEntry(io);
         var lease = try run.acquire(io, r);
-        if (run.request.protocol != null and lease.kind == .h1) {
-            // Nothing went on it: it is kept for what comes next.
-            receiving.release(io, &c.context, &c.pool, lease.kind.h1, true);
-            return error.ExtendedConnectUnsupported;
-        }
-        const result = switch (lease.kind) {
-            .h1 => run.exchange(io, &lease, r),
-            .h2 => |h| run.exchangeH2(io, h),
+        const result: H2Error!Response = result: {
+            run.mayGoOn(io, lease) catch |err| break :result err;
+            break :result switch (lease.kind) {
+                .h1 => run.exchange(io, &lease, r),
+                .h2 => |h| run.exchangeH2(io, h),
+            };
         };
         const response = result catch |failure| {
             run.releaseFailed(io, lease);
@@ -529,11 +540,6 @@ fn exchangeH2(run: *Run, io: Io, h: *H2) H2Error!Response {
         .streamed => unreachable, // unreachable: as above
     };
     const expect = run.request.expect_continue and has_body;
-    if (run.request.protocol != null) {
-        // The server's settings say whether it takes one (RFC 8441 §3).
-        const settings = h.awaitSettings(io, run.deadline) catch |err| return run.h2Failure(io, err);
-        if (!settings.enable_connect_protocol) return error.ExtendedConnectUnsupported;
-    }
     try run.prepareAttempt(io);
     if (run.diagnostics()) |d| d.stage = .write;
     run.sent = true;

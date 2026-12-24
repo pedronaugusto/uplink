@@ -95,6 +95,7 @@ pub fn begin(c: *Client, io: Io, request: Request) SendError!Outgoing {
     const r = try run.route(io);
     const lease = try run.acquire(io, r);
     errdefer run.releaseFailed(io, lease);
+    run.mayGoOn(io, lease) catch |err| return Run.noRefusal(err);
     const buffer = try s.context.buffers.acquire(io, .record);
     errdefer s.context.buffers.release(io, buffer);
     try run.prepareAttempt(io);

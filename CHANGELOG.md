@@ -51,6 +51,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A response served from the cache is copied and parsed once, in a pooled buffer, and one from `Cache.Memory` allocates nothing: its head was copied three times and parsed twice, with at least four allocations.
 - The server reads the clock for a request's time only where an observer is told it.
 - `Pool.Options.max_idle_per_route` is 32 by default, where it was 2: a client that sends up to 32 requests at once to one HTTP/1.1 server opens their connections once, where each burst opened all but two again, with a handshake each. `max_idle` (64) and `idle_timeout` (90 s) bound what is kept as before; write `.max_idle_per_route = 2` for the old number.
+- An HTTP/1.1 connection taken for a request of which nothing was sent, a prepare hook's refusal among the reasons, is kept for the next one. It was closed.
 
 ### Fixed
 
@@ -101,6 +102,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The client's cache keeps one entry for a resource, whatever fragment its URL is asked with and however its host is spelt. A `POST` to a URL left what was stored for the same URL with a `#fragment`, or without its closing `/`, to be served on.
 - A redirect the client follows is stored with its body, where its fields allow it and the body ends within the pool's `drain`. Only one without a body was, and any other was asked for again each time.
 - The 504 a client's cache makes for `only-if-cached`, as any response from the cache, is given at once where `Retries.statuses` covers it. It came after every backoff.
+- `Client.begin` refuses a request with a `protocol` as `Client.send` does, with `error.ExtendedConnectUnsupported` and nothing sent, on an HTTP/1.1 connection and to an HTTP/2 server whose settings take none. It sent the `CONNECT`.
 
 ## [0.12.3] - 2026-12-22
 
