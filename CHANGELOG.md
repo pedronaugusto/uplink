@@ -135,6 +135,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `wire.sigv4` signs a field given more than once as one, its values joined by commas, as SigV4 has it; the storage refused the signature. A `Host` among `Request.headers`, which the URL already says, is `InvalidRequest`.
 - A WebSocket message whose destination fails, a file that is full or a list with no memory, is read on or skipped as it was. Its bytes were counted and checked as UTF-8 a second time, which could fail the connection of a peer that sent valid text.
 - `ws.Conn.close` cuts a reason past 123 bytes at a whole character, and sends a code no close may carry, 1005 as a peer without one is reported with, as a close with none. A peer answered either by failing the connection.
+- `Dial.unix_socket` and `net.dialUnix` connect through reactor: a path past the room the system's address has for one is `InvalidHostName` before a socket is made, and on Windows an `Io` that is no reactor runtime connects through Winsock, where the system refused the connect.
 
 ## [0.12.3] - 2026-12-22
 

@@ -310,6 +310,13 @@ test "a Unix socket is connected by its path, and a missing one named" {
             var d = try dialUnix(io, path, .{ .timeout = .fromSeconds(5) });
             d.stream.deinit(io);
             try expect.failure(error.FileNotFound, dialUnix(io, "/run/none.sock", .{}));
+            // As long as std's address holds, and past what the system's does
+            // beside the zero that ends it: refused, not taken for a missing
+            // file. Windows' takes it.
+            if (@import("builtin").target.os.tag != .windows) {
+                const long: [Io.net.UnixAddress.max_len]u8 = @splat('x');
+                try expect.failure(error.InvalidHostName, dialUnix(io, &long, .{}));
+            }
         }
     }.inSim, .{});
 }

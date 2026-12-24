@@ -258,9 +258,9 @@ fn serviceNow(r: Resolver, gpa: Allocator, io: Io, host: []const u8, port: u16) 
 /// Connect to the Unix socket at `path`, within `options.timeout`; the
 /// socket options for TCP do not apply.
 ///
-/// reactor's connect is for IP addresses, so the attempt is raced against a
-/// sleep as a task of its own; with no task to spare it is refused with
-/// `ConcurrencyUnavailable` before it starts, never run unbounded.
+/// A Unix socket's connect takes no timeout, so with one the attempt is raced
+/// against a sleep as a task of its own; with no task to spare it is refused
+/// with `ConcurrencyUnavailable` before it starts, never run unbounded.
 pub fn dialUnix(io: Io, path: []const u8, options: Options) DialError!Dialed {
     const limit = options.timeout orelse return unixNow(io, path);
     const Race = union(enum) {
@@ -309,11 +309,15 @@ pub fn dialPipe(io: Io, path: []const u8, options: Options) DialError!Dialed {
 
 fn unixNow(io: Io, path: []const u8) DialError!Dialed {
     const address = Io.net.UnixAddress.init(path) catch return error.InvalidHostName;
-    const stream = address.connect(io) catch |err| return switch (err) {
+    var connected = reactor.net.connectUnix(io, &address) catch |err| return switch (err) {
         error.Canceled => error.Canceled,
         error.FileNotFound, error.NotDir => error.FileNotFound,
+        // Past the room this system's socket address has.
+        error.NameTooLong => error.InvalidHostName,
         else => error.ConnectionFailed,
     };
+    var stream: Io.net.Stream = undefined;
+    connected.take(&stream);
     return .{ .stream = .init(.ofSocket(stream)) };
 }
 
