@@ -68,13 +68,21 @@ handler: *Handler,
 tasks: Io.Group = .init,
 /// Private: the accept loop, when it runs as a task of its own.
 acceptor: Io.Group = .init,
-/// Private: whether the accept loop has stopped, and the wait for it.
-accepting_done: aegis.BlockingGuarded(bool) = .init(false),
+/// Private: where the accept loop is, and the wait for its end.
+accepting: aegis.BlockingGuarded(Accepting) = .init(.accepting),
 accepting_ended: aegis.Condition = .initLimit(std.math.maxInt(usize)),
 /// Private: whether `serve` or `shutdown` has taken the accept loop's
 /// group to cancel: one of them, once, since a group is not canceled from
 /// two tasks at once.
 acceptor_taken: sync.Latch = .init(.clear),
+
+/// Where the accept loop is.
+const Accepting = enum {
+    accepting,
+    /// Serving a connection there was no other task for.
+    serving,
+    stopped,
+};
 
 /// A server answering every request with `handler`. `gpa`, `handler` and
 /// what `options` points to outlive the server.
@@ -167,9 +175,9 @@ fn reapAcceptor(s: *Server, io: Io) void {
 
 /// Wait for the accept loop to stop.
 fn awaitAccepting(s: *Server, io: Io) Io.Cancelable!void {
-    var held = try s.accepting_done.acquire(io);
+    var held = try s.accepting.acquire(io);
     defer held.deinit(io);
-    while (!held.value().*) held.wait(&s.accepting_ended, io, .none) catch |err| switch (err) {
+    while (held.value().* != .stopped) held.wait(&s.accepting_ended, io, .none) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         // No deadline, and no limit on the waiters.
         error.Timeout, error.WaiterLimit => unreachable,
@@ -179,9 +187,9 @@ fn awaitAccepting(s: *Server, io: Io) Io.Cancelable!void {
 /// Wait for the accept loop to stop, once it was told to: a cancel waits
 /// for it too.
 fn awaitAcceptingUncancelable(s: *Server, io: Io) void {
-    var held = s.accepting_done.acquireUncancelable(io);
+    var held = s.accepting.acquireUncancelable(io);
     defer held.deinit(io);
-    while (!held.value().*) held.waitUncancelable(&s.accepting_ended, io, .none) catch |err| switch (err) {
+    while (held.value().* != .stopped) held.waitUncancelable(&s.accepting_ended, io, .none) catch |err| switch (err) {
         // No deadline, and no limit on the waiters.
         error.Timeout, error.WaiterLimit => unreachable,
     };
@@ -190,9 +198,9 @@ fn awaitAcceptingUncancelable(s: *Server, io: Io) void {
 /// Say the accept loop has stopped.
 fn acceptingStopped(s: *Server, io: Io) void {
     {
-        var held = s.accepting_done.acquireUncancelable(io);
+        var held = s.accepting.acquireUncancelable(io);
         defer held.deinit(io);
-        held.value().* = true;
+        held.value().* = .stopped;
     }
     s.accepting_ended.broadcast(io);
 }
@@ -279,9 +287,29 @@ fn acceptLoop(s: *Server, io: Io, listener: Listener, result: *ServeError!void) 
         s.opened(io);
         s.tasks.concurrent(io, serveOpened, .{ s, io, endpoint }) catch {
             // No task to spare: this connection is served here, to its end.
+            if (!s.servingHere(io)) {
+                var owned: OwnedEndpoint = .init(endpoint);
+                owned.deinit(io);
+                s.context.ended(io);
+                return;
+            }
             s.serveOpened(io, endpoint);
+            var held = s.accepting.acquireUncancelable(io);
+            defer held.deinit(io);
+            held.value().* = .accepting;
         };
     }
+}
+
+/// Say the accept loop serves a connection on its own task. False once the
+/// server is stopping: `shutdown`, which says so before it asks where the
+/// loop is, then cancels it.
+fn servingHere(s: *Server, io: Io) bool {
+    var held = s.accepting.acquireUncancelable(io);
+    defer held.deinit(io);
+    if (s.context.isStopping()) return false;
+    held.value().* = .serving;
+    return true;
 }
 
 /// Serve `stream`, which the server now owns, to its end on the caller's
@@ -319,9 +347,17 @@ fn serveOpened(s: *Server, io: Io, endpoint: Endpoint) void {
 /// Call it from a task other than `serve`'s; `serve` then returns.
 pub fn shutdown(s: *Server, io: Io) void {
     s.context.stopping.store(.set, .release);
-    // A task of its own takes its accept's cancel; inline, the accept
-    // returns at the next connection, which it closes.
-    s.reapAcceptor(io);
+    const serving = serving: {
+        var held = s.accepting.acquireUncancelable(io);
+        defer held.deinit(io);
+        break :serving held.value().* == .serving;
+    };
+    // A loop that serves a connection itself accepts nothing meanwhile, and
+    // the connection has the same time to finish as the others; any other
+    // loop is ended first. A task of its own takes its accept's cancel;
+    // inline, the accept returns at the next connection, which it closes.
+    if (!serving) s.reapAcceptor(io);
     s.context.stop(io);
+    s.reapAcceptor(io);
     s.tasks.cancel(io);
 }

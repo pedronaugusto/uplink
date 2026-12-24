@@ -1064,6 +1064,45 @@ test "shutdown lets an answer under way finish, telling its client the connectio
     }.inSim, .{});
 }
 
+test "shutdown lets the answer of a connection the accept loop serves itself finish" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const base = test_io.io();
+            // The accept loop's, and none for a connection.
+            var sparing: Sparing = .init(base, .init(1));
+            var seamed: test_io.Seamed = .{};
+            const io = seamed.over(sparing.io());
+            var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(base, .{ .reuse_address = true });
+            defer listener.deinit(base);
+            var server: Server = .init(gpa, .of(slow), .{});
+            defer server.deinit(io);
+            var serving = base.concurrent(Server.serve, .{ &server, io, &listener }) catch return error.SkipZigTest;
+            // Awaited below; its result is not what the test checks.
+            defer serving.cancel(base) catch {};
+            const stream = try listener.socket.address.connect(base, .{ .mode = .stream });
+            defer stream.close(base);
+            var wbuf: [256]u8 = undefined;
+            var w = stream.writer(base, &wbuf);
+            try w.interface.writeAll("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+            try w.interface.flush();
+            while (server.stats(base).requests == 0) try base.sleep(.fromMilliseconds(1), .awake);
+            const Stop = struct {
+                fn run(s: *Server, on: Io) void {
+                    s.shutdown(on);
+                }
+            };
+            var stopping = base.concurrent(Stop.run, .{ &server, io }) catch return error.SkipZigTest;
+            defer stopping.await(base);
+            const got, _ = try readToEnd(stream, gpa);
+            defer gpa.free(got);
+            try testing.expect(std.mem.endsWith(u8, got, "late but whole"));
+            stopping.await(base);
+            try serving.await(base);
+        }
+    }.inSim, .{});
+}
+
 test "a server shut down while it is full returns from serve as one with room does" {
     try test_io.simulated(struct {
         fn inSim() !void {
@@ -1102,9 +1141,9 @@ test "a canceled serve returns once its accept loop has stopped, though shutdown
                     const at = test_io.io();
                     // its cancel, as above
                     future.cancel(at) catch {};
-                    var held = s.accepting_done.acquireUncancelable(at);
+                    var held = s.accepting.acquireUncancelable(at);
                     defer held.deinit(at);
-                    stopped.* = held.value().*;
+                    stopped.* = held.value().* == .stopped;
                 }
             };
             var stopped = false;
