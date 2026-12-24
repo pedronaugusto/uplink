@@ -221,7 +221,7 @@ fn acceptLoop(s: *Server, io: Io, listener: Listener, result: *ServeError!void) 
     var delay = shortest_retry;
     while (!s.context.isStopping()) {
         if (s.context.options.max_connections) |max| s.context.waitForRoom(io, max) catch |err| {
-            result.* = err;
+            if (!s.context.isStopping()) result.* = err;
             return;
         };
         const endpoint: Endpoint = switch (listener) {

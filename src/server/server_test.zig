@@ -1064,6 +1064,24 @@ test "shutdown lets an answer under way finish, telling its client the connectio
     }.inSim, .{});
 }
 
+test "a server shut down while it is full returns from serve as one with room does" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            const running = try Running.start(testing.allocator, .{ .max_connections = 1 }, .of(hello));
+            const stream = try dialRaw(running);
+            defer stream.close(io);
+            while (running.server.stats(io).open == 0) try io.sleep(.fromMilliseconds(1), .awake);
+            // The accept loop is at its wait for room.
+            try io.sleep(.fromMilliseconds(50), .awake);
+            running.server.shutdown(io);
+            const ended = running.task.await(io);
+            running.free();
+            try ended;
+        }
+    }.inSim, .{});
+}
+
 test "a canceled serve returns once its accept loop has stopped, though shutdown is ending it" {
     try test_io.simulated(struct {
         fn inSim() !void {
