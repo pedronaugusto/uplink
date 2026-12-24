@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.12.4] - 2026-12-24
+
+### Changed
+
+- Pins warp 0.5.4.
+
 ### Fixed
 
 - A shared `Cache` stores no response whose `Cache-Control` says `private`, whether it names fields (`private="Set-Cookie"`)
