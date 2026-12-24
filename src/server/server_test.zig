@@ -3775,6 +3775,37 @@ test "bodies that wait for their handlers stop their own HTTP/2 streams, and no 
     }.inSim, .{});
 }
 
+/// A byte repeated, more of it than the writer's buffer holds.
+fn padded(io: Io, _: *Request, response: *Response) anyerror!void {
+    try (try response.writer(io)).splatByteAll('x', padding);
+}
+const padding = 100_000;
+
+test "a byte repeated goes to an HTTP/2 stream many to a frame, and not in one for each time" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const running = try Running.start(testing.allocator, .{ .h2c = .only }, .of(padded));
+            defer running.stop();
+            var client: RawClient = undefined;
+            try client.connect(running, .{});
+            defer client.close();
+            _ = try client.request("GET", "/", &.{}, true);
+            var got: usize = 0;
+            var frames: usize = 0;
+            while (true) switch ((try client.next()) orelse continue) {
+                .data => |d| {
+                    got += d.bytes.len;
+                    frames += 1;
+                    if (d.end_stream) break;
+                },
+                else => {},
+            };
+            try expect.equal(@as(usize, padding), got);
+            try testing.expect(frames < 200);
+        }
+    }.inSim, .{});
+}
+
 test "a body past max_body is a 413 over HTTP/2 too, declared or not" {
     try test_io.simulated(struct {
         fn inSim() !void {

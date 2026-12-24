@@ -16,6 +16,7 @@ const BufferPool = @import("../transport/BufferPool.zig");
 const Connection = @import("../transport/Connection.zig");
 const Context = @import("../transport/Context.zig");
 const H2 = @import("../transport/H2.zig");
+const Outbox = @import("../transport/Outbox.zig");
 const Pool = @import("../pool/Pool.zig");
 const Timed = @import("../net/Timed.zig");
 
@@ -177,16 +178,10 @@ fn drainTunnel(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.
         // What has room in the buffer now waits there for more or a flush.
         if (Io.Writer.countSplat(data, splat) <= w.buffer.len) return 0;
     }
-    var n: usize = 0;
-    for (data[0 .. data.len - 1]) |d| {
-        s.h2.send(io, s.stream, d, false, null) catch |err| return u.tunnelFailed(err);
-        n += d.len;
-    }
-    for (0..splat) |_| {
-        s.h2.send(io, s.stream, data[data.len - 1], false, null) catch |err| return u.tunnelFailed(err);
-        n += data[data.len - 1].len;
-    }
-    return n;
+    // The buffer holds nothing now.
+    var pieces: Outbox.Pieces = .init(data, splat, w.buffer);
+    while (pieces.next()) |piece| s.h2.send(io, s.stream, piece, false, null) catch |err| return u.tunnelFailed(err);
+    return Io.Writer.countSplat(data, splat);
 }
 
 fn tunnelFailed(u: *Upgraded, err: H2.Error) error{WriteFailed} {

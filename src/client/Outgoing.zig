@@ -18,6 +18,7 @@ const wire = @import("uplink.wire");
 const h1 = wire.h1;
 const BufferPool = @import("../transport/BufferPool.zig");
 const Connection = @import("../transport/Connection.zig");
+const Outbox = @import("../transport/Outbox.zig");
 const Resolver = @import("../net/Resolver.zig");
 const H2 = @import("../transport/H2.zig");
 const Response = @import("Response.zig");
@@ -69,17 +70,10 @@ pub const DataWriter = struct {
             // small frame of its own.
             if (Io.Writer.countSplat(data, splat) <= w.buffer.len) return 0;
         }
-        var n: usize = 0;
-        for (data[0 .. data.len - 1]) |d| {
-            try dw.put(d);
-            n += d.len;
-        }
-        const last = data[data.len - 1];
-        for (0..splat) |_| {
-            try dw.put(last);
-            n += last.len;
-        }
-        return n;
+        // The buffer holds nothing now.
+        var pieces: Outbox.Pieces = .init(data, splat, w.buffer);
+        while (pieces.next()) |piece| try dw.put(piece);
+        return Io.Writer.countSplat(data, splat);
     }
 
     fn put(dw: *DataWriter, bytes: []const u8) Io.Writer.Error!void {

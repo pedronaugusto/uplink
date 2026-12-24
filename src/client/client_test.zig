@@ -1314,6 +1314,53 @@ test "an HTTP/2 request canceled while its body is written is Canceled alone" {
     }.inSim, .{});
 }
 
+/// Send a body of one byte repeated `count` times.
+fn sendPadding(client: *Client, url: []const u8, count: usize) !std.http.Status {
+    const io = test_io.io();
+    var out = try client.begin(io, .{ .method = .post, .url = url });
+    defer out.deinit(io);
+    try out.writer().splatByteAll('x', count);
+    var response = try out.finish(io);
+    defer response.deinit(io);
+    return response.status;
+}
+
+test "a byte repeated goes in an HTTP/2 request's body in whole frames, and not in one for each time" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
+            defer listener.deinit(io);
+            var client: Client = .init(testing.allocator, .{ .http2 = .prior_knowledge, .retries = .none });
+            defer client.deinit(io);
+            var buf: [64]u8 = undefined;
+            const url = try std.mem.print(&buf, "http://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
+            const count = 100_000;
+            var sending = io.concurrent(sendPadding, .{ &client, url, count }) catch return error.SkipZigTest;
+            defer if (sending.cancel(io)) |_| {} else |_| {};
+            const server = try testing.allocator.create(RawServer);
+            defer testing.allocator.destroy(server);
+            try server.accept(&listener, .{ .initial_window_size = 1 << 20 });
+            defer server.close();
+            const id = try server.request();
+            var got: usize = 0;
+            var frames: usize = 0;
+            while (true) switch ((try server.next()) orelse continue) {
+                .data => |d| {
+                    got += d.bytes.len;
+                    frames += 1;
+                    if (d.end_stream) break;
+                },
+                else => {},
+            };
+            try expect.equal(@as(usize, count), got);
+            try testing.expect(frames < 40);
+            try server.respond(id, &.{.{ .name = ":status", .value = "204" }}, true);
+            try expect.equal(std.http.Status.no_content, try sending.await(io));
+        }
+    }.inSim, .{});
+}
+
 /// Ask for `url` and read one byte of each answer.
 fn tasteEach(client: *Client, url: []const u8, count: usize) !void {
     const io = test_io.io();

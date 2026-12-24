@@ -113,6 +113,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Bodies that wait to be read over HTTP/2 hold up no other stream of their connection, on the client and on the server. Once more than 8 MiB waited on one connection, nine responses not read yet or thirty-three uploads, the others came to a stop, for ever where no timeout was set. What may wait on a connection is a stream's window for each open stream: 256 KiB at the server, 1 MiB at the client.
 - Both routers redirect a path that names a subtree without its `/` where a wider pattern matches the path too, as Go does: with `/` and `/files/` routed, `/files` goes to `/files/`. The wider one answered it. A pattern for the path itself, `/files`, answers it as before.
 - A redirect of `server.Files` or of a router keeps the whole query, however long the head may be. Where the path and the query passed 8 KiB together the request was answered 500.
+- A byte or a short piece written many times over (`splatByteAll`, padding) to an HTTP/2 body or to a stream taken over goes in whole frames. Each time went as a frame of its own, ten bytes for each byte of padding.
 
 ## [0.12.3] - 2026-12-22
 

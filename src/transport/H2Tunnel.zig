@@ -20,6 +20,7 @@ const span = @import("../span.zig");
 const Connection = @import("Connection.zig");
 const Context = @import("Context.zig");
 const H2 = @import("H2.zig");
+const Outbox = @import("Outbox.zig");
 const ProxyAuth = @import("ProxyAuth.zig");
 const Timed = @import("../net/Timed.zig");
 
@@ -195,17 +196,11 @@ fn read(carrier: *Connection.Carrier, io: Io, dest: []u8, deadline: ?Io.Timestam
 
 fn write(carrier: *Connection.Carrier, io: Io, header: []const u8, data: []const []const u8, splat: usize, deadline: ?Io.Timestamp) Connection.Carrier.Error!usize {
     const t = of(carrier);
-    var n: usize = header.len;
     t.h2.send(io, t.stream, header, false, deadline) catch |err| return carried(err);
-    for (data[0 .. data.len - 1]) |bytes| {
-        t.h2.send(io, t.stream, bytes, false, deadline) catch |err| return carried(err);
-        n += bytes.len;
-    }
-    for (0..splat) |_| {
-        t.h2.send(io, t.stream, data[data.len - 1], false, deadline) catch |err| return carried(err);
-        n += data[data.len - 1].len;
-    }
-    return n;
+    var room: [1024]u8 = undefined;
+    var pieces: Outbox.Pieces = .init(data, splat, &room);
+    while (pieces.next()) |piece| t.h2.send(io, t.stream, piece, false, deadline) catch |err| return carried(err);
+    return header.len + Io.Writer.countSplat(data, splat);
 }
 
 fn awaitReadable(carrier: *Connection.Carrier, io: Io, timeout: Io.Timeout) Io.Cancelable!Timed.Readiness {

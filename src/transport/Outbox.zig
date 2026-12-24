@@ -131,6 +131,44 @@ pub fn sendAlone(o: *Outbox, sink: anytype) bool {
     return sent;
 }
 
+/// What a writer's drain is given, as the pieces to send: each slice whole,
+/// and the last one's repetitions gathered in `room` as many as fit, so that
+/// a byte repeated is not a frame for each time.
+pub const Pieces = struct {
+    data: []const []const u8,
+    /// The repetitions of the last slice still to go.
+    splat: usize,
+    room: []u8,
+    /// Private: the slices handed out, and the repetitions in `room`.
+    index: usize = 0,
+    gathered: usize = 0,
+
+    /// `room` is written over; it holds none of `data`.
+    pub fn init(data: []const []const u8, splat: usize, room: []u8) Pieces {
+        return .{ .data = data, .splat = splat, .room = room };
+    }
+
+    /// The next piece, never empty, good until the one after it.
+    pub fn next(p: *Pieces) ?[]const u8 {
+        while (p.index < p.data.len - 1) {
+            const slice = p.data[p.index];
+            p.index += 1;
+            if (slice.len != 0) return slice;
+        }
+        const last = p.data[p.data.len - 1];
+        if (p.splat == 0 or last.len == 0) return null;
+        const times = @min(p.splat, p.room.len / last.len);
+        if (times < 2) {
+            p.splat -= 1;
+            return last;
+        }
+        // The first is the longest: the others are the start of it.
+        while (p.gathered < times) : (p.gathered += 1) @memcpy(p.room[p.gathered * last.len ..][0..last.len], last);
+        p.splat -= times;
+        return p.room[0 .. times * last.len];
+    }
+};
+
 const testing = std.testing;
 const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
@@ -190,6 +228,23 @@ test "a sender writes what was encoded in order, the lock released while it writ
     try expect.equal(@as(usize, 0), held.value().outbox.backlog());
     try testing.expectEqualStrings("first second third", sink.recorder.got.items);
     try expect.equal(@as(u32, 2), sink.rounds);
+}
+
+test "a slice repeated goes in pieces as long as the room, and every other slice whole" {
+    var room: [10]u8 = undefined;
+    const Case = struct { data: []const []const u8, splat: usize, pieces: []const []const u8 };
+    for ([_]Case{
+        .{ .data = &.{ "head", "", "x" }, .splat = 23, .pieces = &.{ "head", "xxxxxxxxxx", "xxxxxxxxxx", "xxx" } },
+        .{ .data = &.{"abc"}, .splat = 5, .pieces = &.{ "abcabcabc", "abcabc" } },
+        .{ .data = &.{"longer than half"}, .splat = 2, .pieces = &.{ "longer than half", "longer than half" } },
+        .{ .data = &.{ "a", "b" }, .splat = 1, .pieces = &.{ "a", "b" } },
+        .{ .data = &.{ "a", "b" }, .splat = 0, .pieces = &.{"a"} },
+        .{ .data = &.{""}, .splat = 9, .pieces = &.{} },
+    }) |case| {
+        var pieces: Pieces = .init(case.data, case.splat, &room);
+        for (case.pieces) |piece| try testing.expectEqualStrings(piece, pieces.next().?);
+        try expect.equal(null, pieces.next());
+    }
 }
 
 test "what waits for a peer is over the most it may once it is past it" {

@@ -31,6 +31,7 @@ const fields = wire.fields;
 const BufferPool = @import("../transport/BufferPool.zig");
 const Encoder = @import("../coding/Encoder.zig");
 const Timed = @import("../net/Timed.zig");
+const Outbox = @import("../transport/Outbox.zig");
 const Socket = @import("Socket.zig");
 const Session = @import("h2/Session.zig");
 const hpack = wire.hpack;
@@ -800,8 +801,9 @@ fn bodyBytes(r: *Response, data: []const []const u8, splat: usize) Error!void {
 fn frame(r: *Response, data: []const []const u8, splat: usize, total: u64) Error!void {
     if (r.stream) |st| {
         const io = r.socket.io;
-        for (data[0 .. data.len - 1]) |d| st.writeData(io, d, false) catch |err| return r.failStream(err);
-        for (0..splat) |_| st.writeData(io, data[data.len - 1], false) catch |err| return r.failStream(err);
+        var room: [1024]u8 = undefined;
+        var pieces: Outbox.Pieces = .init(data, splat, &room);
+        while (pieces.next()) |piece| st.writeData(io, piece, false) catch |err| return r.failStream(err);
         return;
     }
     const w = r.out();
@@ -833,17 +835,10 @@ fn drainTunnel(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.
     const st = r.stream.?;
     const io = r.socket.io;
     st.writeData(io, w.buffered(), false) catch |err| return r.tunnelFailed(err);
-    var n: usize = 0;
-    for (data[0 .. data.len - 1]) |d| {
-        st.writeData(io, d, false) catch |err| return r.tunnelFailed(err);
-        n += d.len;
-    }
-    for (0..splat) |_| {
-        st.writeData(io, data[data.len - 1], false) catch |err| return r.tunnelFailed(err);
-        n += data[data.len - 1].len;
-    }
     w.end = 0;
-    return n;
+    var pieces: Outbox.Pieces = .init(data, splat, w.buffer);
+    while (pieces.next()) |piece| st.writeData(io, piece, false) catch |err| return r.tunnelFailed(err);
+    return Io.Writer.countSplat(data, splat);
 }
 
 /// The head of a body given whole, `coded` bytes of whose coded form do not
