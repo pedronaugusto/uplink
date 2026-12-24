@@ -498,10 +498,15 @@ pub fn hijack(r: *Response, io: Io) Error!Hijacked {
         r.body_buffer = try r.socket.context.buffers.acquire(io, .small);
         r.tunnel.buffer = r.body_buffer;
         // What the stream carries is read as a connection would be,
-        // through a buffer of its own.
+        // through a buffer of its own, beginning with what the body's
+        // reader held, which has no more room than it.
         r.tunnel_in = try r.socket.context.buffers.acquire(io, .record);
         const in = st.reader(io);
+        const held = in.buffered();
+        @memcpy(r.tunnel_in[0..held.len], held);
         in.buffer = r.tunnel_in;
+        in.seek = 0;
+        in.end = held.len;
         // It is no body any more, to be held to a body's limit and an
         // answer's time.
         st.allowance = null;

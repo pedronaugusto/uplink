@@ -77,6 +77,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ended when its client left, ends its stream alone. The server panicked.
 - A `serve` canceled while `shutdown` runs returns once its accept loop has stopped. It could return before, and the
   loop then wrote to memory that was no longer its own.
+- A request's body reader has a buffer over HTTP/2 as over HTTP/1.1, a kilobyte or more, so `takeByte`, `peek`, a line
+  at a time and `wire.multipart.Reader` work on it. It had none, and each of them panicked.
 
 ## [0.12.3] - 2026-12-22
 

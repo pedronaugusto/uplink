@@ -3610,6 +3610,95 @@ test "a stream that moves nothing for the activity timeout is reset, and one tak
     }.inSim, .{});
 }
 
+const form_boundary = "the-boundary-between-the-parts-of-a-form-as-browsers-write-it";
+
+/// Answers with each part of the request's form, its name and its data.
+fn formed(io: Io, request: *Request, response: *Response) anyerror!void {
+    const multipart = @import("uplink.wire").multipart;
+    const in = request.reader(io);
+    // A look at the body takes nothing from it.
+    try expect.equal(@as(u8, '-'), try in.peekByte());
+    var head_buffer: [256]u8 = undefined;
+    var part_buffer: [64]u8 = undefined;
+    var form: multipart.Reader = .init(in, form_boundary, &head_buffer, &part_buffer);
+    const w = try response.writer(io);
+    while (try form.next()) |part| {
+        try w.print("{s}=", .{part.name});
+        _ = try form.body().streamRemaining(w);
+        try w.writeByte(';');
+    }
+    try response.end(io);
+}
+
+test "a request's body is read through a buffer over HTTP/1.1 and HTTP/2, a form in its parts" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            const running = try Running.start(gpa, .{ .h2c = .alongside_http1, .limits = .{ .max_head = .literal("64KiB"), .max_fields = 100 } }, .of(formed));
+            defer running.stop();
+            const delimiter = "--" ++ form_boundary;
+            const long: [20_000]u8 = @splat('x');
+            const body = delimiter ++ "\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\none\r\n" ++
+                delimiter ++ "\r\nContent-Disposition: form-data; name=\"b\"\r\n\r\n" ++ long ++ "\r\n" ++ delimiter ++ "--\r\n";
+            // A head that leaves its buffer little room, and one that takes
+            // a larger buffer.
+            const filler: [32 << 10]u8 = @splat('f');
+            for ([_]Client.Options{ .{}, .{ .http2 = .prior_knowledge } }) |options| for ([_]usize{ 1, 2900, filler.len }) |len| {
+                var client: Client = .init(gpa, options);
+                defer client.deinit(io);
+                var buf: [64]u8 = undefined;
+                var response = try client.send(io, .{
+                    .method = .post,
+                    .url = running.url(&buf, "/"),
+                    .headers = &.{.{ .name = "X-Filler", .value = filler[0..len] }},
+                    .body = .{ .bytes = body },
+                });
+                defer response.deinit(io);
+                const got = try response.collect(gpa, io, .limited(1 << 20));
+                defer gpa.free(got);
+                try testing.expectEqualStrings("a=one;b=" ++ long ++ ";", got);
+            };
+        }
+    }.inSim, .{});
+}
+
+/// Looks at a stream's first bytes, then takes it over and echoes four.
+fn lookedAt(io: Io, request: *Request, response: *Response) anyerror!void {
+    _ = try request.reader(io).peekByte();
+    const taken = try response.hijack(io);
+    // What it looked at is there to read: nothing is waited for.
+    try expect.equal(.ready, try taken.awaitReadable(io, .{ .duration = .{ .raw = .zero, .clock = .awake } }));
+    try testing.expectEqualStrings("what", try taken.reader.take(4));
+    try taken.writer.writeAll("what");
+    try taken.flush();
+}
+
+test "a stream taken over begins with what its reader had looked at" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const running = try Running.start(testing.allocator, .{ .h2c = .only }, .of(lookedAt));
+            defer running.stop();
+            var client: RawClient = undefined;
+            try client.connect(running, .{});
+            defer client.close();
+            const tunnel = try client.requestAs(&.{
+                .{ .name = ":method", .value = "CONNECT" },
+                .{ .name = ":protocol", .value = "echo" },
+                .{ .name = ":scheme", .value = "http" },
+                .{ .name = ":authority", .value = "127.0.0.1" },
+                .{ .name = ":path", .value = "/" },
+            }, false);
+            try client.data(tunnel, "wh", false);
+            try test_io.io().sleep(.fromMilliseconds(50), .awake);
+            try client.data(tunnel, "at", true);
+            const echoed = try client.answer(tunnel);
+            try expect.equal(@as(u10, 200), echoed.status);
+            try expect.equal(@as(usize, 4), echoed.len);
+        }
+    }.inSim, .{});
+}
+
 /// Handlers under way at once, and the most there were.
 const Crowd = struct {
     var now: u32 = 0;

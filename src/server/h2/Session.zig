@@ -35,6 +35,7 @@ const span = @import("../../span.zig");
 const Timed = @import("../../net/Timed.zig");
 const Outbox = @import("../../transport/Outbox.zig");
 const Ring = @import("../../transport/Ring.zig");
+const Head = @import("../../transport/Head.zig");
 
 const Session = @This();
 
@@ -503,7 +504,7 @@ pub fn startStream(s: *Session, shared: *Shared, id: u31, fields: []const hpack.
     const io = s.socket.io;
     // A stream past those answered at once is refused, and so is a head too
     // large to keep; the connection goes on.
-    const class = (if (s.hasRoom(shared)) BufferPool.Class.fitting(h2.message.copySize(fields) + 1024) else null) orelse {
+    const class = (if (s.hasRoom(shared)) BufferPool.Class.fitting(h2.message.copySize(fields) + Head.min_body_buffer) else null) orelse {
         // A refusal the outbox cannot take ends the connection.
         shared.conn.reset(out(shared), id, .refused_stream) catch s.hangUp(shared);
         return null;
@@ -525,7 +526,12 @@ pub fn startStream(s: *Session, shared: *Shared, id: u31, fields: []const hpack.
     const st = shared.spare.pop() orelse try gpa.create(Stream);
     errdefer gpa.destroy(st);
     st.* = .{ .session = s, .id = id, .head_buffer = buffer, .fields = kept, .recv_end = end_stream, .content_length = head.content_length, .interface = undefined };
+    // The body reader has what the head left of its buffer, as an HTTP/1.1
+    // request's has: a kilobyte or more, by the class asked for, and no
+    // more than a taken-over stream's own buffer (`Response.hijack`).
+    const used = h2.message.Layout.of(fields).len(fields.len);
     st.initReader();
+    st.interface.buffer = buffer[used..][0..@min(buffer.len - used, BufferPool.Class.record.len())];
     try shared.streams.append(gpa, st);
     s.stir(shared);
     return st;
@@ -598,7 +604,8 @@ pub const Stream = struct {
     /// Private: the stream's tasks wait here for its data, its window, its
     /// reset or the connection's end.
     changed: aegis.Condition = .init(),
-    /// The request's fields, in a buffer of the server's pool.
+    /// The request's fields, in a buffer of the server's pool, and past them
+    /// the body reader's own.
     head_buffer: BufferPool.Buffer,
     fields: []Field,
     /// Received data, no more of it than the stream's window.
@@ -795,8 +802,10 @@ pub const Stream = struct {
     }
 
     /// Wait up to `timeout` for data, the stream's end or its reset; the
-    /// wait ends nothing when nothing comes.
+    /// wait ends nothing when nothing comes, and data the reader holds
+    /// already is not waited for.
     pub fn awaitReadable(st: *Stream, io: Io, timeout: Io.Timeout) Io.Cancelable!Timed.Readiness {
+        if (st.interface.bufferedLen() != 0) return .ready;
         const s = st.session;
         var held = try s.shared.acquire(io);
         defer held.deinit(io);
@@ -837,12 +846,13 @@ pub const Stream = struct {
         return st.recv_end;
     }
 
-    /// Whether the request's data has ended and been read to its end.
+    /// Whether the request's data has ended and been read to its end, by the
+    /// task that reads it.
     pub fn drained(st: *Stream) bool {
         const io = st.session.socket.io;
         var held = st.session.shared.acquireUncancelable(io);
         defer held.deinit(io);
-        return st.recv_end and st.recv.len == 0;
+        return st.recv_end and st.recv.len == 0 and st.interface.bufferedLen() == 0;
     }
 
     /// The request's trailer fields, once they came.
