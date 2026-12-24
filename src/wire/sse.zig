@@ -49,13 +49,16 @@ pub const Parser = struct {
     /// Private: where `data` lines gather.
     data: []u8,
     data_len: usize = 0,
-    /// Private: the event type, and the id being read, and the last id.
+    /// Private: the event type; the id being read, the id the event under
+    /// way has set, and the last event ID, which its blank line makes of it.
     type_buf: [max_type]u8 = undefined,
     type_len: u16 = 0,
     pending_id: [max_id]u8 = undefined,
     pending_id_len: u16 = 0,
     id_buf: [max_id]u8 = undefined,
     id_len: u16 = 0,
+    last_id: [max_id]u8 = undefined,
+    last_id_len: u16 = 0,
     /// Private: the line state.
     state: State = .bom,
     bom_seen: u2 = 0,
@@ -271,20 +274,24 @@ pub const Parser = struct {
             p.type_len = 0;
             p.has_data = false;
         }
+        // The id is the stream's from here, of an event with no data too
+        // (§9.2.6), and never that of an event cut off.
+        @memcpy(p.last_id[0..p.id_len], p.id_buf[0..p.id_len]);
+        p.last_id_len = p.id_len;
         if (!p.has_data) return null;
         const data = p.data[0 .. p.data_len - @intFromBool(p.data_len != 0)];
         return .{
             .type = if (p.type_len == 0) "message" else p.type_buf[0..p.type_len],
             .data = data,
-            .id = p.id_buf[0..p.id_len],
+            .id = p.lastId(),
             .retry = p.retry,
         };
     }
 
-    /// The last event ID the stream set: what a client sends as
-    /// `Last-Event-ID` when it reconnects.
+    /// The last event ID the stream set, by an event that came whole: what
+    /// a client sends as `Last-Event-ID` when it reconnects.
     pub fn lastId(p: *const Parser) []const u8 {
-        return p.id_buf[0..p.id_len];
+        return p.last_id[0..p.last_id_len];
     }
 };
 
@@ -455,6 +462,22 @@ test "an event with no data is not dispatched, and an id with NUL is ignored" {
     defer out.deinit(testing.allocator);
     try collect("event: lonely\n\nid: a\x00b\ndata: x\n\nretry: 1x\ndata\n\n", 64, &out);
     try testing.expectEqualStrings("[message|x||null][message|||null]", out.items);
+}
+
+test "the last event ID is that of an event that came whole, with data or without" {
+    var data: [32]u8 = undefined;
+    for ([_][2][]const u8{
+        .{ "id: 7\ndata: a\n\nid: 8\ndata: par", "7" },
+        .{ "id: 7\ndata: a\n\nid: 8\n", "7" },
+        .{ "id: 7\ndata: a\n\nid: 8\n\n", "8" },
+        .{ "id: 7\ndata: a\n\nid\n\ndata", "" },
+    }) |case| {
+        var in: Io.Reader = .fixed(case[0]);
+        var r: Reader = .init(.causeless(&in), &data);
+        try testing.expectEqualStrings("7", (try r.next()).?.id);
+        try expect.equal(null, try r.next());
+        try testing.expectEqualStrings(case[1], r.parser.lastId());
+    }
 }
 
 test "data past the buffer is refused by name, and the reader stops at the end" {
