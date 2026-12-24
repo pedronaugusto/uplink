@@ -76,14 +76,14 @@ pub fn serve(f: *const Files, io: Io, request: *Request, response: *Response) an
         else => return Router.plain(io, response, .not_found, "not found\n"),
     };
     if (stat.kind == .directory) {
-        if (path[path.len - 1] != '/') return redirectTo(io, request, response, "/");
+        if (path[path.len - 1] != '/') return redirectTo(io, request, response, path);
         const index = f.options.index orelse return Router.plain(io, response, .not_found, "not found\n");
         var joined: [4096]u8 = undefined;
         const index_path = std.mem.print(&joined, "{s}/{s}", .{ relative, index }) catch return Router.plain(io, response, .not_found, "not found\n");
         return f.serveFile(io, request, response, index_path);
     }
     if (f.options.index) |index| if (std.mem.endsWith(u8, path, index) and path.len > index.len and path[path.len - index.len - 1] == '/')
-        return redirectTo(io, request, response, "./");
+        return redirectTo(io, request, response, path[0 .. path.len - index.len - 1]);
     if (stat.kind != .file or path[path.len - 1] == '/') return Router.plain(io, response, .not_found, "not found\n");
     return f.serveFile(io, request, response, relative);
 }
@@ -103,21 +103,12 @@ fn stays(name: []const u8, escaped: ?airlock.Escaped) bool {
     return found.why == .empty;
 }
 
-fn redirectTo(io: Io, request: *const Request, response: *Response, suffix: []const u8) anyerror!void {
-    var buf: [8192]u8 = undefined;
-    var w: Io.Writer = .fixed(&buf);
-    if (std.mem.eql(u8, suffix, "./")) {
-        // `/dir/index.html` to `/dir/`.
-        const cut = std.mem.findScalarLast(u8, request.path, '/').?;
-        try w.writeAll(request.path[0 .. cut + 1]);
-    } else {
-        try w.writeAll(request.path);
-        try w.writeAll(suffix);
-    }
-    if (request.query) |q| try w.print("?{s}", .{q});
-    response.status = .moved_permanently;
-    try response.header("Location", w.buffered());
-    return Router.plain(io, response, .moved_permanently, "");
+/// A redirect to the directory at `path`, which ends without its `/`.
+fn redirectTo(io: Io, request: *Request, response: *Response, path: []const u8) anyerror!void {
+    const buffer = try Router.locationBuffer(io, request);
+    @memcpy(buffer[0..path.len], path);
+    buffer[path.len] = '/';
+    return Router.redirect(io, request, response, buffer, path.len + 1);
 }
 
 /// A file's modification time to the nanosecond, for its entity tag.

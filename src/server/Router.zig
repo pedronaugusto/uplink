@@ -378,21 +378,21 @@ pub fn dispatch(table: anytype, io: Io, request: *Request, response: *Response) 
     }
     if (!validEscapes(path)) return plain(io, response, .bad_request, "bad request\n");
     if (!isClean(path)) {
-        const buffer = try request.scratchBuffer(io, path.len + 1);
-        return redirect(io, request, response, clean(path, buffer));
+        const buffer = try locationBuffer(io, request);
+        return redirect(io, request, response, buffer, clean(path, buffer).len);
     }
     var allowed: Allowed = .{};
     const found = table.find(request.method, request.host, path, &allowed);
     // A wider subtree's match, `/`'s say, does not hide the one the path names.
     const named = if (found) |f| table.patternOf(f).exact(path) else false;
     if (!named and path[path.len - 1] != '/') {
-        const buffer = try request.scratchBuffer(io, path.len + 1);
+        const buffer = try locationBuffer(io, request);
         @memcpy(buffer[0..path.len], path);
         buffer[path.len] = '/';
         var ignored: Allowed = .{};
         const slashed = buffer[0 .. path.len + 1];
         if (table.find(request.method, request.host, slashed, &ignored)) |f| if (table.patternOf(f).exact(slashed))
-            return redirect(io, request, response, slashed);
+            return redirect(io, request, response, buffer, slashed.len);
     }
     if (found) |f| return table.run(f, io, request, response);
     if (allowed.len != 0) {
@@ -419,19 +419,26 @@ pub fn plain(io: Io, response: *Response, status: std.http.Status, body: []const
     return response.send(io, body);
 }
 
-/// A redirect to `path`, the request's query kept: 301 for a `GET` or a
+/// Room for a redirect's `Location`: the request's path, a `/` more, and its
+/// query. The request's scratch buffer, which any head the server takes fits.
+pub fn locationBuffer(io: Io, request: *Request) error{OutOfMemory}![]u8 {
+    const query = if (request.query) |q| q.len + 1 else 0;
+    return request.scratchBuffer(io, request.path.len + 1 + query);
+}
+
+/// A redirect to the path in the first `len` bytes of `buffer`, which is
+/// `locationBuffer`'s, the request's query kept: 301 for a `GET` or a
 /// `HEAD`, as Go answers, and 308 for any other method, whose client a
 /// 301 would let change it to `GET`.
-fn redirect(io: Io, request: *const Request, response: *Response, path: []const u8) Response.Error!void {
-    var location_buf: [8192]u8 = undefined;
-    var w: Io.Writer = .fixed(&location_buf);
-    w.writeAll(path) catch return error.HeadTooLarge;
+pub fn redirect(io: Io, request: *const Request, response: *Response, buffer: []u8, len: usize) Response.Error!void {
+    var end = len;
     if (request.query) |q| {
-        w.writeByte('?') catch return error.HeadTooLarge;
-        w.writeAll(q) catch return error.HeadTooLarge;
+        buffer[end] = '?';
+        @memcpy(buffer[end + 1 ..][0..q.len], q);
+        end += 1 + q.len;
     }
     response.status = if (request.method.eql(.get) or request.method.eql(.head)) .moved_permanently else .permanent_redirect;
-    try response.header("Location", w.buffered());
+    try response.header("Location", buffer[0..end]);
     return plain(io, response, response.status, "");
 }
 

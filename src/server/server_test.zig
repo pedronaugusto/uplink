@@ -1203,6 +1203,41 @@ test "comptime routes serve with typed captures, their escapes undone" {
     }.inSim, .{});
 }
 
+test "a redirect keeps the whole of a query as long as a head may be" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            const dir = try Io.Dir.cwd().createDirPathOpen(io, "redirecting", .{});
+            defer dir.close(io);
+            try dir.createDirPath(io, "docs");
+            try dir.writeFile(io, .{ .sub_path = "docs/index.html", .data = "index" });
+            var files: server_ns.Files = .init(dir, .{});
+            var router: server_ns.Router = .init(gpa);
+            defer router.deinit();
+            try router.add("/tree/", .of(hello));
+            const query: [12_000]u8 = @splat('q');
+            for ([_]struct { *Server.Handler, []const u8, []const u8 }{
+                .{ files.handler(), "/docs", "/docs/" },
+                .{ files.handler(), "/docs/index.html", "/docs/" },
+                .{ router.handler(), "/tree", "/tree/" },
+                .{ router.handler(), "/x/../tree/y", "/tree/y" },
+            }) |case| {
+                const running = try Running.start(gpa, .{}, case[0]);
+                defer running.stop();
+                const request = try std.mem.concat(gpa, u8, &.{ "GET ", case[1], "?", &query, " HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n" });
+                defer gpa.free(request);
+                const got = try running.raw(gpa, request);
+                defer gpa.free(got);
+                try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 301 "));
+                const location = try std.mem.concat(gpa, u8, &.{ "\r\nLocation: ", case[2], "?", &query, "\r\n" });
+                defer gpa.free(location);
+                try testing.expect(std.mem.find(u8, got, location) != null);
+            }
+        }
+    }.inSim, .{});
+}
+
 test "files are served with their validators, conditions and ranges" {
     try test_io.simulated(struct {
         fn inSim() !void {
