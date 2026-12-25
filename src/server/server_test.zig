@@ -4277,11 +4277,14 @@ test "with no task to spare an HTTP/2 stream's handler reads its body and writes
     }
 }
 
+/// What `inFull` answers with. In the function it was a copy on the task's stack in a Debug build for x86-64, four times
+/// the stack's size.
+const mebibyte: [1 << 20]u8 = @splat('w');
+
 /// Answers in full: a few bytes, a thousand, or a mebibyte.
 fn inFull(io: Io, request: *Request, response: *Response) anyerror!void {
-    const body: [1 << 20]u8 = comptime @splat('w');
-    const n: usize = if (std.mem.eql(u8, request.path, "/small")) 5 else if (std.mem.eql(u8, request.path, "/thousand")) 1000 else body.len;
-    try response.send(io, body[0..n]);
+    const n: usize = if (std.mem.eql(u8, request.path, "/small")) 5 else if (std.mem.eql(u8, request.path, "/thousand")) 1000 else mebibyte.len;
+    try response.send(io, mebibyte[0..n]);
 }
 
 test "an HTTP/2 answer known whole goes in one write, its head and its body" {
