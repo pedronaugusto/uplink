@@ -31,8 +31,8 @@
         },
 
         .warp = .{
-            .url = "git+https://github.com/pedronaugusto/warp?ref=v0.5.2#76c7f7cd3dfce48b7b79a1df5988e02869b8bf7e",
-            .hash = "warp-0.5.2-JASxFb6WMQAYYeKqbndg4FWu-FBn7U3S6PeXc5d5euXT",
+            .url = "git+https://github.com/pedronaugusto/warp?ref=v0.5.4#c2c821959e4e21335b1eda11118aa41dac14e006",
+            .hash = "warp-0.5.4-JASxFXR5NQDnrVfjZMaKlSlHOvyqRcv6Z7RNS7seJDKR",
         },
 
         .xenoglyph = .{
