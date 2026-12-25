@@ -230,7 +230,9 @@ pub fn dev(b: *std.Build, tools: type) void {
     // client's user gets.
     const packages: []const *std.Build.Dependency = &.{ aegis_package, reactor_package, cloak_package, warp_package, xenoglyph_package, airlock_package };
     preflight.addConsumerCheck(b, p, .{ .package = "uplink", .program = p.path("ci/consumer.zig"), .modules = &.{ "uplink", "uplink.wire" } });
-    addWireConsumerCheck(b, p, packages);
+    // The host's, but x86_64 Linux where the lint reads the types: the check's programs are
+    // then linted on every machine as on a hosted one.
+    addWireConsumerCheck(b, p, preflight.toolTarget(b), packages);
 }
 
 /// uplink in the mode a benchmark builds in: an imported module keeps its
@@ -298,12 +300,12 @@ fn backends(os: std.Target.Os.Tag) []const []const u8 {
 /// nothing of the client. It is built with fetching off and every package
 /// uplink's graph needs in its package directory, as a fetch leaves them; the
 /// program imports `uplink.wire` and nothing else, and builds.
-fn addWireConsumerCheck(b: *std.Build, p: *std.Build, dependencies: []const *std.Build.Dependency) void {
+fn addWireConsumerCheck(b: *std.Build, p: *std.Build, host: std.Build.ResolvedTarget, dependencies: []const *std.Build.Dependency) void {
     const generator = b.addExecutable(.{ .name = "wire-consumer", .root_module = b.createModule(.{
         .root_source_file = p.path("ci/wire_consumer.zig"),
-        .target = b.graph.host,
+        .target = host,
         .optimize = .debug,
-        .imports = &.{.{ .name = "aegis", .module = hostAegis(p) }},
+        .imports = &.{.{ .name = "aegis", .module = hostAegis(p, host) }},
     }) });
     const packages = b.addWriteFiles();
     _ = packages.add("README", "uplink's dependencies, and what they depend on.\n");
@@ -324,7 +326,7 @@ fn addWireConsumerCheck(b: *std.Build, p: *std.Build, dependencies: []const *std
     run.has_side_effects = true;
     const step = b.step("check-wire-consumer", "Build a project that imports uplink.wire alone, with fetching off");
     step.dependOn(&run.step);
-    step.dependOn(&inGraph(b, p, "wire_program", "uplink.wire").step);
+    step.dependOn(&inGraph(b, p, host, "wire_program", "uplink.wire").step);
 }
 
 /// Copies the package at `root` to `name` in `packages`, but for what a build left beside its
@@ -369,16 +371,16 @@ fn fetchedByHash(key: []const u8) bool {
 }
 
 /// aegis for the programs the build runs on the machine it runs on.
-fn hostAegis(p: *std.Build) *std.Build.Module {
-    return p.dependency("aegis", .{ .target = p.graph.host, .optimize = .debug }).module("aegis");
+fn hostAegis(p: *std.Build, host: std.Build.ResolvedTarget) *std.Build.Module {
+    return p.dependency("aegis", .{ .target = host, .optimize = .debug }).module("aegis");
 }
 
 /// A consumer's program compiled against the package's own module in this build, an object
 /// nothing installs, as preflight's `addConsumerCheck` does for `ci/consumer.zig`: lint reads
 /// only the configured graph, and the consumer's project is written only when its check runs,
 /// so this is what tells lint what the program's import is.
-fn inGraph(b: *std.Build, p: *std.Build, comptime program: []const u8, module: []const u8) *std.Build.Step.Compile {
-    const root = b.createModule(.{ .root_source_file = p.path("ci/" ++ program ++ ".zig"), .target = b.graph.host, .optimize = .debug });
+fn inGraph(b: *std.Build, p: *std.Build, host: std.Build.ResolvedTarget, comptime program: []const u8, module: []const u8) *std.Build.Step.Compile {
+    const root = b.createModule(.{ .root_source_file = p.path("ci/" ++ program ++ ".zig"), .target = host, .optimize = .debug });
     root.addImport(module, p.modules.get(module).?);
     return b.addObject(.{ .name = program, .root_module = root });
 }
