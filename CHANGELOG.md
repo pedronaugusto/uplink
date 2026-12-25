@@ -67,38 +67,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Over HTTP/2 a body is handed to the caller's writer with the connection's lock let go, on the client and on the server. A handler that writes the request's body into its own response as it reads it finishes, where it waited for ever, and a reader whose writer is slow holds up no other stream of the connection.
 - An HTTP/2 connection that no request uses is closed once it is past `Pool.Options.idle_timeout`, also when requests keep going to another connection. It stayed open until the client was freed.
 - An HTTP/2 connection that no request uses counts against `Pool.Options.max_idle`, and the connection idle longest is closed for a new one, whichever protocol it speaks. A client of many HTTP/2 servers kept one connection to each until its `idle_timeout`, however many there were, and with `.max_idle = 0` too.
-- A shared `Cache` stores no response whose `Cache-Control` says `private`, whether it names fields (`private="Set-Cookie"`)
-  or not, and takes nothing of such a 304 into a stored one. One that named fields was stored whole and served to others,
-  those fields with it.
-- A WebSocket message whose decompression found no memory fails its read with `error.OutOfMemory` and leaves the
-  connection usable: `close` closes it, and a later read skips that message and reads the next. Both read memory nothing
-  had been written to.
-- A request in progress when an HTTP/2 server fails with a GOAWAY that counts it among those the server may have
-  processed ends as `error.ConnectionFailed`. It was sent again, up to three times, a `POST` too.
-- A request whose HTTP/2 response has more fields, or longer ones, than the client takes ends as
-  `error.ConnectionFailed`. It was sent again, up to three times, a `POST` too. The server resets a stream whose
-  trailer section is too large with `ENHANCE_YOUR_CALM`, no longer with `REFUSED_STREAM`, which says it did nothing.
-- A handler that returns `error.Canceled` over HTTP/2 for a cancel its own task never had, such as that of a task it
-  ended when its client left, ends its stream alone. The server panicked.
-- A `serve` canceled while `shutdown` runs returns once its accept loop has stopped. It could return before, and the
-  loop then wrote to memory that was no longer its own.
-- A request's body reader has a buffer over HTTP/2 as over HTTP/1.1, a kilobyte or more, so `takeByte`, `peek`, a line
-  at a time and `wire.multipart.Reader` work on it. It had none, and each of them panicked.
-- A write that fails on an HTTP/2 connection leaves reading the connection to the task that reads it. Where the server
-  asks for a client certificate, the task whose write failed read the connection's TLS too, at the same time as the other.
-- A request canceled while its bytes are written to an HTTP/2 connection is the only one that ends as `error.Canceled`.
-  The other requests on the connection ended so too, though no one had canceled them; they end as
-  `error.ConnectionFailed`, or with their answer when that still comes. A cancel in a look at a connection that goes
-  through an HTTP/2 proxy ends no other request.
-- An HTTP/1.1 answer of 300 or above that comes before the request's body has gone is the response, as over HTTP/2: a
-  413 to a large upload, whether the server then closes the connection or only stops reading. The request failed with
-  `error.ConnectionFailed` and could be sent again, or waited for as long as the server did. The rest of the body is not
-  sent, and the connection is not kept. A write past a body's first 64 KiB, or 4 KiB over a Unix socket or a named pipe,
-  runs in a task of its own where one can be had; with none, a server that stops reading and closes nothing is waited for
-  as before.
-  Such an answer is taken however many pieces it comes in, and through a proxy's HTTP/2 tunnel. Once a write of the body
-  has failed any final answer is the response, a success too, whether it was there by then or comes within 100 ms or the
-  request's deadline, the sooner of the two.
+- An HTTP/1.1 answer of 300 or above that comes before the request's body has gone is the response however many pieces it
+  comes in, through a proxy's HTTP/2 tunnel, and to a body past its first 4 KiB over a Unix socket or a named pipe, where
+  0.12.4 looked for one past 64 KiB. Once a write of the body has failed any final answer is the response, a success too,
+  whether it was there by then or comes within 100 ms or the request's deadline, the sooner of the two.
 - An idempotent HTTP/1.1 request with a body, on a kept connection that broke when part of an answer had come, fails with
   `error.ConnectionFailed`. It was sent again, though the server had begun to answer it.
 - An HTTP/2 answer that came before a write on its connection failed is its request's response, and one whose head alone
@@ -147,6 +119,43 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A WebSocket message whose destination fails, a file that is full or a list with no memory, is read on or skipped as it was. Its bytes were counted and checked as UTF-8 a second time, which could fail the connection of a peer that sent valid text.
 - `ws.Conn.close` cuts a reason past 123 bytes at a whole character, and sends a code no close may carry, 1005 as a peer without one is reported with, as a close with none. A peer answered either by failing the connection.
 - `Dial.unix_socket` and `net.dialUnix` connect through reactor: a path past the room the system's address has for one is `InvalidHostName` before a socket is made, and on Windows an `Io` that is no reactor runtime connects through Winsock, where the system refused the connect.
+
+## [0.12.4] - 2026-12-24
+
+### Changed
+
+- Pins warp 0.5.4.
+
+### Fixed
+
+- A shared `Cache` stores no response whose `Cache-Control` says `private`, whether it names fields (`private="Set-Cookie"`)
+  or not, and takes nothing of such a 304 into a stored one. One that named fields was stored whole and served to others,
+  those fields with it.
+- A WebSocket message whose decompression found no memory fails its read with `error.OutOfMemory` and leaves the
+  connection usable: `close` closes it, and a later read skips that message and reads the next. Both read memory nothing
+  had been written to.
+- A request in progress when an HTTP/2 server fails with a GOAWAY that counts it among those the server may have
+  processed ends as `error.ConnectionFailed`. It was sent again, up to three times, a `POST` too.
+- A request whose HTTP/2 response has more fields, or longer ones, than the client takes ends as
+  `error.ConnectionFailed`. It was sent again, up to three times, a `POST` too. The server resets a stream whose
+  trailer section is too large with `ENHANCE_YOUR_CALM`, no longer with `REFUSED_STREAM`, which says it did nothing.
+- A handler that returns `error.Canceled` over HTTP/2 for a cancel its own task never had, such as that of a task it
+  ended when its client left, ends its stream alone. The server panicked.
+- A `serve` canceled while `shutdown` runs returns once its accept loop has stopped. It could return before, and the
+  loop then wrote to memory that was no longer its own.
+- A request's body reader has a buffer over HTTP/2 as over HTTP/1.1, a kilobyte or more, so `takeByte`, `peek`, a line
+  at a time and `wire.multipart.Reader` work on it. It had none, and each of them panicked.
+- A write that fails on an HTTP/2 connection leaves reading the connection to the task that reads it. Where the server
+  asks for a client certificate, the task whose write failed read the connection's TLS too, at the same time as the other.
+- A request canceled while its bytes are written to an HTTP/2 connection is the only one that ends as `error.Canceled`.
+  The other requests on the connection ended so too, though no one had canceled them; they end as
+  `error.ConnectionFailed`, or with their answer when that still comes. A cancel in a look at a connection that goes
+  through an HTTP/2 proxy ends no other request.
+- An HTTP/1.1 answer of 300 or above that comes before the request's body has gone is the response, as over HTTP/2: a
+  413 to a large upload, whether the server then closes the connection or only stops reading. The request failed with
+  `error.ConnectionFailed` and could be sent again, or waited for as long as the server did. The rest of the body is not
+  sent, and the connection is not kept. A write past a body's first 64 KiB runs in a task of its own where one can be
+  had; with none, a server that stops reading and closes nothing is waited for as before.
 
 ## [0.12.3] - 2026-12-22
 
