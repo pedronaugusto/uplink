@@ -312,7 +312,7 @@ fn addWireConsumerCheck(b: *std.Build, p: *std.Build, dependencies: []const *std
     for (closure.keys()) |hash| {
         if (!fetchedByHash(hash)) continue;
         const entry = std.Build.package_map.get(hash) orelse unreachable; // gather puts only hashes it found
-        _ = packages.addCopyDirectory(b.graph.cwdRelativePath(entry.build_root), hash, .{});
+        copyPackage(b, packages, entry.build_root, hash);
     }
     const run = b.addRunArtifact(generator);
     run.addArg(b.graph.zig_exe);
@@ -325,6 +325,27 @@ fn addWireConsumerCheck(b: *std.Build, p: *std.Build, dependencies: []const *std
     const step = b.step("check-wire-consumer", "Build a project that imports uplink.wire alone, with fetching off");
     step.dependOn(&run.step);
     step.dependOn(&inGraph(b, p, "wire_program", "uplink.wire").step);
+}
+
+/// Copies the package at `root` to `name` in `packages`, but for what a build left beside its
+/// files: a workspace's member stands in for its release as the tree it is worked on in, whose
+/// `zig-pkg` may hold a whole Zig, and goes and comes with its own builds.
+fn copyPackage(b: *std.Build, packages: *std.Build.Step.WriteFile, root: []const u8, name: []const u8) void {
+    const io = b.graph.io;
+    b.dependOnDirectoryContents(b.graph.cwdRelativePath(root));
+    var dir = std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true }) catch |err| std.debug.panic("{s}: {t}", .{ root, err });
+    defer dir.close(io);
+    var entries = dir.iterate();
+    while (entries.next(io) catch |err| std.debug.panic("{s}: {t}", .{ root, err })) |entry| {
+        if (entry.name[0] == '.' or std.mem.eql(u8, entry.name, "zig-pkg") or std.mem.eql(u8, entry.name, "zig-out")) continue;
+        const from = b.graph.cwdRelativePath(b.pathJoin(&.{ root, entry.name }));
+        const to = b.pathJoin(&.{ name, entry.name });
+        switch (entry.kind) {
+            .directory => _ = packages.addCopyDirectory(from, to, .{}),
+            .file => _ = packages.addCopyFile(from, to),
+            else => {},
+        }
+    }
 }
 
 /// Puts `hash` and every package it depends on, transitively, into `closure`, as
