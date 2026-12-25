@@ -949,7 +949,7 @@ test "a chain of sixteen CNAMEs is followed, and a longer one gives no address" 
 /// `n<i>.test` in its wire form at the front of `out`; its length.
 fn writeLink(out: []u8, i: usize) usize {
     var text: [4]u8 = undefined;
-    const label = std.fmt.bufPrint(&text, "n{d}", .{i}) catch unreachable; // unreachable: the test's numbers have two digits
+    const label = std.mem.print(&text, "n{d}", .{i}) catch unreachable; // glint-ignore: Z026 -- the test's numbers have two digits
     out[0] = @intCast(label.len); // safe: at most three
     @memcpy(out[1..][0..label.len], label);
     @memcpy(out[1 + label.len ..][0..6], "\x04test\x00");
@@ -997,7 +997,7 @@ const FakeServer = struct {
             // cancels it.
             const message = f.udp.receive(io, &buf) catch |err| return std.log.debug("fake name server: UDP ended: {t}", .{err});
             const reply = answer(message.data, &out, true) orelse continue;
-            if (f.fails) |code| reply[3] = reply[3] & 0xf0 | code;
+            if (f.fails) |code| reply[3] = (reply[3] & 0xf0) | code;
             f.udp.send(io, &message.from, reply) catch |err| return std.log.debug("fake name server: UDP ended: {t}", .{err});
         }
     }

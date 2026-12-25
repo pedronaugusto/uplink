@@ -442,8 +442,7 @@ pub fn readForStore(r: *Response, io: Io) void {
     const in = r.reader(io);
     const before = r.canceled();
     while (left != 0 and !t.dropped) {
-        // The body's end, or a failure, which leaves it unended: `deinit`
-        // looks which.
+        // glint-ignore: Z026 -- the body's end, or a failure, which leaves it unended: `deinit` looks which
         in.fillMore() catch break;
         left -|= in.bufferedLen();
         in.tossBuffered();

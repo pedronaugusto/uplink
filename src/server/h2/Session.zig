@@ -550,6 +550,7 @@ pub fn retire(s: *Session, shared: *Shared, st: *Stream) void {
     st.* = undefined;
     // One there is no room to keep is freed.
     if (shared.spare.items.len < Layout.streams) {
+        // glint-ignore: Z026 -- without memory for the list it is freed, as one there is no room for is
         if (shared.spare.append(s.context.gpa, st)) |_| return else |_| {}
     }
     s.context.gpa.destroy(st);

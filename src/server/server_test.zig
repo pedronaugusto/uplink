@@ -728,11 +728,11 @@ test "a body given whole goes compressed however long its coded form is, and as 
                 }
                 // On the wire, fewer bytes than the body has.
                 var ask: [128]u8 = undefined;
-                const got = try running.raw(gpa, try std.fmt.bufPrint(&ask, "GET / HTTP/1.1\r\nHost: x\r\nAccept-Encoding: {s}\r\nConnection: close\r\n\r\n", .{name}));
+                const got = try running.raw(gpa, try std.mem.print(&ask, "GET / HTTP/1.1\r\nHost: x\r\nAccept-Encoding: {s}\r\nConnection: close\r\n\r\n", .{name}));
                 defer gpa.free(got);
                 try testing.expect(got.len > BufferPool.Class.large.len() and got.len < text.len * 3 / 4);
                 // HTTP/1.0 has no chunks: the body as it is, its length said.
-                const old = try running.raw(gpa, try std.fmt.bufPrint(&ask, "GET / HTTP/1.0\r\nAccept-Encoding: {s}\r\n\r\n", .{name}));
+                const old = try running.raw(gpa, try std.mem.print(&ask, "GET / HTTP/1.0\r\nAccept-Encoding: {s}\r\n\r\n", .{name}));
                 defer gpa.free(old);
                 try testing.expect(std.mem.find(u8, old, "Content-Length: 524288\r\n") != null);
                 try testing.expect(std.mem.endsWith(u8, old, text));
