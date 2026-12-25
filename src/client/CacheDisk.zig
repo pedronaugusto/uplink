@@ -99,7 +99,7 @@ pub fn open(gpa: Allocator, io: Io, dir: Io.Dir, options: Options) OpenError!Dis
             try index.setHead(r, h.size);
         } else dir.deleteFile(io, &HeadFile.nameOf(h.name)) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
-            // glint-ignore: Z026 -- a head whose variant is gone says nothing to anyone, and the next open tries again
+            // A head whose variant is gone says nothing to anyone, and the next open tries again.
             else => {},
         };
     }
@@ -190,6 +190,10 @@ const Record = struct {
     head: Size = .fromRaw(0),
     next: ?*Record = null,
     node: std.DoublyLinkedList.Node = .{},
+
+    fn hasHead(r: *const Record) bool {
+        return !r.head.eql(.fromRaw(0));
+    }
 };
 
 /// A variant a lookup gives out, until its release: its file open and its
@@ -492,7 +496,7 @@ fn lookup(iface: *Store, io: Io, key: []const u8, out: []Entry) Error!usize {
             s.order.remove(&at.node);
             s.order.append(&at.node);
             names[count] = at.name;
-            has_head[count] = at.head.raw() != 0;
+            has_head[count] = at.hasHead();
             count += 1;
         }
     }
@@ -577,7 +581,7 @@ fn forget(d: *Disk, io: Io, name: Name) Error!void {
         var held = d.state.acquireUncancelable(io);
         defer held.deinit(io);
         if (find(held.value(), name)) |r| {
-            has_head = r.head.raw() != 0;
+            has_head = r.hasHead();
             d.drop(held.value(), r);
         }
     }
@@ -670,7 +674,7 @@ fn account(d: *Disk, io: Io, name: Name, size: Size) Error!void {
         defer held.deinit(io);
         const s = held.value();
         if (find(s, name)) |old| {
-            had_head = old.head.raw() != 0;
+            had_head = old.hasHead();
             d.drop(s, old);
         }
         _ = insert(d.gpa, s, name, size) catch |err| {
@@ -698,7 +702,7 @@ fn evict(d: *Disk, s: *State, out: *std.ArrayList(Evicted)) Allocator.Error!void
     while (s.bytes.compare(d.options.max_bytes) == .gt) {
         const node = s.order.first orelse break;
         const r: *Record = @fieldParentPtr("node", node);
-        try out.append(d.gpa, .{ .name = r.name, .has_head = r.head.raw() != 0 });
+        try out.append(d.gpa, .{ .name = r.name, .has_head = r.hasHead() });
         d.drop(s, r);
     }
 }
@@ -796,7 +800,7 @@ fn remove(iface: *Store, io: Io, key: []const u8) Error!void {
         defer held.deinit(io);
         const s = held.value();
         while (s.keys.get(Name.hash(key))) |r| {
-            try names.append(d.gpa, .{ .name = r.name, .has_head = r.head.raw() != 0 });
+            try names.append(d.gpa, .{ .name = r.name, .has_head = r.hasHead() });
             d.drop(s, r);
         }
     }
