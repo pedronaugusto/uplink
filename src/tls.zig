@@ -69,7 +69,7 @@ pub const ClientOptions = struct {
         /// The longest a session is resumed after the full handshake that
         /// authenticated it. Under the system's verifier (macOS, Windows)
         /// cloak resumes for an hour at most, whatever this says.
-        max_age: Io.Duration = .fromSeconds(7 * std.time.s_per_day),
+        max_age: Io.Duration = aegis.units.Duration(.second, u32).literal("7d").toIoDuration(),
         /// TLS 1.2 session tickets too (RFC 5077). An abbreviated TLS 1.2
         /// handshake reuses the session's master secret with no new key
         /// exchange, giving up forward secrecy between its connections.
@@ -148,12 +148,12 @@ pub const ServerOptions = struct {
     pub const Rotation = struct {
         /// How long a ticket opens, from the full handshake its session
         /// began with: at most seven days (RFC 8446).
-        lifetime: Io.Duration = .fromSeconds(24 * std.time.s_per_hour),
+        lifetime: Io.Duration = aegis.units.Duration(.second, u32).literal("24h").toIoDuration(),
         /// How long a key issues tickets before the next is drawn: at most
         /// seven days. A key opens tickets until the last it issued has
         /// expired, so a server keeps `lifetime` over `rotation` keys,
         /// rounded up, and one: at most 32.
-        rotation: Io.Duration = .fromSeconds(6 * std.time.s_per_hour),
+        rotation: Io.Duration = aegis.units.Duration(.second, u32).literal("6h").toIoDuration(),
     };
 };
 

@@ -846,11 +846,11 @@ test "a cancel that meets a route's grant is still asked for once the grant is t
 }
 
 /// Counts the tasks an `Io` is asked to wake.
-const Wakes = shakedown.Layer(std.atomic.Value(u32), .{
+const Wakes = shakedown.Layer(aegis.Atomic(aegis.units.Count(enum { wakes }, u32)), .{
     .futexWake = struct {
         fn futexWake(userdata: ?*anyopaque, ptr: *const u32, max: u32) void {
             const layer = Wakes.of(userdata);
-            _ = layer.state.fetchAdd(1, .monotonic);
+            _ = layer.state.fetchAddWrapping(.fromRaw(1), .monotonic);
             layer.base.vtable.futexWake(layer.base.userdata, ptr, max);
         }
     }.futexWake,
@@ -860,7 +860,7 @@ test "a route's grant wakes the exchange it goes to, and none of the others wait
     try test_io.simulated(struct {
         fn inSim() !void {
             const count_of = 64;
-            var wakes: Wakes = .init(test_io.io(), .init(0));
+            var wakes: Wakes = .init(test_io.io(), .init(.fromRaw(0)));
             var seamed: test_io.Seamed = .{};
             const io = seamed.over(wakes.io());
             var pool: Pool = .init(testing.allocator, .{ .max_per_route = 1 });
@@ -883,13 +883,13 @@ test "a route's grant wakes the exchange it goes to, and none of the others wait
             defer group.cancel(io);
             for (0..count_of) |_| group.concurrent(io, Turn.run, .{ &pool, io, route, &served }) catch return error.SkipZigTest;
             try waitForWaiters(&pool, &route, count_of);
-            wakes.state.store(0, .monotonic);
+            wakes.state.store(.fromRaw(0), .monotonic);
             try expect.equal(Kept{}, pool.keep(io, .{ .h1 = &conn }));
             try group.await(io);
             try expect.equal(@as(u32, count_of), served.load(.monotonic));
             // A grant each, and the lock's and the group's own beside them;
             // some two thousand when every waiter wakes for each.
-            try testing.expect(wakes.state.load(.monotonic) <= 4 * count_of);
+            try testing.expect(wakes.state.load(.monotonic).compare(.fromRaw(4 * count_of)) != .gt);
             while (pool.drain(io)) |_| {}
             pool.closed(io, &route);
         }
@@ -967,7 +967,7 @@ fn waitForWaiters(p: *Pool, route: *const Route, n: usize) !void {
         const have = if (findState(held.value(), route)) |state| state.waiters.len() else 0;
         held.deinit(test_io.io());
         if (have == n) return;
-        try test_io.io().sleep(.fromMilliseconds(1), .awake);
+        try test_io.io().sleep(aegis.units.Duration(.millisecond, u32).literal("1ms").toIoDuration(), .awake);
     }
     return error.TestUnexpectedResult;
 }

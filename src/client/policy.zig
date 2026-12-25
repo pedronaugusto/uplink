@@ -121,7 +121,7 @@ pub const Retries = struct {
 pub fn retryAfter(value: []const u8, now: date.Second) ?Io.Duration {
     const text = std.mem.trim(u8, value, " \t");
     // A value that is no count of seconds is read as an HTTP date below.
-    if (std.fmt.parseUnsigned(u32, text, 10) catch null) |n| return .fromSeconds(n);
+    if (std.fmt.parseUnsigned(u32, text, 10) catch null) |n| return aegis.units.Duration(.second, u32).fromRaw(n).toIoDuration();
     const at = date.parse(text) orelse return null;
     // A date already past asks for no wait.
     return now.saturatingDurationTo(at).convertClamped(.nanosecond, u64, .exact).toIoDuration();

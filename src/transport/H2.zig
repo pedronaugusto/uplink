@@ -126,7 +126,7 @@ pub const Failure = union(enum) {
 const cut_short: Failure = .{ .io = error.ConnectionFailed };
 
 /// How long a reader without a deadline waits for a frame at a time.
-const idle_wait: Io.Duration = .fromSeconds(std.time.s_per_hour);
+const idle_wait = aegis.units.Duration(.second, u32).literal("1h").toIoDuration();
 
 /// The receive window each stream gets: what may wait in it for its reader.
 pub const stream_window: h2.Connection.Limits.Bytes = .literal("1MiB");

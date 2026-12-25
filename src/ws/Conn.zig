@@ -450,7 +450,7 @@ fn waitForFrame(c: *Conn, io: Io) ReadError!void {
 }
 
 /// How long a close to a peer that fell silent may take to go.
-const last_word: Io.Duration = .fromMilliseconds(100);
+const last_word = aegis.units.Duration(.millisecond, u32).literal("100ms").toIoDuration();
 
 /// The peer was silent for longer than the connection waits.
 fn silent(c: *Conn, io: Io) ReadError {

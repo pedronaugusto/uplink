@@ -558,7 +558,7 @@ pub const Config = struct {
                     } else if (number(o, "ndots:", 15)) |n| {
                         c.ndots = n;
                     } else if (number(o, "timeout:", 30)) |n| {
-                        c.timeout = .fromSeconds(@max(n, 1));
+                        c.timeout = aegis.units.Duration(.second, u8).fromRaw(@max(n, 1)).toIoDuration();
                     } else if (number(o, "attempts:", 5)) |n| {
                         c.attempts = @max(n, 1);
                     }

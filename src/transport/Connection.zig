@@ -802,7 +802,7 @@ fn takeMore(conn: *Connection, until: ?Io.Timestamp) Io.Cancelable!bool {
 /// before it broke the connection is there already, for a connection that ended
 /// brings nothing more and ends the wait at once; only a write that failed on a
 /// connection still open waits, for what was on its way.
-pub const last_word: Io.Duration = .fromMilliseconds(100);
+pub const last_word = aegis.units.Duration(.millisecond, u32).literal("100ms").toIoDuration();
 
 /// When the wait for an answer ends that starts now: after `last_word`, or at
 /// the exchange's own deadline.
@@ -1065,7 +1065,7 @@ fn unwatched(conn: *const Connection) usize {
 }
 
 /// How long a write of a body waits before the answer is looked for.
-const look_every: Io.Duration = .fromMilliseconds(100);
+const look_every = aegis.units.Duration(.millisecond, u32).literal("100ms").toIoDuration();
 
 /// `perform` for a write of a body whose server may answer without reading
 /// it: null once the answer is there (`answeredBefore`).
@@ -1105,9 +1105,8 @@ fn answeredBefore(conn: *Connection, comptime write: anytype, args: anytype, res
             error.Timeout => conn.answerCame(null),
             error.Canceled => error.Canceled,
         };
-        if (came) |there| {
-            if (!there) continue;
-        } else |_| {}
+        // A failure ends the wait as the answer does, and is what the caller is told.
+        if (!(came catch true)) continue;
         // glint-ignore: Z026 -- the answer is there, or the task was told to stop: how the write given up ended is no matter
         if (writing.cancel(io)) |_| {} else |_| {}
         return came;

@@ -135,7 +135,7 @@ pub const Timeouts = struct {
         // exact in u128, where the window's own conversion to seconds would
         // round it.
         const moved = window.mul(l.bytes_per_second) catch aegis.assert.never("a u64 times a u32 fits a u128");
-        const need = moved.div(std.time.ns_per_s) catch aegis.assert.never("a second is a nonzero divisor");
+        const need = moved.div(aegis.units.Unit.second.nanoseconds()) catch aegis.assert.never("a second is a nonzero divisor");
         return .fromRaw(aegis.int.cast(u64, need.raw()) catch std.math.maxInt(u64));
     }
 };

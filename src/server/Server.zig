@@ -205,8 +205,8 @@ fn acceptingStopped(s: *Server, io: Io) void {
 
 /// The first and the longest wait after the system had nothing to accept a
 /// connection with.
-const shortest_retry: Io.Duration = .fromMilliseconds(5);
-const longest_retry: Io.Duration = .fromSeconds(1);
+const shortest_retry = aegis.units.Duration(.millisecond, u32).literal("5ms").toIoDuration();
+const longest_retry = aegis.units.Duration(.second, u32).literal("1s").toIoDuration();
 
 /// The system has no descriptor or memory for a connection, and says so at
 /// once while one is queued: wait `delay` before asking again, or until a

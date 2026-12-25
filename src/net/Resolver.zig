@@ -602,7 +602,7 @@ const Slow = struct {
     fn answer(io: Io, interface: *Interface, _: []const u8, port: u16, _: ?IpAddress.Family, out: []IpAddress) LookupError![]IpAddress {
         const s: *Slow = @alignCast(@fieldParentPtr("resolving", interface));
         s.started += 1;
-        try io.sleep(.fromMilliseconds(20), .awake);
+        try io.sleep(aegis.units.Duration(.millisecond, u32).literal("20ms").toIoDuration(), .awake);
         out[0] = .{ .ip4 = .{ .bytes = .{ 10, 0, 0, 1 }, .port = port } };
         return out[0..1];
     }
