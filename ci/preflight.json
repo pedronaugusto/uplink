@@ -1,20 +1,9 @@
 {
   "site": {"description": "HTTP for Zig: client and server, HTTP/1.1 and HTTP/2, WebSocket, caching and proxies", "category": "networking", "license": "MIT"},
   "policy": "family",
-  "sources": [
-    "src"
-  ],
-  "test_roots": [
-    "src/tests.zig",
-    "src/wire_test.zig"
-  ],
-  "test_support": [
-    "src/testing/**"
-  ],
   "test_dependencies": [
     "reactor.testing"
   ],
-  "function_exceptions": {},
   "layout_exceptions": {},
   "docs": {
     "zig build docs -- usage": {
@@ -25,40 +14,5 @@
       ]
     }
   },
-  "extra_checks": [
-    [
-      "zig",
-      "build",
-      "check-consumer"
-    ],
-    [
-      "zig",
-      "build",
-      "check-wire-consumer"
-    ]
-  ],
-  "glint": {
-    "rules": [
-      {
-        "id": "P003",
-        "level": "gate"
-      },
-      {
-        "id": "A001",
-        "level": "gate"
-      },
-      {
-        "id": "A004",
-        "level": "gate"
-      },
-      {
-        "id": "Z026",
-        "level": "gate"
-      },
-      {
-        "id": "Z013",
-        "level": "gate"
-      }
-    ]
-  }
+  "checks": ["check-wire-consumer"]
 }

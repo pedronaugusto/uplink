@@ -209,6 +209,14 @@ pub fn dev(b: *std.Build, tools: type) void {
     // CI wiring.
     //=====================================================================
 
+    // A project that depends on uplink by path, with only its dependencies
+    // (and what they depend on) there and nothing to fetch from: the build a
+    // client's user gets.
+    const packages: []const *std.Build.Dependency = &.{ aegis_package, reactor_package, cloak_package, warp_package, xenoglyph_package, airlock_package };
+    preflight.addConsumerCheck(b, p, .{ .package = "uplink", .program = p.path("ci/consumer.zig"), .modules = &.{ "uplink", "uplink.wire" } });
+    // The host's, but x86_64 Linux where the lint reads the types: the check's programs are
+    // then linted on every machine as on a hosted one.
+    addWireConsumerCheck(b, p, preflight.toolTarget(b), packages);
     preflight.addCi(b, p, .{
         .tests = test_step,
         .hardened = .{ .fuzz_step = "wire", .tsan_step = "unit" },
@@ -225,14 +233,6 @@ pub fn dev(b: *std.Build, tools: type) void {
             .optimize = optimize,
         },
     });
-    // A project that depends on uplink by path, with only its dependencies
-    // (and what they depend on) there and nothing to fetch from: the build a
-    // client's user gets.
-    const packages: []const *std.Build.Dependency = &.{ aegis_package, reactor_package, cloak_package, warp_package, xenoglyph_package, airlock_package };
-    preflight.addConsumerCheck(b, p, .{ .package = "uplink", .program = p.path("ci/consumer.zig"), .modules = &.{ "uplink", "uplink.wire" } });
-    // The host's, but x86_64 Linux where the lint reads the types: the check's programs are
-    // then linted on every machine as on a hosted one.
-    addWireConsumerCheck(b, p, preflight.toolTarget(b), packages);
 }
 
 /// uplink in the mode a benchmark builds in: an imported module keeps its

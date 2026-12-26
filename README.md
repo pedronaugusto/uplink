@@ -435,6 +435,7 @@ refused.
 - A client must not move once it has made a request, a server once it
   serves, and a request or response once its reader or writer has been
   asked for.
+- No 32-bit targets.
 
 ## Platforms
 
