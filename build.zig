@@ -169,10 +169,18 @@ pub fn dev(b: *std.Build, tools: type) void {
     });
     const example_run = b.addRunArtifact(example);
     example_run.setCwd(p.path("."));
-    const examples_step = b.step("examples", "Build and run the usage example");
+    const examples_step = b.step("examples", "Build and run the examples");
     examples_step.dependOn(&example_run.step);
     test_step.dependOn(examples_step);
     check_step.dependOn(&example.step);
+    const quickstart = b.addExecutable(.{
+        .name = "quickstart",
+        .root_module = b.createModule(.{ .root_source_file = p.path("examples/quickstart.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "uplink", .module = module }} }),
+    });
+    const run_quickstart = b.addRunArtifact(quickstart);
+    run_quickstart.expectStdOutEqual("hello zig\n");
+    examples_step.dependOn(&run_quickstart.step);
+    check_step.dependOn(&quickstart.step);
 
     // Conformance: the protocols' own suites, driven by Zig programs that
     // run the peers installed on the machine and read their reports. By
