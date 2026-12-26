@@ -561,6 +561,48 @@ test "a rewrite decides where a request goes and what it carries" {
     }.inSim, .{});
 }
 
+/// A proxy whose rewrite fails as it is told, and what `forward` made of it.
+const Failing = struct {
+    rewrite: ReverseProxy.Rewrite = .{ .rewriteFn = rewriteFn },
+    handler: Server.Handler = .{ .handleFn = handle },
+    failure: anyerror,
+    proxy: ReverseProxy = undefined,
+    forwarded: ?ReverseProxy.Error = null,
+
+    fn rewriteFn(r: *const ReverseProxy.Rewrite, _: Io, _: *const Request, _: *ReverseProxy.Outbound) anyerror!void {
+        const f: *const Failing = @alignCast(@fieldParentPtr("rewrite", r));
+        return f.failure;
+    }
+
+    fn handle(h: *Server.Handler, io: Io, request: *Request, response: *Response) anyerror!void {
+        const f: *Failing = @alignCast(@fieldParentPtr("handler", h));
+        f.proxy.forward(io, request, response) catch |err| {
+            f.forwarded = err;
+            return err;
+        };
+    }
+};
+
+test "a rewrite that runs out of memory is OutOfMemory, any other failure RewriteFailed, each a 500" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            var through: Client = .init(gpa, .{});
+            defer through.deinit(test_io.io());
+            inline for (.{ .{ error.OutOfMemory, error.OutOfMemory }, .{ error.NoSuchTenant, error.RewriteFailed } }) |case| {
+                var failing: Failing = .{ .failure = case[0] };
+                failing.proxy = try .init(gpa, &through, .{ .upstream = "http://unused.invalid/", .rewrite = &failing.rewrite });
+                const front = try Running.start(gpa, .{}, &failing.handler);
+                defer front.stop();
+                const answer = try front.raw(gpa, "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+                defer gpa.free(answer);
+                try testing.expect(std.mem.startsWith(u8, answer, "HTTP/1.1 500 "));
+                try testing.expectEqual(@as(?ReverseProxy.Error, case[1]), failing.forwarded);
+            }
+        }
+    }.inSim, .{});
+}
+
 test "a proxy whose task is canceled while it reaches the upstream ends with no answer, not a 502" {
     try test_io.simulated(struct {
         fn inSim() !void {

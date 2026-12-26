@@ -117,7 +117,8 @@ pub const Error = error{
     TrailerAfterLength,
     /// The request's body could not be read.
     BodyFailed,
-    /// The rewrite hook failed: answered with a 500.
+    /// The rewrite hook failed with an error of its own: answered with a
+    /// 500. Its `Canceled` and `OutOfMemory` keep their names.
     RewriteFailed,
     /// No task could be had beside this one to carry a switched
     /// exchange's two directions: answered with a 500.
@@ -144,6 +145,7 @@ pub fn forward(p: *const ReverseProxy, io: Io, request: *Request, response: *Res
     try outboundFields(arena, request, &out.headers);
     if (p.options.rewrite) |r| r.rewrite(io, request, &out) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
+        error.OutOfMemory => return error.OutOfMemory,
         else => return error.RewriteFailed,
     };
     const length = request.length();

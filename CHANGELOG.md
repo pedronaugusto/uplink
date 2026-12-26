@@ -10,6 +10,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - The README opens its usage with a short whole program, `examples/quickstart.zig`, which the tests run.
 
+### Fixed
+
+- `ReverseProxy.forward` returns `error.OutOfMemory` when the rewrite hook runs out of memory, not `error.RewriteFailed`.
+
 ## [0.14.0] - 2026-12-26
 
 ### Breaking
