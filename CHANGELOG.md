@@ -6,6 +6,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Breaking
+
+- Private fields of `Server` have moved, which no program had to read: `Server.acceptor`, `Server.acceptor_taken` and `Server.accepting_ended` (`server.Server.acceptor`, `server.Server.acceptor_taken`, `server.Server.accepting_ended`) are gone, and `Server.accepting` says where the accept loop is in a type of its own.
+
+### Fixed
+
+- `Server.shutdown` may come at any moment of `serve`: before it is called, while it starts, while it accepts and while it serves a connection on its own task. Once both have returned no task of the server's is left, and `serve` called after `shutdown` returns without accepting. A `shutdown` that came before the accept loop had started let `serve` return while the loop's task was still ending, and that task then wrote to a server the program had released.
+
 ## [0.13.0] - 2026-12-25
 
 ### Breaking

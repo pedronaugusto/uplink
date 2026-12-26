@@ -1178,39 +1178,138 @@ test "a server shut down while it is full returns from serve as one with room do
     }.inSim, .{});
 }
 
-test "a canceled serve returns once its accept loop has stopped, though shutdown is ending it" {
+/// An `Io` that picks one start of a task in a group, refuses those before
+/// it, and holds that task's end back, so whoever does not wait for the task
+/// has returned before it ends. Where it is given a server it shuts that
+/// down in the middle of the start.
+const HeldStart = struct {
+    const L = @import("shakedown").Layer(State, .{ .groupConcurrent = groupConcurrent });
+
+    const State = struct {
+        server: ?*Server = null,
+        /// How many starts are refused before the one picked.
+        refused: u32 = 0,
+        starts: std.atomic.Value(u32) = .init(0),
+        /// The picked task, until its end.
+        running: std.atomic.Value(u32) = .init(0),
+        /// The server's shutdown, once it was called.
+        stopping: ?Io.Future(void) = null,
+    };
+
+    /// How long the task goes on after its function returned.
+    const hold: Io.Duration = .fromSeconds(1);
+
+    /// A copy of what the task is called with: the caller's is gone by then.
+    const Context = struct { bytes: [256]u8 align(16) };
+
+    fn groupConcurrent(userdata: ?*anyopaque, group: *Io.Group, context: []const u8, alignment: std.mem.Alignment, begin: *const fn (*const anyopaque) void) Io.ConcurrentError!void {
+        const l = L.of(userdata);
+        const start = l.state.starts.fetchAdd(1, .monotonic);
+        if (start < l.state.refused) return error.ConcurrencyUnavailable;
+        if (start > l.state.refused) return l.base.vtable.groupConcurrent(l.base.userdata, group, context, alignment, begin);
+        if (l.state.server) |server| {
+            l.state.stopping = try l.base.concurrent(Server.shutdown, .{ server, l.base });
+            // It goes as far as it can before the task is there; no one cancels the wait.
+            l.base.sleep(.fromMilliseconds(10), .awake) catch {};
+        }
+        var copy: Context = undefined;
+        @memcpy(copy.bytes[0..context.len], context);
+        _ = l.state.running.fetchAdd(1, .monotonic);
+        errdefer _ = l.state.running.fetchSub(1, .monotonic);
+        try group.concurrent(l.base, run, .{ l, begin, copy });
+    }
+
+    fn run(l: *L, begin: *const fn (*const anyopaque) void, context: Context) void {
+        begin(&context.bytes);
+        // a cancel ends the hold early, and the task with it
+        l.base.sleep(hold, .awake) catch {};
+        _ = l.state.running.fetchSub(1, .monotonic);
+    }
+
+    /// Whether the task still runs, then waits for its end: a server it was
+    /// left behind by is released only after it.
+    fn leftRunning(l: *L) !bool {
+        const left = l.state.running.load(.monotonic) != 0;
+        while (l.state.running.load(.monotonic) != 0) try l.base.sleep(.fromMilliseconds(1), .awake);
+        return left;
+    }
+};
+
+test "no task of a server's runs on once serve and shutdown have returned, whichever start the shutdown came in" {
     try test_io.simulated(struct {
         fn inSim() !void {
-            const io = test_io.io();
-            var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
-            defer listener.deinit(io);
+            const base = test_io.io();
+            // The start of the accept loop's task; then, that one refused and
+            // the loop on serve's own, the start of a connection's.
+            for ([_]u32{ 0, 1 }) |refused| {
+                var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(base, .{ .reuse_address = true });
+                defer listener.deinit(base);
+                var server: Server = .init(testing.allocator, .of(hello), .{});
+                defer server.deinit(base);
+                var held: HeldStart.L = .init(base, .{ .server = &server, .refused = refused });
+                var seamed: test_io.Seamed = .{};
+                const first = try listener.socket.address.connect(base, .{ .mode = .stream });
+                defer first.close(base);
+                var serving = base.concurrent(Server.serve, .{ &server, seamed.over(held.io()), &listener }) catch return error.SkipZigTest;
+                while (held.state.stopping == null) try base.sleep(.fromMilliseconds(1), .awake);
+                held.state.stopping.?.await(base);
+                // An accept on serve's own task returns at the next connection.
+                const second = try listener.socket.address.connect(base, .{ .mode = .stream });
+                defer second.close(base);
+                const ended = serving.await(base);
+                try testing.expect(!try HeldStart.leftRunning(&held));
+                try ended;
+            }
+        }
+    }.inSim, .{});
+}
+
+test "serve called after shutdown returns without accepting" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const base = test_io.io();
+            var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(base, .{ .reuse_address = true });
+            defer listener.deinit(base);
             var server: Server = .init(testing.allocator, .of(hello), .{});
-            defer server.deinit(io);
-            var serving = io.concurrent(Server.serve, .{ &server, io, &listener }) catch return error.SkipZigTest;
+            defer server.deinit(base);
+            const client = try listener.socket.address.connect(base, .{ .mode = .stream });
+            defer client.close(base);
+            server.shutdown(base);
+            var held: HeldStart.L = .init(base, .{});
+            var seamed: test_io.Seamed = .{};
+            const ended = server.serve(seamed.over(held.io()), &listener);
+            try testing.expect(!try HeldStart.leftRunning(&held));
+            try ended;
+            try expect.equal(@as(u64, 0), server.stats(base).accepted);
+            // The connection is the listener's still.
+            const waiting = try listener.accept(base);
+            waiting.close(base);
+        }
+    }.inSim, .{});
+}
+
+test "a serve canceled while shutdown ends its accept loop returns once the loop's task has ended" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const base = test_io.io();
+            var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(base, .{ .reuse_address = true });
+            defer listener.deinit(base);
+            var server: Server = .init(testing.allocator, .of(hello), .{});
+            defer server.deinit(base);
+            var held: HeldStart.L = .init(base, .{});
+            var seamed: test_io.Seamed = .{};
+            const io = seamed.over(held.io());
+            var serving = base.concurrent(Server.serve, .{ &server, io, &listener }) catch return error.SkipZigTest;
             // serve ends with its cancel; what the test checks is when
-            defer serving.cancel(io) catch {};
-            try io.sleep(.fromMilliseconds(50), .awake);
-            // `shutdown`, as far as taking the accept loop to cancel it.
-            server.context.stopping.store(.set, .release);
-            try expect.equal(.clear, server.acceptor_taken.swap(.set, .acq_rel));
-            const Canceling = struct {
-                fn run(s: *Server, future: *Io.Future(Server.ServeError!void), stopped: *bool) void {
-                    const at = test_io.io();
-                    // its cancel, as above
-                    future.cancel(at) catch {};
-                    var held = s.accepting.acquireUncancelable(at);
-                    defer held.deinit(at);
-                    stopped.* = held.value().* == .stopped;
-                }
-            };
-            var stopped = false;
-            var ending = io.concurrent(Canceling.run, .{ &server, &serving, &stopped }) catch return error.SkipZigTest;
-            defer ending.await(io);
-            try io.sleep(.fromMilliseconds(50), .awake);
-            // The rest of it.
-            server.acceptor.cancel(io);
-            ending.await(io);
-            try testing.expect(stopped);
+            defer serving.cancel(base) catch {};
+            try base.sleep(.fromMilliseconds(50), .awake);
+            var stopping = base.concurrent(Server.shutdown, .{ &server, io }) catch return error.SkipZigTest;
+            defer stopping.await(base);
+            // The accept has taken its cancel, and the loop's task is held.
+            try base.sleep(.fromMilliseconds(50), .awake);
+            // its cancel, as above
+            serving.cancel(base) catch {};
+            try testing.expect(!try HeldStart.leftRunning(&held));
         }
     }.inSim, .{});
 }
