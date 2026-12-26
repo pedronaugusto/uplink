@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-26
+
 ### Breaking
 
 - Private fields of `Server` have moved, which no program had to read: `Server.acceptor`, `Server.acceptor_taken` and `Server.accepting_ended` (`server.Server.acceptor`, `server.Server.acceptor_taken`, `server.Server.accepting_ended`) are gone, and `Server.accepting` says where the accept loop is in a type of its own.
