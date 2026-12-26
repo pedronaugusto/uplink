@@ -42,7 +42,8 @@ tickets: ?cloak.tls.TicketKeys,
 key_log: ?tls.KeyLogWriter,
 /// Private: the connections being served.
 live: aegis.BlockingGuarded(Live),
-/// Private: set by `stop`.
+/// Private: set by `stop`, and before it by the server under the lock its
+/// accept loop starts connections under.
 stopping: sync.Latch = .init(.clear),
 /// Private: signaled when a connection leaves the live list or ends, for
 /// the accept loop's wait for room and `stop`'s wait for the last one.
