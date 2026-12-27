@@ -11,6 +11,7 @@ const Io = std.Io;
 const dns = @import("uplink.wire").dns;
 const Dns = @import("../net/Dns.zig");
 const Client = @import("Client.zig");
+const Response = @import("Response.zig");
 
 const Doh = @This();
 
@@ -44,6 +45,7 @@ fn exchange(io: Io, t: *Dns.Transport, query: []const u8, answer: []u8) Dns.Exch
     }) catch |err| return switch (err) {
         error.Canceled => error.Canceled,
         error.TimedOut => error.TimedOut,
+        error.OutOfMemory => error.OutOfMemory,
         // The request was not sent, or its response did not come.
         else => error.SendFailed,
     };
@@ -52,14 +54,22 @@ fn exchange(io: Io, t: *Dns.Transport, query: []const u8, answer: []u8) Dns.Exch
     const content_type = response.headers.get("content-type") orelse return error.Refused;
     if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, content_type, " \t"), media_type)) return error.Refused;
     const r = response.reader(io);
-    const n = r.readSliceShort(answer) catch |err| return switch (err) {
-        error.ReadFailed => if (response.failure() == error.Canceled) error.Canceled else error.ReceiveFailed,
-    };
+    const n = r.readSliceShort(answer) catch return readFailed(&response);
     // An answer longer than any DNS message is no DNS answer.
-    if (n == answer.len and (r.discardRemaining() catch 1) != 0) return error.BadAnswer;
+    if (n == answer.len and (r.discardRemaining() catch return readFailed(&response)) != 0) return error.BadAnswer;
     const got = answer[0..n];
     if (!Dns.sameQuestion(sent[0..query.len], got)) return error.BadAnswer;
     got[0] = query[0];
     got[1] = query[1];
     return got;
+}
+
+/// Why the answer's body could not be read.
+fn readFailed(response: *const Response) Dns.ExchangeError {
+    return switch (response.failure()) {
+        error.Canceled => error.Canceled,
+        error.TimedOut => error.TimedOut,
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.ReceiveFailed,
+    };
 }

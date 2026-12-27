@@ -3022,6 +3022,21 @@ test "a query goes as an HTTP POST and its answer comes back with the query's id
             const got = try d.resolver().lookup(io, "doh.test", 443, .ip4, &out, .none);
             try expect.equal(1, got.len);
             try expect.equalSlices(u8, &.{ 198, 51, 100, 7 }, &got[0].ip4.bytes);
+
+            // A client with no memory for the request says so, and the lookup
+            // that this side's resources ran out: no server failed.
+            var none: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+            var starved: Client = .init(none.allocator(), .{});
+            defer starved.deinit(io);
+            doh.client = &starved;
+            var query_buf: [512]u8 = undefined;
+            var answer: [dns.max_message]u8 = undefined;
+            const query = try dns.writeQuery(&query_buf, 7, "doh.test", .a);
+            try expect.failure(error.OutOfMemory, doh.transport().exchange(io, query, &answer));
+            try expect.failure(error.OutOfMemory, d.https(testing.allocator, io, "doh.test"));
+            for ([_]?Io.net.IpAddress.Family{ .ip4, null }) |family| {
+                try expect.failure(error.SystemResources, d.resolver().lookup(io, "doh.test", 443, family, &out, .none));
+            }
         }
     }.inSim, .{});
 }

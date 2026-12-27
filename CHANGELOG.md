@@ -9,6 +9,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Breaking
 
 - A lack of memory that ends an HTTP/2 connection is `error.OutOfMemory` to every exchange on it, where each heard `error.ConnectionFailed`. `Response.ReadError` (what `Response.failure` returns), and `Upgraded.Error` (`Upgraded.flush`, `Upgraded.readFailure`) have `OutOfMemory`. `Client.send`, `Client.begin`, `Outgoing.finish` and `Response.collect` had it already. A request that fails so is not sent again on another connection, by the client or its `Retries`, as one lost to a failed connection may be. In the types the package keeps to itself, `Connection.IoError` and `Carrier.Error` have it too, `Connection.Failure` and `H2.Failure` a case `out_of_memory`. Migration: a `switch` that names each error of a body or an `Upgraded` needs a case for `error.OutOfMemory`; send the request again yourself where that is safe and memory may have come back.
+- `net.Dns.ExchangeError` (`Dns.ExchangeError`, what a `Dns.Transport` returns) has `OutOfMemory`: DNS over HTTPS (`Doh`) whose client has no memory for a query fails with it, where it said `SendFailed` or `ReceiveFailed`. `net.Dns.https` passes it on, and a lookup is then `SystemResources`, not `NameServerFailure`. A transport of yours compiles as before. In the set are `Dns.Transport.exchange` and `Dns.Transport.exchangeFn` (`net.Dns.Transport.exchange`, `net.Dns.Transport.exchangeFn`), and in `Dns.HttpsError` (`net.Dns.HttpsError`) `Dns.https`. Migration: a `switch` that names each error of a transport's `exchange` or of `net.Dns.https` needs a case for `error.OutOfMemory`; where a lookup's `NameServerFailure` is asked again later, do so for `SystemResources` too.
 - `Server.Observer.Event.option_refused` (`server.Server.Observer.Event.option_refused`) has a field more, `option`, which of `Server.Options.socket` was refused, and no longer says that the connection was closed. Migration: a program that makes the event itself, as a test of its observer may, gives it an `option`; one that counted it as a closed connection stops.
 
 ### Changed
@@ -19,6 +20,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - A server on a Unix listener answers with its default options. It set `TCP_NODELAY` on each socket it accepted, which the system refuses on a Unix one, and closed the connection.
+- Over DNS over HTTPS an answer whose body stopped coming is `TimedOut`, where it was `ReceiveFailed`, and a cancel while an answer too long for DNS is read to its end is `Canceled`, where it was `BadAnswer`.
 - `ReverseProxy.forward` returns `error.OutOfMemory` when the rewrite hook runs out of memory, not `error.RewriteFailed`.
 
 ## [0.14.0] - 2026-12-26

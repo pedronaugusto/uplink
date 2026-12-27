@@ -49,6 +49,8 @@ pub const ExchangeError = ExchangeFailure || error{
     /// No task and no bound of the `Io`'s own could keep a wait's timeout:
     /// nothing was asked.
     ConcurrencyUnavailable,
+    /// The transport had no memory for the query or its answer.
+    OutOfMemory,
     Canceled,
 };
 
@@ -122,6 +124,7 @@ fn lookupFn(io: Io, interface: *Resolver.Interface, host: []const u8, port: u16,
             // for the same servers.
             error.NoServers, error.InvalidQuery, error.SendFailed, error.ReceiveFailed, error.TimedOut, error.StrayReplies, error.BadAnswer, error.Refused => return error.NameServerFailure,
             error.ConcurrencyUnavailable => return error.ConcurrencyUnavailable,
+            error.OutOfMemory => return error.SystemResources,
         };
         if (n != 0) return out[0..n];
         // NOERROR with no record of the family asked for.
@@ -135,8 +138,8 @@ fn lookupFn(io: Io, interface: *Resolver.Interface, host: []const u8, port: u16,
 
 /// A name's question failed: `NoAnswer` when a server answered with a
 /// failure (SERVFAIL, REFUSED) or an answer whose records could not be read;
-/// `ExchangeFailure` when no answer came, by why.
-const NameError = ExchangeFailure || error{ InvalidName, NoName, NoAnswer, ConcurrencyUnavailable, Canceled };
+/// `ExchangeError` when no answer came, by why.
+const NameError = ExchangeError || error{ InvalidName, NoName, NoAnswer };
 
 /// `name`'s addresses, IPv6 first, into `out`; how many.
 fn lookupName(d: *const Dns, io: Io, name: []const u8, port: u16, family: ?IpAddress.Family, out: []IpAddress) NameError!usize {
@@ -197,7 +200,7 @@ fn lookupName(d: *const Dns, io: Io, name: []const u8, port: u16, family: ?IpAdd
 fn familysOwn(err: NameError) bool {
     return switch (err) {
         error.NoAnswer, error.NoServers, error.InvalidQuery, error.SendFailed, error.ReceiveFailed, error.TimedOut, error.StrayReplies, error.BadAnswer, error.Refused => true,
-        error.InvalidName, error.NoName, error.ConcurrencyUnavailable, error.Canceled => false,
+        error.InvalidName, error.NoName, error.ConcurrencyUnavailable, error.OutOfMemory, error.Canceled => false,
     };
 }
 
@@ -258,8 +261,8 @@ fn collect(bytes: []const u8, m: *const dns.Message, name: []const u8, kind: dns
 }
 
 /// Why `https` could not read a name's records: the question failed, by
-/// why, or there was no memory for its answer.
-pub const HttpsError = NameError || Allocator.Error;
+/// why, or there was no memory for it or for its answer.
+pub const HttpsError = NameError;
 
 /// A name's HTTPS records (RFC 9460): the ServiceMode records a client can
 /// use, the most preferred first, each target the name it is for when it
