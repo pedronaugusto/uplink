@@ -26,6 +26,7 @@
 //! A server must not move once `serve` or `serveConnection` was called:
 //! its connections point at it.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const aegis = @import("aegis");
 const span = @import("../span.zig");
@@ -267,13 +268,20 @@ fn waitToRetry(s: *Server, io: Io, delay: *Io.Duration, result: *ServeError!void
 fn acceptLoop(s: *Server, io: Io, listener: Listener, result: *ServeError!void) void {
     defer s.acceptingStopped(io);
     var delay = shortest_retry;
+    // Asked of the listener once, as no stream it accepts says it.
+    const unix = switch (listener) {
+        .socket => |l| reactor.net.isUnix(io, l.socket.handle),
+        .pipe => null,
+    };
+    const options = s.optionsOf(unix);
     while (!s.context.isStopping()) {
         if (s.context.options.max_connections) |max| s.context.waitForRoom(io, max) catch |err| {
             if (!s.context.isStopping()) result.* = err;
             return;
         };
         const endpoint: Endpoint = switch (listener) {
-            .socket => |l| .ofSocket(
+            .socket => |l| ofKind(
+                unix,
                 l.accept(io) catch |err| switch (err) {
                     error.Canceled => {
                         if (!s.context.isStopping()) result.* = error.Canceled;
@@ -325,11 +333,11 @@ fn acceptLoop(s: *Server, io: Io, listener: Listener, result: *ServeError!void) 
         // Counted open before its task starts, so the next turn's wait for
         // room sees it.
         s.opened(io);
-        switch (s.startServing(io, endpoint)) {
+        switch (s.startServing(io, endpoint, options)) {
             .started => {},
             // No task to spare: this connection is served here, to its end.
             .here => {
-                s.serveOpened(io, endpoint);
+                s.serveOpened(io, endpoint, options);
                 s.servedHere(io);
             },
             .stopping => {
@@ -345,11 +353,11 @@ fn acceptLoop(s: *Server, io: Io, listener: Listener, result: *ServeError!void) 
 /// Start a connection's task, or say the accept loop serves the connection
 /// itself. Neither once the server is stopping: `shutdown`, which says so
 /// under the same lock, then cancels the tasks and the loop.
-fn startServing(s: *Server, io: Io, endpoint: Endpoint) enum { started, here, stopping } {
+fn startServing(s: *Server, io: Io, endpoint: Endpoint, options: reactor.net.SocketOptions) enum { started, here, stopping } {
     var held = s.accepting.acquireUncancelable(io);
     defer held.deinit(io);
     if (s.context.isStopping()) return .stopping;
-    s.tasks.concurrent(io, serveOpened, .{ s, io, endpoint }) catch {
+    s.tasks.concurrent(io, serveOpened, .{ s, io, endpoint, options }) catch {
         if (held.value().loop == .accepting) held.value().loop = .serving;
         return .here;
     };
@@ -368,7 +376,24 @@ fn servedHere(s: *Server, io: Io) void {
 /// answer that closes it, or `shutdown`.
 pub fn serveConnection(s: *Server, io: Io, stream: Io.net.Stream) void {
     s.opened(io);
-    s.serveOpened(io, .ofSocket(stream));
+    const unix = reactor.net.isUnix(io, stream.socket.handle);
+    s.serveOpened(io, ofKind(unix, stream), s.optionsOf(unix));
+}
+
+/// The options an accepted socket is given. One known for a Unix one takes
+/// its buffers alone: the rest is TCP's and IP's, and a system refuses it
+/// there.
+fn optionsOf(s: *const Server, unix: ?bool) reactor.net.SocketOptions {
+    const asked = s.context.options.socket;
+    return if (unix == true) .{ .send_buffer = asked.send_buffer, .receive_buffer = asked.receive_buffer } else asked;
+}
+
+/// `stream` as the kind of socket `unix` says it is. One the system says
+/// nothing of is read as a Unix one where that kind's own read can miss the
+/// close: `readUnix` reads any socket, and the other way round hangs.
+fn ofKind(unix: ?bool, stream: Io.net.Stream) Endpoint {
+    const misses_close = builtin.target.os.tag == .windows or builtin.target.os.tag.isDarwin();
+    return if (unix orelse misses_close) .ofUnix(stream) else .ofSocket(stream);
 }
 
 fn opened(s: *Server, io: Io) void {
@@ -393,11 +418,11 @@ fn setEachOption(s: *const Server, io: Io, socket: Io.net.Socket, asked: reactor
 }
 
 /// Serve a connection already counted open, and count it closed.
-fn serveOpened(s: *Server, io: Io, endpoint: Endpoint) void {
+fn serveOpened(s: *Server, io: Io, endpoint: Endpoint, options: reactor.net.SocketOptions) void {
     defer s.context.ended(io);
     // A pipe has no socket options, and no address to tell.
     if (endpoint.socketStream()) |stream| {
-        reactor.net.setOptions(io, stream.socket, s.context.options.socket) catch s.setEachOption(io, stream.socket, s.context.options.socket);
+        reactor.net.setOptions(io, stream.socket, options) catch s.setEachOption(io, stream.socket, options);
         if (s.context.options.observer) |o| o.emit(.{ .accepted = .{ .remote = stream.socket.address } });
     }
     Connection.serve(&s.context, s.handler, io, endpoint);

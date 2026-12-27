@@ -1060,7 +1060,7 @@ fn perform(conn: *Connection, op: Io.Operation) error{Failed}!Io.Operation.Resul
     const reading = stream_owner.Endpoint.isRead(op);
     const limit = conn.operationLimit(io, reading);
     if (limit) |l| conn.armed.store(l.kind, .monotonic);
-    return conn.settled(conn.timed.perform(io, op, if (limit) |l| l.at else null), limit, reading);
+    return conn.timed.perform(io, op, if (limit) |l| l.at else null) catch |err| conn.settled(err, limit, reading);
 }
 
 /// The most of a body that is written with nothing watched: about what the
@@ -1084,7 +1084,7 @@ fn performWatched(conn: *Connection, op: Io.Operation) error{Failed}!?Io.Operati
     const at: ?Io.Timestamp = if (limit) |l| l.at else null;
     var result: Timed.Error!Io.Operation.Result = undefined;
     if (conn.answeredBefore(Timed.perform, .{ &conn.timed, io, op, at }, &result) catch return conn.fail(.canceled)) return null;
-    return try conn.settled(result, limit, false);
+    return result catch |err| conn.settled(err, limit, false);
 }
 
 /// `write` called with `args` in a task of its own, while this one looks for
@@ -1122,9 +1122,9 @@ fn answeredBefore(conn: *Connection, comptime write: anytype, args: anytype, res
     return false;
 }
 
-/// An operation's result, a failure recorded as `perform` says.
-fn settled(conn: *Connection, result: Timed.Error!Io.Operation.Result, limit: ?Limit, reading: bool) error{Failed}!Io.Operation.Result {
-    return result catch |err| switch (err) {
+/// Why an operation did not complete, recorded as `perform` says.
+fn settled(conn: *Connection, why: Timed.Error, limit: ?Limit, reading: bool) error{Failed} {
+    return switch (why) {
         error.TimedOut => {
             conn.noteTimedOut(limit.?.kind);
             return error.Failed;
@@ -1204,8 +1204,13 @@ pub fn gaveUp(conn: *Connection) ?GaveUp {
 fn readOnce(conn: *Connection, data: [][]u8) error{ EndOfStream, Failed }!usize {
     switch (conn.bottom) {
         .endpoint => |*owned| {
-            const result = try conn.perform(owned.borrow().readOp(data));
-            return stream_owner.Endpoint.readCount(result) catch conn.fail(.broken);
+            if (conn.failed() == .canceled) return error.Failed;
+            const limit = conn.operationLimit(conn.io, true);
+            if (limit) |l| conn.armed.store(l.kind, .monotonic);
+            return conn.timed.read(conn.io, owned.borrow().*, data, if (limit) |l| l.at else null) catch |err| switch (err) {
+                error.Failed => conn.fail(.broken),
+                else => |e| conn.settled(e, limit, true),
+            };
         },
         .carrier => |carrier| return conn.carried(carrier.vtable.read(carrier, conn.io, data[0], conn.limitAt(true)), true),
     }

@@ -291,6 +291,12 @@ the lock, and say so where they are declared.
   refused with `ConcurrencyUnavailable`; a lookup, a service binding's
   lookup and a Unix socket's connect, which only a task can bound, are
   refused so too, and so is a connect with a timeout.
+- **A Unix socket is read by reactor's `readUnix`**, a kind of `Endpoint` of its
+  own: on Windows and macOS a read that waits in the system can miss that the
+  other end shut its sending side, on Windows that it closed too, and wait for
+  good. The dial knows its socket is one. A server asks
+  the system once for each listener (`reactor.net.isUnix`), as std's `Stream`
+  holds an IP address either way, and reads one of unknown kind so too there.
 - **An answer ends the body it did not wait for** (RFC 9112 §9.5, RFC 9113
   §8.1). Over HTTP/1.1 a final head of 300 or above is looked for past the
   body's first 64 KiB (4 KiB over a Unix socket or a named pipe, whose buffers

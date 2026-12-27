@@ -92,10 +92,11 @@ pub const Options = struct {
     /// The largest window a Brotli request body may ask for: RFC 7932's largest.
     max_brotli_window: aegis.units.Bytes(u32) = .literal("16MiB"),
     /// Every accepted socket's options (reactor's `setOptions`): Nagle's
-    /// algorithm off unless asked otherwise. One the system refuses is the
-    /// observer's `option_refused`, and the connection is served without
-    /// it. Buffers that should fix the window scale are set on the listener,
-    /// before it listens (`reactor.net.listen`).
+    /// algorithm off unless asked otherwise. A Unix socket is given its
+    /// buffers alone, as the rest is TCP's and IP's. One the system refuses
+    /// is the observer's `option_refused`, and the connection is served
+    /// without it. Buffers that should fix the window scale are set on the
+    /// listener, before it listens (`reactor.net.listen`).
     socket: reactor.net.SocketOptions = .{ .nodelay = true },
     /// What the server reads of a request body left unread, after the
     /// handler, to keep the connection: a body that does not end within it
@@ -408,7 +409,7 @@ fn abort(c: *Context, io: Io, which: enum { idle, all }) void {
         const entry: *Entry = @fieldParentPtr("node", node);
         if (entry.closed) continue;
         if (which == .all or entry.idle) switch (entry.endpoint) {
-            .socket => |stream| reactor.net.abort(io, stream.get().socket.handle),
+            .socket, .unix => |stream| reactor.net.abort(io, stream.get().socket.handle),
             .pipe => |file| reactor.net.pipe.disconnect(io, file.get()),
         };
     }

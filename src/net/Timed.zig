@@ -97,6 +97,48 @@ pub fn perform(t: *Timed, io: Io, op: Io.Operation, deadline: ?Io.Timestamp) Err
     };
 }
 
+/// Read from `endpoint`, the one `init` was given, into `data`, ended at
+/// `deadline` as `perform` ends a read: how many bytes came, 0 at the
+/// stream's end. `Failed` when the stream failed.
+pub fn read(t: *Timed, io: Io, endpoint: Endpoint, data: [][]u8, deadline: ?Io.Timestamp) (Error || error{Failed})!usize {
+    const stream = switch (endpoint) {
+        .unix => |s| s.get(),
+        .socket, .pipe => return Endpoint.readCount(try t.perform(io, endpoint.readOp(data), deadline)),
+    };
+    if (deadline) |at| if (!span.before(Io.Clock.awake.now(io), at) or t.fired()) return error.TimedOut;
+    switch (try readUnix(io, stream, data, untilOf(deadline))) {
+        .read => |n| return n,
+        .failed => return error.Failed,
+        .unbounded => return error.ConcurrencyUnavailable,
+        .timed_out => {
+            // As a deadline of reactor's own ends a socket: a write under
+            // way on it ends too, and nothing begins after.
+            _ = t.reads.watch.fired.raise(.acq_rel);
+            reactor.net.abort(io, stream.socket.handle);
+            return error.TimedOut;
+        },
+    }
+}
+
+/// A read of a Unix socket that hears the other end's end on every system
+/// (reactor's `readUnix`), into the first of `data` with room.
+fn readUnix(io: Io, stream: Io.net.Stream, data: [][]u8, timeout: Io.Timeout) Io.Cancelable!Found {
+    const room = for (data) |d| {
+        if (d.len != 0) break d;
+    } else return .{ .read = 0 };
+    const n = reactor.net.readUnix(io, stream, room, timeout) catch |err| return switch (err) {
+        error.Canceled => error.Canceled,
+        error.Timeout => .timed_out,
+        error.ConcurrencyUnavailable => .unbounded,
+        else => .failed,
+    };
+    return .{ .read = n };
+}
+
+fn untilOf(at: ?Io.Timestamp) Io.Timeout {
+    return if (at) |t| .{ .deadline = .{ .raw = t, .clock = .awake } } else .none;
+}
+
 /// What a wait for something to read found.
 pub const Readiness = enum {
     /// Bytes came, or the stream's end or an error, which the next read
@@ -117,6 +159,16 @@ pub fn awaitReadable(io: Io, endpoint: Endpoint, r: *Io.Reader, timeout: Io.Time
     r.seek = 0;
     r.end = 0;
     var data: [1][]u8 = .{r.buffer};
+    if (endpoint == .unix) return switch (try readUnix(io, endpoint.unix.get(), &data, timeout)) {
+        .read => |n| {
+            r.end = n;
+            return .ready;
+        },
+        // For the reader to find and name.
+        .failed => .ready,
+        .timed_out => .timed_out,
+        .unbounded => .unbounded,
+    };
     if (timeout == .none) {
         // An error or the end is for the reader to find and name.
         r.end = Endpoint.readCount(try io.operate(endpoint.readOp(&data))) catch return .ready;
@@ -124,7 +176,7 @@ pub fn awaitReadable(io: Io, endpoint: Endpoint, r: *Io.Reader, timeout: Io.Time
     }
     const bound = aegis.units.clampTimeout(timeout);
     const handle = switch (endpoint) {
-        .socket => |s| s.get().socket.handle,
+        .socket, .unix => |s| s.get().socket.handle,
         .pipe => |f| {
             const found = reactor.net.pipe.readPipe(io, f.get(), r.buffer, bound) catch |err| switch (err) {
                 error.Canceled => return error.Canceled,
@@ -163,7 +215,7 @@ pub fn look(io: Io, endpoint: Endpoint, r: *Io.Reader) Io.Cancelable!Readiness {
     const found = try awaitReadable(io, endpoint, r, span.within(.zero));
     if (found != .unbounded) return found;
     const handle = switch (endpoint) {
-        .socket => |s| s.get().socket.handle,
+        .socket, .unix => |s| s.get().socket.handle,
         .pipe => return .unbounded,
     };
     reactor.wait(io, .{ .readable = handle }, span.within(.zero)) catch |err| return switch (err) {
@@ -194,11 +246,12 @@ pub const Found = union(enum) {
 /// clock, or as long as it takes with none. As `awaitReadable`, a read that
 /// times out leaves the socket as it was: the next one goes on from there.
 pub fn readWithin(io: Io, endpoint: Endpoint, data: [][]u8, until: ?Io.Timestamp) Io.Cancelable!Found {
+    if (endpoint == .unix) return readUnix(io, endpoint.unix.get(), data, untilOf(until));
     const op = endpoint.readOp(data);
     const at = until orelse return counted(try io.operate(op));
-    const bound: Io.Timeout = .{ .deadline = .{ .raw = at, .clock = .awake } };
+    const bound = untilOf(at);
     const handle = switch (endpoint) {
-        .socket => |s| s.get().socket.handle,
+        .socket, .unix => |s| s.get().socket.handle,
         .pipe => |f| {
             if (!span.before(Io.Clock.awake.now(io), at)) return .timed_out;
             const got = reactor.net.pipe.readPipe(io, f.get(), data[0], bound) catch |err| return switch (err) {
@@ -347,12 +400,12 @@ test "with no task to spare and no bound of the Io's own, a write is sent and a 
     var peer: Timed = .init(.ofSocket(server));
     var buf: [4]u8 = undefined;
     var data: [1][]u8 = .{&buf};
-    const read: Io.Operation = .{ .net_read = .{ .socket_handle = server.socket.handle, .data = &data } };
-    const got = try (try peer.perform(io, read, far)).net_read;
+    const reading: Io.Operation = .{ .net_read = .{ .socket_handle = server.socket.handle, .data = &data } };
+    const got = try (try peer.perform(io, reading, far)).net_read;
     try testing.expectEqualStrings("x", buf[0..got.data_len]);
     // Nothing more comes: the read ends at its deadline.
     const soon = Io.Clock.awake.now(base).addDuration(.fromMilliseconds(50));
-    try expect.failure(error.TimedOut, peer.perform(io, read, soon));
+    try expect.failure(error.TimedOut, peer.perform(io, reading, soon));
     try testing.expect(peer.fired());
 }
 

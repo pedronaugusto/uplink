@@ -318,7 +318,7 @@ fn unixNow(io: Io, path: []const u8) DialError!Dialed {
     };
     var stream: Io.net.Stream = undefined;
     connected.take(&stream);
-    return .{ .stream = .init(.ofSocket(stream)) };
+    return .{ .stream = .init(.ofUnix(stream)) };
 }
 
 /// The addresses of `local`'s family, in their order.

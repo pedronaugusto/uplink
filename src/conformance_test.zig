@@ -7,6 +7,7 @@
 //! in its own suite beside: socket options, the system's peek, named pipes,
 //! sendfile, and interop with openssl, curl and the others.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const Io = std.Io;
 const testing = std.testing;
@@ -21,7 +22,9 @@ const Server = @import("server/Server.zig");
 const Request = @import("server/Request.zig");
 const Response = @import("server/Response.zig");
 const Files = @import("server.zig").Files;
+const Context = @import("transport/Context.zig");
 const Proxy = @import("transport/Proxy.zig");
+const sync = @import("sync.zig");
 const ws = @import("ws.zig");
 const ReverseProxy = @import("ReverseProxy.zig");
 const Http2 = @import("client/Shared.zig").Http2;
@@ -139,10 +142,114 @@ test "HTTP/1.1 over a Unix socket" {
     try testing.expectEqualStrings("ok", body);
 }
 
-fn noContent(io: Io, _: *Request, response: *Response) anyerror!void {
-    response.status = .no_content;
-    return response.send(io, "");
+/// An `Io` that counts the reads of a socket begun with nothing there, each
+/// of which waits in the system. Only a Unix socket's test counts by it.
+const WaitingReads = @import("shakedown").Layer(sync.Counter, .{
+    .operate = struct {
+        fn operate(userdata: ?*anyopaque, op: Io.Operation) Io.Cancelable!Io.Operation.Result {
+            const l = WaitingReads.of(userdata);
+            if (op == .net_read) count(l, op.net_read.socket_handle);
+            return l.base.vtable.operate(l.base.userdata, op);
+        }
+    }.operate,
+    .batchAwaitConcurrent = struct {
+        fn awaitBatch(userdata: ?*anyopaque, b: *Io.Batch, timeout: Io.Timeout) Io.Batch.AwaitConcurrentError!void {
+            const l = WaitingReads.of(userdata);
+            // One operation with a time to end by, as `operateTimeout` asks.
+            if (b.storage.len == 1 and b.submitted.head != .none) {
+                const op = b.storage[0].submission.operation;
+                if (op == .net_read) count(l, op.net_read.socket_handle);
+            }
+            return l.base.vtable.batchAwaitConcurrent(l.base.userdata, b, timeout);
+        }
+    }.awaitBatch,
+});
+
+fn count(l: *WaitingReads, handle: Io.net.Socket.Handle) void {
+    reactor.wait(l.base, .{ .readable = handle }, .{ .duration = .{ .raw = .zero, .clock = .awake } }) catch |err| switch (err) {
+        error.Timeout => _ = l.state.fetchAddWrapping(.fromRaw(1), .acq_rel),
+        // Not a read that waits: the operation itself says what it is.
+        error.Canceled, error.Unsupported, error.Unexpected => {},
+    };
 }
+
+/// Answers its one request a while after it came, and closes a while after
+/// that, so the client waits for each.
+fn answerLate(io: Io, listener: *Io.net.Server) void {
+    const stream = listener.accept(io) catch return;
+    defer stream.close(io);
+    var read_buffer: [1024]u8 = undefined;
+    var in = reactor.net.unixReader(stream, io, &read_buffer);
+    while (std.mem.find(u8, in.interface.buffered(), "\r\n\r\n") == null) in.interface.fillMore() catch return;
+    io.sleep(.fromMilliseconds(100), .awake) catch return;
+    var out = stream.writer(io, &.{});
+    out.interface.writeAll("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nuntil the close") catch return;
+    io.sleep(.fromMilliseconds(100), .awake) catch return;
+}
+
+/// The path of a Unix socket `name` under `tmp`. On POSIX from the working
+/// directory, so that it fits a socket's address wherever the tree is; on
+/// Windows whole and written with /, as the driver takes it.
+fn socketPath(io: Io, tmp: *testing.TmpDir, name: []const u8, buffer: *[Io.Dir.max_path_bytes]u8) ![]const u8 {
+    if (builtin.target.os.tag != .windows) return std.mem.print(buffer, ".zig-cache/tmp/{s}/{s}", .{ &tmp.sub_path, name });
+    var dir_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    std.mem.replaceScalar(u8, dir, '\\', '/');
+    return std.mem.print(buffer, "{s}/{s}", .{ dir, name });
+}
+
+/// std's listener at `address`. Windows opens it only in a process that has
+/// made a Unix socket through Winsock, as a connect of reactor's does that
+/// finds no one there.
+fn listenUnix(io: Io, address: *const Io.net.UnixAddress) !Io.net.Server {
+    if (builtin.target.os.tag == .windows) {
+        if (reactor.net.connectUnix(io, address)) |made| {
+            var stream = made;
+            stream.deinit(io);
+            return error.TestUnexpectedResult;
+        } else |_| {} // nothing listens yet: refused, by whichever name
+    }
+    return address.listen(io, .{});
+}
+
+test "a client over a Unix socket hears its server's close, and no read of it waits in the system" {
+    // A runtime's own reads hear the close; on Linux every read does.
+    if (test_io.evented or !misses_close) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const base = test_io.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Unbounded, and ended at a deadline.
+    for ([_]Context.Timeouts{ .{}, .{ .activity = .fromSeconds(30) } }, [_][]const u8{ "1", "2" }) |timeouts, name| {
+        var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+        const path = try socketPath(base, &tmp, name, &path_buf);
+        var listener = try listenUnix(base, &try Io.net.UnixAddress.init(path));
+        defer listener.deinit(base);
+        var answering = base.concurrent(answerLate, .{ base, &listener }) catch return error.SkipZigTest;
+        defer answering.cancel(base);
+        var layer: WaitingReads = .init(base, .init(.fromRaw(0)));
+        const io = layer.io();
+        var client: Client = .init(gpa, .{ .dial = .{ .unix_socket = path }, .timeouts = timeouts });
+        defer client.deinit(io);
+        var response = try client.send(io, .{ .url = "http://unix.local/" });
+        defer response.deinit(io);
+        const body = try response.collect(gpa, io, .limited(1 << 10));
+        defer gpa.free(body);
+        try testing.expectEqualStrings("until the close", body);
+        try expect.equal(@as(u64, 0), layer.state.load(.acquire).raw());
+    }
+}
+
+/// Counts the options a server says were refused.
+const Refusals = struct {
+    count: sync.Counter = .init(.fromRaw(0)),
+    observing: Server.Observer = .{ .eventFn = event },
+
+    fn event(o: *Server.Observer, e: Server.Observer.Event) void {
+        const r: *Refusals = @alignCast(@fieldParentPtr("observing", o));
+        if (e == .option_refused) _ = r.count.fetchAddWrapping(.fromRaw(1), .acq_rel);
+    }
+};
 
 test "a server on a Unix listener answers with the options it has by default, which are TCP's" {
     if (!Io.net.has_unix_sockets) return error.SkipZigTest;
@@ -150,14 +257,12 @@ test "a server on a Unix listener answers with the options it has by default, wh
     const io = test_io.io();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var dir_buf: [Io.Dir.max_path_bytes]u8 = undefined;
-    const dir = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
     var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
-    const path = try std.mem.print(&path_buf, "{s}/o.sock", .{dir});
-    if (path.len >= 104) return error.SkipZigTest;
-    var listener = (try Io.net.UnixAddress.init(path)).listen(io, .{}) catch return error.SkipZigTest;
+    const path = try socketPath(io, &tmp, "o", &path_buf);
+    var listener = try listenUnix(io, &try Io.net.UnixAddress.init(path));
     defer listener.deinit(io);
-    var server: Server = .init(gpa, .of(noContent), .{});
+    var refusals: Refusals = .{};
+    var server: Server = .init(gpa, .of(noContent), .{ .observer = &refusals.observing });
     defer server.deinit(io);
     var serving = io.concurrent(Server.serve, .{ &server, io, &listener }) catch return error.SkipZigTest;
     // The shutdown ends it; its result is not what the test checks.
@@ -168,7 +273,58 @@ test "a server on a Unix listener answers with the options it has by default, wh
     var response = try client.send(io, .{ .url = "http://unix.local/" });
     defer response.deinit(io);
     try expect.equal(std.http.Status.no_content, response.status);
+    // Told before the answer was written, had one been asked for and refused.
+    try expect.equal(@as(u64, 0), refusals.count.load(.acquire).raw());
 }
+
+test "a server on a Unix listener hears its client's close, and no read of it waits in the system" {
+    if (test_io.evented or !misses_close) return error.SkipZigTest;
+    const base = test_io.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const address = try Io.net.UnixAddress.init(try socketPath(base, &tmp, "s", &path_buf));
+    var listener = try listenUnix(base, &address);
+    defer listener.deinit(base);
+    var layer: WaitingReads = .init(base, .init(.fromRaw(0)));
+    const io = layer.io();
+    // No idle limit: only the close ends the connection.
+    var server: Server = .init(testing.allocator, .of(noContent), .{ .timeouts = .{ .idle = null } });
+    defer server.deinit(io);
+    var serving = base.concurrent(Server.serve, .{ &server, io, &listener }) catch return error.SkipZigTest;
+    // The shutdown ends it; its result is not what the test checks.
+    defer serving.await(base) catch {};
+    defer server.shutdown(io);
+    {
+        var stream = try reactor.net.connectUnix(base, &address);
+        defer stream.deinit(base);
+        var out = stream.borrow().writer(base, &.{});
+        for (0..2) |_| {
+            try base.sleep(.fromMilliseconds(100), .awake);
+            try out.interface.writeAll("GET / HTTP/1.1\r\nHost: unix.local\r\n\r\n");
+            var buffer: [512]u8 = undefined;
+            var in = reactor.net.unixReader(stream.borrow().*, base, &buffer);
+            while (std.mem.find(u8, in.interface.buffered(), "\r\n\r\n") == null) try in.interface.fillMore();
+            try testing.expect(std.mem.startsWith(u8, in.interface.buffered(), "HTTP/1.1 204 "));
+        }
+        try base.sleep(.fromMilliseconds(100), .awake);
+    }
+    const until = Io.Clock.awake.now(base).addDuration(.fromSeconds(60));
+    while (server.stats(io).open != 0) {
+        if (Io.Clock.awake.now(base).nanoseconds > until.nanoseconds) return error.ServerKeptConnection;
+        try base.sleep(.fromMilliseconds(5), .awake);
+    }
+    try expect.equal(@as(u64, 0), layer.state.load(.acquire).raw());
+}
+
+fn noContent(io: Io, _: *Request, response: *Response) anyerror!void {
+    response.status = .no_content;
+    return response.send(io, "");
+}
+
+/// Whether the system's own waiting read of a Unix socket can miss the other
+/// end's close.
+const misses_close = builtin.target.os.tag == .windows or builtin.target.os.tag.isDarwin();
 
 /// Answers a request on `listener` from its head alone with a 413, and reads
 /// nothing more: the connection stays open until the test's cancel.

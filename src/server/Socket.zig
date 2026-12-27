@@ -283,6 +283,16 @@ pub fn awaitEnd(c: *Socket, io: Io, timeout: Io.Timeout) Io.Cancelable!bool {
             .readable => {},
             .idle => if (expired(io, until)) return false,
         };
+        if (c.stream.borrow().* == .unix) {
+            const n = reactor.net.readUnix(io, stream, r.buffer[r.end..], until) catch |err| return switch (err) {
+                error.Canceled => error.Canceled,
+                error.Timeout, error.ConcurrencyUnavailable => false,
+                else => true,
+            };
+            if (n == 0) return true;
+            r.end += n;
+            continue;
+        }
         var data: [1][]u8 = .{r.buffer[r.end..]};
         const read: Io.Operation = .{ .net_read = .{ .socket_handle = stream.socket.handle, .data = &data } };
         const result = io.operateTimeout(read, until) catch |err| switch (err) {
@@ -394,7 +404,7 @@ pub fn resetOnClose(c: *Socket) void {
 pub fn cut(c: *Socket) void {
     c.noteBroken();
     switch (c.stream.borrow().*) {
-        .socket => |stream| reactor.net.abort(c.io, stream.get().socket.handle),
+        .socket, .unix => |stream| reactor.net.abort(c.io, stream.get().socket.handle),
         .pipe => |file| reactor.net.pipe.disconnect(c.io, file.get()),
     }
 }
@@ -587,14 +597,17 @@ fn perform(c: *Socket, op: Io.Operation) error{Failed}!Io.Operation.Result {
 /// `perform`, ended at `limit`.
 fn performBy(c: *Socket, op: Io.Operation, limit: ?Io.Timestamp) error{Failed}!Io.Operation.Result {
     if (c.failed() == .canceled) return error.Failed;
-    return c.timed.perform(c.io, op, limit) catch |err| {
-        c.note(switch (err) {
-            error.TimedOut => .timed_out,
-            error.Canceled => .canceled,
-            error.ConcurrencyUnavailable => .unbounded,
-        });
-        return error.Failed;
-    };
+    return c.timed.perform(c.io, op, limit) catch |err| c.unfinished(err);
+}
+
+/// Note why an operation did not complete.
+fn unfinished(c: *Socket, why: Timed.Error) error{Failed} {
+    c.note(switch (why) {
+        error.TimedOut => .timed_out,
+        error.Canceled => .canceled,
+        error.ConcurrencyUnavailable => .unbounded,
+    });
+    return error.Failed;
 }
 
 /// Read into `data` once: how many bytes came, 0 at the stream's end.
@@ -605,10 +618,13 @@ fn readSome(c: *Socket, data: [][]u8) error{Failed}!usize {
 
 /// One read of the socket, which `limit` ends with the socket.
 fn readOnce(c: *Socket, data: [][]u8, limit: ?Io.Timestamp) error{Failed}!usize {
-    const result = try c.performBy(c.stream.borrow().readOp(data), limit);
-    return stream_owner.Endpoint.readCount(result) catch {
-        c.note(.broken);
-        return error.Failed;
+    if (c.failed() == .canceled) return error.Failed;
+    return c.timed.read(c.io, c.stream.borrow().*, data, limit) catch |err| switch (err) {
+        error.Failed => {
+            c.note(.broken);
+            return error.Failed;
+        },
+        else => |e| c.unfinished(e),
     };
 }
 

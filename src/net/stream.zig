@@ -16,6 +16,10 @@ const reactor = @import("reactor");
 /// handle its one `Owned` keeps and closes, and a copy lends it.
 pub const Endpoint = union(enum) {
     socket: aegis.own.Unowned(Io.net.Stream),
+    /// A Unix socket. Its reads are reactor's `readUnix`, as the system's own
+    /// can wait for good on Windows and macOS when the other end shuts its
+    /// sending side, on Windows also when it closes.
+    unix: aegis.own.Unowned(Io.net.Stream),
     /// A named pipe's end, opened for overlapped calls (reactor's
     /// `connectPipe`, or a `PipeListener`'s accept).
     pipe: aegis.own.Unowned(Io.File),
@@ -25,15 +29,20 @@ pub const Endpoint = union(enum) {
         return .{ .socket = .of(stream) };
     }
 
+    /// The endpoint naming `stream`, a Unix socket.
+    pub fn ofUnix(stream: Io.net.Stream) Endpoint {
+        return .{ .unix = .of(stream) };
+    }
+
     /// The endpoint naming `file`, a pipe's end, which an `Owned` is to keep.
     pub fn ofPipe(file: Io.File) Endpoint {
         return .{ .pipe = .of(file) };
     }
 
-    /// A read into `data`.
+    /// A read into `data`. `Timed` reads a Unix socket another way (`unix`).
     pub fn readOp(e: Endpoint, data: [][]u8) Io.Operation {
         return switch (e) {
-            .socket => |s| .{ .net_read = .{ .socket_handle = s.get().socket.handle, .data = data } },
+            .socket, .unix => |s| .{ .net_read = .{ .socket_handle = s.get().socket.handle, .data = data } },
             .pipe => |f| .{ .file_read_streaming = .{ .file = f.get(), .data = data } },
         };
     }
@@ -49,7 +58,7 @@ pub const Endpoint = union(enum) {
     /// A write of `header`, then `data`, the last of it `splat` times.
     pub fn writeOp(e: Endpoint, header: []const u8, data: []const []const u8, splat: usize) Io.Operation {
         return switch (e) {
-            .socket => |s| .{ .net_write = .{ .socket_handle = s.get().socket.handle, .header = header, .data = data, .splat = splat } },
+            .socket, .unix => |s| .{ .net_write = .{ .socket_handle = s.get().socket.handle, .header = header, .data = data, .splat = splat } },
             .pipe => |f| .{ .file_write_streaming = .{ .file = f.get(), .header = header, .data = data, .splat = splat } },
         };
     }
@@ -78,7 +87,7 @@ pub const Endpoint = union(enum) {
     /// The deadline watch for its operations.
     pub fn watch(e: Endpoint) reactor.net.Deadlines.Watch {
         return switch (e) {
-            .socket => |s| .init(s.get().socket.handle),
+            .socket, .unix => |s| .init(s.get().socket.handle),
             .pipe => |f| .initPipe(f.get()),
         };
     }
@@ -87,7 +96,7 @@ pub const Endpoint = union(enum) {
     /// half close; null for a pipe. The endpoint's owner closes it.
     pub fn socketStream(e: Endpoint) ?Io.net.Stream {
         return switch (e) {
-            .socket => |s| s.get(),
+            .socket, .unix => |s| s.get(),
             .pipe => null,
         };
     }
@@ -106,7 +115,7 @@ pub fn reset(owned: *Owned, io: Io) void {
     var endpoint: Endpoint = undefined;
     owned.take(&endpoint);
     switch (endpoint) {
-        .socket => |s| reactor.net.reset(io, s.get().socket),
+        .socket, .unix => |s| reactor.net.reset(io, s.get().socket),
         .pipe => |f| {
             reactor.net.pipe.disconnect(io, f.get());
             f.get().close(io);
@@ -116,7 +125,7 @@ pub fn reset(owned: *Owned, io: Io) void {
 
 fn close(e: *Endpoint, io: Io) void {
     switch (e.*) {
-        .socket => |s| s.get().close(io),
+        .socket, .unix => |s| s.get().close(io),
         .pipe => |f| f.get().close(io),
     }
 }
