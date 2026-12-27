@@ -192,7 +192,8 @@ fn carried(err: H2.Error) Connection.Carrier.Error {
     return switch (err) {
         error.TimedOut => error.TimedOut,
         error.Canceled => error.Canceled,
-        else => error.Broken,
+        error.OutOfMemory => error.OutOfMemory,
+        error.ConnectionFailed, error.TlsFailed, error.ClientCertificateRejected, error.Refused, error.ConcurrencyUnavailable => error.Broken,
     };
 }
 
@@ -237,4 +238,11 @@ fn close(carrier: *Connection.Carrier, io: Io) void {
     t.h2.finish(io, t.stream);
     t.h2.close(io);
     gpa.destroy(t);
+}
+
+test "a tunnel's lack of memory reaches the connection over it by name, and a failure of the proxy's as a broken one" {
+    const expect = @import("shakedown").expect;
+    try expect.equal(error.OutOfMemory, carried(error.OutOfMemory));
+    try expect.equal(error.Broken, carried(error.ConnectionFailed));
+    try expect.equal(error.Broken, carried(error.Refused));
 }

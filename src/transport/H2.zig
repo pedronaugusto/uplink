@@ -119,11 +119,11 @@ pub const Failure = union(enum) {
     io: Connection.IoError,
     /// The peer went away with an error.
     going_away,
+    /// This end had no memory for a frame: one for the peer, which may be cut
+    /// short in the outbox, so that nothing after it could be read, or what
+    /// one brought a stream, which the protocol state has taken.
+    out_of_memory,
 };
-
-/// The outbox had no memory for a frame, which may be cut short in it:
-/// nothing after it could be read.
-const cut_short: Failure = .{ .io = error.ConnectionFailed };
 
 /// How long a reader without a deadline waits for a frame at a time.
 const idle_wait = aegis.units.Duration(.second, u32).literal("1h").toIoDuration();
@@ -259,7 +259,7 @@ fn allocate(ctx: *Context, conn: *Connection) Allocator.Error!*H2 {
 }
 
 /// Send the preface and settings, sharing the connection from here on.
-fn begin(h: *H2, io: Io) error{ConnectionFailed}!void {
+fn begin(h: *H2, io: Io) (Allocator.Error || error{ConnectionFailed})!void {
     h.conn.io = io;
     // The connection is shared: no exchange's deadline bounds its socket,
     // and its `Io` stays this one.
@@ -267,7 +267,7 @@ fn begin(h: *H2, io: Io) error{ConnectionFailed}!void {
     var held = h.shared.acquireUncancelable(io);
     defer held.deinit(io);
     const shared = held.value();
-    shared.proto.start(shared.outbox.writer()) catch return error.ConnectionFailed;
+    shared.proto.start(shared.outbox.writer()) catch return error.OutOfMemory;
     if (!shared.outbox.sendAlone(ConnSink{ .conn = h.conn })) {
         // A cancel stays asked for at the task's next cancelation point.
         if (h.conn.writeCanceled()) io.recancel();
@@ -306,7 +306,7 @@ pub fn close(h: *H2, io: Io) void {
         // went: one the outbox cannot take fails the connection, and is not
         // sent.
         shared.proto.goaway(shared.outbox.writer(), .no_error) catch {
-            shared.failure = cut_short;
+            shared.failure = .out_of_memory;
         };
         if (shared.failure == null and !shared.outbox.sendAlone(ConnSink{ .conn = h.conn })) canceled = h.conn.writeCanceled();
     }
@@ -509,7 +509,7 @@ pub const Stream = struct {
         try written;
         const shared = held.value();
         shared.proto.giveBack(shared.outbox.writer(), st.id, n) catch {
-            shared.failure = cut_short;
+            shared.failure = .out_of_memory;
         };
         // The bytes are the reader's already: the next read is canceled.
         h.post(io, &held) catch io.recancel();
@@ -650,11 +650,11 @@ fn wakeStream(io: Io, shared: *Shared, st: *Stream) void {
 /// Called and returns with the lock held.
 fn hear(h: *H2, io: Io, held: anytype) Io.Cancelable!void {
     const until: Wait = .by(span.after(Io.Clock.awake.now(io), Connection.last_word));
-    // A time that ran out has ended the socket, and a write never made says
-    // nothing of the server.
+    // A time that ran out has ended the socket, a write never made says
+    // nothing of the server, and a tunnel with no memory brings nothing more.
     const ended = switch (h.conn.failed()) {
         .none, .broken => false,
-        .timed_out, .canceled, .unbounded => true,
+        .timed_out, .canceled, .unbounded, .out_of_memory => true,
     };
     var canceled = false;
     while (!ended and held.value().failure == null) {
@@ -688,6 +688,7 @@ fn failed(h: *H2, st: *const Stream, shared: *const Shared) Error!void {
         // What its GOAWAY did not count as unprocessed (`refused`) it may
         // have acted on (RFC 9113 §6.8): such a stream does not go again.
         .going_away, .protocol => error.ConnectionFailed,
+        .out_of_memory => error.OutOfMemory,
         .io => |err| err,
     };
 }
@@ -704,6 +705,7 @@ pub fn awaitSettings(h: *H2, io: Io, deadline: ?Io.Timestamp) Error!h2.Settings 
         if (shared.failure) |f| return switch (f) {
             .going_away => error.Refused,
             .protocol => error.ConnectionFailed,
+            .out_of_memory => error.OutOfMemory,
             .io => |err| err,
         };
         try h.pump(io, &held, .frame, null, until);
@@ -731,8 +733,8 @@ pub fn open(h: *H2, io: Io, fields: []const hpack.Field, end_stream: bool, head:
     try shared.streams.append(h.ctx.gpa, st);
     errdefer forget(shared, st);
     shared.proto.writeHeaders(shared.outbox.writer(), id, fields, end_stream, shared.scratch) catch {
-        shared.failure = cut_short;
-        return error.ConnectionFailed;
+        shared.failure = .out_of_memory;
+        return error.OutOfMemory;
     };
     try h.post(io, &held);
     return st;
@@ -794,9 +796,9 @@ fn write(h: *H2, io: Io, st: *Stream, bytes: []const u8, end_stream: bool, deadl
             // size the server takes.
             const piece = rest[0..@min(rest.len, Outbox.high_water)];
             const n = shared.proto.writeData(shared.outbox.writer(), st.id, piece, end_stream and piece.len == rest.len) catch |err| {
-                // A frame cut short in the outbox: nothing after it could be read.
-                if (err == error.WriteFailed) shared.failure = cut_short;
-                return error.ConnectionFailed;
+                if (err != error.WriteFailed) return error.ConnectionFailed;
+                shared.failure = .out_of_memory;
+                return error.OutOfMemory;
             };
             rest = rest[n..];
             if (rest.len == 0 and (n != 0 or !end_stream or bytes.len == 0)) {
@@ -959,14 +961,20 @@ fn handleFrame(h: *H2, io: Io, shared: *Shared, read: Error!struct { h2.Head, []
         },
         else => {},
     }
-    const event = shared.proto.receive(shared.outbox.writer(), head, payload) catch {
-        shared.failure = .protocol;
-        return error.ConnectionFailed;
+    const event = shared.proto.receive(shared.outbox.writer(), head, payload) catch |err| switch (err) {
+        error.ConnectionError => {
+            shared.failure = .protocol;
+            return error.ConnectionFailed;
+        },
+        error.WriteFailed => {
+            shared.failure = .out_of_memory;
+            return error.OutOfMemory;
+        },
     };
-    // Out of memory for a stream's data: the stream cannot be given what
-    // the protocol state took, so the connection ends.
+    // A stream cannot be given what the protocol state took: the connection
+    // ends.
     if (event) |e| h.dispatch(io, shared, e) catch {
-        shared.failure = .{ .io = error.ConnectionFailed };
+        shared.failure = .out_of_memory;
     };
     // A server that does not read what it asks for: nothing more goes to it.
     if (shared.outbox.over() and shared.failure == null) shared.failure = .protocol;
@@ -1073,7 +1081,7 @@ fn dispatch(h: *H2, io: Io, shared: *Shared, event: h2.Connection.Event) Allocat
             const st = find(shared, d.stream) orelse {
                 // No one is left to read it: given back.
                 shared.proto.giveBack(shared.outbox.writer(), d.stream, d.bytes.len) catch {
-                    shared.failure = cut_short;
+                    shared.failure = .out_of_memory;
                 };
                 return;
             };
@@ -1111,7 +1119,7 @@ fn dispatch(h: *H2, io: Io, shared: *Shared, event: h2.Connection.Event) Allocat
 fn malformed(shared: *Shared, st: *Stream) void {
     // A reset that cannot be written: the connection has failed, which ends the stream too.
     shared.proto.reset(shared.outbox.writer(), st.id, .protocol_error) catch {
-        shared.failure = cut_short;
+        shared.failure = .out_of_memory;
     };
     st.reset_code = .protocol_error;
 }
@@ -1143,7 +1151,7 @@ pub fn endAndFinish(h: *H2, io: Io, st: *Stream) void {
                 st.sent_end = true;
             } else |err| switch (err) {
                 error.StreamClosed => {},
-                error.WriteFailed => shared.failure = cut_short,
+                error.WriteFailed => shared.failure = .out_of_memory,
                 error.TooManyStreams, error.GoingAway => unreachable, // unreachable: only opening a stream is refused these
             }
             h.post(io, &held) catch io.recancel();
@@ -1163,7 +1171,7 @@ pub fn finish(h: *H2, io: Io, st: *Stream) void {
             // A reset the outbox cannot take fails the connection, which ends
             // the stream too.
             shared.proto.reset(shared.outbox.writer(), st.id, .cancel) catch {
-                shared.failure = cut_short;
+                shared.failure = .out_of_memory;
             };
         }
         shared.proto.release(st.id);

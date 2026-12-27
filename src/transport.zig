@@ -39,6 +39,7 @@ test {
     _ = Body;
     _ = Head;
     _ = H2;
+    _ = @import("transport/H2Tunnel.zig");
     _ = Outbox;
     _ = Ring;
 }

@@ -163,6 +163,9 @@ pub const ReadError = error{
     BadContentEncoding,
     /// The connection ended before the body did.
     BodyIncomplete,
+    /// No memory for a frame of the HTTP/2 connection the body comes on, which
+    /// ended with it.
+    OutOfMemory,
 };
 
 /// Errors from `collect`.
@@ -376,7 +379,8 @@ fn streamError(st: *const H2.Stream) ReadError {
         error.Canceled => error.Canceled,
         error.TlsFailed => error.TlsFailed,
         error.ClientCertificateRejected => error.ClientCertificateRejected,
-        error.ConnectionFailed, error.Refused, error.OutOfMemory => error.ConnectionFailed,
+        error.OutOfMemory => error.OutOfMemory,
+        error.ConnectionFailed, error.Refused => error.ConnectionFailed,
     };
 }
 

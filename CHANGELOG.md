@@ -8,6 +8,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Breaking
 
+- A lack of memory that ends an HTTP/2 connection is `error.OutOfMemory` to every exchange on it, where each heard `error.ConnectionFailed`. `Response.ReadError` (what `Response.failure` returns), and `Upgraded.Error` (`Upgraded.flush`, `Upgraded.readFailure`) have `OutOfMemory`. `Client.send`, `Client.begin`, `Outgoing.finish` and `Response.collect` had it already. A request that fails so is not sent again on another connection, by the client or its `Retries`, as one lost to a failed connection may be. In the types the package keeps to itself, `Connection.IoError` and `Carrier.Error` have it too, `Connection.Failure` and `H2.Failure` a case `out_of_memory`. Migration: a `switch` that names each error of a body or an `Upgraded` needs a case for `error.OutOfMemory`; send the request again yourself where that is safe and memory may have come back.
 - `Server.Observer.Event.option_refused` (`server.Server.Observer.Event.option_refused`) has a field more, `option`, which of `Server.Options.socket` was refused, and no longer says that the connection was closed. Migration: a program that makes the event itself, as a test of its observer may, gives it an `option`; one that counted it as a closed connection stops.
 
 ### Changed

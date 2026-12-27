@@ -148,6 +148,8 @@ pub const Failure = enum(u8) {
     /// No task and no bound of the `Io`'s own could keep the operation's
     /// deadline: it did not run.
     unbounded,
+    /// The connection it goes over, an HTTP/2 proxy's, had no memory for it.
+    out_of_memory,
 };
 
 /// Errors from `open`: a lookup's failure as `Resolver.lookup` names it
@@ -192,6 +194,9 @@ pub const IoError = error{
     TlsFailed,
     ClientCertificateRejected,
     Canceled,
+    /// No memory for a frame of an HTTP/2 connection, which ended with it: of
+    /// this one's own, or of the one to the proxy that carries it.
+    OutOfMemory,
 };
 
 /// What a connection's bottom layer goes over.
@@ -208,7 +213,7 @@ const Bottom = union(enum) {
 pub const Carrier = struct {
     vtable: *const VTable,
 
-    pub const Error = error{ EndOfStream, TimedOut, Canceled, Broken };
+    pub const Error = error{ EndOfStream, TimedOut, Canceled, OutOfMemory, Broken };
 
     pub const VTable = struct {
         read: *const fn (c: *Carrier, io: Io, dest: []u8, deadline: ?Io.Timestamp) Error!usize,
@@ -862,14 +867,15 @@ pub fn writeEnd(conn: *Connection) aegis.io.WriteEnd {
     return conn.writeEndBelow(conn.sessions.len);
 }
 
-/// Why the socket's last read or write failed, as the connection recorded it: a cancel or a
-/// timeout; null for a failure it names no cause for.
+/// Why the socket's last read or write failed, as the connection recorded it: a cancel, a
+/// timeout or a lack of memory; null for a failure it names no cause for.
 fn recordedCause(context: *const anyopaque) ?anyerror {
     const conn: *const Connection = @ptrCast(@alignCast(context));
     return switch (conn.failed()) {
         .canceled => error.Canceled,
         .timed_out => error.TimedOut,
         .unbounded => error.ConcurrencyUnavailable,
+        .out_of_memory => error.OutOfMemory,
         .none, .broken => null,
     };
 }
@@ -971,6 +977,7 @@ fn recorded(conn: *Connection) ?IoError {
         .timed_out => return error.TimedOut,
         .canceled => return error.Canceled,
         .unbounded => return error.ConcurrencyUnavailable,
+        .out_of_memory => return error.OutOfMemory,
         .none, .broken => {},
     }
     if (conn.timed.fired()) return conn.timedOut(conn.armed.load(.monotonic));
@@ -1171,6 +1178,7 @@ fn readShared(conn: *Connection, data: [][]u8) error{ EndOfStream, Failed }!usiz
             error.EndOfStream => error.EndOfStream,
             error.TimedOut => conn.giveUp(error.TimedOut),
             error.Canceled => conn.giveUp(error.Canceled),
+            error.OutOfMemory => conn.fail(.out_of_memory),
             error.Broken => conn.fail(.broken),
         },
     };
@@ -1220,6 +1228,7 @@ fn carried(conn: *Connection, result: Carrier.Error!usize, reading: bool) error{
             return error.Failed;
         },
         error.Canceled => conn.canceled(reading),
+        error.OutOfMemory => conn.fail(.out_of_memory),
         error.Broken => conn.fail(.broken),
     };
 }
@@ -1352,7 +1361,10 @@ const SocketWriter = struct {
         const all = w.end + Io.Writer.countSplat(data, splat);
         if (conn.answeredEarly()) return w.consume(all);
         // What comes after a write that failed partway is no part of a message.
-        if (conn.failed() == .broken) return error.WriteFailed;
+        switch (conn.failed()) {
+            .broken, .out_of_memory => return error.WriteFailed,
+            .none, .timed_out, .canceled, .unbounded => {},
+        }
         const sent = send(conn, w.buffered(), data, splat, all) catch failed: {
             // A server that answered and closed breaks the write; its answer
             // came before that.

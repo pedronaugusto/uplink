@@ -1674,6 +1674,58 @@ test "a request whose HTTP/2 response came malformed is not sent again" {
     }.inSim, .{});
 }
 
+/// Answers the first request with a head whose body is still to come, and
+/// sends that body a second after the next request came: more of it than any
+/// buffer the client keeps holds, unread as it is.
+const Unread = struct {
+    const body: [100 << 10]u8 = @splat('x');
+
+    fn on(c: *H2Server.Conn, event: RawH2.h2.Connection.Event) anyerror!bool {
+        if (event != .headers) return true;
+        const stream = event.headers.stream;
+        if (stream == 1) {
+            try c.answer(stream, "200", false);
+            return true;
+        }
+        try test_io.io().sleep(.fromSeconds(1), .awake);
+        // The client's windows, a stream's and the connection's, are wider.
+        var sent: usize = 0;
+        while (sent < body.len) sent += try c.proto.writeData(c.w, 1, body[sent..], false);
+        try c.answer(stream, "200", true);
+        return true;
+    }
+};
+
+test "with no memory for an HTTP/2 response's data, each request on the connection hears OutOfMemory" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            const server = try H2Server.start(testing.allocator, io, .{ .on = Unread.on });
+            defer server.stop();
+            var failing: testing.FailingAllocator = .init(testing.allocator, .{});
+            var client: Client = .init(failing.allocator(), .{ .http2 = .prior_knowledge });
+            defer client.deinit(io);
+            var url_buf: [64]u8 = undefined;
+            const url = server.url(&url_buf, "/");
+            var first = try client.send(io, .{ .url = url });
+            defer first.deinit(io);
+            // The second reads the connection while it waits, and is given the
+            // data of the first, which no one reads.
+            var second: Sending = .{};
+            var waiting = io.concurrent(Sending.run, .{ &second, &client, .{ .url = url } }) catch return error.SkipZigTest;
+            defer waiting.cancel(io);
+            try io.sleep(.fromMilliseconds(500), .awake);
+            failing.fail_index = failing.alloc_index;
+            failing.resize_fail_index = failing.resize_index;
+            waiting.await(io);
+            try expect.equal(error.OutOfMemory, second.failure.?);
+            // What came before is the first's still; then it hears why.
+            try expect.failure(error.OutOfMemory, first.collect(testing.allocator, io, .limited(1 << 20)));
+            try expect.equal(@as(u64, 1), client.stats().connections_opened);
+        }
+    }.inSim, .{});
+}
+
 /// Answers `/`, says of the first request for any other path that it was not
 /// processed, by a reset or with `leaving` by a GOAWAY, and answers the next.
 const Unprocessed = struct {

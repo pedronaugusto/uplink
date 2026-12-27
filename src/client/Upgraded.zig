@@ -187,7 +187,8 @@ fn ioError(err: H2.Error) Error {
         error.TlsFailed => error.TlsFailed,
         error.ClientCertificateRejected => error.ClientCertificateRejected,
         error.Canceled => error.Canceled,
-        error.ConnectionFailed, error.Refused, error.OutOfMemory => error.ConnectionFailed,
+        error.OutOfMemory => error.OutOfMemory,
+        error.ConnectionFailed, error.Refused => error.ConnectionFailed,
     };
 }
 
