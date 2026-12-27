@@ -1795,6 +1795,61 @@ test "a file request whose task is canceled at its stat ends with no answer, not
     }.inSim, .{});
 }
 
+test "a file asked for by a name longer than any is a 404, and the name never reaches a stat" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const base = test_io.io();
+            // On the node's disk, which goes with the simulation.
+            const dir = try Io.Dir.cwd().createDirPathOpen(base, "served", .{});
+            defer dir.close(base);
+            const long: [200]u8 = @splat('n');
+            try dir.writeFile(base, .{ .sub_path = &long, .data = "text" });
+            // A stat would end the request unanswered.
+            const plan = [_]@import("shakedown").IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .dirStatFile, .n = 1 } }, .fault = .cancel }};
+            const past: [256]u8 = @splat('n');
+            for ([_][]const u8{ &past, "sub/" ++ &past, &past ++ "/a.txt", &past ++ "/" }) |name| {
+                const fio = try @import("shakedown").FaultIo.init(gpa, base, .{ .plan = &plan });
+                defer fio.deinit();
+                const answer = try asked(gpa, base, fio.io(), dir, name);
+                defer gpa.free(answer);
+                try testing.expect(std.mem.startsWith(u8, answer, "HTTP/1.1 404 "));
+            }
+            // A link that leads to such a name is one that leads nowhere.
+            try dir.symLink(base, &past, "link", .{});
+            if (@import("builtin").optimize == .debug) {
+                const fio = try @import("shakedown").FaultIo.init(gpa, base, .{ .plan = &plan });
+                defer fio.deinit();
+                const answer = try asked(gpa, base, fio.io(), dir, "link");
+                defer gpa.free(answer);
+                try testing.expect(std.mem.startsWith(u8, answer, "HTTP/1.1 404 "));
+            }
+            // A long name that a file has is served.
+            const answer = try asked(gpa, base, base, dir, &long);
+            defer gpa.free(answer);
+            try testing.expect(std.mem.endsWith(u8, answer, "\r\n\r\ntext"));
+        }
+
+        /// What a server of `dir` on `served_on` answers to a request for `name`.
+        fn asked(gpa: std.mem.Allocator, base: Io, served_on: Io, dir: Io.Dir, name: []const u8) ![]u8 {
+            var files: server_ns.Files = .init(dir, .{});
+            const r = try gpa.create(Running);
+            defer gpa.destroy(r);
+            r.listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(base, .{ .reuse_address = true });
+            defer r.listener.deinit(base);
+            r.port = r.listener.socket.address.getPort();
+            r.server = .init(gpa, files.handler(), .{});
+            defer r.server.deinit(base);
+            var seamed: test_io.Seamed = .{};
+            r.task = base.concurrent(Server.serve, .{ &r.server, seamed.over(served_on), &r.listener }) catch return error.SkipZigTest;
+            defer r.halt();
+            const request = try std.mem.concat(gpa, u8, &.{ "GET /", name, " HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n" });
+            defer gpa.free(request);
+            return r.raw(gpa, request);
+        }
+    }.inSim, .{});
+}
+
 test "a handler takes the connection over after a 101, and speaks its own protocol" {
     try test_io.simulated(struct {
         fn inSim() !void {

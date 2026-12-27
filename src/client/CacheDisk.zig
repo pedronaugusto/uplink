@@ -63,7 +63,8 @@ pub const Options = struct {
 pub const OpenError = airlock.PruneError || Io.Dir.StatFileError || Allocator.Error || error{Overflow};
 
 /// The store kept in `dir`, its index read from the variants there and
-/// the temps a crash left removed. `dir` is borrowed until `deinit`.
+/// the temps a crash left removed. `dir` is opened with `.iterate = true`,
+/// as its names are listed here, and is borrowed until `deinit`.
 pub fn open(gpa: Allocator, io: Io, dir: Io.Dir, options: Options) OpenError!Disk {
     // Any temp is a crash's: the directory is this store's alone, and no
     // write of it is in progress before it opens.

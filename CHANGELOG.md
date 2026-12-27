@@ -31,6 +31,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Over DNS over HTTPS an answer whose body stopped coming is `TimedOut`, where it was `ReceiveFailed`, and a cancel while an answer too long for DNS is read to its end is `Canceled`, where it was `BadAnswer`.
 - A long table of `server.Routes`, of some fifty routes, compiles: serving it ran into the compiler's limit on evaluated branches, which no program could raise there. `Routes` needs no `@setEvalBranchQuota` around it either.
 - `ReverseProxy.forward` returns `error.OutOfMemory` when the rewrite hook runs out of memory, not `error.RewriteFailed`.
+- `server.Files` answers a request for a name longer than the file system's names may be with 404, whatever the build mode.
+- `Cache.Disk.open` says in its doc that the directory is opened with `.iterate = true`.
 
 ## [0.14.0] - 2026-12-26
 

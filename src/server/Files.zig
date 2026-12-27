@@ -71,7 +71,7 @@ pub fn serve(f: *const Files, io: Io, request: *Request, response: *Response) an
     const name = Pattern.unescape(rest, scratch) orelse return Router.plain(io, response, .bad_request, "bad request\n");
     if (!safe(name)) return Router.plain(io, response, .not_found, "not found\n");
     const relative = if (name.len == 0) "." else std.mem.trimEnd(u8, name, "/");
-    const stat = f.root.get().statFile(io, if (relative.len == 0) "." else relative, .{}) catch |err| switch (err) {
+    const stat = look(io, f.root.get(), if (relative.len == 0) "." else relative) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
         else => return Router.plain(io, response, .not_found, "not found\n"),
     };
@@ -86,6 +86,26 @@ pub fn serve(f: *const Files, io: Io, request: *Request, response: *Response) an
         return redirectTo(io, request, response, path[0 .. path.len - index.len - 1]);
     if (stat.kind != .file or path[path.len - 1] == '/') return Router.plain(io, response, .not_found, "not found\n");
     return f.serveFile(io, request, response, relative);
+}
+
+/// The longest segment `look` stats without asking `access` first. Most file systems take names of 255 bytes, some
+/// fewer (an encrypted directory of Linux's eCryptfs 143), and this is under what each of those takes.
+const plain_segment = 128;
+
+/// What `relative` names in `dir`. A segment, or one of a link's target, can be longer than the file system's names may
+/// be: `access` has an error for that on every system and std's stat has not, so a name with a long segment is asked of
+/// `access` first, and in a Debug build every name is.
+fn look(io: Io, dir: Io.Dir, relative: []const u8) (Io.Dir.AccessError || Io.Dir.StatFileError)!Io.File.Stat {
+    if (builtin.optimize == .debug or longest(relative) > plain_segment) try dir.access(io, relative, .{});
+    return dir.statFile(io, relative, .{});
+}
+
+/// The length of `path`'s longest segment.
+fn longest(path: []const u8) usize {
+    var most: usize = 0;
+    var segments = std.mem.splitScalar(u8, path, '/');
+    while (segments.next()) |segment| most = @max(most, segment.len);
+    return most;
 }
 
 /// Whether `name` names something under the root, by the rules of this
