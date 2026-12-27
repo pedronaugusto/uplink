@@ -317,6 +317,116 @@ test "a server on a Unix listener hears its client's close, and no read of it wa
     try expect.equal(@as(u64, 0), layer.state.load(.acquire).raw());
 }
 
+/// uplink's server on a Unix listener, and a client that is a socket alone. A
+/// shutdown gives what is under way a minute, far past the time each test has:
+/// after it a cancel would end a read that an abort had not.
+const OverUnix = struct {
+    tmp: testing.TmpDir,
+    path_buffer: [Io.Dir.max_path_bytes]u8,
+    listener: Io.net.Server,
+    server: Server,
+    serving: Io.Future(Server.ServeError!void),
+    client: reactor.net.owned.Stream,
+
+    const within: Io.Duration = .fromSeconds(10);
+
+    fn start(o: *OverUnix, options: Server.Options, handler: *Server.Handler) !void {
+        if (!Io.net.has_unix_sockets) return error.SkipZigTest;
+        const io = test_io.io();
+        o.tmp = testing.tmpDir(.{});
+        errdefer o.tmp.cleanup();
+        const address = try Io.net.UnixAddress.init(try socketPath(io, &o.tmp, "u", &o.path_buffer));
+        o.listener = try listenUnix(io, &address);
+        errdefer o.listener.deinit(io);
+        var asked = options;
+        asked.timeouts.shutdown = .fromSeconds(60);
+        o.server = .init(testing.allocator, handler, asked);
+        errdefer o.server.deinit(io);
+        o.serving = io.concurrent(Server.serve, .{ &o.server, io, &o.listener }) catch return error.SkipZigTest;
+        // The shutdown ends it; its result is not what the test checks.
+        errdefer o.serving.await(io) catch {};
+        errdefer o.server.shutdown(io);
+        o.client = try reactor.net.connectUnix(io, &address);
+    }
+
+    fn stop(o: *OverUnix) void {
+        const io = test_io.io();
+        o.client.deinit(io);
+        o.server.shutdown(io);
+        o.serving.await(io) catch {}; // as in `start`
+        o.server.deinit(io);
+        o.listener.deinit(io);
+        o.tmp.cleanup();
+    }
+
+    fn say(o: *OverUnix, bytes: []const u8) !void {
+        var out = o.client.borrow().writer(test_io.io(), &.{});
+        try out.interface.writeAll(bytes);
+    }
+
+    /// How long from `began` until the server had no connection left, the
+    /// client's end of it open all the while.
+    fn untilEnded(o: *OverUnix, began: Io.Timestamp) !Io.Duration {
+        const io = test_io.io();
+        while (o.server.stats(io).accepted == 0 or o.server.stats(io).open != 0) {
+            if (began.durationTo(Io.Clock.awake.now(io)).nanoseconds > within.nanoseconds) return error.ServerKeptConnection;
+            try io.sleep(.fromMilliseconds(5), .awake);
+        }
+        return began.durationTo(Io.Clock.awake.now(io));
+    }
+};
+
+test "a shutdown ends a connection over a Unix socket whose client keeps it open and says nothing" {
+    const io = test_io.io();
+    var over: OverUnix = undefined;
+    try over.start(.{ .timeouts = .{ .idle = null } }, .of(noContent));
+    defer over.stop();
+    try over.say("GET / HTTP/1.1\r\nHost: unix.local\r\n\r\n");
+    var buffer: [512]u8 = undefined;
+    var in = reactor.net.unixReader(over.client.borrow().*, io, &buffer);
+    while (std.mem.find(u8, in.interface.buffered(), "\r\n\r\n") == null) try in.interface.fillMore();
+    try testing.expect(std.mem.startsWith(u8, in.interface.buffered(), "HTTP/1.1 204 "));
+    // The server waits for the next request.
+    try io.sleep(.fromMilliseconds(100), .awake);
+    try expect.equal(@as(u32, 1), over.server.stats(io).open);
+    const began = Io.Clock.awake.now(io);
+    over.server.shutdown(io);
+    try testing.expect(began.durationTo(Io.Clock.awake.now(io)).nanoseconds < OverUnix.within.nanoseconds);
+    try expect.equal(@as(u32, 0), over.server.stats(io).open);
+}
+
+const quiet_time: Io.Duration = .fromMilliseconds(200);
+
+test "the activity timeout ends a request over a Unix socket whose client neither sends its body nor closes" {
+    const io = test_io.io();
+    var over: OverUnix = undefined;
+    try over.start(.{ .timeouts = .{ .idle = null, .activity = quiet_time } }, .of(echo));
+    defer over.stop();
+    const began = Io.Clock.awake.now(io);
+    try over.say("POST / HTTP/1.1\r\nHost: unix.local\r\nContent-Length: 5\r\n\r\n");
+    try testing.expect((try over.untilEnded(began)).nanoseconds >= quiet_time.nanoseconds);
+}
+
+fn endless(io: Io, _: *Request, response: *Response) anyerror!void {
+    const w = try response.writer(io);
+    while (true) try w.splatByteAll('x', 1 << 14);
+}
+
+test "the activity timeout of a write over a Unix socket ends the read that waits beside it, over HTTP/2" {
+    const io = test_io.io();
+    var over: OverUnix = undefined;
+    try over.start(.{ .h2c = .only, .timeouts = .{ .idle = null, .activity = quiet_time } }, .of(endless));
+    defer over.stop();
+    const began = Io.Clock.awake.now(io);
+    // A GET with all the window HTTP/2 has for its answer, of which nothing is
+    // read: the answer fills the socket, and its write waits.
+    try over.say("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" ++
+        "\x00\x00\x06\x04\x00\x00\x00\x00\x00" ++ "\x00\x04\x7f\xff\xff\xff" ++ // SETTINGS: INITIAL_WINDOW_SIZE
+        "\x00\x00\x04\x08\x00\x00\x00\x00\x00" ++ "\x7f\xff\x00\x00" ++ // WINDOW_UPDATE of the connection
+        "\x00\x00\x0f\x01\x05\x00\x00\x00\x01" ++ "\x82\x86\x84\x41\x0aunix.local"); // HEADERS: GET http / unix.local
+    try testing.expect((try over.untilEnded(began)).nanoseconds >= quiet_time.nanoseconds);
+}
+
 fn noContent(io: Io, _: *Request, response: *Response) anyerror!void {
     response.status = .no_content;
     return response.send(io, "");
