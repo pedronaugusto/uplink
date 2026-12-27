@@ -22,6 +22,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - The README opens its usage with a short whole program, `examples/quickstart.zig`, which the tests run.
 - A server serves on where an accepted socket refuses one of `Server.Options.socket`: it sets the others and tells the observer. It closed the connection, unanswered.
+- Pins reactor 0.11.3 and warp 0.7.0.
 
 ### Fixed
 

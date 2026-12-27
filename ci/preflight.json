@@ -9,7 +9,7 @@
     "zig build docs -- quickstart": {
       "source": "examples/quickstart.zig",
       "region": "quickstart",
-      "want_import": false
+      "imports": []
     },
     "zig build docs -- usage": {
       "source": "examples/usage.zig",
