@@ -192,7 +192,12 @@ fn serveOne(c: *Connection) bool {
     defer if (request.body.trailer.len != 0) s.buffers.release(io, request.body.trailer);
     if (options.decompress and framing != .none) request.readCodings(io) catch return c.refuse(.service_unavailable, "out of memory");
 
-    var response: Response = .init(&c.socket, rh.method.eql(.head), rh.version == .http1_0, rh.headers.getKnown(.@"accept-encoding"));
+    var response: Response = .{
+        .socket = &c.socket,
+        .head_only = rh.method.eql(.head),
+        .http1_0 = rh.version == .http1_0,
+        .accept_encoding = rh.headers.getKnown(.@"accept-encoding"),
+    };
     defer response.release(io);
     defer if (response.cutShort()) c.socket.resetOnClose();
     const keep_alive = h1.keepAlive(rh.version, &rh.headers);

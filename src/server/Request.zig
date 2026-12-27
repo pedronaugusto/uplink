@@ -16,8 +16,8 @@ const Method = wire.Method;
 const Version = wire.Version;
 const Body = @import("../transport/Body.zig");
 const collecting = @import("../transport/collect.zig");
-const BufferPool = @import("../transport/BufferPool.zig");
 const Decoder = @import("../coding/Decoder.zig");
+const Borrowed = @import("Borrowed.zig");
 const Socket = @import("Socket.zig");
 const Session = @import("h2/Session.zig");
 const aegis = @import("aegis");
@@ -107,33 +107,6 @@ pub const Params = struct {
         p.names[p.len] = name;
         p.values[p.len] = value;
         p.len += 1;
-    }
-};
-
-/// Buffers of the server's pool, each larger than the one before it and so
-/// one of a size at most, all kept until `release`.
-const Borrowed = struct {
-    buffers: [std.enums.values(BufferPool.Class).len]BufferPool.Buffer = @splat(&.{}),
-    count: usize = 0,
-
-    fn last(b: *const Borrowed) BufferPool.Buffer {
-        return if (b.count == 0) &.{} else b.buffers[b.count - 1];
-    }
-
-    /// The last buffer when it holds `len` bytes, else a larger one.
-    fn holding(b: *Borrowed, pool: *BufferPool, io: Io, len: usize) error{OutOfMemory}!BufferPool.Buffer {
-        const current = b.last();
-        if (current.len >= len) return current;
-        const class = BufferPool.Class.fitting(len) orelse return error.OutOfMemory;
-        const larger = try pool.acquire(io, class);
-        b.buffers[b.count] = larger;
-        b.count += 1;
-        return larger;
-    }
-
-    fn release(b: *Borrowed, pool: *BufferPool, io: Io) void {
-        for (b.buffers[0..b.count]) |buffer| pool.release(io, buffer);
-        b.* = .{};
     }
 };
 

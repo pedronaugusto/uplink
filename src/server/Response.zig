@@ -89,7 +89,7 @@ tunnel_in: BufferPool.Buffer = &.{},
 /// Private: the HTTP/2 stream the response goes on, if it does.
 stream: ?*Session.Stream = null,
 /// Private: the body writer.
-interface: Io.Writer,
+interface: Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
 
 const State = enum {
     /// Nothing sent: the status and fields may change.
@@ -156,17 +156,6 @@ pub const Error = error{
     Canceled,
     OutOfMemory,
 };
-
-/// Private: a response to a request on `socket`.
-pub fn init(socket: *Socket, head_only: bool, http1_0: bool, accept_encoding: ?[]const u8) Response {
-    return .{
-        .socket = socket,
-        .head_only = head_only,
-        .http1_0 = http1_0,
-        .accept_encoding = accept_encoding,
-        .interface = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
-    };
-}
 
 /// Add a field to the head. A name and value are checked whole before
 /// anything is kept, so nothing a caller passes can add a line. A
@@ -580,9 +569,14 @@ pub fn reset(r: *Response, io: Io) void {
     aegis.assert.invariant(r.state.current() == .open, "r.state.current() == .open");
     r.release(io);
     const kept = r.*;
-    r.* = .init(kept.socket, kept.head_only, kept.http1_0, kept.accept_encoding);
-    r.closing = kept.closing;
-    r.stream = kept.stream;
+    r.* = .{
+        .socket = kept.socket,
+        .head_only = kept.head_only,
+        .http1_0 = kept.http1_0,
+        .accept_encoding = kept.accept_encoding,
+        .closing = kept.closing,
+        .stream = kept.stream,
+    };
 }
 
 fn out(r: *Response) *Io.Writer {

@@ -29,6 +29,7 @@ const sync = @import("../sync.zig");
 const aegis = @import("aegis");
 const warp = @import("warp");
 const Compressor = @import("Compressor.zig");
+const Writing = @import("Writing.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const wire = @import("uplink.wire");
@@ -163,18 +164,7 @@ pub const ReadError = error{
 };
 
 /// Why a write failed.
-pub const WriteError = error{
-    ConnectionFailed,
-    /// A close was sent: nothing more goes.
-    Closed,
-    /// The peer took nothing for twice `ping_interval`: the connection is
-    /// over.
-    TimedOut,
-    /// A control frame's payload past 125 bytes.
-    PayloadTooLarge,
-    Canceled,
-    OutOfMemory,
-};
+pub const WriteError = Writing.WriteError;
 
 pub const Reading = struct {
     /// The frame being read.
@@ -207,32 +197,6 @@ pub const Inflater = struct {
     state: warp.Inflate,
     window: [32 << 10]u8,
 };
-
-const Writing = struct {
-    /// A write of the stream failed, and a frame may have gone in part:
-    /// whatever went after it would be read as the rest of that frame. Why.
-    broken: ?WriteError = null,
-    deflate: ?*Compressor = null,
-    /// A message's compressed bytes, before they go.
-    compressed: std.ArrayList(u8) = .empty,
-    /// A client's masked copy of a payload the stream's buffer cannot hold,
-    /// a piece of it at a time.
-    scratch: std.ArrayList(u8) = .empty,
-    /// A fragment's pieces gathered into one payload, where they must be:
-    /// for a client to mask, or a piece repeated to compress.
-    gathered: std.ArrayList(u8) = .empty,
-
-    /// Give back what a large message grew.
-    fn settle(w: *Writing, gpa: Allocator) void {
-        for ([_]*std.ArrayList(u8){ &w.compressed, &w.gathered }) |list| {
-            if (list.capacity > kept_len) list.clearAndFree(gpa);
-        }
-    }
-};
-
-/// The most of each list a connection keeps between messages, and the most
-/// a client masks at once.
-const kept_len = 64 << 10;
 
 /// A connection over `transport`, as `role`, with `deflate` the
 /// parameters agreed, if any.
@@ -1040,7 +1004,7 @@ fn frame(c: *Conn, io: Io, w: *Writing, head: ws.Header, payload: []const u8) Wr
     }
     var small: [125]u8 = undefined;
     const piece = if (payload.len <= small.len) small[0..payload.len] else piece: {
-        const len = @min(payload.len, kept_len);
+        const len = @min(payload.len, Writing.kept_len);
         w.scratch.clearRetainingCapacity();
         // It is kept, so it takes what it needs and no more: a list that
         // grows by itself takes half as much again.

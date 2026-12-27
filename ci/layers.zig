@@ -161,6 +161,7 @@ pub const layers: []const gantry.rules.Layer = &.{
         "src/server/h2/Session.zig",
     } },
     .{ .name = "server exchange", .patterns = &.{
+        "src/server/Borrowed.zig",
         "src/server/Request.zig",
         "src/server/Response.zig",
     } },
@@ -191,6 +192,7 @@ pub const layers: []const gantry.rules.Layer = &.{
     } },
     .{ .name = "ws connection", .patterns = &.{
         "src/ws/Conn.zig",
+        "src/ws/Writing.zig",
     } },
     .{ .name = "client namespace", .patterns = &.{
         "src/client.zig",

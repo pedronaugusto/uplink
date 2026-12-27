@@ -237,8 +237,13 @@ fn answer(session: *Session, handler: *Handler, st: *Stream) void {
     const too_large = if (context.options.max_body) |max| aegis.units.Bytes(u64).fromRaw(head.content_length orelse 0).compare(max) == .gt else false;
     // Also a body that has all come: it is coded as one still to come is.
     if (context.options.decompress and !st.bodiless and !too_large) request.readCodings(io) catch |err| return ended(st, io, err);
-    var response: Response = .init(session.socket, head.method.eql(.head), false, request.headers.getKnown(.@"accept-encoding"));
-    response.stream = st;
+    var response: Response = .{
+        .socket = session.socket,
+        .head_only = head.method.eql(.head),
+        .http1_0 = false,
+        .accept_encoding = request.headers.getKnown(.@"accept-encoding"),
+        .stream = st,
+    };
     defer response.release(io);
     sync.bump(&context.counters.requests);
     if (host == null) return refuse(st, io, context, &response, .bad_request, "host");

@@ -51,6 +51,8 @@ pub const Timeouts = Context.Timeouts;
 pub const Compression = Context.Compression;
 /// A content coding a server can offer.
 pub const Coding = @import("../coding/Encoder.zig").Coding;
+/// The codecs a server answers with, made by `offer`.
+pub const Codecs = @import("../coding/Encoder.zig").Codecs;
 /// The codecs of `codings`, named at compile time, for `Compression.codecs`: a
 /// program compiles these and no others.
 pub const offer = @import("../coding/Encoder.zig").offer;

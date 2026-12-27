@@ -10,6 +10,9 @@ pub const Resolver = @import("net/Resolver.zig");
 /// A resolver that speaks DNS itself: a stub over UDP and TCP, or any
 /// transport, DNS over HTTPS among them.
 pub const Dns = @import("net/Dns.zig");
+/// A connected stream as a view, a socket or a named pipe's end: what
+/// `dial.Dialed.stream` owns, and `Timed` works on.
+pub const Endpoint = @import("net/stream.zig").Endpoint;
 /// One socket's operations, each ended at its deadline.
 pub const Timed = @import("net/Timed.zig");
 

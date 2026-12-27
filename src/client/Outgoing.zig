@@ -59,7 +59,8 @@ pub const DataWriter = struct {
     /// The server answered without the rest of the body: it goes nowhere.
     answered: bool = false,
     failure: ?H2.Error = null,
-    interface: Io.Writer,
+    /// Given the buffer the frames are written from.
+    interface: Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
 
     fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
         const dw: *DataWriter = @alignCast(@fieldParentPtr("interface", w)); // safe: this vtable is installed only on a DataWriter's interface
@@ -147,44 +148,6 @@ pub const FinishError = Resolver.LookupError || error{
     /// `finish` was already called, or the connection is gone.
     ExchangeOver,
 };
-
-/// Private: set up the body writer for a head already written on `conn`.
-pub fn init(run: Run, conn: *Connection, buffer: BufferPool.Buffer, length: ?u64) Outgoing {
-    const out = conn.writer();
-    return .{
-        .run = run,
-        .conn = conn,
-        .buffer = buffer,
-        .body = if (length) |n| .{ .length = .init(out, n, buffer) } else .{ .chunked = .init(out, buffer) },
-    };
-}
-
-/// Private: set up the body writer for a request whose head opened `st`
-/// on `h`.
-pub fn initStream(run: Run, io: Io, h: *H2, st: *H2.Stream, buffer: BufferPool.Buffer, length: ?u64) Outgoing {
-    const deadline = run.deadline;
-    return .{
-        .run = run,
-        .conn = null,
-        .h2 = h,
-        .stream = st,
-        .buffer = buffer,
-        .body = .{ .data = .{
-            .h2 = h,
-            .stream = st,
-            .io = io,
-            .deadline = deadline,
-            .remaining = length,
-            .interface = .{ .vtable = &.{ .drain = DataWriter.drain }, .buffer = buffer[0..H2.frame_data] },
-        } },
-    };
-}
-
-/// Private: a request the server answered before its body: what is written
-/// is dropped, and `finish` returns `response`.
-pub fn refused(run: Run, response: Response, buffer: BufferPool.Buffer) Outgoing {
-    return .{ .run = run, .conn = null, .buffer = buffer, .body = .{ .dropped = .init(buffer) }, .early = response };
-}
 
 /// Where the body is written. Writing past a declared length fails, and
 /// `finish` then says `BodyTooLong`.

@@ -14,6 +14,8 @@ const Request = @import("Request.zig");
 const Response = @import("Response.zig");
 const Outgoing = @import("Outgoing.zig");
 const Run = @import("Run.zig");
+const BufferPool = @import("../transport/BufferPool.zig");
+const H2 = @import("../transport/H2.zig");
 const Head = @import("../transport/Head.zig");
 const Shared = @import("Shared.zig");
 
@@ -109,18 +111,39 @@ pub fn begin(c: *Client, io: Io, request: Request) SendError!Outgoing {
                 return conn.writeError();
             if (expect) {
                 conn.flush() catch return conn.writeError();
-                if (try run.awaitContinue(io, conn)) |refused| return .refused(run, refused, buffer);
+                if (try run.awaitContinue(io, conn)) |refused| return refusedEarly(run, refused, buffer);
             }
             if ((length orelse 1) != 0) conn.heedAnswer();
-            return .init(run, conn, buffer, length);
+            const out = conn.writer();
+            return .{
+                .run = run,
+                .conn = conn,
+                .buffer = buffer,
+                .body = if (length) |n| .{ .length = .init(out, n, buffer) } else .{ .chunked = .init(out, buffer) },
+            };
         },
         .h2 => |h| {
             const st = run.openStream(io, h, length, length == 0, expect) catch |err| return Run.noRefusal(err);
             errdefer h.finish(io, st);
-            if (expect) if (run.awaitContinueH2(io, h, st) catch |err| return Run.noRefusal(err)) |refused| return .refused(run, refused, buffer);
-            return .initStream(run, io, h, st, buffer, length);
+            if (expect) if (run.awaitContinueH2(io, h, st) catch |err| return Run.noRefusal(err)) |refused| return refusedEarly(run, refused, buffer);
+            var out: Outgoing = .{
+                .run = run,
+                .conn = null,
+                .h2 = h,
+                .stream = st,
+                .buffer = buffer,
+                .body = .{ .data = .{ .h2 = h, .stream = st, .io = io, .deadline = run.deadline, .remaining = length } },
+            };
+            out.body.data.interface.buffer = buffer[0..H2.frame_data];
+            return out;
         },
     }
+}
+
+/// A request the server answered before its body: what is written is
+/// dropped, and `finish` returns `response`.
+fn refusedEarly(run: Run, response: Response, buffer: BufferPool.Buffer) Outgoing {
+    return .{ .run = run, .conn = null, .buffer = buffer, .body = .{ .dropped = .init(buffer) }, .early = response };
 }
 
 /// What a client has done, read without a lock.
