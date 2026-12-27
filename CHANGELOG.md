@@ -6,12 +6,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Breaking
+
+- `Server.Observer.Event.option_refused` (`server.Server.Observer.Event.option_refused`) has a field more, `option`, which of `Server.Options.socket` was refused, and no longer says that the connection was closed. Migration: a program that makes the event itself, as a test of its observer may, gives it an `option`; one that counted it as a closed connection stops.
+
 ### Changed
 
 - The README opens its usage with a short whole program, `examples/quickstart.zig`, which the tests run.
+- A server serves on where an accepted socket refuses one of `Server.Options.socket`: it sets the others and tells the observer. It closed the connection, unanswered.
 
 ### Fixed
 
+- A server on a Unix listener answers with its default options. It set `TCP_NODELAY` on each socket it accepted, which the system refuses on a Unix one, and closed the connection.
 - `ReverseProxy.forward` returns `error.OutOfMemory` when the rewrite hook runs out of memory, not `error.RewriteFailed`.
 
 ## [0.14.0] - 2026-12-26

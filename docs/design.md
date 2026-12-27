@@ -366,8 +366,10 @@ the lock, and say so where they are declared.
   `TCP_NODELAY` is on by default, `SO_NOSIGPIPE` set where the system has it,
   because a library cannot count on its program having ignored the signal. A
   refused option is named: a dial returns it at once (the same for every
-  address), and a server closes that connection and tells its observer
-  (`option_refused`). A local address or interface goes to reactor's connect,
+  address), before anything was sent. A server tells its observer
+  (`option_refused`), sets the others and serves on: none of them changes an
+  answer, a keepalive's work is done by the server's own timeouts too, and a
+  client cannot mend what the server was asked for. A local address or interface goes to reactor's connect,
   and Happy Eyeballs then tries only the addresses of the local family.
   Everything else uplink does to a socket goes through the caller's `Io`, or
   through reactor's networking over it.

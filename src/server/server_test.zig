@@ -157,6 +157,48 @@ test "a connection served on an Io with no task to spare is read under its timeo
     try testing.expect(std.mem.endsWith(u8, answer, "served"));
 }
 
+/// Keeps the names of the options a server says were refused.
+const Refusals = struct {
+    names: [4][]const u8 = undefined,
+    len: usize = 0,
+    observing: Server.Observer = .{ .eventFn = event },
+
+    fn event(o: *Server.Observer, e: Server.Observer.Event) void {
+        const r: *Refusals = @alignCast(@fieldParentPtr("observing", o));
+        if (e != .option_refused) return;
+        r.names[r.len] = e.option_refused.option;
+        r.len += 1;
+    }
+};
+
+test "a TCP connection that refuses an option is served without it, and the observer is told that one" {
+    const io = testing.io;
+    const gpa = testing.allocator;
+    var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const client = try listener.socket.address.connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    var accepted = try listener.accept(io);
+    // Said to be IPv6, so its traffic class is asked for by IPv6's option,
+    // which an IPv4 socket has none of. Windows has none for either.
+    accepted.socket.address = .{ .ip6 = .loopback(0) };
+    var refusals: Refusals = .{};
+    var server: Server = .init(gpa, .of(served), .{ .socket = .{ .nodelay = true, .receive_buffer = .literal("64KiB"), .traffic_class = 0x20 }, .observer = &refusals.observing });
+    defer server.deinit(io);
+    var wbuf: [256]u8 = undefined;
+    var w = client.writer(io, &wbuf);
+    try w.interface.writeAll("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    try w.interface.flush();
+    server.serveConnection(io, accepted);
+    var rbuf: [1024]u8 = undefined;
+    var r = client.reader(io, &rbuf);
+    const answer = try r.interface.allocRemaining(gpa, .limited(1 << 16));
+    defer gpa.free(answer);
+    try testing.expect(std.mem.startsWith(u8, answer, "HTTP/1.1 200"));
+    try expect.equal(@as(usize, 1), refusals.len);
+    try testing.expectEqualStrings("traffic_class", refusals.names[0]);
+}
+
 test "a body longer than the buffer is chunked, and one that fits goes with its length" {
     try test_io.simulated(struct {
         fn inSim() !void {

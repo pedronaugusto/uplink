@@ -142,8 +142,9 @@ pub const Timeouts = struct {
 
 /// How connections are made.
 pub const Dial = struct {
-    /// Every socket's options, set before it connects (reactor's): Nagle's
-    /// algorithm off unless asked otherwise.
+    /// A TCP socket's options, set before it connects (reactor's): Nagle's
+    /// algorithm off unless asked otherwise. One the system refuses fails
+    /// the dial. A Unix socket and a named pipe are given none.
     socket: reactor.net.SocketOptions = .{ .nodelay = true },
     /// Connect from this address (its port 0 for any), and so only to
     /// addresses of its family.

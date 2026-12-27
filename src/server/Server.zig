@@ -374,17 +374,28 @@ fn opened(s: *Server, io: Io) void {
     s.context.opened(io);
 }
 
+/// Give an accepted socket that refused some of `asked` the others, each
+/// alone, and tell the observer the ones refused. None is worth its
+/// connection: the requests on it are answered the same without, and every
+/// wait for its client has a timeout of the server's own.
+fn setEachOption(s: *const Server, io: Io, socket: Io.net.Socket, asked: reactor.net.SocketOptions) void {
+    inline for (@typeInfo(reactor.net.SocketOptions).@"struct".field_names) |name| {
+        if (@field(asked, name)) |value| {
+            var alone: reactor.net.SocketOptions = .{};
+            @field(alone, name) = value;
+            reactor.net.setOptions(io, socket, alone) catch |err| {
+                if (s.context.options.observer) |o| o.emit(.{ .option_refused = .{ .option = name, .error_name = @errorName(err) } });
+            };
+        }
+    }
+}
+
 /// Serve a connection already counted open, and count it closed.
 fn serveOpened(s: *Server, io: Io, endpoint: Endpoint) void {
     defer s.context.ended(io);
     // A pipe has no socket options, and no address to tell.
     if (endpoint.socketStream()) |stream| {
-        reactor.net.setOptions(io, stream.socket, s.context.options.socket) catch |err| {
-            if (s.context.options.observer) |o| o.emit(.{ .option_refused = .{ .error_name = @errorName(err) } });
-            var owned: OwnedEndpoint = .init(endpoint);
-            owned.deinit(io);
-            return;
-        };
+        reactor.net.setOptions(io, stream.socket, s.context.options.socket) catch s.setEachOption(io, stream.socket, s.context.options.socket);
         if (s.context.options.observer) |o| o.emit(.{ .accepted = .{ .remote = stream.socket.address } });
     }
     Connection.serve(&s.context, s.handler, io, endpoint);

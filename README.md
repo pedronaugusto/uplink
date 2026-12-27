@@ -318,7 +318,8 @@ config: a server that refuses a stale config with new ones is tried once
 more with them, one that has ECH off once more without it, and `ech =
 .grease` sends GREASE to every other server. A server takes ECH keys.
 
-**The server.** `Server.serve` accepts on a listener until `shutdown`, each
+**The server.** `Server.serve` accepts on a listener, TCP's or a Unix
+socket's (`std.Io.net.UnixAddress.listen`), until `shutdown`, each
 connection a task of its own; on an `Io` with no task to spare it serves one
 connection at a time, and never deadlocks. `serveConnection` serves one a
 caller accepted. A request is read strictly, as RFC 9112 asks of a server: a

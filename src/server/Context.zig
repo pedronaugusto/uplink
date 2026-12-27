@@ -92,10 +92,10 @@ pub const Options = struct {
     /// The largest window a Brotli request body may ask for: RFC 7932's largest.
     max_brotli_window: aegis.units.Bytes(u32) = .literal("16MiB"),
     /// Every accepted socket's options (reactor's `setOptions`): Nagle's
-    /// algorithm off unless asked otherwise. A refusal closes that
-    /// connection and is the observer's `option_refused`. Buffers that
-    /// should fix the window scale are set on the listener, before it
-    /// listens (`reactor.net.listen`).
+    /// algorithm off unless asked otherwise. One the system refuses is the
+    /// observer's `option_refused`, and the connection is served without
+    /// it. Buffers that should fix the window scale are set on the listener,
+    /// before it listens (`reactor.net.listen`).
     socket: reactor.net.SocketOptions = .{ .nodelay = true },
     /// What the server reads of a request body left unread, after the
     /// handler, to keep the connection: a body that does not end within it
@@ -190,9 +190,9 @@ pub const Observer = struct {
         timed_out: struct { phase: Timeout },
         /// A TLS handshake failed.
         handshake_failed: struct { error_name: []const u8 },
-        /// An accepted socket refused an option it was given, and was
-        /// closed.
-        option_refused: struct { error_name: []const u8 },
+        /// An accepted socket refused an option it was given, a field of
+        /// `Options.socket`, and is served without it.
+        option_refused: struct { option: []const u8, error_name: []const u8 },
     };
 };
 

@@ -139,6 +139,37 @@ test "HTTP/1.1 over a Unix socket" {
     try testing.expectEqualStrings("ok", body);
 }
 
+fn noContent(io: Io, _: *Request, response: *Response) anyerror!void {
+    response.status = .no_content;
+    return response.send(io, "");
+}
+
+test "a server on a Unix listener answers with the options it has by default, which are TCP's" {
+    if (!Io.net.has_unix_sockets) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = test_io.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const path = try std.mem.print(&path_buf, "{s}/o.sock", .{dir});
+    if (path.len >= 104) return error.SkipZigTest;
+    var listener = (try Io.net.UnixAddress.init(path)).listen(io, .{}) catch return error.SkipZigTest;
+    defer listener.deinit(io);
+    var server: Server = .init(gpa, .of(noContent), .{});
+    defer server.deinit(io);
+    var serving = io.concurrent(Server.serve, .{ &server, io, &listener }) catch return error.SkipZigTest;
+    // The shutdown ends it; its result is not what the test checks.
+    defer serving.await(io) catch {};
+    defer server.shutdown(io);
+    var client: Client = .init(gpa, .{ .dial = .{ .unix_socket = path } });
+    defer client.deinit(io);
+    var response = try client.send(io, .{ .url = "http://unix.local/" });
+    defer response.deinit(io);
+    try expect.equal(std.http.Status.no_content, response.status);
+}
+
 /// Answers a request on `listener` from its head alone with a 413, and reads
 /// nothing more: the connection stays open until the test's cancel.
 fn refuseAtHead(io: Io, listener: *Io.net.Server) void {
