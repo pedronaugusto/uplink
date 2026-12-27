@@ -137,6 +137,48 @@ test "a path that names a subtree without its slash goes to it, and not to a wid
     }.inSim, .{});
 }
 
+/// Five routes for each of twelve kinds of thing.
+const long = struct {
+    const kinds = [_][]const u8{ "users", "projects", "items", "orders", "invoices", "teams", "reports", "webhooks", "sessions", "files", "tags", "notes" };
+
+    const table = five(kinds[0]) ++ five(kinds[1]) ++ five(kinds[2]) ++ five(kinds[3]) ++ five(kinds[4]) ++ five(kinds[5]) ++
+        five(kinds[6]) ++ five(kinds[7]) ++ five(kinds[8]) ++ five(kinds[9]) ++ five(kinds[10]) ++ five(kinds[11]);
+
+    fn five(comptime kind: []const u8) @TypeOf(Five(kind).routes) {
+        return Five(kind).routes;
+    }
+
+    fn Five(comptime kind: []const u8) type {
+        const all = "/api/v1/" ++ kind;
+        return struct {
+            const routes = .{ of("GET " ++ all), of("POST " ++ all), of("GET " ++ all ++ "/{id}"), of("PUT " ++ all ++ "/{id}"), of("DELETE " ++ all ++ "/{id}") };
+        };
+    }
+
+    fn of(comptime pattern: []const u8) struct { []const u8, @TypeOf(Says(pattern).typed) } {
+        return .{ pattern, Says(pattern).typed };
+    }
+
+    /// Made with no limit on the compiler's work raised, as a program's is.
+    const Table = Routes(void, table);
+};
+
+test "a table of sixty routes compiles as it stands, and serves each" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            var routes: long.Table = .init({});
+            for (long.kinds) |kind| {
+                var path_buffer: [64]u8 = undefined;
+                var pattern_buffer: [64]u8 = undefined;
+                const path = try std.mem.print(&path_buffer, "/api/v1/{s}/7", .{kind});
+                const pattern = try std.mem.print(&pattern_buffer, "GET /api/v1/{s}/{{id}}", .{kind});
+                errdefer std.debug.print("{s}\n", .{path});
+                try answers(routes.handler(), path, pattern);
+            }
+        }
+    }.inSim, .{});
+}
+
 test "one function routed for two contexts answers from each, beside one of another type" {
     try test_io.simulated(struct {
         fn inSim() !void {

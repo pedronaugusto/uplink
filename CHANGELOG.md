@@ -28,6 +28,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A server on a Unix listener answers with its default options. It set `TCP_NODELAY` on each socket it accepted, which the system refuses on a Unix one, and closed the connection. A Unix socket is given its buffers alone.
 - Over a Unix socket on Windows and macOS, off a reactor runtime, a client and a server hear the other end's close. A read of the system's that begins to wait just as the other end shuts its sending side, as uplink's server does before it closes, can miss it, on Windows also one that begins just as it closes: a client with no timeouts waited for ever, one with an activity timeout failed with `TimedOut`, and a server kept the connection until its idle limit. A client that dials a Unix socket now reads by reactor's `net.readUnix`; a server asks its listener once whether it is a Unix one, and `Server.serveConnection` its stream.
 - Over DNS over HTTPS an answer whose body stopped coming is `TimedOut`, where it was `ReceiveFailed`, and a cancel while an answer too long for DNS is read to its end is `Canceled`, where it was `BadAnswer`.
+- A long table of `server.Routes`, of some fifty routes, compiles: serving it ran into the compiler's limit on evaluated branches, which no program could raise there. `Routes` needs no `@setEvalBranchQuota` around it either.
 - `ReverseProxy.forward` returns `error.OutOfMemory` when the rewrite hook runs out of memory, not `error.RewriteFailed`.
 
 ## [0.14.0] - 2026-12-26

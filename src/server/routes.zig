@@ -80,6 +80,9 @@ pub fn Captures(comptime pattern: []const u8) type {
 /// with `void` for `Context`, the same without the first parameter. The
 /// type's values are made by `init`, each with a context of its own.
 pub fn Routes(comptime Context: type, comptime table: anytype) type {
+    // The table ends, and so does every loop over it here and in the
+    // functions below: how long it may be is the program's to say.
+    @setEvalBranchQuota(std.math.maxInt(u32));
     const count = table.len;
     const patterns: [count]Pattern = comptime blk: {
         var ps: [count]Pattern = undefined;
@@ -152,6 +155,7 @@ pub fn Routes(comptime Context: type, comptime table: anytype) type {
 
         /// Private: the table's side of `Router.dispatch`.
         pub fn find(_: *const Self, method: Method, host: []const u8, path: []const u8, allowed: *Router.Allowed) ?Hit {
+            @setEvalBranchQuota(std.math.maxInt(u32));
             const name = Router.hostName(host);
             inline for (order) |i| {
                 const p = comptime &patterns[i];
@@ -172,12 +176,14 @@ pub fn Routes(comptime Context: type, comptime table: anytype) type {
 
         /// Private: the pattern `hit` is a match of.
         pub fn patternOf(_: *const Self, hit: Hit) *const Pattern {
+            @setEvalBranchQuota(std.math.maxInt(u32));
             inline for (0..count) |i| if (hit.index == i) return comptime &patterns[i];
             unreachable; // unreachable: `find` names a route of the table
         }
 
         /// Private: call the function `hit` names.
         pub fn run(self: *const Self, hit: Hit, io: Io, request: *Request, response: *Response) anyerror!void {
+            @setEvalBranchQuota(std.math.maxInt(u32));
             inline for (0..count) |i| if (hit.index == i) {
                 const p = comptime &patterns[i];
                 try Router.capture(io, request, p.segments, hit.values[0..hit.len]);
