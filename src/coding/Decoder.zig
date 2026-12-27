@@ -174,6 +174,9 @@ fn zstdError(e: warp.zstd.Decompress.Error) Error {
         error.Truncated => error.Truncated,
         // A reader's decoder has no output of its own to fill.
         error.OutputTooSmall => error.InvalidStream,
+        // No maximum is set here (`max_output`): the body's limit is its
+        // reader's.
+        error.OutputTooLarge => error.InvalidStream,
     };
 }
 
