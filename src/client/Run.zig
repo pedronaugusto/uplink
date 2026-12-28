@@ -179,7 +179,7 @@ fn isOwn(name: []const u8) bool {
 
 /// Whether a field may come after the body: not one that says how the message
 /// is framed, where it goes or for whom (RFC 9110 §6.5.1).
-fn trails(name: []const u8) bool {
+pub fn trails(name: []const u8) bool {
     return !isOwn(name) and !isCredential(name) and !std.ascii.eqlIgnoreCase(name, "trailer");
 }
 

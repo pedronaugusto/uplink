@@ -59,6 +59,9 @@ pub const layers: []const gantry.rules.Layer = &.{
         "src/net/Timed.zig",
         "src/net/dns/windows.zig",
     } },
+    .{ .name = "net networks", .patterns = &.{
+        "src/net/Networks.zig",
+    } },
     .{ .name = "net resolver", .patterns = &.{
         "src/net/Resolver.zig",
     } },

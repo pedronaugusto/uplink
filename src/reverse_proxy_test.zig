@@ -8,11 +8,15 @@ const testing = std.testing;
 const expect = @import("shakedown").expect;
 const test_io = @import("testing/io.zig");
 const ReverseProxy = @import("ReverseProxy.zig");
+const Networks = @import("net/Networks.zig");
+const Trial = @import("server/Trial.zig");
+const ws = @import("ws.zig");
 const Client = @import("client/Client.zig");
 const CookieJar = @import("client/CookieJar.zig");
 const Server = @import("server/Server.zig");
 const Request = @import("server/Request.zig");
 const Response = @import("server/Response.zig");
+const Cors = @import("server/Cors.zig");
 
 const Running = struct {
     server: Server,
@@ -46,6 +50,10 @@ const Running = struct {
         return std.mem.print(buffer, "http://127.0.0.1:{d}{s}", .{ r.port, path }) catch unreachable; // unreachable: callers pass room for a URL
     }
 
+    fn wsUrl(r: *const Running, buffer: []u8, path: []const u8) []const u8 {
+        return std.mem.print(buffer, "ws://127.0.0.1:{d}{s}", .{ r.port, path }) catch unreachable; // unreachable: callers pass room for a URL
+    }
+
     /// Send `bytes` and read until the server ends the connection.
     fn raw(r: *const Running, gpa: std.mem.Allocator, bytes: []const u8) ![]u8 {
         const io = test_io.io();
@@ -65,6 +73,9 @@ const Running = struct {
     }
 };
 
+/// Where every test's client is: the one the tests trust.
+const near: Networks = .{ .ranges = &.{.of("127.0.0.0/8")} };
+
 /// An upstream, a proxy in front of it, and the client the proxy sends
 /// through.
 const Fixture = struct {
@@ -74,16 +85,23 @@ const Fixture = struct {
     proxy: ReverseProxy,
     upstream_url: [64]u8,
 
+    /// The three between them: which end speaks HTTP/2, from the first byte.
+    const Speaks = struct { front: bool = false, upstream: bool = false };
+
     fn start(f: *Fixture, handler: *Server.Handler, path: []const u8, options: ReverseProxy.Options) !void {
+        return f.startIn(.{}, handler, path, options);
+    }
+
+    fn startIn(f: *Fixture, speaks: Speaks, handler: *Server.Handler, path: []const u8, options: ReverseProxy.Options) !void {
         const gpa = testing.allocator;
-        f.upstream = try Running.start(gpa, .{}, handler);
+        f.upstream = try Running.start(gpa, .{ .h2c = if (speaks.upstream) .only else .off }, handler);
         errdefer f.upstream.stop();
-        f.client = .init(gpa, .{});
+        f.client = .init(gpa, .{ .http2 = if (speaks.upstream) .prior_knowledge else .off });
         errdefer f.client.deinit(test_io.io());
         var with = options;
         with.upstream = f.upstream.url(&f.upstream_url, path);
         f.proxy = try .init(gpa, &f.client, with);
-        f.front = try Running.start(gpa, .{}, &f.proxy.handler);
+        f.front = try Running.start(gpa, .{ .h2c = if (speaks.front) .only else .off }, &f.proxy.handler);
     }
 
     fn stop(f: *Fixture) void {
@@ -111,13 +129,366 @@ fn sent(gpa: std.mem.Allocator, client: *Client, io: Io, request: @import("clien
     return response.collect(gpa, io, .limited(1 << 20));
 }
 
+/// The lines of `seen` that name `field`, one after the other.
+fn linesOf(buffer: []u8, seen: []const u8, field: []const u8) []const u8 {
+    var w: Io.Writer = .fixed(buffer);
+    var lines = std.mem.splitScalar(u8, seen, '\n');
+    while (lines.next()) |line| if (std.ascii.startsWithIgnoreCase(line, field) and line.len > field.len and line[field.len] == ':') {
+        w.print("{s}|", .{line[field.len + 2 ..]}) catch unreachable; // unreachable: the tests pass room for their fields
+    };
+    return w.buffered();
+}
+
+test "who asked is said by the proxy, and by those before it only when they are trusted" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            const from: Io.net.IpAddress = try .parse("192.0.2.9", 5000);
+            const from6: Io.net.IpAddress = try .parse("2001:db8::9", 5000);
+            const upstream = try Running.start(gpa, .{}, .of(describe));
+            defer upstream.stop();
+            var client: Client = .init(gpa, .{});
+            defer client.deinit(io);
+            var url_buf: [64]u8 = undefined;
+            const url = upstream.url(&url_buf, "");
+            const claims: []const std.http.Header = &.{
+                .{ .name = "Forwarded", .value = "for=198.51.100.1" },
+                .{ .name = "X-Forwarded-For", .value = "198.51.100.1" },
+                .{ .name = "X-Forwarded-Host", .value = "first.example" },
+                .{ .name = "X-Forwarded-Proto", .value = "https" },
+                .{ .name = "X-Forwarded-Port", .value = "443" },
+            };
+            const here = "for=\"192.0.2.9:5000\";host=a.example;proto=http|";
+            const Case = struct { how: ReverseProxy.Forwarded = .both, trusted: bool = false, remote: ?Io.net.IpAddress, headers: []const std.http.Header = &.{}, forwarded: []const u8, for_: []const u8, host: []const u8, proto: []const u8, port: []const u8 = "" };
+            for ([_]Case{
+                .{ .remote = from, .forwarded = here, .for_ = "192.0.2.9|", .host = "a.example|", .proto = "http|" },
+                .{ .remote = from6, .forwarded = "for=\"[2001:db8::9]:5000\";host=a.example;proto=http|", .for_ = "2001:db8::9|", .host = "a.example|", .proto = "http|" },
+                .{ .remote = null, .forwarded = "for=unknown;host=a.example;proto=http|", .for_ = "", .host = "a.example|", .proto = "http|" },
+                .{ .remote = from, .headers = claims, .forwarded = here, .for_ = "192.0.2.9|", .host = "a.example|", .proto = "http|" },
+                .{ .remote = from, .headers = claims, .trusted = true, .forwarded = "for=198.51.100.1|" ++ here, .for_ = "198.51.100.1|192.0.2.9|", .host = "first.example|", .proto = "https|", .port = "443|" },
+                .{ .remote = from6, .headers = claims, .trusted = true, .forwarded = "for=\"[2001:db8::9]:5000\";host=a.example;proto=http|", .for_ = "2001:db8::9|", .host = "a.example|", .proto = "http|" },
+                .{ .remote = from, .headers = claims, .how = .standard, .forwarded = here, .for_ = "", .host = "", .proto = "" },
+                .{ .remote = from, .headers = claims, .how = .x_forwarded, .forwarded = "", .for_ = "192.0.2.9|", .host = "a.example|", .proto = "http|" },
+                .{ .remote = from, .headers = claims, .how = .none, .forwarded = "", .for_ = "", .host = "", .proto = "" },
+                .{ .remote = from, .headers = claims, .how = .none, .trusted = true, .forwarded = "for=198.51.100.1|", .for_ = "198.51.100.1|", .host = "first.example|", .proto = "https|", .port = "443|" },
+            }, 0..) |case, i| {
+                errdefer std.debug.print("case: {d}\n", .{i});
+                var proxy: ReverseProxy = try .init(gpa, &client, .{
+                    .upstream = url,
+                    .forwarded = case.how,
+                    .trusted = if (case.trusted) .{ .ranges = &.{.of("192.0.2.0/24")} } else .none,
+                });
+                var got = try Trial.run(gpa, io, &proxy.handler, .{ .host = "a.example", .remote = case.remote, .headers = case.headers });
+                defer got.deinit();
+                var buf: [256]u8 = undefined;
+                try testing.expectEqualStrings(case.forwarded, linesOf(&buf, got.body, "Forwarded"));
+                try testing.expectEqualStrings(case.for_, linesOf(&buf, got.body, "X-Forwarded-For"));
+                try testing.expectEqualStrings(case.host, linesOf(&buf, got.body, "X-Forwarded-Host"));
+                try testing.expectEqualStrings(case.proto, linesOf(&buf, got.body, "X-Forwarded-Proto"));
+                try testing.expectEqualStrings(case.port, linesOf(&buf, got.body, "X-Forwarded-Port"));
+            }
+        }
+    }.inSim, .{});
+}
+
+/// Changes answers as `mode` says.
+const Changing = struct {
+    answered: ReverseProxy.Answered = .{ .answeredFn = change },
+    mode: enum { fields, no_body, interim, fails, no_memory },
+
+    fn change(a: *const ReverseProxy.Answered, _: Io, request: *const Request, answer: *ReverseProxy.Answer) anyerror!void {
+        const c: *const Changing = @fieldParentPtr("answered", a);
+        switch (c.mode) {
+            .fields => {
+                answer.status = .accepted;
+                try answer.headers.append(answer.arena, .{ .name = "X-Path", .value = try std.mem.concat(answer.arena, u8, &.{ "was ", request.path }) });
+            },
+            .no_body => answer.status = .no_content,
+            .interim => answer.status = .early_hints,
+            .fails => return error.Unexpected,
+            .no_memory => return error.OutOfMemory,
+        }
+    }
+};
+
+test "a hook changes an answer's status and fields before they go back, and its failure is a 500" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            var f: Fixture = undefined;
+            var hook: Changing = .{ .mode = .fields };
+            try f.start(.of(hello), "", .{ .upstream = undefined, .answered = &hook.answered });
+            defer f.stop();
+            for ([_]struct { @FieldType(Changing, "mode"), std.http.Status, []const u8 }{
+                .{ .fields, .accepted, "hello" },
+                .{ .no_body, .no_content, "" },
+                .{ .interim, .internal_server_error, "" },
+                .{ .fails, .internal_server_error, "" },
+                .{ .no_memory, .internal_server_error, "" },
+            }) |case| {
+                hook.mode = case[0];
+                errdefer std.debug.print("mode: {t}\n", .{case[0]});
+                var got = try Trial.run(gpa, io, &f.proxy.handler, .{ .target = "/p" });
+                defer got.deinit();
+                try expect.equal(case[1], got.status);
+                if (case[0] == .fields) try testing.expectEqualStrings("was /p", got.headers.get("x-path").?);
+                if (case[0] == .fields or case[0] == .no_body) try testing.expectEqualStrings(case[2], got.body);
+            }
+        }
+    }.inSim, .{});
+}
+
+/// Answers for the upstream, and says why it had to.
+const Standing = struct {
+    failed: ReverseProxy.Failed = .{ .failedFn = stand },
+    fails: bool = false,
+
+    fn stand(h: *const ReverseProxy.Failed, io: Io, _: *const Request, response: *Response, failure: ReverseProxy.Failure) anyerror!void {
+        const s: *const Standing = @fieldParentPtr("failed", h);
+        if (s.fails) return error.Unexpected;
+        var buf: [64]u8 = undefined;
+        try response.send(io, try std.mem.print(&buf, "{t} {t}", .{ failure.status, failure.err }));
+    }
+};
+
+/// A switch nobody asked for.
+fn switched(io: Io, _: *Request, response: *Response) anyerror!void {
+    response.status = .switching_protocols;
+    try response.header("Connection", "Upgrade");
+    try response.header("Upgrade", "echo");
+    _ = try response.hijack(io);
+}
+
+/// Answers once the request's time, or a second, is over.
+fn tardy(io: Io, _: *Request, response: *Response) anyerror!void {
+    try io.sleep(.fromSeconds(1), .awake);
+    try response.send(io, "late");
+}
+
+/// Gives each request `time` of its own before the proxy has it.
+const Hurried = struct {
+    handler: Server.Handler = .{ .handleFn = handle },
+    next: *Server.Handler,
+    time: Io.Duration,
+
+    fn handle(h: *Server.Handler, io: Io, request: *Request, response: *Response) anyerror!void {
+        const s: *Hurried = @fieldParentPtr("handler", h);
+        request.limit(io, s.time);
+        return s.next.handleFn(s.next, io, request, response);
+    }
+};
+
+test "a hook answers for an upstream that could not, told why" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            const gone = try Running.start(gpa, .{}, .of(hello));
+            var gone_buf: [64]u8 = undefined;
+            const gone_url = gone.url(&gone_buf, "");
+            gone.stop();
+            var hook: Standing = .{};
+            for ([_]struct { *Server.Handler, bool, []const u8 }{
+                .{ .of(hello), true, "bad_gateway ConnectionRefused" },
+                .{ .of(switched), false, "bad_gateway InvalidAnswer" },
+                .{ .of(tardy), false, "gateway_timeout TimedOut" },
+            }) |case| {
+                errdefer std.debug.print("wanted: {s}\n", .{case[2]});
+                var f: Fixture = undefined;
+                try f.start(case[0], "", .{ .upstream = undefined, .failed = &hook.failed });
+                defer f.stop();
+                var proxy = f.proxy;
+                if (case[1]) proxy = try .init(gpa, &f.client, .{ .upstream = gone_url, .failed = &hook.failed });
+                // The request's own time is the upstream's too, and its answer has more.
+                var hurried: Hurried = .{ .next = &proxy.handler, .time = .fromMilliseconds(100) };
+                hook.fails = false;
+                {
+                    var got = try Trial.run(gpa, io, &hurried.handler, .{});
+                    defer got.deinit();
+                    try testing.expect(std.mem.startsWith(u8, got.body, case[2][0..std.mem.findScalar(u8, case[2], ' ').?]));
+                    if (!case[1]) try testing.expectEqualStrings(case[2], got.body);
+                }
+                hook.fails = true;
+                var got = try Trial.run(gpa, io, &hurried.handler, .{});
+                defer got.deinit();
+                try expect.equal(std.http.Status.internal_server_error, got.status);
+            }
+        }
+    }.inSim, .{});
+}
+
+/// Answers with the request's body, then its trailer as the answer's.
+fn trailing(io: Io, request: *Request, response: *Response) anyerror!void {
+    const body = try request.collect(testing.allocator, io, .limited(1 << 20));
+    defer testing.allocator.free(body);
+    const w = try response.writer(io);
+    try w.writeAll(body);
+    try response.flush(io);
+    if (request.trailers()) |t| for (t.fields) |f| try response.trailer(f.name, f.value);
+    try response.end(io);
+}
+
+test "a request's trailer goes upstream after its body and the answer's comes back, in either version on either side" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            for ([_]Fixture.Speaks{ .{}, .{ .front = true }, .{ .upstream = true }, .{ .front = true, .upstream = true } }) |speaks| {
+                errdefer std.debug.print("HTTP/2 in front: {}, upstream: {}\n", .{ speaks.front, speaks.upstream });
+                var f: Fixture = undefined;
+                try f.startIn(speaks, .of(trailing), "", .{ .upstream = undefined });
+                defer f.stop();
+                var client: Client = .init(gpa, .{ .http2 = if (speaks.front) .prior_knowledge else .off });
+                defer client.deinit(io);
+                var buf: [64]u8 = undefined;
+                var response = try client.send(io, .{
+                    .method = .post,
+                    .url = f.front.url(&buf, "/"),
+                    .body = .{ .bytes = "the body" },
+                    .trailers = .{ .fields = &.{ .{ .name = "X-Sum", .value = "8" }, .{ .name = "X-Forwarded-For", .value = "10.0.0.1" }, .{ .name = "Forwarded", .value = "for=10.0.0.1" } } },
+                });
+                defer response.deinit(io);
+                const body = try response.collect(gpa, io, .limited(64));
+                defer gpa.free(body);
+                try testing.expectEqualStrings("the body", body);
+                const back = response.trailers().?;
+                try testing.expectEqualStrings("8", back.get("x-sum").?);
+                // Who asked is not for a trailer to say.
+                try expect.equal(@as(usize, 1), back.count());
+            }
+        }
+    }.inSim, .{});
+}
+
+fn hinting(io: Io, _: *Request, response: *Response) anyerror!void {
+    try response.interim(io, .early_hints, &.{ .{ .name = "Link", .value = "</a.css>" }, .{ .name = "Keep-Alive", .value = "timeout=1" } });
+    try response.send(io, "done");
+}
+
+/// Keeps the early answers it hears as `status link|`, and whether a field of
+/// the hop's own came with one.
+const Heard = struct {
+    interim: @import("client/Request.zig").Interim = .{ .headFn = head },
+    text: [64]u8 = undefined,
+    len: usize = 0,
+    hop: bool = false,
+
+    fn head(i: *@import("client/Request.zig").Interim, _: Io, status: std.http.Status, headers: *const @import("uplink.wire").fields.Headers) void {
+        const h: *Heard = @fieldParentPtr("interim", i);
+        h.hop = h.hop or headers.get("keep-alive") != null;
+        h.len += (std.mem.print(h.text[h.len..], "{d} {s}|", .{ @backingInt(status), headers.get("link") orelse "-" }) catch unreachable).len; // unreachable: the test's one fits
+    }
+};
+
+test "an answer before the answer passes through, without its connection's fields" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            for ([_]Fixture.Speaks{ .{}, .{ .front = true }, .{ .upstream = true } }) |speaks| {
+                errdefer std.debug.print("HTTP/2 in front: {}, upstream: {}\n", .{ speaks.front, speaks.upstream });
+                var f: Fixture = undefined;
+                try f.startIn(speaks, .of(hinting), "", .{ .upstream = undefined });
+                defer f.stop();
+                var client: Client = .init(gpa, .{ .http2 = if (speaks.front) .prior_knowledge else .off });
+                defer client.deinit(io);
+                var buf: [64]u8 = undefined;
+                var heard: Heard = .{};
+                var response = try client.send(io, .{ .url = f.front.url(&buf, "/"), .interim = &heard.interim });
+                defer response.deinit(io);
+                try expect.equal(std.http.Status.ok, response.status);
+                try testing.expectEqualStrings("103 </a.css>|", heard.text[0..heard.len]);
+                try testing.expect(!heard.hop);
+            }
+        }
+    }.inSim, .{});
+}
+
+/// A WebSocket that sends each message back, or refuses one at `/no`.
+fn echoing(io: Io, request: *Request, response: *Response) anyerror!void {
+    if (std.mem.eql(u8, request.path, "/no")) {
+        response.status = .forbidden;
+        return response.send(io, "no");
+    }
+    var accepted: ws.Accepted = undefined;
+    ws.accept(&accepted, testing.allocator, io, request, response, .{ .protocols = &.{"echo"} }) catch return;
+    defer accepted.deinit(io);
+    while (try accepted.conn.readMessage(testing.allocator, io, .limited(64))) |message| {
+        defer testing.allocator.free(message.bytes);
+        try accepted.conn.send(io, message.kind, message.bytes);
+    }
+}
+
+test "a WebSocket passes through whichever version each side speaks, and so does its refusal" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            for ([_]Fixture.Speaks{ .{}, .{ .front = true }, .{ .upstream = true }, .{ .front = true, .upstream = true } }) |speaks| {
+                errdefer std.debug.print("HTTP/2 in front: {}, upstream: {}\n", .{ speaks.front, speaks.upstream });
+                var f: Fixture = undefined;
+                try f.startIn(speaks, .of(echoing), "", .{ .upstream = undefined });
+                defer f.stop();
+                var client: Client = .init(gpa, .{ .http2 = if (speaks.front) .prior_knowledge else .off });
+                defer client.deinit(io);
+                var buf: [64]u8 = undefined;
+                {
+                    var opened: ws.Opened = undefined;
+                    try ws.connect(&opened, &client, gpa, io, f.front.wsUrl(&buf, "/chat"), .{ .protocols = &.{"echo"} });
+                    defer opened.deinit(io);
+                    try testing.expectEqualStrings("echo", opened.protocol.?);
+                    for ([_][]const u8{ "one", "two" }) |text| {
+                        try opened.conn.send(io, .text, text);
+                        const back = (try opened.conn.readMessage(gpa, io, .limited(64))).?;
+                        defer gpa.free(back.bytes);
+                        try testing.expectEqualStrings(text, back.bytes);
+                    }
+                }
+                var refused: ws.Opened = undefined;
+                try expect.failure(error.HandshakeRefused, ws.connect(&refused, &client, gpa, io, f.front.wsUrl(&buf, "/no"), .{}));
+            }
+        }
+    }.inSim, .{});
+}
+
+/// Answers an `Upgrade` with what is no proof of its key.
+fn unproven(io: Io, _: *Request, response: *Response) anyerror!void {
+    response.status = .switching_protocols;
+    try response.header("Connection", "Upgrade");
+    try response.header("Upgrade", "websocket");
+    try response.header("Sec-WebSocket-Accept", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+    _ = try response.hijack(io);
+}
+
+test "a WebSocket over HTTP/2 whose upstream proves no key, or only answers 200, is refused with a 502" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            for ([_]*Server.Handler{ .of(unproven), .of(hello) }) |upstream| {
+                var f: Fixture = undefined;
+                try f.startIn(.{ .front = true }, upstream, "", .{ .upstream = undefined });
+                defer f.stop();
+                var client: Client = .init(gpa, .{ .http2 = .prior_knowledge });
+                defer client.deinit(io);
+                var buf: [64]u8 = undefined;
+                var response = try client.send(io, .{ .method = .connect, .protocol = "websocket", .url = f.front.url(&buf, "/"), .headers = &.{.{ .name = "Sec-WebSocket-Version", .value = "13" }} });
+                defer response.deinit(io);
+                try expect.equal(std.http.Status.bad_gateway, response.status);
+            }
+        }
+    }.inSim, .{});
+}
+
 test "a request goes upstream under the upstream's path, its connection's fields left behind and Forwarded added" {
     try test_io.simulated(struct {
         fn inSim() !void {
             const gpa = testing.allocator;
             const io = test_io.io();
             var f: Fixture = undefined;
-            try f.start(.of(describe), "/base/?key=1", .{ .upstream = undefined });
+            try f.start(.of(describe), "/base/?key=1", .{ .upstream = undefined, .trusted = near });
             defer f.stop();
             var client: Client = .init(gpa, .{ .decompress = false });
             defer client.deinit(io);
@@ -501,6 +872,33 @@ test "an upstream that cannot be reached is a 502, and one out of time a 504" {
             var gone = try client.send(io, .{ .url = front.url(&buf, "/") });
             defer gone.deinit(io);
             try expect.equal(std.http.Status.bad_gateway, gone.status);
+        }
+    }.inSim, .{});
+}
+
+/// Says who it is, promises more than it sends, and ends.
+fn cutOff(io: Io, _: *Request, response: *Response) anyerror!void {
+    try response.header("X-From", "upstream");
+    try response.setLength(10);
+    try (try response.writer(io)).writeAll("four");
+}
+
+test "an answer for an upstream that failed has what a handler around the proxy said, and nothing of the upstream's" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            for ([_]*Server.Handler{ .of(switched), .of(cutOff) }) |handler| {
+                var f: Fixture = undefined;
+                try f.start(handler, "", .{ .upstream = undefined });
+                defer f.stop();
+                var cors: Cors = try .init(&f.proxy.handler, .{ .origins = .{ .list = &.{"https://app.example"} } });
+                var got = try Trial.run(gpa, io, &cors.handling, .{ .headers = &.{.{ .name = "Origin", .value = "https://app.example" }} });
+                defer got.deinit();
+                try expect.equal(std.http.Status.bad_gateway, got.status);
+                try testing.expectEqualStrings("https://app.example", got.headers.get("access-control-allow-origin").?);
+                try expect.equal(null, got.headers.get("x-from"));
+            }
         }
     }.inSim, .{});
 }

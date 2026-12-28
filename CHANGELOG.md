@@ -11,9 +11,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `tls.ServerOptions.credentials` is a union (`tls.ServerOptions.Credentials`), as a server's certificates may now change while it runs. Migration: write `.credentials = .{ .fixed = list }` for `.credentials = list`.
 - `Request.Body` (`client.Request.Body`) has `source`. Migration: a `switch` that names each kind of body needs a case for it.
 - `ReverseProxy.InitError` has `ClientAddsFields`: a client with `Options.headers` or `Options.auth` is refused, as one with a `User-Agent` is. Migration: a `switch` that names each error of `ReverseProxy.init` needs a case for it.
+- `ReverseProxy` passes on what a request's `Forwarded` and `X-Forwarded-` fields say only when it came from one of `ReverseProxy.Options.trusted`, and drops them from anyone else. Migration: name the proxies in front of this one, `.trusted = .{ .ranges = &.{.of("10.0.0.0/8")} }`.
+- `ReverseProxy` tells the upstream who asked in `X-Forwarded-For`, `X-Forwarded-Host` and `X-Forwarded-Proto` too. Migration: `.forwarded = .standard` sends `Forwarded` alone.
+- A `ReverseProxy.Rewrite` does not see the `Connection`, `Upgrade` and `Sec-WebSocket-Key` of a request that switches protocols, which are written after it, and `ReverseProxy.Error` has `AnsweredHookFailed` and `FailedHookFailed`. Migration: a `switch` that names each error of `ReverseProxy.forward` needs a case for both.
 
 ### Added
 
+- `ReverseProxy` sends a request's trailer and a WebSocket's extended `CONNECT` on, the WebSocket as an `Upgrade` to an upstream that speaks HTTP/1.1 and the other way round, and passes 1xx answers back. `ReverseProxy.Options.answered` (`Answered`, `Answer`) changes an answer's status and fields before they go back; `ReverseProxy.Options.failed` (`Failed`, `Failure`) answers for an upstream that could not.
+- `ReverseProxy.Options.forwarded` (`Forwarded`) says which fields tell the upstream who asked: `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host` and `X-Forwarded-Proto`, both kinds by default.
+- `net.Networks`, addresses and ranges whose word is believed (`net.Networks.Range`).
 - `server.Response.interim` sends a 1xx answer before the response, `103 Early Hints` for one, and `client.Request.interim` hears those a server sends (`client.Request.Interim`), by HTTP/1.1 and HTTP/2.
 - `client.Request.trailers` are sent after a request's body, by HTTP/1.1 and HTTP/2: fields known by name before it (`Trailers.fields`), their values read when it has gone, or asked for then (`Trailers.after`). `wire.h1.ChunkedWriter.endWith` writes them after a chunked body.
 - `client.Request.Body.source` is a body that is opened again each time the request is sent (`client.Request.Source`), so a redirect, a retry or a challenge can send it a second time; `FileBody` is a file's.

@@ -392,13 +392,16 @@ allow it, and by HTTP/1.1's `Upgrade` otherwise.
 **Reverse proxy.** `ReverseProxy` is a server handler that sends each
 request on to an upstream through a `Client` and answers with what came
 back, as Go's `httputil.ReverseProxy` does. A connection's own fields stay
-behind both ways, `Forwarded` gains the proxy's element, and bodies stream
-through as they came, coded or not, with their length and trailer. No
-redirect is followed and no status tried again. An upstream that cannot be
-reached is a 502, one out of time a 504, and a cancel ends the request with
-no answer. An upgrade passes through: the upstream's 101, then each side's
-bytes to the other. One upstream URL is the common case; a `Rewrite`
-changes where each request goes and what it carries.
+behind both ways, `Forwarded` and the `X-Forwarded-` fields say who asked,
+and bodies stream through as they came, coded or not, with their length and
+trailer. What a request itself says in those fields is passed on only from
+the proxies `Options.trusted` names. No redirect is followed and no status
+tried again. An upstream that cannot be reached is a 502, one out of time a
+504, and a cancel ends the request with no answer. 1xx answers pass back, and
+so does a switch of protocols, a WebSocket in whichever version each side
+speaks. One upstream URL is the common case; a `Rewrite` changes where each
+request goes and what it carries, an `Answered` what comes back, and a
+`Failed` answers for an upstream that could not.
 
 ```zig
 var through: uplink.Client = .init(gpa, .{});

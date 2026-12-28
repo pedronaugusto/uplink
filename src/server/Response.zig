@@ -621,10 +621,46 @@ pub fn release(r: *Response, io: Io) void {
 /// Private: forget everything set, for an answer the server writes in its
 /// place (a 500 after a handler failed before its head went out).
 pub fn reset(r: *Response, io: Io) void {
+    r.resetTo(io, .{});
+}
+
+/// Private: how far a response's fields had come (`mark`), and what the
+/// server read in them.
+pub const Mark = struct {
+    fields_len: usize = 0,
+    has_date: bool = false,
+    has_content_encoding: bool = false,
+    has_vary: bool = false,
+    compressible: bool = false,
+};
+
+/// Private: where `resetTo` comes back to.
+pub fn mark(r: *const Response) Mark {
+    return .{
+        .fields_len = r.fields_len,
+        .has_date = r.has_date,
+        .has_content_encoding = r.has_content_encoding,
+        .has_vary = r.has_vary,
+        .compressible = r.compressible,
+    };
+}
+
+/// Private: forget everything set since `to` was marked, the status and the
+/// body's beginning too: a handler's fields stay when one inside it fails.
+pub fn resetTo(r: *Response, io: Io, to: Mark) void {
     aegis.assert.invariant(r.state.current() == .open, "r.state.current() == .open");
+    // Fields are only ever added after those before them.
+    const fields_buffer = r.fields_buffer;
+    r.fields_buffer = &.{};
     r.release(io);
     const kept = r.*;
     r.* = .{
+        .fields_buffer = fields_buffer,
+        .fields_len = to.fields_len,
+        .has_date = to.has_date,
+        .has_content_encoding = to.has_content_encoding,
+        .has_vary = to.has_vary,
+        .compressible = to.compressible,
         .socket = kept.socket,
         .head_only = kept.head_only,
         .http1_0 = kept.http1_0,

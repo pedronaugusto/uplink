@@ -2,11 +2,13 @@
 //! upstream through a `Client` and writes back what came, the bytes as they
 //! came both ways. Go's `httputil.ReverseProxy` is the model.
 //!
-//! The fields that belong to one connection stay on it, `Forwarded` says
-//! who asked (RFC 7239), no redirect is followed and no status tried
-//! again, and a body streams through without being decoded or gathered.
-//! An upstream that cannot be reached is a 502, one that runs out of time
-//! a 504. Neither `Client` nor `Server` knows a proxy exists.
+//! The fields that belong to one connection stay on it, `Forwarded` (RFC
+//! 7239) and the `X-Forwarded-` fields say who asked, no redirect is
+//! followed and no status tried again, and a body streams through without
+//! being decoded or gathered, its trailer after it. A 1xx answer goes back
+//! as it comes, and a WebSocket goes on in whichever version each side
+//! speaks. An upstream that cannot be reached is a 502, one that runs out of
+//! time a 504. Neither `Client` nor `Server` knows a proxy exists.
 //!
 //! A proxy must not move once a server holds its `handler`.
 
@@ -16,12 +18,15 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const wire = @import("uplink.wire");
 const fields = wire.fields;
+const span = @import("span.zig");
+const Networks = @import("net/Networks.zig");
 const Url = wire.url.Url;
 const Scratch = @import("transport/Scratch.zig");
 const Client = @import("client/Client.zig");
 const ClientRequest = @import("client/Request.zig");
 const ClientResponse = @import("client/Response.zig");
 const ClientUpgraded = @import("client/Upgraded.zig");
+const Run = @import("client/Run.zig");
 const Handler = @import("server/Handler.zig");
 const Request = @import("server/Request.zig");
 const Response = @import("server/Response.zig");
@@ -47,10 +52,34 @@ pub const Options = struct {
     /// Changes each request's outbound URL and fields; null sends them as
     /// the proxy made them.
     rewrite: ?*const Rewrite = null,
+    /// Changes each answer's status and fields before they go back; null
+    /// sends the upstream's own.
+    answered: ?*const Answered = null,
+    /// Writes the answer to a request the upstream could not answer; null
+    /// sends the failure's status alone.
+    failed: ?*const Failed = null,
+    /// How the upstream is told who asked.
+    forwarded: Forwarded = .both,
+    /// The proxies in front of this one: what `Forwarded` and the
+    /// `X-Forwarded-` fields of a request from there say is passed on, this
+    /// hop added. From anyone else those fields are dropped.
+    trusted: Networks = .none,
     /// Each request's time upstream: connecting, the head, each read of
-    /// the body. Past it, a 504, or the connection ended when the head has
-    /// gone out.
+    /// the body. Past it, or past the request's own (`Request.deadline`), a
+    /// 504, or the connection ended when the head has gone out.
     timeout: Io.Timeout = .none,
+};
+
+/// Which fields say who asked: the client's address, the host it asked for
+/// and whether over TLS.
+pub const Forwarded = enum {
+    both,
+    /// `Forwarded` alone (RFC 7239).
+    standard,
+    /// `X-Forwarded-For`, `X-Forwarded-Host` and `X-Forwarded-Proto` alone.
+    x_forwarded,
+    /// Neither: the upstream sees the proxy ask.
+    none,
 };
 
 /// A request on its way upstream, for a `Rewrite` to change.
@@ -58,7 +87,8 @@ pub const Outbound = struct {
     /// Where it goes: the upstream with the request's path and query.
     url: []const u8,
     /// What it carries: the request's fields, those of its connection left
-    /// out, then the proxy's `Forwarded`.
+    /// out, then who asked. The fields of a switch of protocols are added
+    /// after the rewrite, in the version the upstream speaks.
     headers: std.ArrayList(std.http.Header),
     /// Where a rewrite makes what it sets: freed when the request is done.
     arena: Allocator,
@@ -74,6 +104,48 @@ pub const Rewrite = struct {
     pub fn rewrite(r: *const Rewrite, io: Io, request: *const Request, out: *Outbound) anyerror!void {
         return r.rewriteFn(r, io, request, out);
     }
+};
+
+/// An upstream's answer on its way back, for an `Answered` to change.
+pub const Answer = struct {
+    /// No 1xx. One that has no body (204, 304) drops what the upstream sent.
+    status: std.http.Status,
+    /// The upstream's fields, those of its connection and the body's length
+    /// left out.
+    headers: std.ArrayList(std.http.Header),
+    /// Where a hook makes what it sets: freed when the request is done.
+    arena: Allocator,
+};
+
+/// The hook that sees each answer before its head goes back, but for one that
+/// switches protocols: a field of the type that decides, found from here by
+/// `@fieldParentPtr`. What it sets must live until the handler returns. An
+/// error answers the request with a 500.
+pub const Answered = struct {
+    answeredFn: *const fn (a: *const Answered, io: Io, request: *const Request, answer: *Answer) anyerror!void,
+};
+
+/// Why the upstream did not answer.
+pub const Failure = struct {
+    /// What the proxy answers by itself, and the response's status when the
+    /// hook is called: a 504 for a time that ran out, else a 502.
+    status: std.http.Status,
+    err: Cause,
+
+    pub const Cause = Client.SendError || ClientResponse.ReadError || error{
+        /// An answer the proxy cannot pass on: a field or a length that is
+        /// none, or a switch to a protocol nobody asked for.
+        InvalidAnswer,
+    };
+};
+
+/// The hook that answers for an upstream that could not: a page of one's own,
+/// or what another place has. A field of the type that knows, found from here
+/// by `@fieldParentPtr`. The response has the fields that handlers around the
+/// proxy set and no others, and one the hook leaves unsent goes out as it
+/// stands. An error answers with a 500.
+pub const Failed = struct {
+    failedFn: *const fn (f: *const Failed, io: Io, request: *const Request, response: *Response, failure: Failure) anyerror!void,
 };
 
 /// Why a proxy was not made.
@@ -122,8 +194,13 @@ pub const Error = error{
     /// The request's body could not be read.
     BodyFailed,
     /// The rewrite hook failed with an error of its own: answered with a
-    /// 500. Its `Canceled` and `OutOfMemory` keep their names.
+    /// 500. Its `Canceled` and `OutOfMemory` keep their names, as the other
+    /// hooks' do.
     RewriteFailed,
+    /// The `Answered` hook failed, or gave a status that is no answer's.
+    AnsweredHookFailed,
+    /// The `Failed` hook failed.
+    FailedHookFailed,
     /// No task could be had beside this one to carry a switched
     /// exchange's two directions: answered with a 500.
     ConcurrencyUnavailable,
@@ -137,84 +214,391 @@ fn handle(h: *Handler, io: Io, request: *Request, response: *Response) anyerror!
 
 /// Send `request` upstream and answer it with what came back.
 pub fn forward(p: *const ReverseProxy, io: Io, request: *Request, response: *Response) Error!void {
-    if (request.method.eql(.connect)) return answer(io, response, .not_implemented);
+    const asked: ?Switch = .of(request);
+    if (request.method.eql(.connect) and asked == null) return answer(io, response, .not_implemented);
     // A transfer coding is this hop's alone, and its bytes would go on with
     // nothing to say what they are.
     if (transferCoded(&request.headers)) return answer(io, response, .not_implemented);
     var scratch: Scratch = undefined;
     try scratch.init(io, &p.client.shared.context.buffers, .small, p.gpa);
     defer scratch.deinit(io);
-    const arena = scratch.allocator();
-    var out: Outbound = .{ .url = try p.join(arena, request), .headers = .empty, .arena = arena };
-    try outboundFields(arena, request, &out.headers);
-    if (p.options.rewrite) |r| r.rewrite(io, request, &out) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.RewriteFailed,
-    };
-    const length = request.length();
-    const body: ClientRequest.Body = if (length == 0 or (length == null and request.bodyComplete()))
-        .none
-    else
-        .{ .reader = .{ .reader = request.rawReader(io), .length = length } };
-    var upstream = p.client.send(io, .{
-        .method = request.method,
-        .url = out.url,
-        .headers = out.headers.items,
-        .body = body,
-        .timeout = p.options.timeout,
-        .redirects = .none,
-        .retries = .none,
-        .expect_continue = request.headers.hasToken("expect", "100-continue") and body != .none,
-    }) catch |err| return failedUpstream(io, request, response, err);
-    defer upstream.deinit(io);
-    if (upstream.status == .switching_protocols) return switchWith(io, request, response, &upstream);
-    return answerWith(io, response, &upstream);
+    var x: Exchange = .{ .proxy = p, .request = request, .response = response, .arena = scratch.allocator(), .asked = asked, .before = response.mark() };
+    return x.run(io);
 }
 
-/// After the upstream's 101: the same 101 to the client, then each
-/// connection's bytes to the other until either ends.
-fn switchWith(io: Io, request: *Request, response: *Response, upstream: *ClientResponse) Error!void {
-    const asked = upgradeAsked(request) orelse return answer(io, response, .bad_gateway);
-    const switched = std.mem.trim(u8, upstream.headers.get("upgrade") orelse "", " \t");
-    // Switched to a protocol nobody asked for.
-    if (!std.ascii.eqlIgnoreCase(switched, asked)) return answer(io, response, .bad_gateway);
-    response.status = .switching_protocols;
-    const h = &upstream.headers;
-    for (h.fields) |f| {
-        if (hopByHop(h, f.name) or std.ascii.eqlIgnoreCase(f.name, "content-length")) continue;
-        response.header(f.name, f.value) catch |err| switch (err) {
+/// A switch of protocols a request asks for.
+const Switch = struct {
+    protocol: []const u8,
+    /// The request's own form, and so its answer's: an extended `CONNECT` on
+    /// a stream (RFC 8441), or an `Upgrade` of its connection.
+    form: Form,
+    /// A WebSocket's key, of a request by `Upgrade` that is a handshake.
+    key: ?[]const u8,
+
+    const Form = enum { connect, upgrade };
+
+    /// The protocol an HTTP/1.1 request asks its connection to switch to,
+    /// but `h2c`, which is the hop's own, or an HTTP/2 one its stream.
+    fn of(request: *const Request) ?Switch {
+        const h = &request.headers;
+        if (request.version == .h2) {
+            if (!request.method.eql(.connect)) return null;
+            return .{ .protocol = request.protocol orelse return null, .form = .connect, .key = null };
+        }
+        if (request.version != .http1_1 or !h.hasToken("connection", "upgrade")) return null;
+        const protocol = std.mem.trim(u8, h.get("upgrade") orelse return null, " \t");
+        if (protocol.len == 0 or std.ascii.eqlIgnoreCase(protocol, "h2c")) return null;
+        const key = h.get("sec-websocket-key") orelse "";
+        const handshake = std.ascii.eqlIgnoreCase(protocol, "websocket") and request.method.eql(.get) and wire.ws.validKey(key);
+        return .{ .protocol = protocol, .form = .upgrade, .key = if (handshake) key else null };
+    }
+
+    /// Whether it may go on in the form `to`: in its own always, and a
+    /// WebSocket, whose handshake both have, in either.
+    fn goesAs(s: Switch, to: Form) bool {
+        return s.form == to or s.key != null or (s.form == .connect and std.ascii.eqlIgnoreCase(s.protocol, "websocket"));
+    }
+};
+
+/// One request on its way through.
+const Exchange = struct {
+    proxy: *const ReverseProxy,
+    request: *Request,
+    response: *Response,
+    arena: Allocator,
+    asked: ?Switch,
+    /// The form the switch went upstream in, and the key an `Upgrade` went
+    /// with that the client did not send.
+    went: Switch.Form = .upgrade,
+    key: [24]u8 = undefined,
+    interim: ClientRequest.Interim = .{ .headFn = passInterim },
+    trailers: ClientRequest.Trailers.After = .{ .fieldsFn = passTrailers },
+    /// The request's trailer had no room: the exchange fails.
+    trailers_lost: bool = false,
+    /// The response before anything of the upstream's: with the fields of the
+    /// handlers around this one.
+    before: Response.Mark,
+
+    fn run(x: *Exchange, io: Io) Error!void {
+        const p = x.proxy;
+        const request = x.request;
+        var out: Outbound = .{ .url = try p.join(x.arena, request), .headers = .empty, .arena = x.arena };
+        try x.outboundFields(&out.headers);
+        if (p.options.rewrite) |r| r.rewrite(io, request, &out) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
             error.OutOfMemory => return error.OutOfMemory,
-            else => return answerReset(io, response, .bad_gateway),
+            else => return error.RewriteFailed,
+        };
+        var upstream = x.send(io, &out) catch |err| return x.failedUpstream(io, err);
+        defer upstream.deinit(io);
+        if (x.trailers_lost) return error.OutOfMemory;
+        const code = @backingInt(upstream.status);
+        if (x.asked) |asked| {
+            if (if (x.went == .connect) code / 100 == 2 else code == 101) return x.switchWith(io, asked, &upstream);
+            // A 2xx to a `CONNECT` would open the stream for good.
+            if (asked.form == .connect and code / 100 == 2) return x.fail(io, error.InvalidAnswer);
+        }
+        // Switched to a protocol nobody asked for.
+        if (code == 101) return x.fail(io, error.InvalidAnswer);
+        return x.answerWith(io, &upstream);
+    }
+
+    /// Send the request on, a switch first as an extended `CONNECT` where it
+    /// may be one, then as an `Upgrade`: an upstream that takes none has been
+    /// sent nothing.
+    fn send(x: *Exchange, io: Io, out: *Outbound) Client.SendError!ClientResponse {
+        const asked = x.asked orelse return x.sendAs(io, out, null);
+        const either = asked.goesAs(.upgrade);
+        if (asked.goesAs(.connect) and (!either or x.proxy.client.shared.options.http2 != .off)) {
+            return x.sendAs(io, out, .connect) catch |err| {
+                if (err == error.ExtendedConnectUnsupported and either) return x.sendAs(io, out, .upgrade);
+                return err;
+            };
+        }
+        return x.sendAs(io, out, .upgrade);
+    }
+
+    fn sendAs(x: *Exchange, io: Io, out: *Outbound, form: ?Switch.Form) Client.SendError!ClientResponse {
+        const p = x.proxy;
+        const request = x.request;
+        const length = request.length();
+        const body: ClientRequest.Body = if (form == .connect or request.method.eql(.connect) or length == 0 or (length == null and request.bodyComplete()))
+            .none
+        else
+            .{ .reader = .{ .reader = request.rawReader(io), .length = length } };
+        if (form) |to| x.went = to;
+        // A trailer can follow a body of no declared length, and one that
+        // was announced.
+        const trailed = body != .none and (length == null or request.headers.get("trailer") != null);
+        return p.client.send(io, .{
+            .method = if (form == null) request.method else switch (x.went) {
+                .connect => .connect,
+                .upgrade => if (x.asked.?.form == .connect) .get else request.method,
+            },
+            .url = out.url,
+            .headers = if (form == null) out.headers.items else try x.switchFields(io, out.headers.items),
+            .protocol = if (form == .connect) x.asked.?.protocol else null,
+            .body = body,
+            .trailers = if (trailed) .{ .after = &x.trailers } else .none,
+            .interim = &x.interim,
+            .timeout = x.timeout(io),
+            .redirects = .none,
+            .retries = .none,
+            .expect_continue = request.headers.hasToken("expect", "100-continue") and body != .none,
+        });
+    }
+
+    /// The nearer of the proxy's time and the request's own.
+    fn timeout(x: *const Exchange, io: Io) Io.Timeout {
+        const own = span.ending(io, x.request.deadline()) orelse return x.proxy.options.timeout;
+        const given = span.ending(io, x.proxy.options.timeout) orelse return x.request.deadline();
+        return .{ .deadline = .{ .raw = if (span.before(own, given)) own else given, .clock = .awake } };
+    }
+
+    /// `sent`, with the fields that ask for the switch in the form it goes in.
+    fn switchFields(x: *Exchange, io: Io, sent: []const std.http.Header) error{OutOfMemory}![]const std.http.Header {
+        if (x.went == .connect) return sent;
+        const asked = x.asked.?;
+        var all: std.ArrayList(std.http.Header) = try .initCapacity(x.arena, sent.len + 3);
+        all.appendSliceAssumeCapacity(sent);
+        all.appendAssumeCapacity(.{ .name = "Connection", .value = "Upgrade" });
+        all.appendAssumeCapacity(.{ .name = "Upgrade", .value = asked.protocol });
+        if (asked.form == .connect) {
+            var random: [16]u8 = undefined;
+            io.random(&random);
+            x.key = wire.ws.keyOf(random);
+            all.appendAssumeCapacity(.{ .name = "Sec-WebSocket-Key", .value = &x.key });
+        } else if (asked.key) |key| all.appendAssumeCapacity(.{ .name = "Sec-WebSocket-Key", .value = key });
+        return all.items;
+    }
+
+    /// A 1xx answer of the upstream's, to the client.
+    fn passInterim(i: *ClientRequest.Interim, io: Io, status: std.http.Status, headers: *const fields.Headers) void {
+        const x: *Exchange = @fieldParentPtr("interim", i);
+        // Room of the call's own: an upstream may send any number of these.
+        var passed: [64]std.http.Header = undefined;
+        var n: usize = 0;
+        for (headers.fields) |f| if (!staysUpstream(headers, f.name)) {
+            // A hint with more fields is not passed on: any may be left out.
+            if (n == passed.len) return;
+            passed[n] = .{ .name = f.name, .value = f.value };
+            n += 1;
+        };
+        x.response.interim(io, status, passed[0..n]) catch |err| switch (err) {
+            // Met again where the exchange waits next.
+            error.Canceled => io.recancel(),
+            // A client that is gone is found so when its answer is written; a
+            // hint that cannot be sent on is left out.
+            else => {},
         };
     }
-    response.header("Connection", "Upgrade") catch |err| return sendFailed(err);
-    response.header("Upgrade", switched) catch |err| return sendFailed(err);
-    var upgraded = upstream.upgrade(io) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.NotUpgraded => return answerReset(io, response, .bad_gateway),
-    };
-    defer upgraded.close(io);
-    // The protocol keeps its own time now, as a WebSocket's keepalive does.
-    upgraded.unbind();
-    // Both ends are taken here, on the task that has the connection to
-    // itself: taking one sets the connection's `Io`, which the two tasks
-    // must not both do.
-    var pipe: Pipe = .{ .upgraded = &upgraded, .from_upstream = upgraded.reader(io), .to_upstream = upgraded.writer(io) };
-    var ended: [2]Pipe.Ended = undefined;
-    var select: Io.Select(Pipe.Ended) = .init(io, &ended);
-    defer select.cancelDiscard();
-    // Both directions have their tasks before the 101 goes: past it there
-    // is no status left to say that one could not be had.
-    select.concurrent(.up, Pipe.toUpstream, .{ io, &pipe }) catch return error.ConcurrencyUnavailable;
-    select.concurrent(.down, Pipe.toDownstream, .{ io, &pipe }) catch return error.ConcurrencyUnavailable;
-    pipe.take(io, response.hijack(io) catch |err| return sendFailed(err));
-    // Either end ending ends both; a direction canceled is the exchange's
-    // cancel, both connections closed on the way out.
-    switch (select.await() catch return error.Canceled) {
-        inline else => |outcome| outcome catch return error.Canceled,
+
+    /// The trailer that came after the request's body, but what may not
+    /// follow one.
+    fn passTrailers(a: *ClientRequest.Trailers.After, _: Io) []const std.http.Header {
+        const x: *Exchange = @fieldParentPtr("trailers", a);
+        const came = x.request.trailers() orelse return &.{};
+        var passed: std.ArrayList(std.http.Header) = .empty;
+        for (came.fields) |f| if (Run.trails(f.name) and !hopByHop(&came, f.name) and !saysWhoAsked(f.name)) {
+            passed.append(x.arena, .{ .name = f.name, .value = f.value }) catch {
+                x.trailers_lost = true;
+                return &.{};
+            };
+        };
+        return passed.items;
     }
-}
+
+    /// The request's fields but its connection's, `Host` and its length,
+    /// which the client writes, and those of a switch; then who asked.
+    fn outboundFields(x: *Exchange, out: *std.ArrayList(std.http.Header)) error{OutOfMemory}!void {
+        const h = &x.request.headers;
+        const trusted = x.proxy.options.trusted.contains(x.request.remote);
+        try out.ensureTotalCapacity(x.arena, h.count() + 5);
+        var offers_codings = false;
+        for (h.fields) |f| {
+            if (std.ascii.eqlIgnoreCase(f.name, "te")) {
+                // `trailers` is the one element that reaches past a hop: it
+                // says the client reads a trailer.
+                if (fields.ListIterator.contains(f.value, "trailers")) out.appendAssumeCapacity(.{ .name = "TE", .value = "trailers" });
+                continue;
+            }
+            if (hopByHop(h, f.name)) continue;
+            if (std.ascii.eqlIgnoreCase(f.name, "host") or std.ascii.eqlIgnoreCase(f.name, "content-length") or
+                std.ascii.eqlIgnoreCase(f.name, "expect")) continue;
+            if (!trusted and saysWhoAsked(f.name)) continue;
+            if (x.asked) |asked| if ((asked.key != null or asked.form == .connect) and std.ascii.eqlIgnoreCase(f.name, "sec-websocket-key")) continue;
+            if (std.ascii.eqlIgnoreCase(f.name, "accept-encoding")) offers_codings = true;
+            out.appendAssumeCapacity(.{ .name = f.name, .value = f.value });
+        }
+        // The client's own codings would be decoded for a requester that
+        // asked for none: it is sent what it can read.
+        if (!offers_codings) out.appendAssumeCapacity(.{ .name = "Accept-Encoding", .value = "identity" });
+        const how = x.proxy.options.forwarded;
+        if (how == .both or how == .standard) out.appendAssumeCapacity(.{ .name = "Forwarded", .value = try forwardedElement(x.arena, x.request) });
+        if (how == .both or how == .x_forwarded) {
+            if (x.request.remote) |remote| out.appendAssumeCapacity(.{ .name = "X-Forwarded-For", .value = try addressAlone(x.arena, remote) });
+            // The first proxy's word, where one before this is believed.
+            if (!trusted or h.get("x-forwarded-host") == null) out.appendAssumeCapacity(.{ .name = "X-Forwarded-Host", .value = x.request.host });
+            if (!trusted or h.get("x-forwarded-proto") == null) out.appendAssumeCapacity(.{ .name = "X-Forwarded-Proto", .value = if (x.request.secure) "https" else "http" });
+        }
+    }
+
+    /// The upstream switched: the client's connection or stream the same way,
+    /// then each side's bytes to the other until either ends.
+    fn switchWith(x: *Exchange, io: Io, asked: Switch, upstream: *ClientResponse) Error!void {
+        const response = x.response;
+        const h = &upstream.headers;
+        if (x.went == .upgrade) {
+            if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, h.get("upgrade") orelse "", " \t"), asked.protocol)) return x.fail(io, error.InvalidAnswer);
+            // The key was the proxy's, and so is its proof to check.
+            if (asked.form == .connect and !std.mem.eql(u8, std.mem.trim(u8, h.get("sec-websocket-accept") orelse "", " \t"), &wire.ws.acceptKey(&x.key))) return x.fail(io, error.InvalidAnswer);
+        }
+        response.status = if (asked.form == .upgrade) .switching_protocols else .ok;
+        const proves = x.went == .connect or asked.form == .connect;
+        for (h.fields) |f| {
+            if (hopByHop(h, f.name) or std.ascii.eqlIgnoreCase(f.name, "content-length")) continue;
+            if (proves and std.ascii.eqlIgnoreCase(f.name, "sec-websocket-accept")) continue;
+            response.header(f.name, f.value) catch |err| return x.fieldFailed(io, err);
+        }
+        if (asked.form == .upgrade) {
+            response.header("Connection", "Upgrade") catch |err| return sendFailed(err);
+            response.header("Upgrade", asked.protocol) catch |err| return sendFailed(err);
+            if (x.went == .connect) response.header("Sec-WebSocket-Accept", &wire.ws.acceptKey(asked.key.?)) catch |err| return sendFailed(err);
+        }
+        var upgraded = upstream.upgrade(io) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NotUpgraded => return x.fail(io, error.InvalidAnswer),
+        };
+        defer upgraded.close(io);
+        // The protocol keeps its own time now, as a WebSocket's keepalive does.
+        upgraded.unbind();
+        // Both ends are taken here, on the task that has the connection to
+        // itself: taking one sets the connection's `Io`, which the two tasks
+        // must not both do.
+        var pipe: Pipe = .{ .upgraded = &upgraded, .from_upstream = upgraded.reader(io), .to_upstream = upgraded.writer(io) };
+        var ended: [2]Pipe.Ended = undefined;
+        var select: Io.Select(Pipe.Ended) = .init(io, &ended);
+        defer select.cancelDiscard();
+        // Both directions have their tasks before the head goes: past it there
+        // is no status left to say that one could not be had.
+        select.concurrent(.up, Pipe.toUpstream, .{ io, &pipe }) catch return error.ConcurrencyUnavailable;
+        select.concurrent(.down, Pipe.toDownstream, .{ io, &pipe }) catch return error.ConcurrencyUnavailable;
+        pipe.take(io, response.hijack(io) catch |err| return sendFailed(err));
+        // Either end ending ends both; a direction canceled is the exchange's
+        // cancel, both connections closed on the way out.
+        switch (select.await() catch return error.Canceled) {
+            inline else => |outcome| outcome catch return error.Canceled,
+        }
+    }
+
+    /// Answer with the upstream's response: its status, its fields but those
+    /// of its connection, as the hook leaves them, its body as it came, and
+    /// its trailer.
+    fn answerWith(x: *Exchange, io: Io, upstream: *ClientResponse) Error!void {
+        const response = x.response;
+        const h = &upstream.headers;
+        const announced = h.get("trailer") != null;
+        const length = declaredLength(h) catch return x.fail(io, error.InvalidAnswer);
+        response.status = upstream.status;
+        if (x.proxy.options.answered) |hook| {
+            try x.answeredBy(io, hook, h);
+            if (response.status != upstream.status and bodiless(response.status)) return response.end(io) catch |err| return sendFailed(err);
+        } else for (h.fields) |f| {
+            if (staysUpstream(h, f.name)) continue;
+            response.header(f.name, f.value) catch |err| return x.fieldFailed(io, err);
+        }
+        // The length a 304 names is no body's, for a hook that made it another.
+        const named = response.status != upstream.status and bodiless(upstream.status);
+        if (length) |n| if (!announced and !named) response.setLength(n) catch |err| return sendFailed(err);
+        const from = upstream.reader(io);
+        const to = response.writer(io) catch |err| return sendFailed(err);
+        var flushed = false;
+        var owed = false;
+        while (true) {
+            // A step moves at most what the response's buffer holds.
+            const n = from.stream(to, .limited(to.buffer.len)) catch |err| switch (err) {
+                error.EndOfStream => break,
+                error.WriteFailed => return response.failure(),
+                error.ReadFailed => {
+                    const failed = upstream.failure();
+                    if (failed == error.Canceled) return error.Canceled;
+                    if (response.headSent()) return error.UpstreamFailed;
+                    return x.fail(io, failed);
+                },
+            };
+            if (length != null) continue;
+            // A body of no declared length streams: what came goes on before the
+            // wait for more, as an event stream needs it to. The first piece goes
+            // at once, which keeps the server from coding the rest.
+            owed = owed or n != 0;
+            if (!owed or (flushed and upstream.ready(io))) continue;
+            response.flush(io) catch |err| return sendFailed(err);
+            flushed = true;
+            owed = false;
+        }
+        if (upstream.trailers()) |t| {
+            if (length != null and !announced) return error.TrailerAfterLength;
+            for (t.fields) |f| response.trailer(f.name, f.value) catch |err| return sendFailed(err);
+        }
+        // A HEAD's answer with no length declared goes as a streamed body's head
+        // does: ended with nothing written, it would say the length is zero.
+        if (response.head_only and (length == null or announced)) response.flush(io) catch |err| return sendFailed(err);
+        response.end(io) catch |err| return sendFailed(err);
+    }
+
+    /// The upstream's status and fields as `hook` changes them, set.
+    fn answeredBy(x: *Exchange, io: Io, hook: *const Answered, h: *const fields.Headers) Error!void {
+        var a: Answer = .{ .status = x.response.status, .headers = try .initCapacity(x.arena, h.count()), .arena = x.arena };
+        for (h.fields) |f| if (!staysUpstream(h, f.name)) a.headers.appendAssumeCapacity(.{ .name = f.name, .value = f.value });
+        hook.answeredFn(hook, io, x.request, &a) catch |err| return switch (err) {
+            error.Canceled => error.Canceled,
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.AnsweredHookFailed,
+        };
+        if (@backingInt(a.status) < 200) return error.AnsweredHookFailed;
+        x.response.status = a.status;
+        for (a.headers.items) |f| x.response.header(f.name, f.value) catch |err| return x.fieldFailed(io, err);
+    }
+
+    /// A field the server cannot send is a broken answer.
+    fn fieldFailed(x: *Exchange, io: Io, err: Response.Error) Error!void {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return x.fail(io, error.InvalidAnswer);
+    }
+
+    /// The answer a failure to send stands for, or the failure itself when it
+    /// is the downstream's.
+    fn failedUpstream(x: *Exchange, io: Io, err: Client.SendError) Error!void {
+        return switch (err) {
+            error.Canceled => error.Canceled,
+            error.OutOfMemory => error.OutOfMemory,
+            // The request's own body failed: the client's fault, or its
+            // connection's.
+            error.BodyReadFailed, error.BodyIncomplete => if (x.request.bodyFault()) |status|
+                answer(io, x.response, status)
+            else switch (x.request.failure()) {
+                error.Canceled => error.Canceled,
+                else => error.BodyFailed,
+            },
+            else => |e| x.fail(io, e),
+        };
+    }
+
+    /// Answer for an upstream that did not, what was set from it forgotten.
+    fn fail(x: *Exchange, io: Io, err: Failure.Cause) Error!void {
+        const status: std.http.Status = if (err == error.TimedOut) .gateway_timeout else .bad_gateway;
+        // The time that ran out was for the upstream: the answer has its own.
+        if (x.request.overdue(io)) x.request.limit(io, null);
+        x.response.resetTo(io, x.before);
+        const hook = x.proxy.options.failed orelse return answer(io, x.response, status);
+        x.response.status = status;
+        hook.failedFn(hook, io, x.request, x.response, .{ .status = status, .err = err }) catch |failed| return switch (failed) {
+            error.Canceled => error.Canceled,
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.FailedHookFailed,
+        };
+    }
+};
 
 /// The two connections of a switched exchange, and a task each way.
 const Pipe = struct {
@@ -287,87 +671,10 @@ const Pipe = struct {
     }
 };
 
-/// Answer with the upstream's response: its status, its fields but those
-/// of its connection, its body as it came, and its trailer.
-fn answerWith(io: Io, response: *Response, upstream: *ClientResponse) Error!void {
-    response.status = upstream.status;
-    const h = &upstream.headers;
-    for (h.fields) |f| {
-        if (hopByHop(h, f.name) or std.ascii.eqlIgnoreCase(f.name, "content-length")) continue;
-        response.header(f.name, f.value) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            // A field the server cannot send is a broken upstream.
-            else => return answerReset(io, response, .bad_gateway),
-        };
-    }
-    const announced = h.get("trailer") != null;
-    const length = declaredLength(h) catch return answerReset(io, response, .bad_gateway);
-    if (length) |n| if (!announced) response.setLength(n) catch |err| return sendFailed(err);
-    const from = upstream.reader(io);
-    const to = response.writer(io) catch |err| return sendFailed(err);
-    var flushed = false;
-    var owed = false;
-    while (true) {
-        // A step moves at most what the response's buffer holds.
-        const n = from.stream(to, .limited(to.buffer.len)) catch |err| switch (err) {
-            error.EndOfStream => break,
-            error.WriteFailed => return response.failure(),
-            error.ReadFailed => {
-                const failed = upstream.failure();
-                if (failed == error.Canceled) return error.Canceled;
-                if (response.headSent()) return error.UpstreamFailed;
-                return answerReset(io, response, if (failed == error.TimedOut) .gateway_timeout else .bad_gateway);
-            },
-        };
-        if (length != null) continue;
-        // A body of no declared length streams: what came goes on before the
-        // wait for more, as an event stream needs it to. The first piece goes
-        // at once, which keeps the server from coding the rest.
-        owed = owed or n != 0;
-        if (!owed or (flushed and upstream.ready(io))) continue;
-        response.flush(io) catch |err| return sendFailed(err);
-        flushed = true;
-        owed = false;
-    }
-    if (upstream.trailers()) |t| {
-        if (length != null and !announced) return error.TrailerAfterLength;
-        for (t.fields) |f| response.trailer(f.name, f.value) catch |err| return sendFailed(err);
-    }
-    // A HEAD's answer with no length declared goes as a streamed body's head
-    // does: ended with nothing written, it would say the length is zero.
-    if (response.head_only and (length == null or announced)) response.flush(io) catch |err| return sendFailed(err);
-    response.end(io) catch |err| return sendFailed(err);
-}
-
-/// The status a failure to send stands for, or the failure itself when it
-/// is the downstream's.
-fn failedUpstream(io: Io, request: *Request, response: *Response, err: Client.SendError) Error!void {
-    return switch (err) {
-        error.Canceled => error.Canceled,
-        error.OutOfMemory => error.OutOfMemory,
-        error.TimedOut => answer(io, response, .gateway_timeout),
-        // The request's own body failed: the client's fault, or its
-        // connection's.
-        error.BodyReadFailed, error.BodyIncomplete => if (request.bodyFault()) |status|
-            answer(io, response, status)
-        else switch (request.failure()) {
-            error.Canceled => error.Canceled,
-            else => error.BodyFailed,
-        },
-        else => answer(io, response, .bad_gateway),
-    };
-}
-
 /// Send `status` alone, as the whole answer.
 fn answer(io: Io, response: *Response, status: std.http.Status) Error!void {
     response.status = status;
     response.send(io, "") catch |err| return sendFailed(err);
-}
-
-/// Forget what was set from the upstream and send `status` instead.
-fn answerReset(io: Io, response: *Response, status: std.http.Status) Error!void {
-    response.reset(io);
-    return answer(io, response, status);
 }
 
 fn sendFailed(err: Response.Error) Error {
@@ -403,47 +710,6 @@ fn writeJoined(w: *Io.Writer, u: Url, base_path: []const u8, base_query: ?[]cons
     if (request.query) |q| try w.writeAll(q);
 }
 
-/// The request's fields but its connection's, `Host` and its length,
-/// which the client writes, then the proxy's `Forwarded` element.
-fn outboundFields(arena: Allocator, request: *const Request, out: *std.ArrayList(std.http.Header)) error{OutOfMemory}!void {
-    const h = &request.headers;
-    try out.ensureTotalCapacity(arena, h.count() + 3);
-    var offers_codings = false;
-    for (h.fields) |f| {
-        if (std.ascii.eqlIgnoreCase(f.name, "te")) {
-            // `trailers` is the one element that reaches past a hop: it
-            // says the client reads a trailer.
-            if (fields.ListIterator.contains(f.value, "trailers")) out.appendAssumeCapacity(.{ .name = "TE", .value = "trailers" });
-            continue;
-        }
-        if (hopByHop(h, f.name)) continue;
-        if (std.ascii.eqlIgnoreCase(f.name, "host") or std.ascii.eqlIgnoreCase(f.name, "content-length") or
-            std.ascii.eqlIgnoreCase(f.name, "expect")) continue;
-        if (std.ascii.eqlIgnoreCase(f.name, "accept-encoding")) offers_codings = true;
-        out.appendAssumeCapacity(.{ .name = f.name, .value = f.value });
-    }
-    // The client's own codings would be decoded for a requester that
-    // asked for none: it is sent what it can read.
-    if (!offers_codings) out.appendAssumeCapacity(.{ .name = "Accept-Encoding", .value = "identity" });
-    out.appendAssumeCapacity(.{ .name = "Forwarded", .value = try forwardedElement(arena, request) });
-    if (upgradeAsked(request)) |protocol| {
-        try out.append(arena, .{ .name = "Connection", .value = "Upgrade" });
-        try out.append(arena, .{ .name = "Upgrade", .value = protocol });
-    }
-}
-
-/// The protocol an HTTP/1.1 request asks its connection to switch to,
-/// carried past the hop; null when it asks none, or asks `h2c`, which is
-/// the hop's own.
-fn upgradeAsked(request: *const Request) ?[]const u8 {
-    if (request.version != .http1_1) return null;
-    const h = &request.headers;
-    if (!h.hasToken("connection", "upgrade")) return null;
-    const protocol = std.mem.trim(u8, h.get("upgrade") orelse return null, " \t");
-    if (protocol.len == 0 or std.ascii.eqlIgnoreCase(protocol, "h2c")) return null;
-    return protocol;
-}
-
 /// `for`, `host` and `proto` of RFC 7239 for this hop.
 fn forwardedElement(arena: Allocator, request: *const Request) error{OutOfMemory}![]const u8 {
     var w: Io.Writer.Allocating = .init(arena);
@@ -464,6 +730,31 @@ fn writeForwarded(w: *Io.Writer, request: *const Request) Io.Writer.Error!void {
     try w.writeAll(";host=");
     try writeValue(w, request.host);
     try w.writeAll(if (request.secure) ";proto=https" else ";proto=http");
+}
+
+/// `remote` without its port, as `X-Forwarded-For` has it.
+fn addressAlone(arena: Allocator, remote: Io.net.IpAddress) error{OutOfMemory}![]const u8 {
+    var buf: [64]u8 = undefined;
+    var node: Io.Writer = .fixed(&buf);
+    remote.format(&node) catch aegis.assert.never("an address and its port fit 64 bytes");
+    const text = node.buffered();
+    const colon = std.mem.findScalarLast(u8, text, ':') orelse aegis.assert.never("an address is written with its port");
+    return arena.dupe(u8, std.mem.trim(u8, text[0..colon], "[]"));
+}
+
+/// Whether a field is a proxy's word on who asked.
+fn saysWhoAsked(name: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(name, "forwarded") or std.ascii.startsWithIgnoreCase(name, "x-forwarded-");
+}
+
+/// Whether a field of the upstream's answer is not for the client: its
+/// connection's, or the length, which the response writes itself.
+fn staysUpstream(h: *const fields.Headers, name: []const u8) bool {
+    return hopByHop(h, name) or std.ascii.eqlIgnoreCase(name, "content-length");
+}
+
+fn bodiless(status: std.http.Status) bool {
+    return status == .no_content or status == .not_modified;
 }
 
 /// A token as it is, anything else as a quoted string.

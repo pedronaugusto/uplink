@@ -13,6 +13,9 @@ pub const Dns = @import("net/Dns.zig");
 /// A connected stream as a view, a socket or a named pipe's end: what
 /// `dial.Dialed.stream` owns, and `Timed` works on.
 pub const Endpoint = @import("net/stream.zig").Endpoint;
+/// Whom to believe, by address: what a proxy or a load balancer says counts
+/// from there alone.
+pub const Networks = @import("net/Networks.zig");
 /// One socket's operations, each ended at its deadline.
 pub const Timed = @import("net/Timed.zig");
 
@@ -21,4 +24,5 @@ test {
     _ = Resolver;
     _ = Dns;
     _ = Timed;
+    _ = Networks;
 }

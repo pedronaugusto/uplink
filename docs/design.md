@@ -642,15 +642,21 @@ the lock, and say so where they are declared.
 
 - **A handler above both, as `ws` is.** `ReverseProxy` is a server
   `Handler` that sends each request on through a `Client` and writes back
-  what came; neither knows it. Go's `httputil.ReverseProxy` is the model,
-  without what Go keeps for compatibility (`Director`, `X-Forwarded-*`).
+  what came; neither knows it. Go's `httputil.ReverseProxy` is the model.
 - **One hop, said once.** The fields that belong to a connection are not
   forwarded either way: `Connection` and the fields it names, `Keep-Alive`,
   `Proxy-Connection`, `TE` (except `trailers`), `Trailer`,
   `Transfer-Encoding`, `Upgrade`, `Proxy-Authenticate` and
   `Proxy-Authorization` (RFC 9110 §7.6.1). `Host` and `Content-Length` are
-  each side's to write. The proxy appends itself to `Forwarded` (RFC 7239:
-  `for`, `host`, `proto`), after any element the request carried.
+  each side's to write.
+- **Who asked is said by those who can know.** The proxy adds itself to
+  `Forwarded` (RFC 7239: `for`, `host`, `proto`) and writes
+  `X-Forwarded-For`, `-Host` and `-Proto`, which most servers read;
+  `Options.forwarded` chooses. What a request brings in those fields, any
+  `X-Forwarded-` one, is passed on only from `Options.trusted`, a
+  `net.Networks`: the address a stranger gives for itself is the one it
+  wants the upstream to believe. From a trusted proxy the first host and
+  scheme stand, and this hop's address is added after.
 - **Bytes pass as they came.** The request's body is read with its codings
   on (`Request.rawReader`) and sent with the length the server holds it to
   (`Request.length`), or in chunks; the response's is written back the same way, its length
@@ -674,21 +680,40 @@ the lock, and say so where they are declared.
   one upstream: its scheme, authority and path prefix, the request's path
   and query joined after it. A `Rewrite`, embedded in the caller's type and
   found by `@fieldParentPtr`, sees the request and changes the outbound
-  URL and fields instead.
+  URL and fields instead. On the way back an `Answered` changes the status
+  and fields before they go, and a `Failed` writes the answer to a request
+  the upstream could not answer, told why. Without them no list of fields
+  is made: each goes straight to the response.
 - **The client is the caller's, and keeps nothing of its own.** A cookie
   jar would add cookies to requests that came without, and credentials
   would answer the upstream's 401s for someone else, and a `User-Agent` of
   its own would name it where the request named none: `ReverseProxy.init`
   refuses a client with any of them. A cache is the caller's choice.
-- **An upgrade passes through.** A request asking an HTTP/1.1 connection
-  to switch is sent with its `Upgrade` (never `h2c`, the hop's own); the
-  upstream's 101 to the same protocol is the client's 101, and each
-  connection's bytes go to the other (`Response.upgrade`, `hijack`) on a
-  task each way, both had before the 101 goes, until either end ends. A
-  101 to another protocol is a 502.
-- **Not yet:** a request's trailer (the client sends none), a WebSocket
-  over HTTP/2's extended `CONNECT`, and `CONNECT` itself, which is a
-  forward proxy's (a 501).
+- **A switch of protocols passes through, in the version each side speaks.**
+  An `Upgrade` (never `h2c`, the hop's own) goes on as one, and an extended
+  `CONNECT` (RFC 8441) as one. A WebSocket, whose handshake both have, goes
+  as a `CONNECT` where the client speaks HTTP/2 and the upstream's settings
+  take one, else as an `Upgrade`, whichever the request was: nothing of the
+  first has been sent when the second is tried. The key of an `Upgrade` is
+  the requester's, and its proof the upstream's; where only one side has
+  them the proxy makes the key and checks the proof, or answers it. Then
+  each side's bytes go to the other (`client.Response.upgrade`, `hijack`)
+  on a task each way, both had before the head goes, until either end ends.
+  A switch to another protocol is a 502.
+- **Trailers and 1xx answers go through both ways.** A request's trailer is
+  asked for once its body has gone (`client.Request.Trailers.after`), for a
+  body of no declared length or one that announced it: any other is sent
+  with its length, and nothing can follow it. A 1xx is written on as it is
+  heard; one too large, or that comes after the client left, is dropped,
+  as any may be. A trailer never says who asked (`Forwarded`,
+  `X-Forwarded-`), whoever sent it: an upstream may read it as a field.
+- **An answer of the proxy's own keeps what is around it.** What was set from
+  the upstream is forgotten, and what a handler around the proxy set stays, so
+  a page of an origin `Cors` allows can read a 502 as well.
+- **One time for both.** The upstream has the nearer of `Options.timeout`
+  and the request's own deadline; when that is what ran out it is lifted,
+  so that the 504 can be written.
+- **Not here:** `CONNECT` itself, which is a forward proxy's (a 501).
 
 ### HTTP/2
 
