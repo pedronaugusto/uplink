@@ -420,6 +420,13 @@ pub const Error = error{
     OutOfMemory,
 };
 
+/// A head before the response's, its fields in a pooled buffer.
+pub const Interim = struct { status: u10, buffer: BufferPool.Buffer, fields: []const Field };
+
+/// The most interim heads kept for a request that does not take them; those
+/// past it are dropped, as a client may drop any.
+const max_interims = 16;
+
 /// One exchange's stream.
 pub const Stream = struct {
     h2: *H2,
@@ -428,9 +435,12 @@ pub const Stream = struct {
     status: ?u10 = null,
     head_buffer: BufferPool.Buffer = &.{},
     fields: []const Field = &.{},
-    /// A 100 came: the server waits for the body. Other interim heads are
-    /// dropped.
+    /// A 100 came: the server waits for the body.
     go_ahead: bool = false,
+    /// Whether the other interim heads are kept for the request, and those
+    /// that came and it has not taken, oldest first.
+    hears: bool = false,
+    interims: std.ArrayList(Interim) = .empty,
     /// A frame of the response came, taken or refused.
     heard: bool = false,
     /// Received data, no more of it than the window.
@@ -713,12 +723,21 @@ pub fn awaitSettings(h: *H2, io: Io, deadline: ?Io.Timestamp) Error!h2.Settings 
     return held.value().proto.remote;
 }
 
-/// Open a stream with the request's head `fields`; `end_stream` when no
-/// body follows; `head` for a `HEAD`, whose response has no body. One that
+/// What a stream opens with.
+pub const Opens = struct {
+    /// No body follows the head.
+    end_stream: bool = false,
+    /// A `HEAD`, whose response has no body.
+    head: bool = false,
+    /// The request takes the interim heads that come (`takeInterim`).
+    hears: bool = false,
+};
+
+/// Open a stream with the request's head `fields`. One that
 /// cannot open leaves nothing on the connection, and the other streams as
 /// they were unless the connection failed; `HeadTooLarge` is a head past
 /// what one block may take.
-pub fn open(h: *H2, io: Io, fields: []const hpack.Field, end_stream: bool, head: bool) (Error || error{HeadTooLarge})!*Stream {
+pub fn open(h: *H2, io: Io, fields: []const hpack.Field, opens: Opens) (Error || error{HeadTooLarge})!*Stream {
     var held = h.shared.acquire(io) catch return error.Canceled;
     defer letGo(io, &held);
     const shared = held.value();
@@ -727,12 +746,12 @@ pub fn open(h: *H2, io: Io, fields: []const hpack.Field, end_stream: bool, head:
     const id = shared.proto.open() catch return error.Refused;
     errdefer shared.proto.release(id);
     const st = shared.spare.pop() orelse try h.ctx.gpa.create(Stream);
-    st.* = .{ .h2 = h, .id = id, .sent_end = end_stream, .expects_body = !head, .interface = .{ .vtable = &.{ .stream = Stream.streamRead }, .buffer = &.{}, .seek = 0, .end = 0 } };
+    st.* = .{ .h2 = h, .id = id, .sent_end = opens.end_stream, .expects_body = !opens.head, .hears = opens.hears, .interface = .{ .vtable = &.{ .stream = Stream.streamRead }, .buffer = &.{}, .seek = 0, .end = 0 } };
     // The task that reads may hand it frames while the head is written.
     errdefer h.retire(io, shared, st);
     try shared.streams.append(h.ctx.gpa, st);
     errdefer forget(shared, st);
-    shared.proto.writeHeaders(shared.outbox.writer(), id, fields, end_stream, shared.scratch) catch {
+    shared.proto.writeHeaders(shared.outbox.writer(), id, fields, opens.end_stream, shared.scratch) catch {
         shared.failure = .out_of_memory;
         return error.OutOfMemory;
     };
@@ -853,14 +872,22 @@ fn cutShort(st: *const Stream, carries: Carries, err: Error) Error!Sent {
     };
 }
 
-/// Wait for the response's head on `st`, reading frames for every stream
-/// when this task holds the token, no longer than `deadline` or the
-/// activity timeout.
+/// The oldest interim head `st` has kept, its buffer the caller's to give
+/// back; null with none.
+pub fn takeInterim(h: *H2, io: Io, st: *Stream) ?Interim {
+    var held = h.shared.acquireUncancelable(io);
+    defer held.deinit(io);
+    return if (st.interims.items.len == 0) null else st.interims.orderedRemove(0);
+}
+
+/// Wait for the response's head on `st`, or for an interim one it keeps,
+/// reading frames for every stream when this task holds the token, no longer
+/// than `deadline` or the activity timeout.
 pub fn awaitHead(h: *H2, io: Io, st: *Stream, deadline: ?Io.Timestamp) Error!void {
     var held = h.shared.acquire(io) catch return error.Canceled;
     defer letGo(io, &held);
     const until = h.waitUntil(io, deadline);
-    while (st.status == null) {
+    while (st.status == null and st.interims.items.len == 0) {
         try h.failed(st, held.value());
         try h.pump(io, &held, .frame, st, until);
     }
@@ -1067,9 +1094,14 @@ fn dispatch(h: *H2, io: Io, shared: *Shared, event: h2.Connection.Event) Allocat
                     return malformed(shared, st);
                 }
                 if (head.status / 100 == 1) {
-                    h.ctx.buffers.release(io, buffer);
-                    if (hd.end_stream) return malformed(shared, st);
+                    if (hd.end_stream) {
+                        h.ctx.buffers.release(io, buffer);
+                        return malformed(shared, st);
+                    }
                     st.go_ahead = st.go_ahead or head.status == 100;
+                    const kept_for = st.hears and head.status != 100 and st.interims.items.len < max_interims;
+                    if (kept_for) if (st.interims.append(h.ctx.gpa, .{ .status = head.status, .buffer = buffer, .fields = head.fields })) |_| return else |_| {}; // a hint there is no memory for is dropped, as any may be
+                    h.ctx.buffers.release(io, buffer);
                     return;
                 }
                 const has_body = st.expects_body and head.status != 204 and head.status != 304;
@@ -1208,6 +1240,8 @@ fn retire(h: *H2, io: Io, shared: *Shared, st: *Stream) void {
     const buffers = &h.ctx.buffers;
     if (st.head_buffer.len != 0) buffers.release(io, st.head_buffer);
     if (st.trailer_buffer.len != 0) buffers.release(io, st.trailer_buffer);
+    for (st.interims.items) |kept| buffers.release(io, kept.buffer);
+    st.interims.deinit(h.ctx.gpa);
     st.recv.deinit(buffers, io);
     st.* = undefined;
     shared.spare.append(h.ctx.gpa, st) catch h.ctx.gpa.destroy(st);

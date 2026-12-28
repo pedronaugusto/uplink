@@ -43,7 +43,7 @@ pub const ReceiveOptions = struct {
     diagnostics: ?*Diagnostics,
     /// Set once a byte of the response has arrived.
     progress: *bool,
-    /// Return an interim response rather than skipping it: the request
+    /// Return an interim response rather than read on past it: the request
     /// waits for a `100 Continue` before its body.
     want_interim: bool = false,
 };

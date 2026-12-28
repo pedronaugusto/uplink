@@ -188,6 +188,43 @@ pub fn setCookie(r: *Response, cookie: wire.cookie.New) Error!void {
     return r.header("Set-Cookie", w.buffered());
 }
 
+/// Send an answer that comes before this one, with a 1xx status and `headers`
+/// of its own: `.early_hints`, with a `Link` to what the client may fetch
+/// while the answer is made, or `.processing`. As often as wanted until the
+/// head goes. `InvalidHeader` also for a status that is no 1xx, or that has
+/// its own call: `100`, sent when the body is first read, and `101`
+/// (`hijack`). An HTTP/1.0 client knows none, and is sent none.
+pub fn interim(r: *Response, io: Io, status: std.http.Status, headers: []const std.http.Header) Error!void {
+    r.socket.adopt(io);
+    if (r.state.current() != .open) return error.HeadSent;
+    const code = @backingInt(status);
+    if (code < 102 or code > 199) return error.InvalidHeader;
+    var room: usize = 0;
+    for (headers) |h| {
+        h1.checkHeader(h) catch return error.InvalidHeader;
+        if (std.ascii.eqlIgnoreCase(h.name, "content-length") or std.ascii.eqlIgnoreCase(h.name, "transfer-encoding")) return error.InvalidHeader;
+        room += h.name.len + h.value.len + ": \r\n".len;
+    }
+    if (r.http1_0) return;
+    const st = r.stream orelse {
+        const w = r.socket.writer();
+        h1.writeStatusLine(w, status) catch return r.fail();
+        for (headers) |h| h1.writeField(w, h) catch return r.fail();
+        w.writeAll("\r\n") catch return r.fail();
+        return r.socket.flush() catch return r.fail();
+    };
+    const buffers = &r.socket.context.buffers;
+    const buffer = try buffers.acquire(io, BufferPool.Class.fitting(room) orelse return error.HeadTooLarge);
+    defer buffers.release(io, buffer);
+    var lines: Io.Writer = .fixed(buffer);
+    for (headers) |h| h1.writeField(&lines, h) catch aegis.assert.never("the buffer was taken for these lines");
+    var list: [max_h2_fields]hpack.Field = undefined;
+    var digits: [3]u8 = undefined;
+    list[0] = .{ .name = ":status", .value = digits[0..std.fmt.printInt(&digits, code, 10, .lower, .{})] };
+    const n = wire.h2.message.appendLines(&list, 1, lines.buffered()) catch return error.HeadTooLarge;
+    st.writeHeaders(io, list[0..n], false) catch |err| return r.failStream(err);
+}
+
 fn appendField(r: *Response, buffer: *BufferPool.Buffer, len: *usize, name: []const u8, value: []const u8) Error!void {
     const need = name.len + 2 + value.len + 2;
     try r.reserve(buffer, len.*, need);

@@ -1037,6 +1037,61 @@ test "certificates changed while a server runs are the next handshake's, and a c
     }.inSim, .{});
 }
 
+/// Two early answers, then the answer; what may not go before one, or after.
+fn hinted(io: Io, _: *Request, response: *Response) anyerror!void {
+    try response.interim(io, .early_hints, &.{.{ .name = "Link", .value = "</a.css>; rel=preload" }});
+    try response.interim(io, .processing, &.{});
+    for ([_]std.http.Status{ .@"continue", .switching_protocols, .ok }) |status| try expect.failure(error.InvalidHeader, response.interim(io, status, &.{}));
+    for ([_]std.http.Header{ .{ .name = "Content-Length", .value = "3" }, .{ .name = "a b", .value = "c" }, .{ .name = "Link", .value = "a\r\nb: c" } }) |wrong| try expect.failure(error.InvalidHeader, response.interim(io, .early_hints, &.{wrong}));
+    try response.header("X-Own", "1");
+    try response.send(io, "done");
+    try expect.failure(error.HeadSent, response.interim(io, .early_hints, &.{}));
+}
+
+/// Writes each early answer it is told of as `status link|`.
+const Hearing = struct {
+    interim: Request_.Interim = .{ .headFn = head },
+    text: [256]u8 = undefined,
+    len: usize = 0,
+
+    fn head(i: *Request_.Interim, _: Io, status: std.http.Status, headers: *const @import("uplink.wire").fields.Headers) void {
+        const h: *Hearing = @fieldParentPtr("interim", i);
+        h.len += (std.mem.print(h.text[h.len..], "{d} {s}|", .{ @backingInt(status), headers.get("link") orelse "-" }) catch unreachable).len; // unreachable: the test's two fit
+    }
+};
+
+test "answers before the answer reach the client in order, over either version, and no HTTP/1.0 client" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            for ([_]bool{ false, true }) |http2| {
+                errdefer std.debug.print("HTTP/2: {}\n", .{http2});
+                const running = try Running.start(gpa, .{ .h2c = if (http2) .only else .off }, .of(hinted));
+                defer running.stop();
+                var client: Client = .init(gpa, .{ .http2 = if (http2) .prior_knowledge else .off });
+                defer client.deinit(io);
+                var url_buf: [64]u8 = undefined;
+                for ([_]bool{ true, false, true }) |hears| {
+                    var hearing: Hearing = .{};
+                    var response = try client.send(io, .{ .url = running.url(&url_buf, "/"), .interim = if (hears) &hearing.interim else null });
+                    defer response.deinit(io);
+                    try expect.equal(std.http.Status.ok, response.status);
+                    try testing.expectEqualStrings("1", response.headers.get("x-own").?);
+                    try testing.expect(response.headers.get("link") == null);
+                    try testing.expectEqualStrings(if (hears) "103 </a.css>; rel=preload|102 -|" else "", hearing.text[0..hearing.len]);
+                }
+                try expect.equal(@as(u64, 1), client.stats().connections_opened);
+            }
+            const running = try Running.start(gpa, .{}, .of(hinted));
+            defer running.stop();
+            const old = try running.raw(gpa, "GET / HTTP/1.0\r\n\r\n");
+            defer gpa.free(old);
+            try testing.expect(std.mem.startsWith(u8, old, "HTTP/1.1 200 OK\r\n"));
+        }
+    }.inSim, .{});
+}
+
 /// Says a request's body, what announces its trailers and its trailers.
 fn trailed(io: Io, request: *Request, response: *Response) anyerror!void {
     const body = try request.collect(testing.allocator, io, .limited(1 << 20));

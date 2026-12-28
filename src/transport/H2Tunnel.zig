@@ -134,7 +134,7 @@ fn connect(ctx: *Context, io: Io, h: *H2, route: Context.Route, slot: *Context.P
             bound = .handshake;
         }
     }
-    const st = h.open(io, list[0..n], false, false) catch |err| return switch (err) {
+    const st = h.open(io, list[0..n], .{}) catch |err| return switch (err) {
         error.HeadTooLarge => error.ProxyProtocolError,
         else => |e| streamError(e),
     };

@@ -39,6 +39,9 @@ expect_continue: bool = false,
 /// Credentials sent from the first attempt, for this origin only: no
 /// challenge needed, none answered.
 auth: ?Auth = null,
+/// Told of each 1xx answer that comes before the response, but for the
+/// `100 Continue` that `expect_continue` waits for.
+interim: ?*Interim = null,
 /// Where a failure's details go.
 diagnostics: ?*Diagnostics = null,
 /// An extended `CONNECT` (RFC 8441): with method `CONNECT`, the protocol
@@ -109,6 +112,15 @@ pub const Trailers = union(enum) {
         /// each time the body is sent.
         fieldsFn: *const fn (after: *After, io: Io) []const std.http.Header,
     };
+};
+
+/// What hears a request's 1xx answers: a `103 Early Hints`, for one. A field
+/// of the type that acts on them, which `headFn` finds by `@fieldParentPtr`.
+pub const Interim = struct {
+    /// Called on the task that sends the request, while it waits for the
+    /// response: what came while the body was sent is told of after it.
+    /// `headers` are valid until the call returns.
+    headFn: *const fn (interim: *Interim, io: Io, status: std.http.Status, headers: *const wire.fields.Headers) void,
 };
 
 /// Credentials sent with the request from the start.

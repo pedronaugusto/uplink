@@ -618,6 +618,8 @@ pub fn switchToH2(run: *Run, io: Io, switched: *Response, lease: *Lease) H2Error
         error.OutOfMemory => error.OutOfMemory,
         error.ConnectionFailed => conn.writeError(),
     };
+    // Nobody else reads the connection before it is shared.
+    up.stream.hears = run.request.interim != null;
     up.h2.users.store(.fromRaw(1), .monotonic);
     c.pool.share(io, up.h2) catch {
         up.h2.abandon();
@@ -702,7 +704,7 @@ pub fn openStream(run: *Run, io: Io, h: *H2, length: ?u64, end_stream: bool, exp
     run.writeFields(io, &w, r, false, framing, expect) catch return error.InvalidHeader;
     const n = h2_message.appendLines(&list, pseudo, buffer[lines_start..w.end]) catch return error.InvalidHeader;
     for (list[pseudo..n]) |*f| f.never_index = isCredential(f.name);
-    return h.open(io, list[0..n], end_stream, run.method.eql(.head)) catch |err| switch (err) {
+    return h.open(io, list[0..n], .{ .end_stream = end_stream, .head = run.method.eql(.head), .hears = run.request.interim != null }) catch |err| switch (err) {
         error.HeadTooLarge => error.InvalidHeader,
         else => |e| run.h2Failure(io, e),
     };
@@ -803,12 +805,25 @@ pub fn receiveH2(run: *Run, io: Io, h: *H2, st: *H2.Stream) H2Error!Response {
         run.sent_at = Io.Clock.awake.now(io);
     }
     if (run.diagnostics()) |d| d.stage = .head;
-    h.awaitHead(io, st, run.deadline) catch |err| return run.h2Failure(io, err);
-    run.progress = true;
+    while (true) {
+        h.awaitHead(io, st, run.deadline) catch |err| return run.h2Failure(io, err);
+        run.progress = true;
+        const early = h.takeInterim(io, st) orelse break;
+        defer c.context.buffers.release(io, early.buffer);
+        const headers: fields.Headers = .init(early.fields);
+        run.hear(io, @fromBackingInt(early.status), &headers);
+    }
     const response = try run.fromStream(io, h, st);
     if (run.diagnostics()) |d| d.stage = .body;
     if (c.context.observer) |o| o.emit(.{ .head = .{ .status = @backingInt(response.status), .wait = span.since(io, run.sent_at.?) } });
     return response;
+}
+
+/// Tell the request's hook of an interim answer, but for a 100, which says
+/// only what `expect_continue` waits for.
+fn hear(run: *const Run, io: Io, status: std.http.Status, headers: *const fields.Headers) void {
+    if (status == .@"continue") return;
+    if (run.request.interim) |hook| hook.headFn(hook, io, status, headers);
 }
 
 /// The response whose head came on `st`, which it then holds; its body is
@@ -861,6 +876,7 @@ pub fn awaitContinue(run: *Run, io: Io, conn: *Connection) Error!?Response {
         // The head is given back and nothing else: the connection stays with
         // the request that waits on it.
         aegis.assert.invariant(answer.decoder == null, "answer.decoder == null");
+        run.hear(io, answer.status, &answer.headers);
         run.shared.context.buffers.release(io, answer.head_buffer);
         if (answer.status == .@"continue") return null;
     }
@@ -877,7 +893,7 @@ pub fn receive(run: *Run, io: Io, conn: *Connection, want_interim: bool) Error!R
         if (!want_interim) o.emit(.{ .sent = .{ .method = run.method.name, .url = run.url_text } });
         run.sent_at = Io.Clock.awake.now(io);
     }
-    const response = try receiveResponse(io, &c.context, &c.pool, conn, .{
+    const response = try run.receiveResponse(io, &c.context, &c.pool, conn, .{
         .method = run.method,
         .limits = c.options.limits,
         .decompress = run.decodes(),
@@ -890,14 +906,15 @@ pub fn receive(run: *Run, io: Io, conn: *Connection, want_interim: bool) Error!R
 }
 
 /// Read the response to the request just written on `conn`, which it then
-/// holds. Interim 1xx heads other than 101 are skipped.
-fn receiveResponse(io: Io, ctx: *Context, pool: *Pool, conn: *Connection, options: receiving.ReceiveOptions) receiving.ReceiveError!Response {
+/// holds. Interim 1xx heads other than 101 go to `run`'s hook.
+fn receiveResponse(run: *const Run, io: Io, ctx: *Context, pool: *Pool, conn: *Connection, options: receiving.ReceiveOptions) receiving.ReceiveError!Response {
     if (options.diagnostics) |d| d.stage = .head;
     while (true) {
         var head = try receiving.receiveHead(io, ctx, conn, options);
         errdefer ctx.buffers.release(io, head.buffer);
         const code = @backingInt(head.head.status);
         if (code / 100 == 1 and code != 101 and !options.want_interim) {
+            run.hear(io, head.head.status, &head.head.headers);
             ctx.buffers.release(io, head.buffer);
             continue;
         }
