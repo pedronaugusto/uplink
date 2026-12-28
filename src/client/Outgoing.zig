@@ -193,7 +193,7 @@ pub fn finish(o: *Outgoing, io: Io) FinishError!Response {
             if (lw.failed) return conn.writeError();
             if (lw.remaining != 0 and !conn.answeredEarly()) return error.BodyIncomplete;
         },
-        .chunked => |*cw| cw.end() catch return conn.writeError(),
+        .chunked => |*cw| try o.run.endChunked(io, conn, cw),
         .dropped => unreachable, // unreachable: a dropped body has its answer in `early`, taken above
         .data => unreachable, // unreachable: a stream's body ends in `finishStream`
     }

@@ -164,7 +164,8 @@ pub const SendError = Resolver.LookupError || error{
     /// A body reader that ended before its declared length.
     BodyIncomplete,
     /// A body kind the call does not take: `.streamed` to `send`, bytes, a
-    /// reader or a source to `begin`.
+    /// reader or a source to `begin`; or trailers after no body, or after one
+    /// of a declared length given to `begin`.
     InvalidBody,
     /// The request body's reader failed, or its source could not be opened.
     BodyReadFailed,

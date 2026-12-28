@@ -767,6 +767,24 @@ pub fn send(h: *H2, io: Io, st: *Stream, bytes: []const u8, end_stream: bool, de
     _ = try h.write(io, st, bytes, end_stream, deadline, .tunnel);
 }
 
+/// Send the trailer `fields` of a request, which end its body; nothing once
+/// the server answered without the rest. `HeadTooLarge` as for `open`.
+pub fn sendTrailers(h: *H2, io: Io, st: *Stream, fields: []const hpack.Field) (Error || error{HeadTooLarge})!void {
+    var held = h.shared.acquire(io) catch return error.Canceled;
+    defer letGo(io, &held);
+    if (st.answered()) return;
+    const shared = held.value();
+    try h.failed(st, shared);
+    if (!shared.proto.encoder.fitsIn(fields, shared.scratch.len)) return error.HeadTooLarge;
+    shared.proto.writeHeaders(shared.outbox.writer(), st.id, fields, true, shared.scratch) catch |err| {
+        if (err != error.WriteFailed) return error.ConnectionFailed;
+        shared.failure = .out_of_memory;
+        return error.OutOfMemory;
+    };
+    st.sent_end = true;
+    try h.post(io, &held);
+}
+
 /// What the bytes of a write are: a request's body, which an answer ends, or
 /// those of a stream that carries bytes both ways.
 const Carries = enum { body, tunnel };

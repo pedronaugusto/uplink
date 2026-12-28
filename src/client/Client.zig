@@ -86,17 +86,21 @@ pub fn send(c: *Client, io: Io, request: Request) SendError!Response {
 /// server that answers instead has the body dropped as it is written, and
 /// its answer is `finish`'s. `Outgoing.finish` reads the response and
 /// follows the policy, though no redirect or retry can send a body the
-/// caller streamed again.
+/// caller streamed again. `Request.trailers` follow a body of no declared
+/// length alone.
 pub fn begin(c: *Client, io: Io, request: Request) SendError!Outgoing {
     const length: ?u64 = switch (request.body) {
         .streamed => |s| s.length,
         .none => null,
         .bytes, .reader, .source => return error.InvalidBody,
     };
+    // HTTP/1.1 has no place for a trailer after a declared length.
+    if (length != null and request.trailers != .none) return error.InvalidBody;
     const s = &c.shared;
-    var run: Run = try .init(s, io, request);
+    var written = request;
+    written.body = .{ .streamed = .{ .length = length } };
+    var run: Run = try .init(s, io, written);
     errdefer run.deinit(io);
-    run.body = .{ .streamed = .{ .length = length } };
     const r = try run.route(io);
     const lease = try run.acquire(io, r);
     errdefer run.releaseFailed(io, lease);

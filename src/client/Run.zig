@@ -131,6 +131,8 @@ pub fn init(c: *Shared, io: Io, request: Request) Error!Run {
     // An extended `CONNECT` names its protocol as a token, and is a `CONNECT`.
     if (request.protocol) |p| if (!request.method.eql(.connect) or !fields.isToken(p)) return error.InvalidHeader;
     for (request.headers) |h| try checkOwn(h);
+    if (request.trailers != .none and request.body == .none) return error.InvalidBody;
+    if (request.trailers == .fields) for (request.trailers.fields) |t| if (!fields.isToken(t.name) or !trails(t.name)) return error.InvalidHeader;
     for (c.options.headers) |h| {
         try checkOwn(h);
         if (isCredential(h.name)) return error.InvalidHeader;
@@ -166,9 +168,43 @@ pub fn init(c: *Shared, io: Io, request: Request) Error!Run {
 /// Refuse a caller's field that cannot be sent, or that is uplink's to write.
 fn checkOwn(h: std.http.Header) error{InvalidHeader}!void {
     h1.checkHeader(h) catch return error.InvalidHeader;
-    for ([_][]const u8{ "host", "content-length", "transfer-encoding" }) |own| {
-        if (std.ascii.eqlIgnoreCase(h.name, own)) return error.InvalidHeader;
+    if (isOwn(h.name)) return error.InvalidHeader;
+}
+
+/// The fields that are uplink's to write.
+fn isOwn(name: []const u8) bool {
+    for ([_][]const u8{ "host", "content-length", "transfer-encoding" }) |own| if (std.ascii.eqlIgnoreCase(name, own)) return true;
+    return false;
+}
+
+/// Whether a field may come after the body: not one that says how the message
+/// is framed, where it goes or for whom (RFC 9110 §6.5.1).
+fn trails(name: []const u8) bool {
+    return !isOwn(name) and !isCredential(name) and !std.ascii.eqlIgnoreCase(name, "trailer");
+}
+
+/// Whether trailers follow the body the current attempt sends.
+pub fn sendsTrailers(run: *const Run) bool {
+    if (run.body == .none) return false;
+    return switch (run.request.trailers) {
+        .none => false,
+        .fields => |list| list.len != 0,
+        .after => true,
+    };
+}
+
+/// The trailers, now that the body has gone.
+fn trailerFields(run: *const Run, io: Io) error{InvalidHeader}![]const std.http.Header {
+    const list = switch (run.request.trailers) {
+        .none => &.{},
+        .fields => |list| list,
+        .after => |a| a.fieldsFn(a, io),
+    };
+    for (list) |t| {
+        h1.checkHeader(t) catch return error.InvalidHeader;
+        if (!trails(t.name)) return error.InvalidHeader;
     }
+    return list;
 }
 
 /// The client's own credentials (`Shared.Options.auth`), when `url` is at the
@@ -520,7 +556,8 @@ fn closeBody(run: *Run, io: Io) void {
 /// Write the request on `conn` and read its response's head.
 fn exchange(run: *Run, io: Io, lease: *Lease, r: Context.Route) H2Error!Response {
     const conn = lease.kind.h1;
-    const framing: h1.Framing = switch (run.body) {
+    // A body with a trailer goes in chunks: nothing else has a place for one.
+    const framing: h1.Framing = if (run.sendsTrailers()) .chunked else switch (run.body) {
         .none => if (run.method.eql(.post) or run.method.eql(.put) or run.method.eql(.patch)) .{ .length = 0 } else .none,
         .bytes => |b| .{ .length = b.len },
         .reader => |rd| if (rd.length) |n| .{ .length = n } else .chunked,
@@ -547,8 +584,13 @@ fn exchange(run: *Run, io: Io, lease: *Lease, r: Context.Route) H2Error!Response
     if (has_body) conn.heedAnswer();
     // An answer that began is progress, one the write's failure cut short too.
     errdefer run.progress = run.progress or (has_body and conn.heard);
-    if (incoming) |in| try run.writeReader(io, conn, in.reader, in.length);
-    if (run.body == .bytes) conn.writer().writeAll(run.body.bytes) catch return conn.writeError();
+    if (incoming) |in| try run.writeReader(io, conn, in, framing);
+    if (run.body == .bytes) {
+        if (framing == .chunked) {
+            var whole: Io.Reader = .fixed(run.body.bytes);
+            try run.writeReader(io, conn, .{ .reader = &whole, .length = run.body.bytes.len }, framing);
+        } else conn.writer().writeAll(run.body.bytes) catch return conn.writeError();
+    }
     conn.flush() catch return conn.writeError();
     conn.bodyOver();
     var response = try run.receive(io, conn, false);
@@ -601,7 +643,7 @@ fn exchangeH2(run: *Run, io: Io, h: *H2) H2Error!Response {
         .source => |s| s.length,
         .streamed => unreachable, // unreachable: a body the caller writes goes through `begin`
     };
-    const has_body = switch (run.body) {
+    const has_body = run.sendsTrailers() or switch (run.body) {
         .none => false,
         .bytes => |b| b.len != 0,
         .reader => |rd| rd.length != 0,
@@ -622,7 +664,12 @@ fn exchangeH2(run: *Run, io: Io, h: *H2) H2Error!Response {
     if (expect) if (try run.awaitContinueH2(io, h, st)) |refused| return refused;
     if (has_body) {
         // Sent whole or answered before that: the response comes next.
-        if (incoming) |in| try run.sendReaderH2(io, h, st, in.reader, in.length) else _ = try run.sendH2(io, h, st, run.body.bytes, true);
+        if (incoming) |in| {
+            try run.sendReaderH2(io, h, st, in.reader, in.length);
+        } else {
+            const more = run.sendsTrailers();
+            if (try run.sendH2(io, h, st, run.body.bytes, !more) == .whole and more) try run.endH2(io, h, st);
+        }
     }
     return run.receiveH2(io, h, st);
 }
@@ -719,7 +766,23 @@ fn sendReaderH2(run: *Run, io: Io, h: *H2, st: *H2.Stream, source: *Io.Reader, l
 
 /// End the body on `st`, unless the server answered before its end.
 pub fn endH2(run: *Run, io: Io, h: *H2, st: *H2.Stream) H2Error!void {
-    _ = try run.sendH2(io, h, st, "", true);
+    const trailers = if (run.sendsTrailers()) try run.trailerFields(io) else &.{};
+    if (trailers.len == 0) {
+        // Sent, or answered before the body's end: the response says which.
+        _ = try run.sendH2(io, h, st, "", true);
+        return;
+    }
+    const buffers = &run.shared.context.buffers;
+    const buffer = try buffers.acquire(io, .large);
+    defer buffers.release(io, buffer);
+    var w: Io.Writer = .fixed(buffer);
+    for (trailers) |t| h1.writeField(&w, t) catch return error.InvalidHeader;
+    var list: [max_fields]hpack.Field = undefined;
+    const n = h2_message.appendLines(&list, 0, w.buffered()) catch return error.InvalidHeader;
+    h.sendTrailers(io, st, list[0..n]) catch |err| return switch (err) {
+        error.HeadTooLarge => error.InvalidHeader,
+        else => |e| run.h2Failure(io, e),
+    };
 }
 
 /// After a head that asked `Expect: 100-continue` on `st`: null to send
@@ -881,30 +944,37 @@ pub fn prepareAttempt(run: *Run, io: Io) Error!void {
     run.has_prepared = true;
 }
 
-/// A body from a reader: exactly `length` bytes, or in chunks to its end; no
-/// more of it is read once the server answered without it.
-fn writeReader(run: *Run, io: Io, conn: *Connection, source: *Io.Reader, length: ?u64) Error!void {
-    const w = conn.writer();
-    if (length) |n| {
-        if (n != 0) run.body_taken = true;
-        var left = n;
-        while (left != 0 and !conn.answeredEarly()) left -= source.stream(w, .limited64(left)) catch |err| return switch (err) {
-            error.ReadFailed => error.BodyReadFailed,
-            error.EndOfStream => error.BodyIncomplete,
-            error.WriteFailed => conn.writeError(),
-        };
-        return;
-    }
+/// A body read as it is sent: exactly as long as it says, or to its end, under
+/// `framing`; no more of it is read once the server answered without it.
+fn writeReader(run: *Run, io: Io, conn: *Connection, in: Incoming, framing: h1.Framing) Error!void {
+    if (in.length != 0) run.body_taken = true;
+    if (framing != .chunked) return copyBody(conn, in, conn.writer());
     const buffer = try run.shared.context.buffers.acquire(io, .record);
     defer run.shared.context.buffers.release(io, buffer);
-    var chunked: h1.ChunkedWriter = .init(w, buffer);
-    run.body_taken = true;
-    while (!conn.answeredEarly()) _ = source.stream(&chunked.interface, .unlimited) catch |err| switch (err) {
-        error.EndOfStream => break,
-        error.ReadFailed => return error.BodyReadFailed,
-        error.WriteFailed => return conn.writeError(),
+    var chunked: h1.ChunkedWriter = .init(conn.writer(), buffer);
+    try copyBody(conn, in, &chunked.interface);
+    return run.endChunked(io, conn, &chunked);
+}
+
+fn copyBody(conn: *Connection, in: Incoming, w: *Io.Writer) Error!void {
+    var left = in.length;
+    while (left != 0 and !conn.answeredEarly()) {
+        const n = in.reader.stream(w, if (left) |n| .limited64(n) else .unlimited) catch |err| switch (err) {
+            error.ReadFailed => return error.BodyReadFailed,
+            error.EndOfStream => return if (left != null) error.BodyIncomplete else {},
+            error.WriteFailed => return conn.writeError(),
+        };
+        if (left) |*l| l.* -= n;
+    }
+}
+
+/// End a body sent in chunks, with the request's trailers.
+pub fn endChunked(run: *Run, io: Io, conn: *Connection, chunked: *h1.ChunkedWriter) Error!void {
+    const trailers = if (run.sendsTrailers() and !conn.answeredEarly()) try run.trailerFields(io) else &.{};
+    chunked.endWith(trailers) catch |err| return switch (err) {
+        error.InvalidHeader => error.InvalidHeader,
+        error.WriteFailed => conn.writeError(),
     };
-    chunked.end() catch return conn.writeError();
 }
 
 /// Write the request line and fields, everything checked by `init` or as
@@ -967,6 +1037,14 @@ fn writeFields(run: *Run, io: Io, w: *Io.Writer, r: Context.Route, absolute_form
         .none, .until_close => {},
         .length => |n| try w.print("Content-Length: {d}\r\n", .{n}),
         .chunked => try w.writeAll("Transfer-Encoding: chunked\r\n"),
+    }
+    if (run.sendsTrailers() and run.request.trailers == .fields and !named(run.headers, "trailer")) {
+        try w.writeAll("Trailer: ");
+        for (run.request.trailers.fields, 0..) |t, i| {
+            if (i != 0) try w.writeAll(", ");
+            try w.writeAll(t.name);
+        }
+        try w.writeAll("\r\n");
     }
 }
 

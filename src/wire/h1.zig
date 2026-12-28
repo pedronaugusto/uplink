@@ -786,8 +786,20 @@ pub const ChunkedWriter = struct {
 
     /// Write what is buffered as a chunk, then the last chunk.
     pub fn end(cw: *ChunkedWriter) Io.Writer.Error!void {
+        cw.endWith(&.{}) catch |err| switch (err) {
+            error.InvalidHeader => aegis.assert.never("no field is no invalid one"),
+            error.WriteFailed => return error.WriteFailed,
+        };
+    }
+
+    /// `end`, with `trailers` after the last chunk (RFC 9112 §7.1.2). One
+    /// that cannot be sent is refused before anything is written.
+    pub fn endWith(cw: *ChunkedWriter, trailers: []const std.http.Header) (Io.Writer.Error || error{InvalidHeader})!void {
+        for (trailers) |t| checkHeader(t) catch return error.InvalidHeader;
         try cw.interface.flush();
-        try cw.out.writeAll("0\r\n\r\n");
+        try cw.out.writeAll("0\r\n");
+        for (trailers) |t| try writeField(cw.out, t);
+        try cw.out.writeAll("\r\n");
     }
 
     fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {

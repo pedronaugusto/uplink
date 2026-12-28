@@ -8,6 +8,8 @@ const expect = @import("shakedown").expect;
 const test_io = @import("../testing/io.zig");
 const Client = @import("../client/Client.zig");
 const FileBody = @import("../client/FileBody.zig");
+/// The client's, beside the server's of the same name.
+const Request_ = @import("../client/Request.zig");
 const Server = @import("Server.zig");
 const Request = @import("Request.zig");
 const Response = @import("Response.zig");
@@ -1031,6 +1033,84 @@ test "certificates changed while a server runs are the next handshake's, and a c
             // One that no handshake would take changes nothing.
             try expect.failure(error.InvalidCredentials, certificates.replace(io, &.{}));
             try expect.equal(std.http.Status.ok, try askTrusting(gpa, new.trust, running.port));
+        }
+    }.inSim, .{});
+}
+
+/// Says a request's body, what announces its trailers and its trailers.
+fn trailed(io: Io, request: *Request, response: *Response) anyerror!void {
+    const body = try request.collect(testing.allocator, io, .limited(1 << 20));
+    defer testing.allocator.free(body);
+    const after = request.trailers();
+    const sum = if (after) |t| t.get("x-sum") orelse "-" else "none";
+    const w = try response.writer(io);
+    try w.print("{d}|{s}|{s}", .{ body.len, request.headers.get("trailer") orelse "-", sum });
+    return response.end(io);
+}
+
+/// The length of what was read through it, told after the body.
+const Summed = struct {
+    after: Request_.Trailers.After = .{ .fieldsFn = fields },
+    text: [20]u8 = undefined,
+    list: [1]std.http.Header = undefined,
+    asked: u32 = 0,
+
+    fn fields(after: *Request_.Trailers.After, _: Io) []const std.http.Header {
+        const s: *Summed = @fieldParentPtr("after", after);
+        s.asked += 1;
+        s.list = .{.{ .name = "X-Sum", .value = std.mem.print(&s.text, "after {d}", .{s.asked}) catch unreachable }}; // unreachable: a u32 fits
+        return &s.list;
+    }
+};
+
+test "a request's trailers follow its body, whatever kind of body, over either version" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            const bytes = repeat("0123456789", 5000);
+            const known: Request_.Trailers = .{ .fields = &.{.{ .name = "X-Sum", .value = "known" }} };
+            for ([_]bool{ false, true }) |http2| {
+                errdefer std.debug.print("HTTP/2: {}\n", .{http2});
+                const running = try Running.start(gpa, .{ .h2c = if (http2) .only else .off }, .of(trailed));
+                defer running.stop();
+                var client: Client = .init(gpa, .{ .http2 = if (http2) .prior_knowledge else .off });
+                defer client.deinit(io);
+                var url_buf: [64]u8 = undefined;
+                const url = running.url(&url_buf, "/");
+                var summed: Summed = .{};
+                var sized: Io.Reader = .fixed(bytes);
+                var unsized: Io.Reader = .fixed(bytes);
+                for ([_]struct { Request_.Body, Request_.Trailers, []const u8 }{
+                    .{ .{ .bytes = bytes }, known, "50000|X-Sum|known" },
+                    .{ .{ .bytes = "" }, known, "0|X-Sum|known" },
+                    .{ .{ .reader = .{ .reader = &sized, .length = bytes.len } }, known, "50000|X-Sum|known" },
+                    .{ .{ .reader = .{ .reader = &unsized } }, .{ .after = &summed.after }, "50000|-|after 1" },
+                    .{ .{ .bytes = "abc" }, .{ .fields = &.{} }, "3|-|none" },
+                }) |case| {
+                    errdefer std.debug.print("{s}\n", .{case[2]});
+                    var response = try client.send(io, .{ .method = .post, .url = url, .body = case[0], .trailers = case[1] });
+                    defer response.deinit(io);
+                    const back = try response.collect(gpa, io, .limited(1 << 10));
+                    defer gpa.free(back);
+                    try testing.expectEqualStrings(case[2], back);
+                }
+                var out = try client.begin(io, .{ .method = .post, .url = url, .body = .{ .streamed = .{} }, .trailers = known });
+                defer out.deinit(io);
+                try out.writer().writeAll("written");
+                var response = try out.finish(io);
+                defer response.deinit(io);
+                const back = try response.collect(gpa, io, .limited(1 << 10));
+                defer gpa.free(back);
+                try testing.expectEqualStrings("7|X-Sum|known", back);
+                // What has no place in a trailer, and a body with none for it.
+                for ([_][]const u8{ "Content-Length", "host", "Authorization", "Trailer", "a b", "" }) |name| {
+                    try expect.failure(error.InvalidHeader, client.send(io, .{ .method = .post, .url = url, .body = .{ .bytes = "x" }, .trailers = .{ .fields = &.{.{ .name = name, .value = "1" }} } }));
+                }
+                try expect.failure(error.InvalidHeader, client.send(io, .{ .method = .post, .url = url, .body = .{ .bytes = "x" }, .trailers = .{ .fields = &.{.{ .name = "X-Sum", .value = "a\r\nb" }} } }));
+                try expect.failure(error.InvalidBody, client.send(io, .{ .url = url, .trailers = known }));
+                try expect.failure(error.InvalidBody, client.begin(io, .{ .method = .post, .url = url, .body = .{ .streamed = .{ .length = 3 } }, .trailers = known }));
+            }
         }
     }.inSim, .{});
 }

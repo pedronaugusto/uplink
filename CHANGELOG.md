@@ -14,6 +14,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `client.Request.trailers` are sent after a request's body, by HTTP/1.1 and HTTP/2: fields known by name before it (`Trailers.fields`), their values read when it has gone, or asked for then (`Trailers.after`). `wire.h1.ChunkedWriter.endWith` writes them after a chunked body.
 - `client.Request.Body.source` is a body that is opened again each time the request is sent (`client.Request.Source`), so a redirect, a retry or a challenge can send it a second time; `FileBody` is a file's.
 - `server.Timeouts.request`, null by default, limits a whole request from its head's arrival to its answer's end. `server.Request.limit` says otherwise for one, and `server.Request.deadline` is what a handler passes on to whatever else it waits for; one that fails at that time with nothing sent is answered for with a 503.
 - `tls.Certificates` are a server's certificates that change while it runs: `tls.ServerOptions.credentials = .{ .changing = &certificates }`, and `Certificates.replace` for every handshake from then on. Connections under way keep theirs, and a set no handshake would take is refused with the one before left in place; a key held elsewhere is taken without a look for `tls.ServerOptions.signer`.

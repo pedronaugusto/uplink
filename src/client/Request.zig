@@ -21,6 +21,9 @@ url: []const u8,
 /// a redirect leaves the origin.
 headers: []const std.http.Header = &.{},
 body: Body = .none,
+/// Sent after the body, a checksum of it for one. HTTP/1.1 sends the body in
+/// chunks then, its length unsaid; one with no body takes none (`InvalidBody`).
+trailers: Trailers = .none,
 /// The whole request — waiting for a connection, connecting, every
 /// redirect and retry, the response's head — must be done by then, and
 /// each read of its body too.
@@ -86,6 +89,26 @@ pub const Source = struct {
     length: ?u64,
 
     pub const OpenError = error{ BodyReadFailed, OutOfMemory, Canceled };
+};
+
+/// What follows the body. `Host`, `Content-Length`, `Transfer-Encoding`,
+/// `Trailer` and the caller's credentials are refused in it.
+pub const Trailers = union(enum) {
+    none,
+    /// These, which a `Trailer` field announces. The values are read when the
+    /// body has gone, so what reads the body may fill them in as it goes.
+    fields: []const std.http.Header,
+    /// Asked for them when the body has gone, for ones not known by name
+    /// before; none are announced.
+    after: *After,
+
+    /// A field of the type that knows the trailers, which `fieldsFn` finds by
+    /// `@fieldParentPtr`.
+    pub const After = struct {
+        /// The fields to send, valid until the request's response. Called for
+        /// each time the body is sent.
+        fieldsFn: *const fn (after: *After, io: Io) []const std.http.Header,
+    };
 };
 
 /// Credentials sent with the request from the start.
