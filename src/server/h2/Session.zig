@@ -300,21 +300,26 @@ fn awaitChange(s: *Session, on: *aegis.Condition, io: Io, held: anytype, until: 
     };
 }
 
+/// A wait until `at` on the awake clock, or with no end.
+fn awake(at: ?Io.Timestamp) Io.Timeout {
+    return .{ .deadline = .{ .raw = at orelse return .none, .clock = .awake } };
+}
+
 /// Wait, under the lock, until the outbox has room for a stream's frames,
-/// the stream is reset or the connection ends. The wait has no limit but one
-/// a stream taken over was given: the outbox is every stream's, and the
+/// the stream is reset or the connection ends. The wait has no limit but the
+/// request's own, or one a stream taken over was given: the outbox is every stream's, and the
 /// write that holds it up keeps the activity timeout, which ends the
 /// connection. What the stream encoded before goes first.
 fn awaitRoom(s: *Session, st: *Stream, io: Io, held: anytype) WriteError!void {
     if (held.value().outbox.backlog() < Outbox.high_water) return;
-    const until: Io.Timeout = if (st.unbound) st.writeEnd(io) else .none;
+    const until: Io.Timeout = if (st.unbound) st.writeEnd(io) else awake(st.answer_by);
     while (held.value().outbox.backlog() >= Outbox.high_water and st.reset_code == null and !held.value().closed) {
         s.post(held.value());
         if (held.value().outbox.backlog() < Outbox.high_water) break;
         s.awaitChange(&s.room, io, held, until) catch |err| return switch (err) {
             error.Canceled => error.Canceled,
             error.WaiterLimit => error.WriteFailed,
-            error.TimedOut => error.TimedOut,
+            error.TimedOut => st.expire(held.value()),
         };
     }
 }
@@ -635,6 +640,9 @@ pub const Stream = struct {
     /// No activity timeout bounds the stream's waits: a handler took it
     /// over, and its protocol keeps its own time.
     unbound: bool = false,
+    /// When the request ends, on the awake clock; null for no end. The
+    /// answering task's own, and cleared when the stream is taken over.
+    answer_by: ?Io.Timestamp = null,
     /// The reader of the request's data.
     interface: Io.Reader,
     read_io: Io = undefined,
@@ -671,16 +679,13 @@ pub const Stream = struct {
         const io = st.read_io;
         var held = s.shared.acquire(io) catch return error.Canceled;
         defer held.deinit(io);
-        const until: Io.Timeout = if (!st.unbound) st.activity(io) else if (st.read_until) |at| .{ .deadline = .{ .raw = at, .clock = .awake } } else .none;
+        const until: Io.Timeout = if (!st.unbound) st.activity(io) else awake(st.read_until);
+        if (st.overdue(io)) return st.expire(held.value());
         while (st.recv.len == 0) {
             if (st.recv_end) return error.EndOfStream;
             if (st.reset_code != null or held.value().closed) return error.StreamClosed;
             s.awaitChange(&st.changed, io, &held, until) catch |err| return switch (err) {
-                error.TimedOut => {
-                    // Whoever took the stream over ends it.
-                    if (!st.unbound) st.resetHeld(held.value(), .cancel);
-                    return error.TimedOut;
-                },
+                error.TimedOut => st.expire(held.value()),
                 error.Canceled, error.WaiterLimit => error.Canceled,
             };
         }
@@ -751,18 +756,31 @@ pub const Stream = struct {
     }
 
     /// When a wait of the stream's starting now ends for want of anything
-    /// from the client: after the activity timeout.
+    /// from the client: after the activity timeout, or with the request.
     fn activity(st: *const Stream, io: Io) Io.Timeout {
         if (st.unbound) return .none;
-        const limit = st.session.context.options.timeouts.activity orelse return .none;
-        return .{ .deadline = .{ .raw = span.after(Io.Clock.awake.now(io), limit), .clock = .awake } };
+        const patience: span.Patience = .{ .until = st.answer_by, .silence = st.session.context.options.timeouts.activity };
+        return awake(patience.end(io));
+    }
+
+    /// Whether the request's time has run out.
+    fn overdue(st: *const Stream, io: Io) bool {
+        const at = st.answer_by orelse return false;
+        return !span.before(Io.Clock.awake.now(io), at);
+    }
+
+    /// A wait of the stream's ran out: the stream is reset, under the lock,
+    /// but for one taken over, which whoever took it ends.
+    fn expire(st: *Stream, shared: *Shared) error{TimedOut} {
+        if (!st.unbound) st.resetHeld(shared, .cancel);
+        return error.TimedOut;
     }
 
     /// When a wait of the stream's writes starting now ends: after the
     /// activity timeout, or as whoever took the stream over said.
     fn writeEnd(st: *const Stream, io: Io) Io.Timeout {
         if (!st.unbound) return st.activity(io);
-        return .{ .deadline = .{ .raw = st.write_patience.end(io) orelse return .none, .clock = .awake } };
+        return awake(st.write_patience.end(io));
     }
 
     /// Write `bytes` as DATA, waiting for the windows as they allow, and
@@ -782,6 +800,8 @@ pub const Stream = struct {
             try s.awaitRoom(st, io, held);
             const shared = held.value();
             if (st.reset_code != null or shared.closed) return error.StreamClosed;
+            // A client that takes all it is sent makes no wait to end.
+            if (st.overdue(io)) return st.expire(shared);
             // A frame no larger than the room a stream waits for, whatever
             // size the client takes.
             const piece = rest[0..@min(rest.len, Outbox.high_water)];
@@ -803,11 +823,7 @@ pub const Stream = struct {
                 if (until == null) until = st.writeEnd(io);
                 const shut = if (shared.conn.send_window <= 0) &s.opened else &st.changed;
                 s.awaitChange(shut, io, held, until.?) catch |err| return switch (err) {
-                    error.TimedOut => {
-                        // Whoever took the stream over ends it.
-                        if (!st.unbound) st.resetHeld(held.value(), .cancel);
-                        return error.TimedOut;
-                    },
+                    error.TimedOut => st.expire(held.value()),
                     error.Canceled, error.WaiterLimit => error.Canceled,
                 };
             } else {

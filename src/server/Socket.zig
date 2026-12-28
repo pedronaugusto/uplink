@@ -33,6 +33,8 @@ stream: stream_owner.Owned,
 entry: Context.Entry,
 /// Private: the socket's operations, each ended at its deadline.
 timed: Timed,
+/// When the request being answered ends, on the awake clock; null for no end.
+answer_by: ?Io.Timestamp = null,
 /// Private: there is no socket, and this stands for its other end.
 offline: ?*Offline = null,
 input: SocketReader,
@@ -269,7 +271,8 @@ pub fn startDrain(c: *Socket, io: Io, time: Io.Duration) void {
     c.until = span.after(Io.Clock.awake.now(io), time);
 }
 
-/// Answer a request: each operation ends at the activity timeout.
+/// Answer a request: each operation ends at the activity timeout, or with
+/// the request's own time (`answer_by`).
 pub fn startAnswer(c: *Socket) void {
     c.enter(.answer);
     c.until = null;
@@ -646,8 +649,8 @@ fn deadline(c: *Socket, op: Io.Operation) ?Io.Timestamp {
 }
 
 fn activityDeadline(c: *Socket) ?Io.Timestamp {
-    const a = c.context.options.timeouts.activity orelse return null;
-    return span.after(Io.Clock.awake.now(c.io), a);
+    const patience: span.Patience = .{ .until = c.answer_by, .silence = c.context.options.timeouts.activity };
+    return patience.end(c.io);
 }
 
 /// One socket operation within the deadline of the wait at hand. None

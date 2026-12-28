@@ -538,6 +538,7 @@ pub fn hijack(r: *Response, io: Io) Error!Hijacked {
         // answer's time.
         st.allowance = null;
         st.unbound = true;
+        st.answer_by = null;
         r.advance(.hijack);
         return .{ .reader = in, .writer = &r.tunnel, .socket = r.socket, .stream = st, .response = r };
     }
@@ -545,6 +546,7 @@ pub fn hijack(r: *Response, io: Io) Error!Hijacked {
     r.flushOut() catch return r.fail();
     r.advance(.hijack);
     r.socket.hijacked = true;
+    r.socket.answer_by = null;
     r.socket.enter(.hijack);
     return .{ .reader = r.socket.reader(), .writer = r.socket.writer(), .socket = r.socket, .response = r };
 }

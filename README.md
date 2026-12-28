@@ -343,7 +343,9 @@ verified; a handler that reads one in any other coding has its client told 415, 
 accepts a coding the server offers (`Options.compression`, its codecs named at compile time by `Server.offer`, so a server that compresses nothing compiles no encoder). Every wait is bounded: the whole
 of a request's head (10 seconds, however slowly it trickles in), the time
 between requests (60), each read and write while answering (30), the TLS
-handshake (10), by the same reactor deadlines the client keeps. `shutdown`
+handshake (10), by the same reactor deadlines the client keeps. `Timeouts.request`
+adds one for a request as a whole, which `Request.limit` changes for one and
+`Request.deadline` passes on to what a handler waits for. `shutdown`
 stops accepting, ends idle connections at once, lets requests under way finish
 with `Connection: close` for up to `Timeouts.shutdown`, then ends the rest. But
 for a cut body's reset, a connection the server ends goes with its FIN, and what

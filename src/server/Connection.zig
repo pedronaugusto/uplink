@@ -142,8 +142,9 @@ fn serveOne(c: *Connection) bool {
         error.OutOfMemory => c.refuse(.service_unavailable, "out of memory"),
     };
     defer head.release(io, &s.buffers);
-    // For the observer alone.
-    const arrived: Io.Timestamp = if (options.observer != null) Io.Clock.awake.now(io) else .zero;
+    // For the observer and the request's own time alone.
+    const arrived: Io.Timestamp = if (options.observer != null or options.timeouts.request != null) Io.Clock.awake.now(io) else .zero;
+    c.socket.answer_by = if (options.timeouts.request) |time| span.after(arrived, time) else null;
     c.socket.startAnswer();
     if (c.socket.output.pooled.len == 0) c.socket.output.give(s.buffers.acquire(io, .record) catch return false);
 
@@ -225,9 +226,13 @@ fn serveOne(c: *Connection) bool {
         if (c.socket.hijacked) return false;
         break :ended response.end(io);
     } else |err| err;
+    // What is said for a handler that failed, and what is read after it, is
+    // no part of the time the request had.
+    const overdue = request.overdue(io);
+    c.socket.answer_by = null;
     answered catch |err| {
         if (options.observer) |o| o.emit(.{ .failed = .{ .method = rh.method.name, .path = target.path, .error_name = @errorName(err), .head_sent = response.headSent() } });
-        c.handlerFailed(&request, &response, err);
+        c.handlerFailed(&request, &response, err, overdue);
         return false;
     };
     if (options.observer) |o| o.emit(.{ .answered = .{ .method = rh.method.name, .path = target.path, .status = @backingInt(response.status), .took = span.since(io, arrived) } });
@@ -236,8 +241,9 @@ fn serveOne(c: *Connection) bool {
 }
 
 /// The handler failed with `err`: a 500 when nothing of its answer went out,
-/// or what the body's own fault asks for. The connection closes next.
-fn handlerFailed(c: *Connection, request: *Request, response: *Response, err: anyerror) void {
+/// or what the body's own fault asks for, or a 503 when the request's time
+/// had run out. The connection closes next.
+fn handlerFailed(c: *Connection, request: *Request, response: *Response, err: anyerror, overdue: bool) void {
     // A canceled task answers nothing more.
     if (err == error.Canceled) {
         c.socket.noteCanceled();
@@ -251,7 +257,7 @@ fn handlerFailed(c: *Connection, request: *Request, response: *Response, err: an
         return;
     }
     response.reset(c.socket.io);
-    response.status = request.bodyFault() orelse .internal_server_error;
+    response.status = request.bodyFault() orelse if (overdue) .service_unavailable else .internal_server_error;
     response.closeAfter();
     // The connection closes either way; a 500 that cannot be written
     // marks it broken.
@@ -334,6 +340,8 @@ fn switchToH2(c: *Connection, method: []const u8, target: []const u8, host: []co
     const w = c.socket.writer();
     w.writeAll("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n") catch return false;
     c.socket.flush() catch return false;
+    // The request's own time is its stream's now, not the connection's.
+    c.socket.answer_by = null;
     h2_serve.serveUpgraded(s, c.handler, &c.socket, list[0..n], client_settings);
     return false;
 }

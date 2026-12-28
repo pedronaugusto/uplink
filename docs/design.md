@@ -551,6 +551,13 @@ the lock, and say so where they are declared.
   for the next request and leave the socket as it was when none comes: a
   deadline that fired would end it with a reset, which on Windows took the last
   response along.
+- **A request's own time is one more bound on the waits there are.** Each read
+  and write already ends at a moment (`span.Patience`): the activity timeout
+  from now. `Timeouts.request` is the moment none of them passes, kept with the
+  connection or the stream, so it costs no timer and no task. What it cannot do
+  follows from that: a handler that computes, or waits for something else, is
+  not stopped. `Request.deadline` is for the second, and nothing in this server
+  could stop the first.
 - **Shutdown knows which connections are idle.** The live list marks a
   connection idle under its lock while it waits for a request; `shutdown`
   ends those sockets at once and gives the rest their grace.

@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const place = @import("../place.zig");
+const span = @import("../span.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const wire = @import("uplink.wire");
@@ -192,6 +193,30 @@ pub fn reader(r: *Request, io: Io) *Io.Reader {
     return r.open(io, true);
 }
 
+/// End this request `time` from now, whatever `Timeouts.request` said; null
+/// takes its limit away. For a handler that knows its answer takes longer than
+/// the others', or that gives a client less.
+pub fn limit(r: *Request, io: Io, time: ?Io.Duration) void {
+    r.endsAt().* = if (time) |t| span.after(Io.Clock.awake.now(io), t) else null;
+}
+
+/// When this request ends, for what a handler waits for beside the request
+/// and its answer: another server, a lock, a queue. `.none` when nothing
+/// limits it.
+pub fn deadline(r: *const Request) Io.Timeout {
+    return .{ .deadline = .{ .raw = r.endsAt().* orelse return .none, .clock = .awake } };
+}
+
+/// Whether the request's time has run out.
+pub fn overdue(r: *const Request, io: Io) bool {
+    const at = r.endsAt().* orelse return false;
+    return !span.before(Io.Clock.awake.now(io), at);
+}
+
+fn endsAt(r: *const Request) *?Io.Timestamp {
+    return if (r.stream) |st| &st.answer_by else &r.socket.answer_by;
+}
+
 /// The body as it came, its codings left on whatever the server's
 /// `decompress`: what a proxy forwards under its `Content-Encoding`. Asked
 /// for in place of `reader`, never beside it.
@@ -236,12 +261,12 @@ fn unread(r: *const Request) bool {
     return r.started and !r.raw and r.unreadable != null;
 }
 
-/// The whole body, at most `limit` bytes, in `gpa`: one allocation where the
+/// The whole body, `most` bytes at most, in `gpa`: one allocation where the
 /// head declared its length, 1 MiB of it before the body has come.
-pub fn collect(r: *Request, gpa: Allocator, io: Io, limit: Io.Limit) CollectError![]u8 {
+pub fn collect(r: *Request, gpa: Allocator, io: Io, most: Io.Limit) CollectError![]u8 {
     // The length declared is the body's as it is sent, and all of it.
     const said = if (r.started or r.decoder != null or r.unreadable != null) null else r.length();
-    return collecting.collect(r.reader(io), gpa, limit, said) catch |err| switch (err) {
+    return collecting.collect(r.reader(io), gpa, most, said) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.StreamTooLong => error.StreamTooLong,
         error.ReadFailed => r.failure(),

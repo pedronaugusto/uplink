@@ -13,6 +13,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `server.Timeouts.request`, null by default, limits a whole request from its head's arrival to its answer's end. `server.Request.limit` says otherwise for one, and `server.Request.deadline` is what a handler passes on to whatever else it waits for; one that fails at that time with nothing sent is answered for with a 503.
 - `tls.Certificates` are a server's certificates that change while it runs: `tls.ServerOptions.credentials = .{ .changing = &certificates }`, and `Certificates.replace` for every handshake from then on. Connections under way keep theirs, and a set no handshake would take is refused with the one before left in place; a key held elsewhere is taken without a look for `tls.ServerOptions.signer`.
 - `server.Trial.run` gives what a handler answers to a request without a socket, for a program's own tests: the server's reader and writer run in memory, so what would go wrong on the wire goes wrong there.
 - `Client.Options.headers` are sent with every request that does not name them itself. `Authorization` and `Cookie` are refused there, as they would go to every server.

@@ -248,12 +248,18 @@ fn answer(session: *Session, handler: *Handler, st: *Stream) void {
     sync.bump(&context.counters.requests);
     if (host == null) return refuse(st, io, context, &response, .bad_request, "host");
     if (too_large) return refuse(st, io, context, &response, .payload_too_large, "body too large");
-    // For the observer alone.
-    const arrived: Io.Timestamp = if (context.options.observer != null) Io.Clock.awake.now(io) else .zero;
+    // For the observer and the request's own time alone.
+    const limit = context.options.timeouts.request;
+    const arrived: Io.Timestamp = if (context.options.observer != null or limit != null) Io.Clock.awake.now(io) else .zero;
+    st.answer_by = if (limit) |time| span.after(arrived, time) else null;
     const handled = handler.handle(io, &request, &response);
     // A handler that did not end its response has it ended now; one that
     // cannot be ended is the handler's failure, as its own error is.
     const answered: anyerror!void = if (handled) |_| response.end(io) else |err| err;
+    // What is said for a handler that failed is no part of the time the
+    // request had.
+    const overdue = request.overdue(io);
+    st.answer_by = null;
     answered catch |err| {
         // The end of a stream taken over is its own protocol's.
         const failed = if (handled) |_| response.state.current() != .hijacked else |_| true;
@@ -262,7 +268,7 @@ fn answer(session: *Session, handler: *Handler, st: *Stream) void {
         // A canceled task answers nothing more: the stream is reset.
         if (err == error.Canceled) return ended(st, io, err);
         response.reset(io);
-        response.status = request.bodyFault() orelse .internal_server_error;
+        response.status = request.bodyFault() orelse if (overdue) .service_unavailable else .internal_server_error;
         // A 500 that cannot be written ends the stream too: it does not stay open with no answer.
         response.send(io, "") catch |e| return ended(st, io, e);
         return st.refuseRest(io);

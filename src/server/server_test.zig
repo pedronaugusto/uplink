@@ -1034,6 +1034,102 @@ test "certificates changed while a server runs are the next handshake's, and a c
     }.inSim, .{});
 }
 
+/// What takes longer than a second, by path.
+fn tardy(io: Io, request: *Request, response: *Response) anyerror!void {
+    const tick: Io.Duration = .fromMilliseconds(300);
+    if (std.mem.eql(u8, request.path, "/endless")) {
+        const w = try response.writer(io);
+        while (true) {
+            try w.writeAll("more\n");
+            try response.flush(io);
+            try io.sleep(tick, .awake);
+        }
+    }
+    if (std.mem.eql(u8, request.path, "/longer")) {
+        request.limit(io, .fromSeconds(5));
+        for (0..6) |_| try io.sleep(tick, .awake);
+        return response.send(io, "in time");
+    }
+    if (std.mem.eql(u8, request.path, "/unlimited")) {
+        request.limit(io, null);
+        try testing.expect(request.deadline() == .none);
+        for (0..6) |_| try io.sleep(tick, .awake);
+        return response.send(io, "in time");
+    }
+    if (std.mem.eql(u8, request.path, "/waits")) {
+        // Another wait, ended with the request, which nothing was sent for.
+        try request.deadline().sleep(io);
+        return error.TimedOut;
+    }
+    const body = try request.collect(testing.allocator, io, .limited(1 << 10));
+    defer testing.allocator.free(body);
+    return response.send(io, body);
+}
+
+test "a request past its time loses its connection or its stream, and one that waited elsewhere is told so" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            for ([_]bool{ false, true }) |http2| {
+                errdefer std.debug.print("HTTP/2: {}\n", .{http2});
+                const running = try Running.start(gpa, .{ .h2c = if (http2) .only else .off, .timeouts = .{ .request = .fromSeconds(1) } }, .of(tardy));
+                defer running.stop();
+                var client: Client = .init(gpa, .{ .http2 = if (http2) .prior_knowledge else .off });
+                defer client.deinit(io);
+                var buf: [64]u8 = undefined;
+                const started = Io.Clock.awake.now(io);
+                {
+                    var response = try client.send(io, .{ .url = running.url(&buf, "/endless") });
+                    defer response.deinit(io);
+                    if (response.collect(gpa, io, .limited(1 << 20))) |body| {
+                        gpa.free(body);
+                        return error.TestUnexpectedResult;
+                    } else |_| {} // the body is cut, however the protocol says so
+                }
+                const took = started.durationTo(Io.Clock.awake.now(io)).toMilliseconds();
+                try testing.expect(took >= 900 and took <= 1500);
+                for ([_]struct { []const u8, std.http.Status }{
+                    .{ "/longer", .ok },
+                    .{ "/unlimited", .ok },
+                    .{ "/waits", .service_unavailable },
+                    .{ "/echo", .ok },
+                }) |case| {
+                    errdefer std.debug.print("{s}\n", .{case[0]});
+                    var response = try client.send(io, .{ .url = running.url(&buf, case[0]) });
+                    defer response.deinit(io);
+                    try expect.equal(case[1], response.status);
+                }
+                // A stream lost costs the others nothing.
+                if (http2) try expect.equal(@as(u64, 1), client.stats().connections_opened);
+            }
+        }
+    }.inSim, .{});
+}
+
+test "a request whose body comes too slowly ends at its time, however steadily it comes" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            const running = try Running.start(testing.allocator, .{ .timeouts = .{ .request = .fromSeconds(1), .linger = null } }, .of(tardy));
+            defer running.stop();
+            const stream = try dialRaw(running);
+            defer stream.close(io);
+            var wbuf: [256]u8 = undefined;
+            var w = stream.writer(io, &wbuf);
+            try w.interface.writeAll("POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n");
+            const started = Io.Clock.awake.now(io);
+            for (0..100) |_| {
+                w.interface.writeAll("x") catch break;
+                w.interface.flush() catch break;
+                try io.sleep(.fromMilliseconds(100), .awake);
+            } else return error.TestUnexpectedResult;
+            const took = started.durationTo(Io.Clock.awake.now(io)).toMilliseconds();
+            try testing.expect(took >= 900 and took <= 1500);
+        }
+    }.inSim, .{});
+}
+
 /// Connect to `running` over a fresh socket.
 fn dialRaw(running: *const Running) !Io.net.Stream {
     const address = try Io.net.IpAddress.parse("127.0.0.1", running.port);
