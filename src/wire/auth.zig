@@ -205,6 +205,46 @@ pub fn writeBasic(w: *Writer, user: []const u8, password: []const u8) Writer.Err
     }
 }
 
+/// A name and password as a `Basic` answer brings them (RFC 7617).
+pub const Basic = struct {
+    user: []const u8,
+    password: []const u8,
+
+    /// Whether they are `user` and `password`, in a time that says nothing of
+    /// how much of either was right. For one secret a program holds; the
+    /// passwords of many people are kept as hashes made to be slow, and
+    /// `password` is then given to what checks those.
+    pub fn is(b: Basic, user: []const u8, password: []const u8) bool {
+        return same(b.user, user).@"and"(same(b.password, password)).declassify("the answer says whether the credentials were right");
+    }
+
+    /// Compared by their digests, so their lengths are not told either.
+    fn same(a: []const u8, b: []const u8) aegis.secret.Choice {
+        var digests: [2][32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(a, &digests[0], .{});
+        std.crypto.hash.sha2.Sha256.hash(b, &digests[1], .{});
+        return aegis.secret.equal(32, &digests[0], &digests[1]);
+    }
+};
+
+/// The name and password of an `Authorization` value, decoded into `out`, as
+/// long as `value` at least; null when it is no `Basic` answer: another
+/// scheme, no base64, no colon, or a control character, which RFC 7617 has in
+/// neither. The name ends at the first colon.
+pub fn readBasic(value: []const u8, out: []u8) ?Basic {
+    const scheme = "basic ";
+    if (!std.ascii.startsWithIgnoreCase(value, scheme)) return null;
+    const coded = std.mem.trim(u8, value[scheme.len..], " ");
+    const decoder = std.base64.standard.Decoder;
+    const len = decoder.calcSizeForSlice(coded) catch return null;
+    if (len > out.len) return null;
+    const pair = out[0..len];
+    decoder.decode(pair, coded) catch return null;
+    for (pair) |c| if (c < 0x20 or c == 0x7f) return null;
+    const colon = std.mem.findScalar(u8, pair, ':') orelse return null;
+    return .{ .user = pair[0..colon], .password = pair[colon + 1 ..] };
+}
+
 /// Write `Bearer <token>`. The token must be one `isBearer` accepts.
 pub fn writeBearer(w: *Writer, token: []const u8) Writer.Error!void {
     aegis.assert.invariant(isBearer(token), "isBearer(token)");
@@ -558,4 +598,49 @@ test "fuzz: any challenge value is read or refused by name" {
             _ = pick(list, .any, &offered);
         }
     }.one, .{});
+}
+
+test "a Basic answer is read as RFC 7617 writes it, and nothing else is" {
+    var buf: [128]u8 = undefined;
+    // The RFC's own examples (section 2, and 2.1 in UTF-8).
+    const aladdin = readBasic("Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==", &buf).?;
+    try testing.expectEqualStrings("Aladdin", aladdin.user);
+    try testing.expectEqualStrings("open sesame", aladdin.password);
+    const pounds = readBasic("basic  dGVzdDoxMjPCow==", &buf).?;
+    try testing.expectEqualStrings("test", pounds.user);
+    try testing.expectEqualStrings("123\u{a3}", pounds.password);
+    // `a:b:c`: a password may have a colon; `:`: both may be empty.
+    try testing.expectEqualStrings("b:c", readBasic("Basic YTpiOmM=", &buf).?.password);
+    try testing.expectEqualStrings("", readBasic("Basic Og==", &buf).?.user);
+    for ([_][]const u8{
+        "",            "Basic",      "Basic ",     "Bearer YTpi", "BasicYTpi",
+        "Basic YTpi!", "Basic YTp",  "Basic YWI=", "Basic YT pi", "Basic YTpi YTpi",
+        // `a:\n` and `\x00:b`.
+        "Basic YToK",  "Basic ADpi",
+    }) |none| {
+        errdefer std.debug.print("{s}\n", .{none});
+        try testing.expect(readBasic(none, &buf) == null);
+    }
+    var short: [2]u8 = undefined;
+    try testing.expect(readBasic("Basic YTpi", &short) == null);
+}
+
+test "a name and password are the ones asked about only whole" {
+    const b: Basic = .{ .user = "ada", .password = "lovelace" };
+    try testing.expect(b.is("ada", "lovelace"));
+    for ([_][2][]const u8{ .{ "ada", "lovelac" }, .{ "ada", "lovelacf" }, .{ "ad", "lovelace" }, .{ "", "" }, .{ "adal", "ovelace" }, .{ "lovelace", "ada" } }) |other| {
+        try testing.expect(!b.is(other[0], other[1]));
+    }
+}
+
+test "what writeBasic writes, readBasic reads" {
+    var out: [128]u8 = undefined;
+    for ([_][2][]const u8{ .{ "", "" }, .{ "a", "" }, .{ "", "b" }, .{ "us", "er:pass" }, .{ "caf\u{e9}", "\u{1f512}" } }) |pair| {
+        var line: [128]u8 = undefined;
+        var w: Writer = .fixed(&line);
+        try writeBasic(&w, pair[0], pair[1]);
+        const read = readBasic(w.buffered(), &out).?;
+        try testing.expectEqualStrings(pair[0], read.user);
+        try testing.expectEqualStrings(pair[1], read.password);
+    }
 }

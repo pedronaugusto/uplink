@@ -142,9 +142,9 @@ pub fn scratchBuffer(r: *Request, io: Io, len: usize) error{OutOfMemory}![]u8 {
     return try r.scratch.holding(&r.socket.context.buffers, io, len);
 }
 
-/// Private: room for `len` bytes of captures, for a router: its own,
-/// whatever the handler does with `scratchBuffer` and whatever a router
-/// within this one captures.
+/// Private: room for `len` bytes of captures, for a router, or of a password:
+/// its own, whatever the handler does with `scratchBuffer` and whatever a
+/// router within this one captures.
 pub fn captureBuffer(r: *Request, io: Io, len: usize) error{OutOfMemory}![]u8 {
     const at = r.captured_len;
     const buffer = try r.captured.holding(&r.socket.context.buffers, io, at + len);
@@ -275,6 +275,17 @@ pub fn cookie(r: *const Request, name: []const u8) ?[]const u8 {
         while (pairs.next()) |p| if (std.mem.eql(u8, p.name, name)) return p.value;
     }
     return null;
+}
+
+/// The name and password the request brings (`Authorization: Basic`), valid
+/// until the handler returns; null when it brings none that can be read, to
+/// be answered with a 401 and a `WWW-Authenticate: Basic realm="…"`. They
+/// come as good as in the clear: ask for them over TLS alone. Compare them
+/// with `Basic.is`: a comparison that ends at the first difference takes
+/// longer the more of a guess is right.
+pub fn basic(r: *Request, io: Io) error{OutOfMemory}!?wire.auth.Basic {
+    const value = r.headers.get("authorization") orelse return null;
+    return wire.auth.readBasic(value, try r.captureBuffer(io, value.len));
 }
 
 /// The status a request is answered with when its handler failed on a

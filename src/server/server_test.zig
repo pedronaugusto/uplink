@@ -1737,6 +1737,40 @@ test "a directory's listing names what is served, sorted and escaped, and is off
     }.inSim, .{});
 }
 
+fn guardedByName(io: Io, request: *Request, response: *Response) anyerror!void {
+    const given = try request.basic(io) orelse {
+        response.status = .unauthorized;
+        try response.header("WWW-Authenticate", "Basic realm=\"here\"");
+        return response.end(io);
+    };
+    // The name is where it was after the request's buffer is used for something else.
+    @memset(try request.scratchBuffer(io, 1 << 10), 'x');
+    if (!given.is("Aladdin", "open sesame")) response.status = .forbidden;
+    return response.send(io, given.user);
+}
+
+test "a handler reads a request's Basic credentials, or that it has none" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const running = try Running.start(gpa, .{}, .of(guardedByName));
+            defer running.stop();
+            for ([_][3][]const u8{
+                .{ "", "HTTP/1.1 401 ", "" },
+                .{ "Authorization: Bearer QWxhZGRpbjpvcGVuIHNlc2FtZQ==\r\n", "HTTP/1.1 401 ", "" },
+                .{ "Authorization: Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==\r\n", "HTTP/1.1 200 ", "Aladdin" },
+                .{ "Authorization: Basic YTpi\r\n", "HTTP/1.1 403 ", "a" },
+            }) |case| {
+                var buf: [256]u8 = undefined;
+                const got = try running.raw(gpa, try std.mem.print(&buf, "GET / HTTP/1.1\r\nHost: x\r\n{s}Connection: close\r\n\r\n", .{case[0]}));
+                defer gpa.free(got);
+                try testing.expect(std.mem.startsWith(u8, got, case[1]));
+                try testing.expectEqualStrings(case[2], bodyOf(got));
+            }
+        }
+    }.inSim, .{});
+}
+
 /// A page of a hundred bytes: in memory, or read a few at a time from a hook.
 const Page = struct {
     const text = repeat("0123456789", 10);

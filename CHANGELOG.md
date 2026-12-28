@@ -14,6 +14,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `Client.Options.headers` are sent with every request that does not name them itself. `Authorization` and `Cookie` are refused there, as they would go to every server.
 - `Client.Options.auth` (`Client.FixedAuth`) sends credentials to one origin from the first request on, and nowhere else: a redirect leaves them behind.
+- `server.Request.basic` gives the name and password of an `Authorization: Basic`, and `wire.auth.Basic.is` compares them in a time that tells nothing; `wire.auth.readBasic` reads the value alone.
 - `server.Content` answers a request with bytes from memory, a file or a source of the caller's own (`Content.At`), with the conditions, ranges and tags `server.Files` has.
 - `server.Files.Options.listing`, off by default, answers a directory without an index file with a page of links to what the server would answer for in it.
 - `server.Files.Options.fallback` names the page answered with for a name that is not there, under 200 or a status of your own.
