@@ -33,8 +33,8 @@ etag: ?[]const u8 = null,
 /// Sent as `Last-Modified`; null is a file's own time, and none for any
 /// other source: conditions on a time are then passed over.
 modified: ?wire.date.Second = null,
-/// Sent as `Cache-Control` with the content and with a 304, not with a
-/// refusal.
+/// Sent as `Cache-Control` with a 200, its ranges and its 304, and with
+/// nothing else: how long a refusal is kept is not said by this.
 cache_control: ?[]const u8 = null,
 /// Anything but 200, a page for what was not found say, is answered whole:
 /// a condition or a range asks about what is there.
@@ -99,7 +99,7 @@ pub fn serve(c: Content, io: Io, request: *const Request, response: *Response) a
         try response.header("Content-Range", std.mem.print(&buf, "bytes */{d}", .{size}) catch aegis.assert.never("a u64 has at most 20 digits"));
         return refuse(io, response, .range_not_satisfiable);
     }
-    if (c.cache_control) |cc| try response.header("Cache-Control", cc);
+    if (c.status == .ok) if (c.cache_control) |cc| try response.header("Cache-Control", cc);
     if (c.coding != .identity) try response.header("Content-Encoding", @tagName(c.coding));
     switch (ranges) {
         .unsatisfiable => unreachable, // unreachable: refused above

@@ -46,6 +46,19 @@ pub const Options = struct {
     /// coded for a request here (`Server.Options.compression` does that, for a
     /// file with none beside it).
     precompressed: []const Precompressed = &.{},
+    /// The page answered with for a name that is not there; null answers a
+    /// plain 404.
+    fallback: ?Fallback = null,
+};
+
+/// The page for a name that is not there: a program that runs in the browser
+/// and reads the path itself takes its index under a 200, and a site its own
+/// page under `.not_found`. A name that is refused (one that leaves the root)
+/// is a plain 404 all the same.
+pub const Fallback = struct {
+    /// The page's name, from the root.
+    file: []const u8,
+    status: std.http.Status = .ok,
 };
 
 /// A coding a file may be under, by the ending its name then has.
@@ -101,18 +114,18 @@ pub fn serve(f: *const Files, io: Io, request: *Request, response: *Response) an
     const relative = if (name.len == 0) "." else std.mem.trimEnd(u8, name, "/");
     const stat = look(io, f.root.get(), if (relative.len == 0) "." else relative) catch |err| switch (err) {
         error.Canceled => return error.Canceled,
-        else => return Router.plain(io, response, .not_found, "not found\n"),
+        else => return f.missing(io, request, response),
     };
     if (stat.kind == .directory) {
         if (path[path.len - 1] != '/') return redirectTo(io, request, response, path);
-        const index = f.options.index orelse return Router.plain(io, response, .not_found, "not found\n");
+        const index = f.options.index orelse return f.missing(io, request, response);
         var joined: [4096]u8 = undefined;
-        const index_path = std.mem.print(&joined, "{s}/{s}", .{ relative, index }) catch return Router.plain(io, response, .not_found, "not found\n");
+        const index_path = std.mem.print(&joined, "{s}/{s}", .{ relative, index }) catch return f.missing(io, request, response);
         return f.serveFile(io, request, response, index_path);
     }
     if (f.options.index) |index| if (std.mem.endsWith(u8, path, index) and path.len > index.len and path[path.len - index.len - 1] == '/')
         return redirectTo(io, request, response, path[0 .. path.len - index.len - 1]);
-    if (stat.kind != .file or path[path.len - 1] == '/') return Router.plain(io, response, .not_found, "not found\n");
+    if (stat.kind != .file or path[path.len - 1] == '/') return f.missing(io, request, response);
     return f.serveFile(io, request, response, relative);
 }
 
@@ -222,7 +235,18 @@ fn gone(err: anyerror) Io.Cancelable!?Opened {
 }
 
 fn serveFile(f: *const Files, io: Io, request: *Request, response: *Response, relative: []const u8) anyerror!void {
-    const found = try f.find(io, request, relative) orelse return Router.plain(io, response, .not_found, "not found\n");
+    const found = try f.find(io, request, relative) orelse return f.missing(io, request, response);
+    return f.sendFound(io, request, response, relative, found, .ok);
+}
+
+/// Answer for a name that is not there: the fallback, where there is one.
+fn missing(f: *const Files, io: Io, request: *Request, response: *Response) anyerror!void {
+    if (f.options.fallback) |page| if (try f.find(io, request, page.file)) |found| return f.sendFound(io, request, response, page.file, found, page.status);
+    return Router.plain(io, response, .not_found, "not found\n");
+}
+
+/// Send `found`, a file named `relative`, and close it.
+fn sendFound(f: *const Files, io: Io, request: *Request, response: *Response, relative: []const u8, found: Found, status: std.http.Status) anyerror!void {
     defer found.file.close(io);
     if (f.options.precompressed.len != 0) try response.header("Vary", "Accept-Encoding");
     const content: Content = .{
@@ -230,6 +254,7 @@ fn serveFile(f: *const Files, io: Io, request: *Request, response: *Response, re
         .content_type = typeOf(relative),
         .coding = found.coding,
         .cache_control = f.options.cache_control,
+        .status = status,
     };
     return content.serve(io, request, response);
 }

@@ -1640,6 +1640,52 @@ test "a file coded beforehand is sent for the one it stands beside, by the clien
     }.inSim, .{});
 }
 
+test "a name that is not there is answered with the fallback, and one that is refused with a plain 404" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            const dir = try Io.Dir.cwd().createDirPathOpen(io, "app", .{});
+            defer dir.close(io);
+            try dir.writeFile(io, .{ .sub_path = "index.html", .data = "the app" });
+            try dir.createDirPath(io, "empty");
+            const Case = struct { []const u8, []const u8, []const u8, []const u8 };
+            const Set = struct { ?server_ns.Files.Fallback, []const Case };
+            for ([_]Set{
+                .{ .{ .file = "index.html" }, &.{
+                    .{ "/users/7", "", "HTTP/1.1 200 ", "the app" },
+                    .{ "/users/7", "Range: bytes=0-2\r\n", "HTTP/1.1 206 ", "the" },
+                    .{ "/users/7", "If-None-Match: *\r\n", "HTTP/1.1 304 ", "" },
+                    .{ "/empty/", "", "HTTP/1.1 200 ", "the app" },
+                    .{ "/index.html/", "", "HTTP/1.1 200 ", "the app" },
+                    .{ "/%2E%2E/etc/passwd", "", "HTTP/1.1 404 ", "not found\n" },
+                } },
+                .{ .{ .file = "index.html", .status = .not_found }, &.{
+                    .{ "/users/7", "", "HTTP/1.1 404 ", "the app" },
+                    .{ "/users/7", "If-None-Match: *\r\nRange: bytes=0-2\r\n", "HTTP/1.1 404 ", "the app" },
+                    .{ "/", "", "HTTP/1.1 200 ", "the app" },
+                } },
+                .{ .{ .file = "gone.html" }, &.{.{ "/users/7", "", "HTTP/1.1 404 ", "not found\n" }} },
+                .{ null, &.{.{ "/users/7", "", "HTTP/1.1 404 ", "not found\n" }} },
+            }) |set| {
+                var files: server_ns.Files = .init(dir, .{ .fallback = set[0], .cache_control = "max-age=5" });
+                const running = try Running.start(gpa, .{}, files.handler());
+                defer running.stop();
+                for (set[1]) |case| {
+                    errdefer std.debug.print("{s} {s}\n", .{ case[0], case[1] });
+                    var buf: [256]u8 = undefined;
+                    const got = try running.raw(gpa, try std.mem.print(&buf, "GET {s} HTTP/1.1\r\nHost: x\r\n{s}Connection: close\r\n\r\n", .{ case[0], case[1] }));
+                    defer gpa.free(got);
+                    errdefer std.debug.print("{s}\n", .{got});
+                    try testing.expect(std.mem.startsWith(u8, got, case[2]));
+                    try testing.expectEqualStrings(case[3], bodyOf(got));
+                    try testing.expect((fieldOf(got, "cache-control") != null) == !std.mem.startsWith(u8, got, "HTTP/1.1 4"));
+                }
+            }
+        }
+    }.inSim, .{});
+}
+
 /// A page of a hundred bytes: in memory, or read a few at a time from a hook.
 const Page = struct {
     const text = repeat("0123456789", 10);
