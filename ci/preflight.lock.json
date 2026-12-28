@@ -1,5 +1,15 @@
 {
   "schema_version": 1,
+  "toolchain": {
+    "tag": "v0.27.1",
+    "hashes": {
+      "linux-zig-0.17.1": "N-V-__8AAPCWuwVHeGtVpG_DataWmlClxKOmRLBrXudMlFDK",
+      "linux-arm-zig-0.17.1": "N-V-__8AALhZlwWgMZQomGZAEotPejC3-gy23hooN4fK1aL0",
+      "macos-zig-0.17.1": "N-V-__8AALge4QBVsCknRBXRT-6x7p_pXwKPnu3XanwKeGGB",
+      "windows-zig-0.17.1": "N-V-__8AAAAc8gDVH1he-PptJFso_WY7tFn4k9TsvYmH-hON",
+      "windows-arm-zig-0.17.1": "N-V-__8AAADEzgB8Y3RgV_RJGRKfd6c3nVPIuI3vdzUYc37S"
+    }
+  },
   "measured": {
     "legs_seconds": {
       "ReleaseSafe": 338,

@@ -21,8 +21,8 @@
         },
 
         .reactor = .{
-            .url = "git+https://github.com/pedronaugusto/reactor#4141173fc1ce790334cc07e7cc4e24cbd108069d",
-            .hash = "reactor-0.11.2-MjQ-WB7FHgBWKTHEWKxSFsQ-lEeiKdR--6cuXaaqRRld",
+            .url = "git+https://github.com/pedronaugusto/reactor?ref=v0.11.4#cd9c4a75dcfb3cd7540081812816c3f9d369b74e",
+            .hash = "reactor-0.11.4-MjQ-WNH2HgBY7e8TNhnjUOHymzL_q_0Ng8Ez47CoH9kn",
         },
 
         .cloak = .{
@@ -31,8 +31,8 @@
         },
 
         .warp = .{
-            .url = "git+https://github.com/pedronaugusto/warp#484575b9f098c2dadaedfe34ff48dd3d5af419c0",
-            .hash = "warp-0.6.0-JASxFcOqNgCfatnKrEVoXcTjlO4WhQy7qC4f6Pl3kXYl",
+            .url = "git+https://github.com/pedronaugusto/warp?ref=v0.7.0#abb2e54800e64f15b950f2f1ce77369eff24017f",
+            .hash = "warp-0.7.0-JASxFQK8NgAXttZ9_L8HZneBNNF3BCsHe1NvPcIWdl96",
         },
 
         .xenoglyph = .{
@@ -52,8 +52,8 @@
     },
     .tools = .{
         .preflight = .{
-            .url = "git+https://github.com/pedronaugusto/preflight#2fb4dedb4bed3b32ec98f9f10e0afe2160b1410e",
-            .hash = "preflight-0.27.0-LX1ZwrmsSgAKcxJqkXSGYtsv90ri4Nz-p4pxGs3DFzeu",
+            .url = "git+https://github.com/pedronaugusto/preflight?ref=v0.27.1#f137bc487c92033e92ae3cfcbc48b33df5b81e86",
+            .hash = "preflight-0.27.1-LX1ZwhTbSgA7XURqZEEbqXlBcubjLkqYPHHtNZ3mFO3d",
         },
     },
 }
