@@ -15,11 +15,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `ReverseProxy` tells the upstream who asked in `X-Forwarded-For`, `X-Forwarded-Host` and `X-Forwarded-Proto` too. Migration: `.forwarded = .standard` sends `Forwarded` alone.
 - A `ReverseProxy.Rewrite` does not see the `Connection`, `Upgrade` and `Sec-WebSocket-Key` of a request that switches protocols, which are written after it, and `ReverseProxy.Error` has `AnsweredHookFailed` and `FailedHookFailed`. Migration: a `switch` that names each error of `ReverseProxy.forward` needs a case for both.
 - `Server.Observer.Event` (`server.Server.Observer.Event`) has `proxy_refused`. Migration: a `switch` that names each event needs a case for it.
+- `Proxy.Choice` has `chosen`. Migration: a `switch` that names each choice needs a case for it.
 
 ### Added
 
 - `ReverseProxy` sends a request's trailer and a WebSocket's extended `CONNECT` on, the WebSocket as an `Upgrade` to an upstream that speaks HTTP/1.1 and the other way round, and passes 1xx answers back. `ReverseProxy.Options.answered` (`Answered`, `Answer`) changes an answer's status and fields before they go back; `ReverseProxy.Options.failed` (`Failed`, `Failure`) answers for an upstream that could not.
 - `ReverseProxy.Options.forwarded` (`Forwarded`) says which fields tell the upstream who asked: `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host` and `X-Forwarded-Proto`, both kinds by default.
+- `Proxy.Choice.chosen`: a hook of yours names the proxy for each request's URL (`Proxy.Chooser`).
 - `client.Response.peer` is the address a response came from, and `client.Response.tls` and `server.Request.tls` what TLS agreed (`tls.Info`): its version, suite, group, protocol and name.
 - `tls.ClientOptions` has `suites`, `groups` and `crls`, and `tls.ServerOptions` `min_version`, `suites`, `groups` and `signer`, which signs for credentials whose key is held elsewhere.
 - `Pool.Options.max_lifetime`: a connection open longer closes once the requests under way are done.

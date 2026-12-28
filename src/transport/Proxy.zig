@@ -212,11 +212,25 @@ pub const Choice = union(enum) {
     /// of rules (see `fromEnvironment`). The map must outlive the client,
     /// which reads each variable once, at the first request that needs it.
     environment: Environment,
+    /// The one a hook of the caller's names for each request's URL.
+    chosen: *Chooser,
 
     pub const Environment = struct {
         env: *const std.process.Environ.Map,
         rules: Rules,
     };
+};
+
+/// A field of the type that chooses, which `chooseFn` finds by
+/// `@fieldParentPtr`.
+pub const Chooser = struct {
+    /// The proxy a request to `url` goes through; null for none. Asked each
+    /// time one is sent, a redirect and a retry too, from any task that sends
+    /// one; a request whose proxy asked for credentials goes to it again. A proxy
+    /// is known by its address, so that its connections are used again and it
+    /// is answered once: it stays where it is, and as it is, for as long as
+    /// the client is used.
+    chooseFn: *const fn (c: *Chooser, io: Io, url: url_mod.Url) ?*const Proxy,
 };
 
 /// The proxy the environment chooses for `url`, or null: none is set, or

@@ -100,6 +100,10 @@ refreshed: bool = false,
 proxy_answers: u8 = 0,
 /// The answer the current attempt gave such a proxy.
 proxy_given: ProxyAuth.Given = .none,
+/// The route the last attempt took, for its proxy to be answered.
+through: ?Context.Route = null,
+/// A proxy was answered: the next attempt goes the same way.
+stays: bool = false,
 /// When the current attempt's request was written, for the observer.
 sent_at: ?Io.Timestamp = null,
 /// The prepare hook's view of the current attempt; its added fields are
@@ -481,7 +485,9 @@ fn multiplex(run: *Run, io: Io, conn: *Connection) Error!Lease {
 /// body is whole.
 fn attempt(run: *Run, io: Io) Error!Response {
     const c = run.shared;
-    const r = try run.route(io);
+    const r = if (run.stays) run.through.? else try run.route(io);
+    run.stays = false;
+    run.through = r;
     var resent = false;
     var refusals: u8 = 0;
     while (true) {
@@ -1186,7 +1192,7 @@ fn judge(run: *Run, io: Io, response: *Response) Error!Next {
 /// A 407 from an HTTP proxy the request went to whole: answered, and the
 /// request sent again; a stale Digest nonce once more.
 fn answerProxy(run: *Run, io: Io, response: *Response) Error!bool {
-    const r = try run.route(io);
+    const r = run.through orelse return false;
     if (!absoluteForm(r)) return false;
     if (run.diagnostics()) |d| d.proxy_status = 407;
     if (run.proxy_answers == 2 or !run.body.replayable()) return false;
@@ -1201,6 +1207,7 @@ fn answerProxy(run: *Run, io: Io, response: *Response) Error!bool {
         },
     };
     if (!again) return false;
+    run.stays = true;
     run.proxy_answers += 1;
     run.emitChallenged(407);
     return true;

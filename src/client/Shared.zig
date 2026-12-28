@@ -13,6 +13,7 @@ const Observer = @import("../transport/Observer.zig");
 const Proxy = @import("../transport/Proxy.zig");
 const Pool = @import("../pool/Pool.zig");
 const CookieJar = @import("CookieJar.zig");
+const Hsts = @import("Hsts.zig");
 const Cache = @import("Cache.zig");
 const Credentials = @import("Credentials.zig");
 const OriginAuth = @import("OriginAuth.zig");
@@ -27,9 +28,9 @@ options: Options,
 
 /// How a client connects and what it does with what comes back.
 pub const Options = struct {
-    /// The proxy requests go through: none, one, or the one the
-    /// environment names per request, by either set of rules (see
-    /// `Proxy.fromEnvironment`).
+    /// The proxy requests go through: none, one, or for each request the one
+    /// the environment names, by either set of rules (see
+    /// `Proxy.fromEnvironment`), or a hook of yours.
     proxy: Proxy.Choice = .none,
     tls: tls.ClientOptions = .{},
     timeouts: Context.Timeouts = .{},
@@ -58,6 +59,11 @@ pub const Options = struct {
     retries: policy.Retries = .{},
     /// Where cookies are kept and sent from; null keeps none.
     cookies: ?*CookieJar = null,
+    /// The hosts that asked to be reached over TLS alone (RFC 6797): a request
+    /// or a redirect to one by `http` goes by `https`, and a host that asks so
+    /// is remembered, but not where `tls.verify` is `.none`. The caller's, and
+    /// may serve several clients; null keeps none.
+    hsts: ?*Hsts = null,
     /// An HTTP cache (RFC 9111) consulted before the network, and filled
     /// from it; the caller's, and may serve several clients.
     cache: ?*Cache = null,

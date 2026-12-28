@@ -214,9 +214,9 @@ pub const Route = struct {
     }
 };
 
-/// The proxies a client's requests go through: one fixed, or each scheme's
-/// read from the environment the first time it is needed, and each with
-/// its own answer to its challenges.
+/// The proxies a client's requests go through: one fixed, each scheme's
+/// read from the environment the first time it is needed, or those a hook
+/// chose, and each with its own answer to its challenges.
 pub const Proxies = struct {
     choice: Proxy.Choice,
     gpa: Allocator,
@@ -234,6 +234,8 @@ pub const Proxies = struct {
     /// Private: the environment's `no_proxy`, once read (published with the
     /// first `state`).
     no_proxy: ?[]const u8 = null,
+    /// Private: the proxies the hook has named, by their address.
+    chosen: aegis.BlockingGuarded(std.AutoHashMapUnmanaged(*const Proxy, *Slot)) = .init(.empty),
 
     /// One proxy and the answer it is given.
     pub const Slot = struct {
@@ -264,13 +266,34 @@ pub const Proxies = struct {
         var held = p.arena.acquireUncancelable(io);
         held.value().deinit();
         held.deinit(io);
+        const chosen = p.chosen.teardown();
+        var slots = chosen.valueIterator();
+        while (slots.next()) |slot| {
+            slot.*.auth.deinit(io);
+            p.gpa.destroy(slot.*);
+        }
+        chosen.deinit(p.gpa);
         p.* = undefined;
+    }
+
+    /// The place of `proxy`, made when the hook first names it.
+    fn slotOf(p: *Proxies, io: Io, proxy: *const Proxy) Error!*Slot {
+        if (!proxy.answerable()) return error.InvalidProxy;
+        var held = p.chosen.acquireUncancelable(io);
+        defer held.deinit(io);
+        const known = held.value();
+        if (known.get(proxy)) |slot| return slot;
+        try known.ensureUnusedCapacity(p.gpa, 1);
+        const slot = try p.gpa.create(Slot);
+        slot.* = .{ .proxy = proxy.* };
+        known.putAssumeCapacity(proxy, slot);
+        return slot;
     }
 
     /// Errors from `forUrl`.
     pub const Error = error{
-        /// The environment names a proxy that cannot be read, or the fixed
-        /// one has a credential no field carries (`Proxy.answerable`).
+        /// The environment names a proxy that cannot be read, or the fixed or
+        /// the chosen one has a credential no field carries (`Proxy.answerable`).
         InvalidProxy,
         OutOfMemory,
     };
@@ -292,6 +315,7 @@ pub const Proxies = struct {
                 if (Proxy.bypassed(p.no_proxy.?, url.host, url.port, e.rules)) return null;
                 return &slot.slot;
             },
+            .chosen => |chooser| return try p.slotOf(io, chooser.chooseFn(chooser, io, url) orelse return null),
         }
     }
 
@@ -467,4 +491,50 @@ test "an environment proxy's password is in no freed memory unwiped" {
     try testing.expectEqualStrings("pwtoken!", slot.proxy.credential.?.password);
     p.deinit(io);
     try unwiped.expectNone();
+}
+
+/// The proxy at `at`, or none for a host that ends in `.test`.
+const Choosing = struct {
+    chooser: Proxy.Chooser = .{ .chooseFn = choose },
+    proxies: [2]Proxy,
+    at: usize = 0,
+
+    fn choose(c: *Proxy.Chooser, _: Io, url: url_mod.Url) ?*const Proxy {
+        const s: *Choosing = @alignCast(@fieldParentPtr("chooser", c));
+        return if (std.mem.endsWith(u8, url.host, ".test")) null else &s.proxies[s.at];
+    }
+};
+
+test "a hook's proxy keeps its place from request to request, and each proxy has its own" {
+    const io = testing.io;
+    var choosing: Choosing = .{ .proxies = .{ .{ .kind = .http, .host = "one", .port = 1 }, .{ .kind = .socks5, .host = "two", .port = 2 } } };
+    var p: Proxies = .init(testing.allocator, .{ .chosen = &choosing.chooser });
+    defer p.deinit(io);
+    const url = try url_mod.parse("https://a.example/x");
+    try testing.expect(try p.forUrl(io, try url_mod.parse("https://b.test/")) == null);
+    const one = (try p.forUrl(io, url)).?;
+    try testing.expectEqualStrings("one", one.proxy.host);
+    try expect.equal(one, (try p.forUrl(io, try url_mod.parse("http://c.example/"))).?);
+    choosing.at = 1;
+    const two = (try p.forUrl(io, url)).?;
+    try testing.expectEqualStrings("two", two.proxy.host);
+    choosing.at = 0;
+    try expect.equal(one, (try p.forUrl(io, url)).?);
+    // One whose credential no field carries is refused, as a fixed one is.
+    choosing.proxies[1] = .{ .kind = .http, .host = "three", .port = 3, .credential = .{ .user = "a\nb", .password = "" } };
+    choosing.at = 1;
+    try expect.failure(error.InvalidProxy, p.forUrl(io, url));
+}
+
+test "a hook's proxy that no memory is left for is not remembered, and is there once there is some" {
+    var choosing: Choosing = .{ .proxies = @splat(.{ .kind = .http, .host = "one", .port = 1 }) };
+    for (0..2) |fail| {
+        var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = fail });
+        var p: Proxies = .init(failing.allocator(), .{ .chosen = &choosing.chooser });
+        defer p.deinit(testing.io);
+        const url = try url_mod.parse("https://a.example/x");
+        try expect.failure(error.OutOfMemory, p.forUrl(testing.io, url));
+        failing.fail_index = std.math.maxInt(usize);
+        try testing.expect(try p.forUrl(testing.io, url) != null);
+    }
 }

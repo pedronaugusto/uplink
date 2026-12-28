@@ -847,6 +847,53 @@ test "a request through an HTTP proxy is sent whole, and the proxy's Digest chal
     }.inSim, .{});
 }
 
+/// Takes each of its proxies in turn.
+const InTurn = struct {
+    chooser: Proxy.Chooser = .{ .chooseFn = choose },
+    proxies: [2]Proxy,
+    asked: usize = 0,
+
+    fn choose(chooser: *Proxy.Chooser, _: Io, _: url_mod.Url) ?*const Proxy {
+        const t: *InTurn = @alignCast(@fieldParentPtr("chooser", chooser));
+        defer t.asked += 1;
+        return &t.proxies[t.asked % t.proxies.len];
+    }
+};
+
+test "a chosen proxy that asks for credentials is the one they go to" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            const server = try Server.start(gpa, io, Server.fixed(ok_answer));
+            defer server.stop();
+            var arena: std.heap.ArenaAllocator = .init(gpa);
+            defer arena.deinit();
+            var turns: InTurn = .{ .proxies = undefined };
+            var started: [2]*TestProxy = undefined;
+            var running: usize = 0;
+            defer for (started[0..running]) |proxy| proxy.stop();
+            for (&started, &turns.proxies) |*proxy, *named| {
+                proxy.* = try TestProxy.start(gpa, io, .{ .credential = "user:secret", .scheme = .digest });
+                running += 1;
+                var proxy_url: [64]u8 = undefined;
+                named.* = try Proxy.parse(arena.allocator(), try std.mem.print(&proxy_url, "http://user:secret@127.0.0.1:{d}", .{proxy.*.port}), .lowercase);
+            }
+            var client: Client = .init(gpa, .{ .proxy = .{ .chosen = &turns.chooser } });
+            defer client.deinit(io);
+            var buf: [64]u8 = undefined;
+            const body = try get(&client, io, server.url(&buf, "/"));
+            defer gpa.free(body);
+            try testing.expectEqualStrings("ok", body);
+            for (started, [_]usize{ 2, 0 }) |proxy, requests| {
+                const log = try proxy.lines(gpa);
+                defer gpa.free(log);
+                try expect.equal(requests, std.mem.count(u8, log, "\n"));
+            }
+        }
+    }.inSim, .{});
+}
+
 test "a host with a forbidden domain code point is refused before it reaches an HTTP proxy" {
     try test_io.simulated(struct {
         fn inSim() !void {
