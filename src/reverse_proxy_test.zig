@@ -518,6 +518,12 @@ test "a proxy refuses a client that would add to what it forwards" {
             var named: Client = .init(gpa, .{ .user_agent = "me" });
             defer named.deinit(io);
             try expect.failure(error.ClientNamesItself, ReverseProxy.init(gpa, &named, .{ .upstream = "http://127.0.0.1/" }));
+            var adding: Client = .init(gpa, .{ .headers = &.{.{ .name = "X-Api", .value = "1" }} });
+            defer adding.deinit(io);
+            try expect.failure(error.ClientAddsFields, ReverseProxy.init(gpa, &adding, .{ .upstream = "http://127.0.0.1/" }));
+            var signing: Client = .init(gpa, .{ .auth = .{ .origin = "http://127.0.0.1/", .auth = .{ .bearer = "t" } } });
+            defer signing.deinit(io);
+            try expect.failure(error.ClientAddsFields, ReverseProxy.init(gpa, &signing, .{ .upstream = "http://127.0.0.1/" }));
             var plain: Client = .init(gpa, .{});
             defer plain.deinit(io);
             try expect.failure(error.InvalidUpstream, ReverseProxy.init(gpa, &plain, .{ .upstream = "ftp://127.0.0.1/" }));

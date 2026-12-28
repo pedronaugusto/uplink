@@ -63,6 +63,9 @@ pub fn deinit(c: *Client, io: Io) void {
 /// How a client connects and what it does with what comes back.
 pub const Options = Shared.Options;
 
+/// Credentials for one origin (`Options.auth`).
+pub const FixedAuth = Shared.FixedAuth;
+
 /// Why a request failed.
 pub const SendError = Shared.SendError;
 

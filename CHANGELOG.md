@@ -6,8 +6,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Breaking
+
+- `ReverseProxy.InitError` has `ClientAddsFields`: a client with `Options.headers` or `Options.auth` is refused, as one with a `User-Agent` is. Migration: a `switch` that names each error of `ReverseProxy.init` needs a case for it.
+
 ### Added
 
+- `Client.Options.headers` are sent with every request that does not name them itself. `Authorization` and `Cookie` are refused there, as they would go to every server.
+- `Client.Options.auth` (`Client.FixedAuth`) sends credentials to one origin from the first request on, and nowhere else: a redirect leaves them behind.
 - `server.Response.setCookie` sets a cookie on the client, and `wire.cookie.New` writes the `Set-Cookie` value: `Secure`, `HttpOnly`, `SameSite=Lax` and `Path=/` unless told otherwise. A name or value that is none, and a cookie a browser would not keep (`SameSite=None` without `Secure`, a `__Host-` name with a domain), is refused.
 
 ### Changed

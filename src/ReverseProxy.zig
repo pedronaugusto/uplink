@@ -89,6 +89,9 @@ pub const InitError = error{
     /// A client with a `User-Agent` of its own, sent for requests that
     /// came without one.
     ClientNamesItself,
+    /// A client with fields or credentials of its own, sent for requests
+    /// that came without them.
+    ClientAddsFields,
 };
 
 /// A proxy to `options.upstream` through `client`, which must outlive it
@@ -98,6 +101,7 @@ pub fn init(gpa: Allocator, client: *Client, options: Options) InitError!Reverse
     if (o.cookies != null) return error.ClientKeepsCookies;
     if (o.credentials != null) return error.ClientAnswersChallenges;
     if (o.user_agent != null) return error.ClientNamesItself;
+    if (o.headers.len != 0 or o.auth != null) return error.ClientAddsFields;
     const upstream = wire.url.parse(options.upstream) catch return error.InvalidUpstream;
     return .{ .gpa = gpa, .client = client, .options = options, .upstream = upstream };
 }

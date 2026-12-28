@@ -411,6 +411,12 @@ the lock, and say so where they are declared.
   origin and no other. The store is told once whether the answer was taken (the
   first response that is not a 401) or refused, which is what a credential
   helper needs to approve or reject it.
+- **What a client sends by itself has a place to go.** `Options.headers` are
+  joined to a request's own as it starts, in a pooled buffer, so every rule
+  that reads a request's fields reads them too. A credential among them would
+  go wherever a URL points, so it is refused there, and `Options.auth` names
+  the one origin it is for. A redirect from elsewhere to that origin does not
+  bring it: the server that redirects chose the request, not the caller.
 - **One interception point, not a middleware chain.** `Prepare` sees every
   attempt after redirects and before the write, so a signature is made again
   for each. `Observer` is told every step with its timing. Neither can change

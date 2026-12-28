@@ -170,6 +170,158 @@ test "a redirect to another origin drops the caller's credentials and cookies" {
     }.inSim, .{});
 }
 
+/// The two fields a test's client adds, and what the request says of its body.
+fn addedOf(_: ?*anyopaque, request: Server.Request) Server.Answer {
+    if (std.mem.eql(u8, Server.pathOf(request.head), "/moved")) return redirect(301, "/");
+    var line_buf: [256]u8 = undefined;
+    return ok(std.mem.print(&line_buf, "{s}|{s}|{s}", .{
+        Server.headerValue(request.head, "x-api") orelse "-",
+        Server.headerValue(request.head, "content-type") orelse "-",
+        Server.headerValue(request.head, "accept") orelse "-",
+    }) catch unreachable); // unreachable: the tests' fields fit
+}
+
+test "a client's own fields go with every request that does not name them, and as if it had" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            const server = try Server.start(gpa, io, .{ .answer = addedOf });
+            defer server.stop();
+            var client: Client = .init(gpa, .{ .headers = &.{ .{ .name = "X-Api", .value = "2" }, .{ .name = "Content-Type", .value = "application/json" } } });
+            defer client.deinit(io);
+            var buf: [64]u8 = undefined;
+            const cases = [_]struct { Request, []const u8 }{
+                .{ .{ .url = "/" }, "2|application/json|-" },
+                .{ .{ .url = "/", .headers = &.{.{ .name = "Accept", .value = "a/b" }} }, "2|application/json|a/b" },
+                .{ .{ .url = "/", .headers = &.{.{ .name = "x-API", .value = "3" }} }, "3|application/json|-" },
+                .{ .{ .url = "/", .headers = &.{ .{ .name = "X-Api", .value = "3" }, .{ .name = "content-type", .value = "text/csv" } } }, "3|text/csv|-" },
+                // Turned into a GET, the request describes no body any more.
+                .{ .{ .url = "/moved", .method = .post, .body = .{ .bytes = "{}" } }, "2|-|-" },
+            };
+            for (cases, 0..) |case, i| {
+                errdefer std.debug.print("case {d}\n", .{i});
+                var request = case[0];
+                request.url = server.url(&buf, case[0].url);
+                const body = try get(&client, io, request);
+                defer gpa.free(body);
+                try testing.expectEqualStrings(case[1], body);
+            }
+            const seen = try server.received(gpa);
+            defer gpa.free(seen);
+            try testing.expect(std.mem.find(u8, seen, "X-Api: 2\r\nContent-Type: application/json\r\nAccept: a/b\r\n") != null);
+        }
+    }.inSim, .{});
+}
+
+test "a field a client may not send with every request is refused before anything is sent" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            const server = try Server.start(gpa, io, .{ .answer = addedOf });
+            defer server.stop();
+            var buf: [64]u8 = undefined;
+            for ([_]std.http.Header{
+                .{ .name = "Authorization", .value = "Bearer t" },
+                .{ .name = "cookie", .value = "a=1" },
+                .{ .name = "Proxy-Authorization", .value = "Basic YTpi" },
+                .{ .name = "Host", .value = "other" },
+                .{ .name = "Content-Length", .value = "3" },
+                .{ .name = "X A", .value = "1" },
+                .{ .name = "X-A", .value = "1\r\nX-B: 2" },
+            }) |bad| {
+                errdefer std.debug.print("{s}\n", .{bad.name});
+                var client: Client = .init(gpa, .{ .headers = &.{bad} });
+                defer client.deinit(io);
+                try expect.failure(error.InvalidHeader, client.send(io, .{ .url = server.url(&buf, "/") }));
+            }
+            try expect.equal(@as(u64, 0), server.accepted.load(.monotonic).raw());
+        }
+    }.inSim, .{});
+}
+
+test "a client's credentials go to their origin from the first request, and to no other" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            const other = try Server.start(gpa, io, .{ .answer = redirecting });
+            defer other.stop();
+            // Answers with a redirect to `other`.
+            const api = try Server.start(gpa, io, .{ .context = &other.port, .answer = elsewhere });
+            defer api.stop();
+            var origin_buf: [64]u8 = undefined;
+            var buf: [64]u8 = undefined;
+            var client: Client = .init(gpa, .{ .auth = .{ .origin = api.url(&origin_buf, "/v1"), .auth = .{ .bearer = "t0k" } } });
+            defer client.deinit(io);
+            // Sent to the API, and left behind by its redirect.
+            const left = try get(&client, io, .{ .url = api.url(&buf, "/") });
+            defer gpa.free(left);
+            try testing.expectEqualStrings("GET||-|-|-", left);
+            const seen = try api.received(gpa);
+            defer gpa.free(seen);
+            try testing.expect(std.mem.find(u8, seen, "\r\nAuthorization: Bearer t0k\r\n") != null);
+            const direct = try get(&client, io, .{ .url = other.url(&buf, "/") });
+            defer gpa.free(direct);
+            try testing.expectEqualStrings("GET||-|-|-", direct);
+        }
+    }.inSim, .{});
+}
+
+test "a redirect to the origin of a client's credentials does not bring them, and a request's own come first" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            const api = try Server.start(gpa, io, .{ .answer = redirecting });
+            defer api.stop();
+            const stranger = try Server.start(gpa, io, .{ .context = &api.port, .answer = elsewhere });
+            defer stranger.stop();
+            var origin_buf: [64]u8 = undefined;
+            var buf: [64]u8 = undefined;
+            var client: Client = .init(gpa, .{ .auth = .{ .origin = api.url(&origin_buf, ""), .auth = .{ .bearer = "t0k" } } });
+            defer client.deinit(io);
+            const sent_there = try get(&client, io, .{ .url = stranger.url(&buf, "/") });
+            defer gpa.free(sent_there);
+            try testing.expectEqualStrings("GET||-|-|-", sent_there);
+            const direct = try get(&client, io, .{ .url = api.url(&buf, "/") });
+            defer gpa.free(direct);
+            try testing.expectEqualStrings("GET||-|Bearer t0k|-", direct);
+            const own = try get(&client, io, .{ .url = api.url(&buf, "/"), .auth = .{ .bearer = "mine" } });
+            defer gpa.free(own);
+            try testing.expectEqualStrings("GET||-|Bearer mine|-", own);
+            const written = try get(&client, io, .{ .url = api.url(&buf, "/"), .headers = &.{.{ .name = "Authorization", .value = "Key k" }} });
+            defer gpa.free(written);
+            try testing.expectEqualStrings("GET||-|Key k|-", written);
+        }
+    }.inSim, .{});
+}
+
+test "credentials for what is no origin, or that no field can carry, fail the request and send nothing" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            const server = try Server.start(gpa, io, .{ .answer = redirecting });
+            defer server.stop();
+            var origin_buf: [64]u8 = undefined;
+            var buf: [64]u8 = undefined;
+            const cases = [_]struct { Client.FixedAuth, Client.SendError }{
+                .{ .{ .origin = "api.example", .auth = .{ .bearer = "t" } }, error.InvalidUrl },
+                .{ .{ .origin = "ftp://api.example", .auth = .{ .bearer = "t" } }, error.UnsupportedScheme },
+                .{ .{ .origin = server.url(&origin_buf, "/"), .auth = .{ .bearer = "t\r\nX: y" } }, error.InvalidHeader },
+            };
+            for (cases) |case| {
+                var client: Client = .init(gpa, .{ .auth = case[0] });
+                defer client.deinit(io);
+                try expect.failure(case[1], client.send(io, .{ .url = server.url(&buf, "/") }));
+            }
+            try expect.equal(@as(u64, 0), server.accepted.load(.monotonic).raw());
+        }
+    }.inSim, .{});
+}
+
 test "a redirect off the origin keeps the proxy's answer, and the jar's cookies for where it leads" {
     try test_io.simulated(struct {
         fn inSim() !void {
@@ -999,7 +1151,7 @@ fn sessionGuarded(_: ?*anyopaque, request: Server.Request) Server.Answer {
     return .{ .bytes = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok" };
 }
 
-test "a warm client with cookies and a kept answer still allocates nothing per request" {
+test "a warm client with cookies, a kept answer and fields of its own still allocates nothing per request" {
     try test_io.simulated(struct {
         fn inSim() !void {
             const io = test_io.io();
@@ -1009,7 +1161,7 @@ test "a warm client with cookies and a kept answer still allocates nothing per r
             var jar: CookieJar = .init(testing.allocator, .{});
             defer jar.deinit(io);
             var store: Store = .{ .secret = .{ .password = .{ .user = "a", .password = "b" } } };
-            var client: Client = .init(counting.allocator(), .{ .cookies = &jar, .credentials = store.credentials(), .timeouts = .{ .activity = .fromSeconds(30) } });
+            var client: Client = .init(counting.allocator(), .{ .cookies = &jar, .credentials = store.credentials(), .headers = &.{.{ .name = "X-Api", .value = "2" }}, .timeouts = .{ .activity = .fromSeconds(30) } });
             defer client.deinit(io);
             var buf: [64]u8 = undefined;
             const url = server.url(&buf, "/");
@@ -1025,7 +1177,7 @@ test "a warm client with cookies and a kept answer still allocates nothing per r
             try expect.equal(@as(u64, 0), counting.frees);
             const seen = try server.received(testing.allocator);
             defer testing.allocator.free(seen);
-            try testing.expect(std.mem.endsWith(u8, seen, "Authorization: Basic YTpi\r\nCookie: sid=1\r\n\r\n"));
+            try testing.expect(std.mem.endsWith(u8, seen, "Authorization: Basic YTpi\r\nCookie: sid=1\r\nX-Api: 2\r\n\r\n"));
         }
     }.inSim, .{});
 }

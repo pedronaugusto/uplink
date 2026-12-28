@@ -16,6 +16,7 @@ const std = @import("std");
 const aegis = @import("aegis");
 const sync = @import("../sync.zig");
 const Io = std.Io;
+const place = @import("../place.zig");
 const span = @import("../span.zig");
 const wire = @import("uplink.wire");
 const h1 = wire.h1;
@@ -64,6 +65,11 @@ url: url_mod.Url,
 url_text: []const u8,
 /// Private: where `headers` lives once a redirect dropped some of them.
 kept_headers: []std.http.Header = &.{},
+/// Private: where `headers` lives when the client adds fields of its own.
+headers_buffer: BufferPool.Buffer = &.{},
+/// What the first origin is sent from the start: the request's credentials, or
+/// the client's when it has some for that origin.
+credentials: ?Request.Auth,
 /// Private: where `url_text` lives once a redirect was followed.
 url_buffer: BufferPool.Buffer = &.{},
 /// On the awake clock.
@@ -75,8 +81,7 @@ attempts: u8 = 0,
 /// Attempts made at the current URL, for `retries.max_attempts`.
 tries: u8 = 1,
 hops: u8 = 0,
-/// Set once a redirect left the first origin: `request.auth` is no longer
-/// sent.
+/// Set once a redirect left the first origin: `credentials` are no longer sent.
 left_origin: bool = false,
 /// Whether a byte of the current attempt may have reached the server.
 sent: bool = false,
@@ -125,25 +130,29 @@ pub fn init(c: *Shared, io: Io, request: Request) Error!Run {
     if (!fields.isToken(request.method.name)) return error.InvalidHeader;
     // An extended `CONNECT` names its protocol as a token, and is a `CONNECT`.
     if (request.protocol) |p| if (!request.method.eql(.connect) or !fields.isToken(p)) return error.InvalidHeader;
-    for (request.headers) |h| {
-        h1.checkHeader(h) catch return error.InvalidHeader;
-        for ([_][]const u8{ "host", "content-length", "transfer-encoding" }) |own| {
-            if (std.ascii.eqlIgnoreCase(h.name, own)) return error.InvalidHeader;
-        }
+    for (request.headers) |h| try checkOwn(h);
+    for (c.options.headers) |h| {
+        try checkOwn(h);
+        if (isCredential(h.name)) return error.InvalidHeader;
     }
     if (c.options.user_agent) |ua| if (!fields.isFieldValue(ua)) return error.InvalidHeader;
-    if (request.auth) |a| switch (a) {
-        .basic => {},
-        .bearer => |t| if (!wire.auth.isBearer(t)) return error.InvalidHeader,
-    };
     var deadline: ?Io.Timestamp = null;
     if (aegis.units.clampTimeout(request.timeout).toTimestamp(io)) |t| deadline = t.toClock(io, .awake).raw;
     const ascii = try asciiUrl(c, io, request.url, url);
+    errdefer if (ascii.buffer.len != 0) c.context.buffers.release(io, ascii.buffer);
+    const credentials = request.auth orelse try fixedAuth(c, io, ascii.url);
+    if (credentials) |a| switch (a) {
+        .basic => {},
+        .bearer => |t| if (!wire.auth.isBearer(t)) return error.InvalidHeader,
+    };
+    const all = try withDefaults(c, io, request.headers);
     return .{
         .shared = c,
         .request = request,
         .method = request.method,
-        .headers = request.headers,
+        .headers = all.headers,
+        .headers_buffer = all.buffer,
+        .credentials = credentials,
         .body = request.body,
         .url = ascii.url,
         .url_text = ascii.text,
@@ -154,9 +163,48 @@ pub fn init(c: *Shared, io: Io, request: Request) Error!Run {
     };
 }
 
+/// Refuse a caller's field that cannot be sent, or that is uplink's to write.
+fn checkOwn(h: std.http.Header) error{InvalidHeader}!void {
+    h1.checkHeader(h) catch return error.InvalidHeader;
+    for ([_][]const u8{ "host", "content-length", "transfer-encoding" }) |own| {
+        if (std.ascii.eqlIgnoreCase(h.name, own)) return error.InvalidHeader;
+    }
+}
+
+/// The client's own credentials (`Shared.Options.auth`), when `url` is at the
+/// origin they are for.
+fn fixedAuth(c: *Shared, io: Io, url: url_mod.Url) Error!?Request.Auth {
+    const fixed = c.options.auth orelse return null;
+    const origin = try asciiUrl(c, io, fixed.origin, try url_mod.parse(fixed.origin));
+    defer if (origin.buffer.len != 0) c.context.buffers.release(io, origin.buffer);
+    return if (url_mod.sameOrigin(origin.url, url)) fixed.auth else null;
+}
+
+const AllHeaders = struct { headers: []const std.http.Header, buffer: BufferPool.Buffer = &.{} };
+
+/// The client's fields that `own`, a request's, does not name, then `own`, in
+/// a pooled buffer; `own` as it is when the client has none to add. From here
+/// on the run treats all of them as the request's.
+fn withDefaults(c: *Shared, io: Io, own: []const std.http.Header) std.mem.Allocator.Error!AllHeaders {
+    var added: usize = 0;
+    for (c.options.headers) |h| added += @intFromBool(!named(own, h.name));
+    if (added == 0) return .{ .headers = own };
+    const count = added + own.len;
+    const buffer = try c.context.buffers.atLeast(io, count * @sizeOf(std.http.Header));
+    const all = place.many(std.http.Header, buffer, 0, count);
+    var at: usize = 0;
+    for (c.options.headers) |h| if (!named(own, h.name)) {
+        all[at] = h;
+        at += 1;
+    };
+    @memcpy(all[at..], own);
+    return .{ .headers = all, .buffer = buffer };
+}
+
 /// Give back what the run borrowed and the response did not take.
 pub fn deinit(run: *Run, io: Io) void {
     run.releaseEntry(io);
+    if (run.headers_buffer.len != 0) run.shared.context.buffers.release(io, run.headers_buffer);
     if (run.url_buffer.len != 0) run.shared.context.buffers.release(io, run.url_buffer);
     run.shared.context.gpa.free(run.kept_headers);
     run.dropCookie();
@@ -909,9 +957,9 @@ fn writeFields(run: *Run, io: Io, w: *Io.Writer, r: Context.Route, absolute_form
 /// else from the answers the client keeps for the origin; none when the
 /// caller wrote the field.
 fn writeAuthorization(run: *Run, io: Io, w: *Io.Writer) Io.Writer.Error!void {
-    if (run.request.auth == null and run.shared.origin_auth.live.load(.acquire).eql(.fromRaw(0))) return;
+    if (run.credentials == null and run.shared.origin_auth.live.load(.acquire).eql(.fromRaw(0))) return;
     if (named(run.headers, "authorization")) return;
-    if (run.request.auth) |a| if (!run.left_origin) {
+    if (run.credentials) |a| if (!run.left_origin) {
         try w.writeAll("Authorization: ");
         switch (a) {
             .basic => |b| try auth.writeBasic(w, b.user, b.password),
@@ -1048,7 +1096,7 @@ fn answerOrigin(run: *Run, io: Io, response: *Response) Error!bool {
     const c = run.shared;
     const credentials = c.options.credentials;
     if (named(run.headers, "authorization")) return false;
-    if (run.request.auth != null and !run.left_origin) return false;
+    if (run.credentials != null and !run.left_origin) return false;
     if (response.headers.getKnown(.@"www-authenticate") == null) {
         if (run.origin_entry) |e| {
             run.origin_entry = null;
@@ -1367,7 +1415,7 @@ fn asking(run: *Run, io: Io, arena: std.mem.Allocator, when: enum { asked, sent 
     };
     defer if (when == .asked) if (entry) |e| c.origin_auth.release(io, e);
     if (!named(run.headers, "authorization")) {
-        const own: ?Credentials.Secret = if (run.request.auth != null and !run.left_origin) switch (run.request.auth.?) {
+        const own: ?Credentials.Secret = if (run.credentials != null and !run.left_origin) switch (run.credentials.?) {
             .basic => |b| .{ .password = .{ .user = b.user, .password = b.password } },
             .bearer => |t| .{ .token = t },
         } else if (entry) |e| e.secret else null;

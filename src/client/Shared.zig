@@ -17,6 +17,7 @@ const Cache = @import("Cache.zig");
 const Credentials = @import("Credentials.zig");
 const OriginAuth = @import("OriginAuth.zig");
 const Prepare = @import("Prepare.zig");
+const Request = @import("Request.zig");
 const policy = @import("policy.zig");
 
 context: Context,
@@ -62,6 +63,16 @@ pub const Options = struct {
     cache: ?*Cache = null,
     /// Where an answer to a server's 401 comes from; null answers none.
     credentials: ?*Credentials = null,
+    /// Credentials sent to one origin from the first request on, for a client
+    /// that has a service to talk to; null sends none.
+    auth: ?FixedAuth = null,
+    /// Sent with every request that does not name the field itself, before
+    /// its own, and as though it had: under the same rules, and dropped by a
+    /// redirect as they are. `Authorization`, `Cookie` and
+    /// `Proxy-Authorization` are refused with `InvalidHeader`, as they would
+    /// go to every server the client is sent to: `auth` and `cookies` are for
+    /// those. They must live as long as the client.
+    headers: []const std.http.Header = &.{},
     /// Sent as `User-Agent` unless a request names its own.
     user_agent: ?[]const u8 = null,
     /// Told every step of every request, with its timing.
@@ -78,6 +89,20 @@ pub const Options = struct {
     /// per route. A `CONNECT`, a request with `Upgrade` and one sent whole
     /// to an HTTP proxy go in HTTP/1.1 regardless.
     http2: Http2 = .negotiate,
+};
+
+/// Credentials for one origin, sent there from the first request on and
+/// nowhere else.
+pub const FixedAuth = struct {
+    /// An `http` or `https` URL, whose scheme, host and port count; its path
+    /// does not. Every request fails with `InvalidUrl` or `UnsupportedScheme`
+    /// when it is none.
+    origin: []const u8,
+    /// Sent with a request to that origin that brings no `Request.auth` and no
+    /// `Authorization` of its own. A redirect that leaves the origin leaves
+    /// them behind, and one that comes to it from another does not bring them
+    /// back: who sent the client there does not speak for it.
+    auth: Request.Auth,
 };
 
 /// When a client speaks HTTP/2.
