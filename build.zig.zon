@@ -21,8 +21,8 @@
         },
 
         .reactor = .{
-            .url = "git+https://github.com/pedronaugusto/reactor?ref=v0.11.4#cd9c4a75dcfb3cd7540081812816c3f9d369b74e",
-            .hash = "reactor-0.11.4-MjQ-WNH2HgBY7e8TNhnjUOHymzL_q_0Ng8Ez47CoH9kn",
+            .url = "git+https://github.com/pedronaugusto/reactor?ref=v0.12.0#690088968c478cc651f1d7e32c569e7a1bc64043",
+            .hash = "reactor-0.12.0-MjQ-WKRBIAAHUu-E3leLGc6ua0VrqsYbRS_7dsBUE6YK",
         },
 
         .cloak = .{
