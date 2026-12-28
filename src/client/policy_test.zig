@@ -79,6 +79,28 @@ fn redirecting(_: ?*anyopaque, request: Server.Request) Server.Answer {
     return echoOf(request);
 }
 
+/// A source that counts how often it is opened and closed.
+const Again = struct {
+    source: Request.Source,
+    fails: bool = false,
+    reader: Io.Reader = undefined,
+    opened: u32 = 0,
+    closed: u32 = 0,
+
+    fn open(source: *Request.Source, _: Io) Request.Source.OpenError!*Io.Reader {
+        const a: *Again = @fieldParentPtr("source", source);
+        if (a.fails) return error.BodyReadFailed;
+        a.opened += 1;
+        a.reader = .fixed("more");
+        return &a.reader;
+    }
+
+    fn close(source: *Request.Source, _: Io) void {
+        const a: *Again = @fieldParentPtr("source", source);
+        a.closed += 1;
+    }
+};
+
 test "redirects are followed as RFC 9110 has them, the method and body changed or kept" {
     try test_io.simulated(struct {
         fn inSim() !void {
@@ -112,6 +134,19 @@ test "redirects are followed as RFC 9110 has them, the method and body changed o
             {
                 var source: Io.Reader = .fixed("once");
                 try expect.failure(error.BodyNotReplayable, client.send(io, .{ .method = .post, .url = server.url(&buf, "/keep"), .body = .{ .reader = .{ .reader = &source, .length = 4 } } }));
+            }
+            // A source is opened for each time it is sent, and closed after each.
+            for ([_]?u64{ 4, null }) |length| {
+                var again: Again = .{ .source = .{ .openFn = Again.open, .closeFn = Again.close, .length = length } };
+                const body = try get(&client, io, .{ .method = .post, .url = server.url(&buf, "/keep"), .headers = typed, .body = .{ .source = &again.source } });
+                defer gpa.free(body);
+                if (length != null) try testing.expectEqualStrings("POST|more|text/plain|-|-", body);
+                try expect.equal([2]u32{ 2, 2 }, .{ again.opened, again.closed });
+            }
+            {
+                var again: Again = .{ .fails = true, .source = .{ .openFn = Again.open, .closeFn = Again.close, .length = 4 } };
+                try expect.failure(error.BodyReadFailed, client.send(io, .{ .method = .post, .url = server.url(&buf, "/keep"), .body = .{ .source = &again.source } }));
+                try expect.equal(@as(u32, 0), again.closed);
             }
             try expect.failure(error.TooManyRedirects, client.send(io, .{ .url = server.url(&buf, "/loop") }));
             try expect.failure(error.TooManyRedirects, client.send(io, .{ .url = server.url(&buf, "/loop"), .redirects = .{ .follow = .{ .max = 2 } } }));

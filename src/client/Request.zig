@@ -57,6 +57,9 @@ pub const Body = union(enum) {
     /// to its end in chunks. Read once: a redirect or retry that would send
     /// it again fails with `BodyNotReplayable`.
     reader: struct { reader: *Io.Reader, length: ?u64 = null },
+    /// What a source gives each time it is opened: read from its start again
+    /// for a redirect, a retry or a challenge. `FileBody` is a file's.
+    source: *Source,
     /// `Client.begin` only: the caller writes it through `Outgoing.writer`,
     /// `length` bytes exactly, or in chunks.
     streamed: struct { length: ?u64 = null },
@@ -64,10 +67,25 @@ pub const Body = union(enum) {
     /// Whether it can be sent more than once.
     pub fn replayable(b: Body) bool {
         return switch (b) {
-            .none, .bytes => true,
+            .none, .bytes, .source => true,
             .reader, .streamed => false,
         };
     }
+};
+
+/// A body that can be read from its start again. A field of the type that has
+/// it, which the two functions find by `@fieldParentPtr`; it serves one
+/// request at a time.
+pub const Source = struct {
+    /// The body from its start, valid until `closeFn`. Called for each time
+    /// the request is written, before its head is.
+    openFn: *const fn (source: *Source, io: Io) OpenError!*Io.Reader,
+    /// The reader `openFn` gave is done with, read to its end or not.
+    closeFn: *const fn (source: *Source, io: Io) void,
+    /// Its bytes, sent as `Content-Length`; null sends it in chunks.
+    length: ?u64,
+
+    pub const OpenError = error{ BodyReadFailed, OutOfMemory, Canceled };
 };
 
 /// Credentials sent with the request from the start.

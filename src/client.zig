@@ -4,6 +4,8 @@
 pub const Client = @import("client/Client.zig");
 /// A request: a value that owns nothing.
 pub const Request = @import("client/Request.zig");
+/// A file as a request's body, read again when the request is sent again.
+pub const FileBody = @import("client/FileBody.zig");
 /// A response: its head, and its body read through `reader`.
 pub const Response = @import("client/Response.zig");
 /// A request whose body the caller writes.
@@ -26,6 +28,7 @@ pub const Doh = @import("client/Doh.zig");
 test {
     _ = Client;
     _ = Request;
+    _ = FileBody;
     _ = Response;
     _ = Outgoing;
     _ = Upgraded;

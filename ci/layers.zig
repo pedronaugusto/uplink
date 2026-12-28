@@ -131,6 +131,9 @@ pub const layers: []const gantry.rules.Layer = &.{
         "src/client/Upgraded.zig",
         "src/client/receiving.zig",
     } },
+    .{ .name = "client file body", .patterns = &.{
+        "src/client/FileBody.zig",
+    } },
     .{ .name = "client response", .patterns = &.{
         "src/client/Response.zig",
     } },

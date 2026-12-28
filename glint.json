@@ -48,6 +48,13 @@
       "reason": "a cached response's body, read from the file the disk cache keeps open for it, as long as its framing says"
     },
     {
+      "file": "src/client/FileBody.zig",
+      "rules": [
+        "A009"
+      ],
+      "reason": "a request's body, read from the file the caller lends it, sent as it is and never parsed"
+    },
+    {
       "file": "src/server/Files.zig",
       "rules": [
         "A009"

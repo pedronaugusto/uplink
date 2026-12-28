@@ -91,7 +91,7 @@ pub fn begin(c: *Client, io: Io, request: Request) SendError!Outgoing {
     const length: ?u64 = switch (request.body) {
         .streamed => |s| s.length,
         .none => null,
-        .bytes, .reader => return error.InvalidBody,
+        .bytes, .reader, .source => return error.InvalidBody,
     };
     const s = &c.shared;
     var run: Run = try .init(s, io, request);

@@ -13,6 +13,8 @@ const transport = @import("transport.zig");
 pub const Client = client.Client;
 /// A request: a value that owns nothing.
 pub const Request = client.Request;
+/// A file as a request's body, read again when the request is sent again.
+pub const FileBody = client.FileBody;
 /// A response: its head, and its body read through `reader`.
 pub const Response = client.Response;
 /// An HTTP server, its requests and its responses, its routers and files.

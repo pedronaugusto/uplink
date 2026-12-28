@@ -7,6 +7,7 @@ const testing = std.testing;
 const expect = @import("shakedown").expect;
 const test_io = @import("../testing/io.zig");
 const Client = @import("../client/Client.zig");
+const FileBody = @import("../client/FileBody.zig");
 const Server = @import("Server.zig");
 const Request = @import("Request.zig");
 const Response = @import("Response.zig");
@@ -1030,6 +1031,54 @@ test "certificates changed while a server runs are the next handshake's, and a c
             // One that no handshake would take changes nothing.
             try expect.failure(error.InvalidCredentials, certificates.replace(io, &.{}));
             try expect.equal(std.http.Status.ok, try askTrusting(gpa, new.trust, running.port));
+        }
+    }.inSim, .{});
+}
+
+/// Sends a POST to `/first` on to `/second`, which says its body back.
+fn onward(io: Io, request: *Request, response: *Response) anyerror!void {
+    const body = try request.collect(testing.allocator, io, .limited(1 << 20));
+    defer testing.allocator.free(body);
+    if (std.mem.eql(u8, request.path, "/second")) return response.send(io, body);
+    response.status = .permanent_redirect;
+    try response.header("Location", "/second");
+    return response.end(io);
+}
+
+test "a file sent as a body is sent whole again after a redirect, over either version" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            const bytes = repeat("a line of the file\n", 4000);
+            try Io.Dir.cwd().writeFile(io, .{ .sub_path = "body", .data = bytes });
+            const sent = try Io.Dir.cwd().openFile(io, "body", .{ .mode = .read_write });
+            defer sent.close(io);
+            for ([_]bool{ false, true }) |http2| {
+                errdefer std.debug.print("HTTP/2: {}\n", .{http2});
+                const running = try Running.start(gpa, .{ .h2c = if (http2) .only else .off }, .of(onward));
+                defer running.stop();
+                var client: Client = .init(gpa, .{ .http2 = if (http2) .prior_knowledge else .off });
+                defer client.deinit(io);
+                var url_buf: [64]u8 = undefined;
+                var buffer: [4096]u8 = undefined;
+                var body: FileBody = try .init(io, sent, &buffer);
+                var response = try client.send(io, .{ .method = .post, .url = running.url(&url_buf, "/first"), .body = .{ .source = &body.source } });
+                defer response.deinit(io);
+                const back = try response.collect(gpa, io, .limited(1 << 20));
+                defer gpa.free(back);
+                try testing.expectEqualStrings(bytes, back);
+            }
+            // One that has shrunk since its length was said is no whole body.
+            const running = try Running.start(gpa, .{}, .of(onward));
+            defer running.stop();
+            var client: Client = .init(gpa, .{});
+            defer client.deinit(io);
+            var url_buf: [64]u8 = undefined;
+            var buffer: [4096]u8 = undefined;
+            var body: FileBody = try .init(io, sent, &buffer);
+            try sent.setLength(io, 10);
+            try expect.failure(error.BodyIncomplete, client.send(io, .{ .method = .post, .url = running.url(&url_buf, "/second"), .body = .{ .source = &body.source } }));
         }
     }.inSim, .{});
 }

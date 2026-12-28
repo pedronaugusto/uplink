@@ -9,10 +9,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Breaking
 
 - `tls.ServerOptions.credentials` is a union (`tls.ServerOptions.Credentials`), as a server's certificates may now change while it runs. Migration: write `.credentials = .{ .fixed = list }` for `.credentials = list`.
+- `Request.Body` (`client.Request.Body`) has `source`. Migration: a `switch` that names each kind of body needs a case for it.
 - `ReverseProxy.InitError` has `ClientAddsFields`: a client with `Options.headers` or `Options.auth` is refused, as one with a `User-Agent` is. Migration: a `switch` that names each error of `ReverseProxy.init` needs a case for it.
 
 ### Added
 
+- `client.Request.Body.source` is a body that is opened again each time the request is sent (`client.Request.Source`), so a redirect, a retry or a challenge can send it a second time; `FileBody` is a file's.
 - `server.Timeouts.request`, null by default, limits a whole request from its head's arrival to its answer's end. `server.Request.limit` says otherwise for one, and `server.Request.deadline` is what a handler passes on to whatever else it waits for; one that fails at that time with nothing sent is answered for with a 503.
 - `tls.Certificates` are a server's certificates that change while it runs: `tls.ServerOptions.credentials = .{ .changing = &certificates }`, and `Certificates.replace` for every handshake from then on. Connections under way keep theirs, and a set no handshake would take is refused with the one before left in place; a key held elsewhere is taken without a look for `tls.ServerOptions.signer`.
 - `server.Trial.run` gives what a handler answers to a request without a socket, for a program's own tests: the server's reader and writer run in memory, so what would go wrong on the wire goes wrong there.

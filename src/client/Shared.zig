@@ -163,10 +163,10 @@ pub const SendError = Resolver.LookupError || error{
     HttpProtocolError,
     /// A body reader that ended before its declared length.
     BodyIncomplete,
-    /// A body kind the call does not take: `.streamed` to `send`, bytes or
-    /// a reader to `begin`.
+    /// A body kind the call does not take: `.streamed` to `send`, bytes, a
+    /// reader or a source to `begin`.
     InvalidBody,
-    /// The request body's reader failed.
+    /// The request body's reader failed, or its source could not be opened.
     BodyReadFailed,
     /// A 307 or 308 asks for a body sent again that was read once.
     BodyNotReplayable,

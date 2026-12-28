@@ -472,7 +472,7 @@ fn attempt(run: *Run, io: Io) Error!Response {
             };
             // The server may have acted on what it did not answer.
             const replayable = switch (run.body) {
-                .none, .bytes => run.method.idempotent(),
+                .none, .bytes, .source => run.method.idempotent(),
                 .reader, .streamed => false,
             };
             if (err == error.ConnectionFailed and lease.reused and !resent and !run.progress and replayable) {
@@ -486,11 +486,11 @@ fn attempt(run: *Run, io: Io) Error!Response {
     }
 }
 
-/// Whether the whole body is still there to send: bytes always, a reader's
-/// until some of it was taken.
+/// Whether the whole body is still there to send: bytes and a source always,
+/// a reader's until some of it was taken.
 fn bodyWhole(run: *const Run) bool {
     return switch (run.body) {
-        .none, .bytes => true,
+        .none, .bytes, .source => true,
         .reader => !run.body_taken,
         .streamed => false,
     };
@@ -500,6 +500,23 @@ fn bodyWhole(run: *const Run) bool {
 /// another connection, this many times in all.
 const max_refusals = 3;
 
+/// A body read as it is sent: where from, and how long it is.
+const Incoming = struct { reader: *Io.Reader, length: ?u64 };
+
+/// The body to read for this attempt, a source's opened for it; null for one
+/// that is not read. `closeBody` follows.
+fn openBody(run: *Run, io: Io) Error!?Incoming {
+    return switch (run.body) {
+        .none, .bytes, .streamed => null,
+        .reader => |rd| .{ .reader = rd.reader, .length = rd.length },
+        .source => |s| .{ .reader = try s.openFn(s, io), .length = s.length },
+    };
+}
+
+fn closeBody(run: *Run, io: Io) void {
+    if (run.body == .source) run.body.source.closeFn(run.body.source, io);
+}
+
 /// Write the request on `conn` and read its response's head.
 fn exchange(run: *Run, io: Io, lease: *Lease, r: Context.Route) H2Error!Response {
     const conn = lease.kind.h1;
@@ -507,6 +524,7 @@ fn exchange(run: *Run, io: Io, lease: *Lease, r: Context.Route) H2Error!Response
         .none => if (run.method.eql(.post) or run.method.eql(.put) or run.method.eql(.patch)) .{ .length = 0 } else .none,
         .bytes => |b| .{ .length = b.len },
         .reader => |rd| if (rd.length) |n| .{ .length = n } else .chunked,
+        .source => |s| if (s.length) |n| .{ .length = n } else .chunked,
         .streamed => unreachable, // unreachable: a body the caller writes goes through `begin`
     };
     const has_body = switch (framing) {
@@ -516,6 +534,8 @@ fn exchange(run: *Run, io: Io, lease: *Lease, r: Context.Route) H2Error!Response
     };
     // curl asks no `100-continue` of a request that asks to upgrade.
     const expect = run.request.expect_continue and has_body and r.protocol != .h2c_upgrade;
+    const incoming = try run.openBody(io);
+    defer run.closeBody(io);
     try run.prepareAttempt(io);
     if (run.diagnostics()) |d| d.stage = .write;
     run.sent = true;
@@ -527,11 +547,8 @@ fn exchange(run: *Run, io: Io, lease: *Lease, r: Context.Route) H2Error!Response
     if (has_body) conn.heedAnswer();
     // An answer that began is progress, one the write's failure cut short too.
     errdefer run.progress = run.progress or (has_body and conn.heard);
-    switch (run.body) {
-        .none, .streamed => {},
-        .bytes => |b| conn.writer().writeAll(b) catch return conn.writeError(),
-        .reader => |rd| try run.writeReader(io, conn, rd.reader, rd.length),
-    }
+    if (incoming) |in| try run.writeReader(io, conn, in.reader, in.length);
+    if (run.body == .bytes) conn.writer().writeAll(run.body.bytes) catch return conn.writeError();
     conn.flush() catch return conn.writeError();
     conn.bodyOver();
     var response = try run.receive(io, conn, false);
@@ -581,15 +598,19 @@ fn exchangeH2(run: *Run, io: Io, h: *H2) H2Error!Response {
         .none => if (run.method.eql(.post) or run.method.eql(.put) or run.method.eql(.patch)) 0 else null,
         .bytes => |b| b.len,
         .reader => |rd| rd.length,
+        .source => |s| s.length,
         .streamed => unreachable, // unreachable: a body the caller writes goes through `begin`
     };
     const has_body = switch (run.body) {
         .none => false,
         .bytes => |b| b.len != 0,
         .reader => |rd| rd.length != 0,
+        .source => |s| s.length != 0,
         .streamed => unreachable, // unreachable: as above
     };
     const expect = run.request.expect_continue and has_body;
+    const incoming = try run.openBody(io);
+    defer run.closeBody(io);
     try run.prepareAttempt(io);
     if (run.diagnostics()) |d| d.stage = .write;
     run.sent = true;
@@ -599,13 +620,9 @@ fn exchangeH2(run: *Run, io: Io, h: *H2) H2Error!Response {
     // As over HTTP/1.1, an answer that began is progress, a malformed one too.
     errdefer run.progress = run.progress or h.heard(io, st);
     if (expect) if (try run.awaitContinueH2(io, h, st)) |refused| return refused;
-    switch (run.body) {
-        .none, .streamed => {},
+    if (has_body) {
         // Sent whole or answered before that: the response comes next.
-        .bytes => |b| if (b.len != 0) {
-            _ = try run.sendH2(io, h, st, b, true);
-        },
-        .reader => |rd| if (has_body) try run.sendReaderH2(io, h, st, rd.reader, rd.length),
+        if (incoming) |in| try run.sendReaderH2(io, h, st, in.reader, in.length) else _ = try run.sendH2(io, h, st, run.body.bytes, true);
     }
     return run.receiveH2(io, h, st);
 }
@@ -853,7 +870,7 @@ pub fn prepareAttempt(run: *Run, io: Io) Error!void {
         .headers = run.headers,
         .body = switch (run.body) {
             .bytes => |b| b,
-            .none, .reader, .streamed => null,
+            .none, .reader, .source, .streamed => null,
         },
         .number = run.attempts,
     };
@@ -1180,7 +1197,7 @@ fn followRedirect(run: *Run, io: Io, response: *Response) Error!bool {
         const empty = switch (run.body) {
             .reader => |rd| rd.length != null and rd.length.? == 0,
             .streamed => |st| st.length != null and st.length.? == 0,
-            .none, .bytes => true,
+            .none, .bytes, .source => true,
         };
         if (!empty) return error.BodyNotReplayable;
     }

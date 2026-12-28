@@ -185,7 +185,8 @@ behind the decisions.
 final response. A redirect is followed up to ten times; 301 and 302 turn a
 POST into a GET, 303 turns anything but HEAD into one, 307 and 308 keep the
 method and send the body again, or fail with `BodyNotReplayable` when it was
-read from a reader. A redirect from `https` to `http` fails with
+read from a reader. A `.source` is opened again each time it is sent, and
+`FileBody` is a file's. A redirect from `https` to `http` fails with
 `InsecureRedirect` unless allowed, and one that leaves the origin drops the
 caller's `Authorization`, `Cookie` and `Proxy-Authorization`. A connection
 that fails before any byte of a response comes back is tried again, up to
