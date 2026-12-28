@@ -32,7 +32,8 @@ options: Options,
 handling: Handler = .{ .handleFn = handled },
 
 pub const Options = struct {
-    /// The file a directory is answered with; null answers a directory 404.
+    /// The file a directory is answered with; null has none, and answers a
+    /// directory 404, or with its `listing`.
     index: ?[]const u8 = "index.html",
     /// The start of the request path that names the root, `/static/` for a
     /// directory mounted there; the rest names the file.
@@ -49,6 +50,9 @@ pub const Options = struct {
     /// The page answered with for a name that is not there; null answers a
     /// plain 404.
     fallback: ?Fallback = null,
+    /// Answer a directory that has no index file with a page of links to what
+    /// is in it: every name this server would answer for, and no other.
+    listing: bool = false,
 };
 
 /// The page for a name that is not there: a program that runs in the browser
@@ -118,10 +122,13 @@ pub fn serve(f: *const Files, io: Io, request: *Request, response: *Response) an
     };
     if (stat.kind == .directory) {
         if (path[path.len - 1] != '/') return redirectTo(io, request, response, path);
-        const index = f.options.index orelse return f.missing(io, request, response);
-        var joined: [4096]u8 = undefined;
-        const index_path = std.mem.print(&joined, "{s}/{s}", .{ relative, index }) catch return f.missing(io, request, response);
-        return f.serveFile(io, request, response, index_path);
+        if (f.options.index) |index| {
+            var joined: [4096]u8 = undefined;
+            const index_path = std.mem.print(&joined, "{s}/{s}", .{ relative, index }) catch return f.missing(io, request, response);
+            if (try f.find(io, request, index_path)) |found| return f.sendFound(io, request, response, index_path, found, .ok);
+        }
+        if (f.options.listing) return f.list(io, request, response, relative);
+        return f.missing(io, request, response);
     }
     if (f.options.index) |index| if (std.mem.endsWith(u8, path, index) and path.len > index.len and path[path.len - index.len - 1] == '/')
         return redirectTo(io, request, response, path[0 .. path.len - index.len - 1]);
@@ -185,7 +192,7 @@ fn redirectTo(io: Io, request: *Request, response: *Response, path: []const u8) 
 }
 
 /// A file open to be sent, and the coding its bytes are under.
-const Found = struct { file: Io.File, stat: Io.File.Stat, coding: wire.coding.ContentCoding };
+const Found = struct { file: aegis.own.File, stat: Io.File.Stat, coding: wire.coding.ContentCoding };
 
 /// The file `relative` names, or the one beside it that is under the coding
 /// the client rates highest; null when neither can be read.
@@ -202,19 +209,22 @@ fn find(f: *const Files, io: Io, request: *const Request, relative: []const u8) 
         for (f.options.precompressed) |each| if (each.content() == chosen) {
             left.remove(each);
             var name_buf: [4096]u8 = undefined;
-            const name = std.mem.print(&name_buf, "{s}{s}", .{ relative, each.ending() }) catch break;
-            if (try f.open(io, name)) |opened| return .{ .file = opened.file, .stat = opened.stat, .coding = chosen };
+            const ending = each.ending();
+            const len = relative.len + ending.len;
+            // No file has a name this long.
+            if (len > name_buf.len) break;
+            @memcpy(name_buf[0..relative.len], relative);
+            @memcpy(name_buf[relative.len..len], ending);
+            if (try f.open(io, name_buf[0..len], chosen)) |found| return found;
             break;
         };
     }
-    const opened = try f.open(io, relative) orelse return null;
-    return .{ .file = opened.file, .stat = opened.stat, .coding = .identity };
+    return f.open(io, relative, .identity);
 }
 
-const Opened = struct { file: Io.File, stat: Io.File.Stat };
-
-/// The file `relative` names, open; null when it is none or cannot be read.
-fn open(f: *const Files, io: Io, relative: []const u8) Io.Cancelable!?Opened {
+/// The file `relative` names, open, its bytes under `coding`; null when it is
+/// none or cannot be read.
+fn open(f: *const Files, io: Io, relative: []const u8, coding: wire.coding.ContentCoding) Io.Cancelable!?Found {
     const root = f.root.get();
     const known = look(io, root, relative) catch |err| return gone(err);
     if (known.kind != .file) return null;
@@ -223,20 +233,92 @@ fn open(f: *const Files, io: Io, relative: []const u8) Io.Cancelable!?Opened {
         file.close(io);
         return gone(err);
     };
-    if (stat.kind == .file) return .{ .file = file, .stat = stat };
+    if (stat.kind == .file) return .{ .file = .init(file), .stat = stat, .coding = coding };
     file.close(io);
     return null;
 }
 
 /// Why a file was not had, told to nobody: whatever it is, the client is
 /// answered that nothing is there.
-fn gone(err: anyerror) Io.Cancelable!?Opened {
+fn gone(err: anyerror) Io.Cancelable!?Found {
     return if (err == error.Canceled) error.Canceled else null;
 }
 
 fn serveFile(f: *const Files, io: Io, request: *Request, response: *Response, relative: []const u8) anyerror!void {
     const found = try f.find(io, request, relative) orelse return f.missing(io, request, response);
     return f.sendFound(io, request, response, relative, found, .ok);
+}
+
+/// Answer with a page of what is in the directory `relative`, its names
+/// sorted, a directory's ending in `/`.
+fn list(f: *const Files, io: Io, request: *Request, response: *Response, relative: []const u8) anyerror!void {
+    const dir = f.root.get().openDir(io, relative, .{ .iterate = true }) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return f.missing(io, request, response),
+    };
+    defer dir.close(io);
+    var arena: std.heap.ArenaAllocator = .init(request.socket.context.gpa);
+    defer arena.deinit();
+    var names: std.ArrayList([]const u8) = .empty;
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (!try served(io, dir, entry.name)) continue;
+        const stat = look(io, dir, entry.name) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => continue,
+        };
+        if (stat.kind != .file and stat.kind != .directory) continue;
+        const slash = if (stat.kind == .directory) "/" else "";
+        try names.append(arena.allocator(), try arena.allocator().print("{s}{s}", .{ entry.name, slash }));
+    }
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn before(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.before);
+    try response.header("Content-Type", "text/html; charset=utf-8");
+    const w = try response.writer(io);
+    try w.writeAll("<!doctype html>\n<meta charset=\"utf-8\">\n<pre>\n");
+    for (names.items) |name| {
+        try w.writeAll("<a href=\"");
+        try std.Uri.Component.percentEncode(w, name, inLink);
+        try w.writeAll("\">");
+        try writeText(w, name);
+        try w.writeAll("</a>\n");
+    }
+    try w.writeAll("</pre>\n");
+    return response.end(io);
+}
+
+/// Whether a request for `name`, in `dir`, may be answered at all: a name that
+/// is refused, or that this process may not read, is not told of.
+fn served(io: Io, dir: Io.Dir, name: []const u8) Io.Cancelable!bool {
+    if (!safe(name)) return false;
+    // std asks nothing of a file's rights on Windows, and `look` follows.
+    if (builtin.target.os.tag == .windows) return true;
+    dir.access(io, name, .{ .read = true }) catch |err| return if (err == error.Canceled) error.Canceled else false;
+    return true;
+}
+
+/// The bytes a link keeps as they are: a colon among them would make a scheme
+/// of what stands before it.
+fn inLink(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or switch (c) {
+        '-', '.', '_', '~', '/' => true,
+        else => false,
+    };
+}
+
+/// Write `text` so that a page shows it and reads nothing in it.
+fn writeText(w: *Io.Writer, text: []const u8) Io.Writer.Error!void {
+    for (text) |c| switch (c) {
+        '&' => try w.writeAll("&amp;"),
+        '<' => try w.writeAll("&lt;"),
+        '>' => try w.writeAll("&gt;"),
+        '"' => try w.writeAll("&quot;"),
+        '\'' => try w.writeAll("&#39;"),
+        else => try w.writeByte(c),
+    };
 }
 
 /// Answer for a name that is not there: the fallback, where there is one.
@@ -247,10 +329,11 @@ fn missing(f: *const Files, io: Io, request: *Request, response: *Response) anye
 
 /// Send `found`, a file named `relative`, and close it.
 fn sendFound(f: *const Files, io: Io, request: *Request, response: *Response, relative: []const u8, found: Found, status: std.http.Status) anyerror!void {
-    defer found.file.close(io);
+    var file = found.file;
+    defer file.deinit(io);
     if (f.options.precompressed.len != 0) try response.header("Vary", "Accept-Encoding");
     const content: Content = .{
-        .source = .{ .file = .{ .file = found.file, .stat = found.stat } },
+        .source = .{ .file = .{ .file = .of(file.borrow().*), .stat = found.stat } },
         .content_type = typeOf(relative),
         .coding = found.coding,
         .cache_control = f.options.cache_control,

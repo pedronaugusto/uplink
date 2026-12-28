@@ -1686,6 +1686,57 @@ test "a name that is not there is answered with the fallback, and one that is re
     }.inSim, .{});
 }
 
+test "a directory's listing names what is served, sorted and escaped, and is off unless asked for" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            const dir = try Io.Dir.cwd().createDirPathOpen(io, "listed", .{});
+            defer dir.close(io);
+            try dir.createDirPath(io, "sub/deep");
+            try dir.createDirPath(io, "with");
+            try dir.writeFile(io, .{ .sub_path = "with/index.html", .data = "index" });
+            // Names no system refuses, and one served nowhere: it has a backslash.
+            for ([_][]const u8{ "b.txt", "a & b's.txt", "sub/z%2F.txt" }) |name| try dir.writeFile(io, .{ .sub_path = name, .data = "x" });
+            if (@import("builtin").target.os.tag != .windows) for ([_][]const u8{ "a:<b>.txt", "back\\slash" }) |name| try dir.writeFile(io, .{ .sub_path = name, .data = "x" });
+            var files: server_ns.Files = .init(dir, .{ .listing = true });
+            const running = try Running.start(gpa, .{}, files.handler());
+            defer running.stop();
+            const root = try running.raw(gpa, "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+            defer gpa.free(root);
+            const odd = if (@import("builtin").target.os.tag == .windows) "" else "<a href=\"a%3A%3Cb%3E.txt\">a:&lt;b&gt;.txt</a>\n";
+            const wanted = try std.mem.concat(gpa, u8, &.{
+                "<!doctype html>\n<meta charset=\"utf-8\">\n<pre>\n<a href=\"a%20%26%20b%27s.txt\">a &amp; b&#39;s.txt</a>\n",
+                odd,
+                "<a href=\"b.txt\">b.txt</a>\n<a href=\"sub/\">sub/</a>\n<a href=\"with/\">with/</a>\n</pre>\n",
+            });
+            defer gpa.free(wanted);
+            try testing.expectEqualStrings(wanted, bodyOf(root));
+            try testing.expectEqualStrings("text/html; charset=utf-8", fieldOf(root, "content-type").?);
+            const sub = try running.raw(gpa, "GET /sub/ HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+            defer gpa.free(sub);
+            try testing.expect(std.mem.find(u8, sub, "<a href=\"deep/\">deep/</a>\n<a href=\"z%252F.txt\">z%2F.txt</a>\n") != null);
+            // The link leads to the file.
+            const linked = try running.raw(gpa, "GET /sub/z%252F.txt HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+            defer gpa.free(linked);
+            try testing.expectEqualStrings("x", bodyOf(linked));
+            const indexed = try running.raw(gpa, "GET /with/ HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+            defer gpa.free(indexed);
+            try testing.expectEqualStrings("index", bodyOf(indexed));
+            const head = try running.raw(gpa, "HEAD / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+            defer gpa.free(head);
+            try testing.expect(std.mem.startsWith(u8, head, "HTTP/1.1 200 "));
+            try testing.expectEqualStrings("", bodyOf(head));
+            var quiet: server_ns.Files = .init(dir, .{});
+            const other = try Running.start(gpa, .{}, quiet.handler());
+            defer other.stop();
+            const none = try other.raw(gpa, "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+            defer gpa.free(none);
+            try testing.expect(std.mem.startsWith(u8, none, "HTTP/1.1 404 "));
+        }
+    }.inSim, .{});
+}
+
 /// A page of a hundred bytes: in memory, or read a few at a time from a hook.
 const Page = struct {
     const text = repeat("0123456789", 10);
@@ -2088,7 +2139,6 @@ test "a name this system has for no file is a 404 from the system's own disk, ov
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "text" });
-    var files: server_ns.Files = .init(tmp.dir, .{});
     const long: [300]u8 = @splat('n');
     // Longer than any path of Windows', which is 32,767 units.
     const longest: [40_000]u8 = @splat('n');
@@ -2101,22 +2151,26 @@ test "a name this system has for no file is a 404 from the system's own disk, ov
         .{ &longest, .not_found },
         .{ "a.txt", .ok },
     };
-    // HTTP/2 takes a head of 64 KiB whatever `max_head` is.
-    for ([_]Server.Options{ .{ .limits = .{ .max_head = .literal("64KiB"), .max_fields = 100 } }, .{ .h2c = .only } }, [_]Client.Options{ .{ .http2 = .off }, .{ .http2 = .prior_knowledge } }) |options, client_options| {
-        const running = try Running.start(gpa, options, files.handler());
-        defer running.stop();
-        var client: Client = .init(gpa, client_options);
-        defer client.deinit(io);
-        for (cases) |case| {
-            const name, const status = case;
-            errdefer std.debug.print("{s}, {t}\n", .{ name[0..@min(name.len, 40)], client_options.http2 });
-            const url = try gpa.print("http://127.0.0.1:{d}/{s}", .{ running.port, name });
-            defer gpa.free(url);
-            var response = try client.send(io, .{ .url = url });
-            defer response.deinit(io);
-            try expect.equal(status, response.status);
-            const body = try response.collect(gpa, io, .limited(1 << 20));
-            defer gpa.free(body);
+    // Each way a file is looked for has the name.
+    for ([_]server_ns.Files.Options{ .{}, .{ .precompressed = &.{ .br, .gzip }, .fallback = .{ .file = "no?such", .status = .ok }, .listing = true } }) |options| {
+        var files: server_ns.Files = .init(tmp.dir, options);
+        // HTTP/2 takes a head of 64 KiB whatever `max_head` is.
+        for ([_]Server.Options{ .{ .limits = .{ .max_head = .literal("64KiB"), .max_fields = 100 } }, .{ .h2c = .only } }, [_]Client.Options{ .{ .http2 = .off }, .{ .http2 = .prior_knowledge } }) |server_options, client_options| {
+            const running = try Running.start(gpa, server_options, files.handler());
+            defer running.stop();
+            var client: Client = .init(gpa, client_options);
+            defer client.deinit(io);
+            for (cases) |case| {
+                const name, const status = case;
+                errdefer std.debug.print("{s}, {t}\n", .{ name[0..@min(name.len, 40)], client_options.http2 });
+                const url = try gpa.print("http://127.0.0.1:{d}/{s}", .{ running.port, name });
+                defer gpa.free(url);
+                var response = try client.send(io, .{ .url = url });
+                defer response.deinit(io);
+                try expect.equal(status, response.status);
+                const body = try response.collect(gpa, io, .limited(1 << 20));
+                defer gpa.free(body);
+            }
         }
     }
 }

@@ -435,7 +435,10 @@ while the streams write it, which cloak's `tls.Session` allows.
 `Last-Modified` and a strong `ETag`, the conditional requests of RFC 9110 in
 their order, one byte range or several as `multipart/byteranges` (a request
 for overlapping ranges past the whole is answered whole), the directory's
-index, and nothing outside the root. `server.Content` does the same for one
+index, and nothing outside the root. Its options answer with the file beside
+the one asked for that is coded already (`app.js.br`), with a page of yours for
+a name that is not there, and with a listing of a directory without an index.
+`server.Content` does the same for one
 answer whose bytes are in memory, in a file, or wherever a hook of yours reads
 them. On Windows a path that names a device
 (`NUL`, `com1.txt`), a file's other stream, or a segment ending in a dot or a
