@@ -787,6 +787,13 @@ the lock, and say so where they are declared.
   a handshake that fails reports its alerts through the session's diagnostics.
   An end of stream without close_notify ends a body cleanly, since HTTP says
   where a body ends.
+- **A server's certificates change under a handle, not a lock.** Each handshake
+  takes one count on the set of that moment (`tls.Certificates`) and keeps it
+  until its connection ends, since the session points into it; `replace` swaps
+  the set for the handshakes after it, and whoever holds the old one last frees
+  it. A new set is put through the checks a handshake makes before it takes the
+  old one's place, so a renewal that went wrong is the renewing task's error and
+  not every client's.
 - **TLS 1.2 is cloak's too.** A server that speaks nothing newer is answered
   in TLS 1.2 with ECDHE, AEAD suites and the extended master secret; RSA key
   exchange, CBC and legacy suites are refused by cloak, not filtered here.

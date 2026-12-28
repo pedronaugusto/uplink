@@ -41,6 +41,9 @@ output: SocketWriter,
 session: cloak.tls.Session = undefined,
 secure: bool = false,
 session_buffers: [2]BufferPool.Buffer = .{ &.{}, &.{} },
+/// Private: the certificates the session began with, where they may change:
+/// it points into them until it ends.
+certificates: ?tls.Certificates.Set = null,
 /// Which wait the next operation is part of; on a multiplexed connection,
 /// the next read.
 phase: Phases.Runtime(void) = .init({}),
@@ -417,6 +420,7 @@ pub fn close(c: *Socket) void {
             c.output.interface.flush() catch c.noteBroken();
         }
         c.session.deinit();
+        c.letGoCertificates();
         for (c.session_buffers) |b| pool.release(io, b);
         c.secure = false;
     }
@@ -509,9 +513,22 @@ pub fn handshake(c: *Socket, options: tls.ServerOptions) bool {
         if (s.options.observer) |o| o.emit(.{ .handshake_failed = .{ .error_name = @errorName(err) } });
         return false;
     };
+    const credentials = switch (options.credentials) {
+        .fixed => |list| list,
+        .changing => |certificates| changing: {
+            c.certificates = certificates.acquire(io) catch |err| {
+                c.note(.canceled);
+                pool.release(io, read_buffer);
+                pool.release(io, write_buffer);
+                if (s.options.observer) |o| o.emit(.{ .handshake_failed = .{ .error_name = @errorName(err) } });
+                return false;
+            };
+            break :changing c.certificates.?.get().credentials;
+        },
+    };
     var report: cloak.tls.Session.Diagnostics = .{};
     c.session.accept(s.gpa, io, .init(&c.input.interface, c, recordedCause), .init(&c.output.interface, c, recordedCause), read_buffer, write_buffer, .{
-        .credentials = options.credentials,
+        .credentials = credentials,
         .alpn = if (s.options.http2) tls.server_protocols else tls.server_protocols_h1,
         .client_auth = options.client_certificate,
         // Kept only where a client is asked for one: `Request.peer_certificate`.
@@ -530,6 +547,7 @@ pub fn handshake(c: *Socket, options: tls.ServerOptions) bool {
         // signature, a key-log line), as one on a socket operation: the
         // close that follows lingers on nothing.
         if (err == error.Canceled) c.note(.canceled);
+        c.letGoCertificates();
         pool.release(io, read_buffer);
         pool.release(io, write_buffer);
         if (s.options.observer) |o| o.emit(.{ .handshake_failed = .{ .error_name = @errorName(err) } });
@@ -539,6 +557,11 @@ pub fn handshake(c: *Socket, options: tls.ServerOptions) bool {
     c.session_buffers = .{ read_buffer, write_buffer };
     c.secure = true;
     return true;
+}
+
+fn letGoCertificates(c: *Socket) void {
+    if (c.certificates) |*set| set.release();
+    c.certificates = null;
 }
 
 /// A connection closed for want of memory, counted: false, the handshake

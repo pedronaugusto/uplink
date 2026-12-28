@@ -506,7 +506,7 @@ test "a connection the server closed while idle is replaced before a POST goes o
         const secure = over_h2 == .negotiate;
         var running: Running = undefined;
         try running.start(.{
-            .tls = if (secure) .{ .credentials = &pki.credentials } else null,
+            .tls = if (secure) .{ .credentials = .{ .fixed = &pki.credentials } } else null,
             .h2c = if (secure) .off else .alongside_http1,
             .timeouts = .{ .idle = .fromMilliseconds(50) },
         }, .of(echo));
@@ -536,7 +536,7 @@ test "TLS from cloak on both ends: HTTP/1.1 and HTTP/2 agreed by ALPN, a client 
     try pki.init();
     defer pki.deinit();
     var running: Running = undefined;
-    try running.start(.{ .tls = .{ .credentials = &pki.credentials, .client_certificate = .required, .client_trust = pki.client_trust } }, .of(certificateSeen));
+    try running.start(.{ .tls = .{ .credentials = .{ .fixed = &pki.credentials }, .client_certificate = .required, .client_trust = pki.client_trust } }, .of(certificateSeen));
     defer running.stop();
     var buf: [64]u8 = undefined;
     const url = running.url(&buf, "https", "/");
@@ -597,7 +597,7 @@ test "a tunnel through an HTTP proxy (CONNECT) and through SOCKS5h carries TLS" 
     try pki.init();
     defer pki.deinit();
     var running: Running = undefined;
-    try running.start(.{ .tls = .{ .credentials = &pki.credentials } }, .of(greet));
+    try running.start(.{ .tls = .{ .credentials = .{ .fixed = &pki.credentials } } }, .of(greet));
     defer running.stop();
     for ([_]TestProxy.Kind{ .http, .socks }) |kind| {
         const proxy = try TestProxy.start(gpa, io, .{ .kind = kind });

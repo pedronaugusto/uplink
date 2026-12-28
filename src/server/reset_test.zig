@@ -65,7 +65,7 @@ test "a handler failing after 20 KB over HTTP/1.0 is a reset to its client" {
         defer listener.deinit(io);
         var server: Server = .init(gpa, .of(untilClose), .{
             .http2 = false,
-            .tls = if (secure) .{ .credentials = &pki.credentials } else null,
+            .tls = if (secure) .{ .credentials = .{ .fixed = &pki.credentials } } else null,
         });
         defer server.deinit(io);
         var task = io.concurrent(Server.serve, .{ &server, io, &listener }) catch return error.SkipZigTest;

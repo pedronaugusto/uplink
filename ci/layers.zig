@@ -48,6 +48,9 @@ pub const layers: []const gantry.rules.Layer = &.{
     .{ .name = "place", .patterns = &.{
         "src/place.zig",
     } },
+    .{ .name = "tls certificates", .patterns = &.{
+        "src/tls/Certificates.zig",
+    } },
     .{ .name = "tls", .patterns = &.{
         "src/tls.zig",
     } },

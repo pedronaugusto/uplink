@@ -8,10 +8,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Breaking
 
+- `tls.ServerOptions.credentials` is a union (`tls.ServerOptions.Credentials`), as a server's certificates may now change while it runs. Migration: write `.credentials = .{ .fixed = list }` for `.credentials = list`.
 - `ReverseProxy.InitError` has `ClientAddsFields`: a client with `Options.headers` or `Options.auth` is refused, as one with a `User-Agent` is. Migration: a `switch` that names each error of `ReverseProxy.init` needs a case for it.
 
 ### Added
 
+- `tls.Certificates` are a server's certificates that change while it runs: `tls.ServerOptions.credentials = .{ .changing = &certificates }`, and `Certificates.replace` for every handshake from then on. Connections under way keep theirs, and a set no handshake would take is refused with the one before left in place; a key held elsewhere is taken without a look for `tls.ServerOptions.signer`.
 - `server.Trial.run` gives what a handler answers to a request without a socket, for a program's own tests: the server's reader and writer run in memory, so what would go wrong on the wire goes wrong there.
 - `Client.Options.headers` are sent with every request that does not name them itself. `Authorization` and `Cookie` are refused there, as they would go to every server.
 - `Client.Options.auth` (`Client.FixedAuth`) sends credentials to one origin from the first request on, and nowhere else: a redirect leaves them behind.

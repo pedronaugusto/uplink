@@ -43,7 +43,7 @@ test "a server with Duration.max for each timeout serves" {
                 var server: Server = .init(gpa, .of(echo), .{
                     .timeouts = .{ .head = .max, .idle = .max, .activity = .max, .handshake = .max, .shutdown = .max, .linger = .max },
                     .drain = .{ .time = .max },
-                    .tls = if (secure) .{ .credentials = &pki.credentials } else null,
+                    .tls = if (secure) .{ .credentials = .{ .fixed = &pki.credentials } } else null,
                     .http2 = http2,
                     .h2c = if (http2 and !secure) .only else .off,
                 });

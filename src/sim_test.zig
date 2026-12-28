@@ -158,7 +158,7 @@ const Exchange = struct {
         var listener = try e.nodes.address.listen(server_io, .{});
         defer listener.deinit(server_io);
         var server_options = e.speech.server();
-        if (e.pki) |p| server_options.tls = .{ .credentials = &p.credentials };
+        if (e.pki) |p| server_options.tls = .{ .credentials = .{ .fixed = &p.credentials } };
         var server: Server = .init(testing.allocator, e.handler, server_options);
         defer server.deinit(server_io);
         e.server = &server;
@@ -580,7 +580,7 @@ const SteadyServer = struct {
         s.listener = try address.listen(io, .{});
         errdefer s.listener.deinit(io);
         var options: Server.Options = .{};
-        if (pki) |p| options.tls = .{ .credentials = &p.credentials };
+        if (pki) |p| options.tls = .{ .credentials = .{ .fixed = &p.credentials } };
         s.server = .init(testing.allocator, .of(hello), options);
         s.serving = try io.concurrent(Exchange.serve, .{ &s.server, io, &s.listener });
     }
@@ -733,7 +733,7 @@ const ServerSweep = struct {
         var listener = try s.address.listen(s.steady.io(), .{});
         defer listener.deinit(s.steady.io());
         var options: Server.Options = .{};
-        if (s.pki) |p| options.tls = .{ .credentials = &p.credentials };
+        if (s.pki) |p| options.tls = .{ .credentials = .{ .fixed = &p.credentials } };
         var server: Server = .init(try s.fio.allocator(testing.allocator), .of(hello), options);
         defer server.deinit(io);
         s.served = {};
@@ -949,7 +949,7 @@ const CanceledHandshake = struct {
         const io = server_seam.io();
         var listener = try nodes.address.listen(io, .{});
         defer listener.deinit(io);
-        var server: Server = .init(testing.allocator, .of(hello), .{ .tls = .{ .credentials = &pki.credentials, .tickets = .none } });
+        var server: Server = .init(testing.allocator, .of(hello), .{ .tls = .{ .credentials = .{ .fixed = &pki.credentials }, .tickets = .none } });
         defer server.deinit(io);
         var serving = try io.concurrent(Exchange.serve, .{ &server, io, &listener });
         {

@@ -808,6 +808,7 @@ test "a server offering Brotli writes it and a client reads it back, whole and s
 
 const cloak = @import("cloak");
 const tls = @import("../tls.zig");
+const Pki = @import("../testing/Pki.zig");
 const Diagnostics = @import("../transport/Diagnostics.zig");
 const openssl = @import("../testing/openssl.zig");
 
@@ -865,7 +866,7 @@ test "TLS is terminated with cloak, a client certificate asked for and checked" 
             var servers = try servers_builder.freeze();
             defer servers.deinit();
             const credentials = [_]cloak.tls.Credential{.{ .identity = identity }};
-            const running = try Running.start(gpa, .{ .tls = .{ .credentials = &credentials, .client_certificate = .required, .client_trust = clients } }, .of(whoami));
+            const running = try Running.start(gpa, .{ .tls = .{ .credentials = .{ .fixed = &credentials }, .client_certificate = .required, .client_trust = clients } }, .of(whoami));
             defer running.stop();
 
             const client_cert = try pki.read(std.testing.io, "p256.pem");
@@ -946,7 +947,7 @@ test "a request carries the client certificate the handshake proved, and none wi
             const expected = std.fmt.bytesToHex(digest, .lower);
             const credentials = [_]cloak.tls.Credential{.{ .identity = identity }};
             for ([_]cloak.tls.ClientCertificate{ .optional, .required }) |asked| {
-                const running = try Running.start(gpa, .{ .tls = .{ .credentials = &credentials, .client_certificate = asked, .client_trust = clients } }, .of(certificateOf));
+                const running = try Running.start(gpa, .{ .tls = .{ .credentials = .{ .fixed = &credentials }, .client_certificate = asked, .client_trust = clients } }, .of(certificateOf));
                 defer running.stop();
                 var url_buf: [64]u8 = undefined;
                 const url = try std.mem.print(&url_buf, "https://127.0.0.1:{d}/", .{running.port});
@@ -969,7 +970,7 @@ test "a request carries the client certificate the handshake proved, and none wi
                 }
             }
             // A server that asks for none keeps none.
-            const running = try Running.start(gpa, .{ .tls = .{ .credentials = &credentials } }, .of(certificateOf));
+            const running = try Running.start(gpa, .{ .tls = .{ .credentials = .{ .fixed = &credentials } } }, .of(certificateOf));
             defer running.stop();
             var url_buf: [64]u8 = undefined;
             const url = try std.mem.print(&url_buf, "https://127.0.0.1:{d}/", .{running.port});
@@ -980,6 +981,55 @@ test "a request carries the client certificate the handshake proved, and none wi
             const body = try response.collect(gpa, io, .limited(1 << 20));
             defer gpa.free(body);
             try testing.expectEqualStrings("none", body);
+        }
+    }.inSim, .{});
+}
+
+/// What a client that trusts `trust` alone is answered at `port`, on a
+/// connection of its own.
+fn askTrusting(gpa: std.mem.Allocator, trust: cloak.Trust.Snapshot, port: u16) !std.http.Status {
+    const io = test_io.io();
+    var url_buf: [64]u8 = undefined;
+    var client: Client = .init(gpa, .{ .tls = .{ .trust = trust } });
+    defer client.deinit(io);
+    var response = try client.send(io, .{ .url = try std.mem.print(&url_buf, "https://127.0.0.1:{d}/", .{port}) });
+    defer response.deinit(io);
+    return response.status;
+}
+
+test "certificates changed while a server runs are the next handshake's, and a connection under way keeps its own" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            var old: Pki = undefined;
+            try old.init();
+            defer old.deinit();
+            var new: Pki = undefined;
+            try new.init();
+            defer new.deinit();
+            var certificates: tls.Certificates = try .init(gpa, &old.credentials);
+            defer certificates.deinit();
+            const running = try Running.start(gpa, .{ .tls = .{ .credentials = .{ .changing = &certificates } } }, .of(whoami));
+            defer running.stop();
+            var url_buf: [64]u8 = undefined;
+            const url = try std.mem.print(&url_buf, "https://127.0.0.1:{d}/", .{running.port});
+            var before: Client = .init(gpa, .{ .tls = .{ .trust = old.trust } });
+            defer before.deinit(io);
+            for (0..2) |round| {
+                var response = try before.send(io, .{ .url = url });
+                defer response.deinit(io);
+                const body = try response.collect(gpa, io, .limited(1 << 10));
+                defer gpa.free(body);
+                try testing.expectEqualStrings("secure", body);
+                if (round == 0) try certificates.replace(io, &new.credentials);
+            }
+            try expect.equal(@as(u64, 1), before.stats().connections_opened);
+            try expect.equal(std.http.Status.ok, try askTrusting(gpa, new.trust, running.port));
+            try expect.failure(error.TlsFailed, askTrusting(gpa, old.trust, running.port));
+            // One that no handshake would take changes nothing.
+            try expect.failure(error.InvalidCredentials, certificates.replace(io, &.{}));
+            try expect.equal(std.http.Status.ok, try askTrusting(gpa, new.trust, running.port));
         }
     }.inSim, .{});
 }
@@ -3635,7 +3685,7 @@ test "over TLS both ends agree HTTP/2 by ALPN, and requests at once share its co
             var servers = try servers_builder.freeze();
             defer servers.deinit();
             const credentials = [_]cloak.tls.Credential{.{ .identity = identity }};
-            const running = try Running.start(gpa, .{ .tls = .{ .credentials = &credentials } }, .of(h2Echo));
+            const running = try Running.start(gpa, .{ .tls = .{ .credentials = .{ .fixed = &credentials } } }, .of(h2Echo));
             defer running.stop();
             var client: Client = .init(gpa, .{ .tls = .{ .trust = servers } });
             defer client.deinit(io);
@@ -3857,7 +3907,7 @@ test "a write that fails on a shared HTTP/2 connection leaves reading it to the 
             // A server that asks for a certificate may refuse the client
             // after its handshake: why a write failed is then looked for in
             // what it sent.
-            const running = try Running.start(gpa, .{ .tls = .{ .credentials = &t.credentials, .client_certificate = .optional, .client_trust = t.servers } }, .of(heldBack));
+            const running = try Running.start(gpa, .{ .tls = .{ .credentials = .{ .fixed = &t.credentials }, .client_certificate = .optional, .client_trust = t.servers } }, .of(heldBack));
             defer running.stop();
             var counted: OneReader.L = .init(base, .{});
             var seamed: test_io.Seamed = .{};
@@ -3961,7 +4011,7 @@ test "a body cut short to an HTTP/1.0 client over TLS ends without a close_notif
             const gpa = testing.allocator;
             const t = try ServerTls.make(gpa);
             defer t.destroy(gpa);
-            const running = try Running.start(gpa, .{ .http2 = false, .tls = .{ .credentials = &t.credentials } }, .of(untilClose));
+            const running = try Running.start(gpa, .{ .http2 = false, .tls = .{ .credentials = .{ .fixed = &t.credentials } } }, .of(untilClose));
             defer running.stop();
             const whole = try overTls10(gpa, running, t, "/");
             defer gpa.free(whole);
@@ -3982,7 +4032,7 @@ test "a client resumes its sessions from the server's tickets, unless either end
             var url_buf: [64]u8 = undefined;
             const Case = struct { tickets: bool, resumption: bool };
             for ([_]Case{ .{ .tickets = true, .resumption = true }, .{ .tickets = false, .resumption = true }, .{ .tickets = true, .resumption = false } }) |case| {
-                const running = try Running.start(gpa, .{ .http2 = false, .tls = .{ .credentials = &t.credentials, .tickets = if (case.tickets) .{ .own = .{} } else .none } }, .of(whoami));
+                const running = try Running.start(gpa, .{ .http2 = false, .tls = .{ .credentials = .{ .fixed = &t.credentials }, .tickets = if (case.tickets) .{ .own = .{} } else .none } }, .of(whoami));
                 defer running.stop();
                 const url = try std.mem.print(&url_buf, "https://127.0.0.1:{d}/", .{running.port});
                 var seen: Handshakes = .{};
@@ -4059,7 +4109,7 @@ test "an origin is reached as its HTTPS record says, its name hidden by ECH, and
                 // goes without ECH.
                 .{ .server = &.{}, .published = held.list, .connections = 2, .ech = 0 },
             }) |case| {
-                const running = try Running.start(gpa, .{ .tls = .{ .credentials = &t.credentials, .ech_keys = case.server } }, .of(whoami));
+                const running = try Running.start(gpa, .{ .tls = .{ .credentials = .{ .fixed = &t.credentials }, .ech_keys = case.server } }, .of(whoami));
                 defer running.stop();
                 // The URL names port 443; the record sends the client to the
                 // server's port, and its address is the name's.
@@ -4093,7 +4143,7 @@ test "an HTTPS record whose endpoint fails, or that speaks no protocol the clien
             const io = test_io.io();
             const t = try ServerTls.make(gpa);
             defer t.destroy(gpa);
-            const running = try Running.start(gpa, .{ .tls = .{ .credentials = &t.credentials } }, .of(whoami));
+            const running = try Running.start(gpa, .{ .tls = .{ .credentials = .{ .fixed = &t.credentials } } }, .of(whoami));
             defer running.stop();
             var url_buf: [64]u8 = undefined;
             const url = try std.mem.print(&url_buf, "https://localhost:{d}/", .{running.port});
@@ -4178,7 +4228,7 @@ test "a handler learns its client left while it computes: a canceled request, ov
             const Case = struct { options: Server.Options, scheme: []const u8, client: Client.Options };
             const cases = [_]Case{
                 .{ .options = .{}, .scheme = "http", .client = .{} },
-                .{ .options = .{ .http2 = false, .tls = .{ .credentials = &t.credentials } }, .scheme = "https", .client = .{ .tls = .{ .trust = t.servers } } },
+                .{ .options = .{ .http2 = false, .tls = .{ .credentials = .{ .fixed = &t.credentials } } }, .scheme = "https", .client = .{ .tls = .{ .trust = t.servers } } },
             };
             for (cases) |case| {
                 Leaving.reset();

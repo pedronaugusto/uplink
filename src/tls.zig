@@ -14,6 +14,9 @@ const cloak = @import("cloak");
 /// A certificate codec (RFC 8879), cloak's: an algorithm and its decoder.
 pub const Codec = cloak.tls.certificate_compression.Codec;
 
+/// The certificates of a server that changes them while it runs.
+pub const Certificates = @import("tls/Certificates.zig");
+
 /// How a client's TLS connections are made.
 pub const ClientOptions = struct {
     /// The authorities servers are checked against, a snapshot the caller
@@ -106,9 +109,8 @@ pub const ClientOptions = struct {
 /// How a server's TLS connections are accepted.
 pub const ServerOptions = struct {
     /// The certificate chains presented, each with the names it answers
-    /// for; the first answers a name none lists. The caller keeps them
-    /// alive for as long as the server uses them.
-    credentials: []const cloak.tls.Credential,
+    /// for; the first answers a name none lists.
+    credentials: Credentials,
     /// Whether a client is asked for a certificate, and whether it must
     /// present one. The one it proves is each request's `peer_certificate`.
     client_certificate: cloak.tls.ClientCertificate = .none,
@@ -131,6 +133,16 @@ pub const ServerOptions = struct {
     /// The slice and its keys are borrowed for as long as the server uses
     /// them; the caller releases each key after that with its `deinit`.
     ech_keys: []const cloak.tls.ech.Key = &.{},
+
+    /// Where a server's certificates come from.
+    pub const Credentials = union(enum) {
+        /// These, for as long as the server is used; the caller keeps them
+        /// alive so long.
+        fixed: []const cloak.tls.Credential,
+        /// Those of the moment each handshake begins, which the caller
+        /// changes with `Certificates.replace`. Servers may share them.
+        changing: *Certificates,
+    };
 
     /// Whose keys seal a server's tickets.
     pub const Tickets = union(enum) {
@@ -268,6 +280,10 @@ pub const KeyLogWriter = struct {
         sink.writer.writeAll(line) catch |err| std.log.scoped(.uplink).warn("TLS key log: a line was not written ({t}): the capture is short", .{err});
     }
 };
+
+test {
+    _ = Certificates;
+}
 
 test "an alert is a refusal of a client certificate when it says so" {
     try std.testing.expect(refusesCertificate(.certificate_required));

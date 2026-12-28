@@ -541,11 +541,11 @@ test "an https HTTP/2 proxy carries a body past the flow-control windows, both w
             const credentials = [_]cloak.tls.Credential{.{ .identity = identity }};
 
             var target: H2Proxy.Running = undefined;
-            try target.startOn(gpa, io, .{ .tls = .{ .credentials = &credentials } }, serving.Server.Handler.of(echoBody));
+            try target.startOn(gpa, io, .{ .tls = .{ .credentials = .{ .fixed = &credentials } } }, serving.Server.Handler.of(echoBody));
             defer target.stop(io);
             var h2_proxy: H2Proxy = .{};
             var proxying: H2Proxy.Running = undefined;
-            try proxying.startOn(gpa, io, .{ .tls = .{ .credentials = &credentials } }, &h2_proxy.handler);
+            try proxying.startOn(gpa, io, .{ .tls = .{ .credentials = .{ .fixed = &credentials } } }, &h2_proxy.handler);
             defer proxying.stop(io);
 
             var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -816,11 +816,11 @@ test "a TLS connection the server closed while idle is replaced before a POST go
                 errdefer std.debug.print("through {t}, HTTP/2 to the target: {}\n", .{ through, http2 });
                 var counting: Counting = .{};
                 var target: H2Proxy.Running = undefined;
-                try target.startOn(gpa, io, .{ .http2 = http2, .tls = .{ .credentials = &pki.credentials }, .timeouts = .{ .idle = .fromMilliseconds(50) } }, &counting.handler);
+                try target.startOn(gpa, io, .{ .http2 = http2, .tls = .{ .credentials = .{ .fixed = &pki.credentials } }, .timeouts = .{ .idle = .fromMilliseconds(50) } }, &counting.handler);
                 defer target.stop(io);
                 var tunnels: H2Proxy = .{};
                 var proxying: H2Proxy.Running = undefined;
-                try proxying.startOn(gpa, io, .{ .http2 = through == .http2_proxy, .tls = .{ .credentials = &pki.credentials } }, &tunnels.handler);
+                try proxying.startOn(gpa, io, .{ .http2 = through == .http2_proxy, .tls = .{ .credentials = .{ .fixed = &pki.credentials } } }, &tunnels.handler);
                 defer proxying.stop(io);
                 var arena_state: std.heap.ArenaAllocator = .init(gpa);
                 defer arena_state.deinit();
@@ -996,7 +996,7 @@ test "an answer over TLS ends the body its server stopped reading, direct and th
                 errdefer std.debug.print("through an HTTP/2 proxy: {}\n", .{tunneled});
                 var tunnels: H2Proxy = .{};
                 var proxying: H2Proxy.Running = undefined;
-                try proxying.startOn(gpa, io, .{ .tls = .{ .credentials = &pki.credentials } }, &tunnels.handler);
+                try proxying.startOn(gpa, io, .{ .tls = .{ .credentials = .{ .fixed = &pki.credentials } } }, &tunnels.handler);
                 defer proxying.stop(io);
                 var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
                 defer listener.deinit(io);
