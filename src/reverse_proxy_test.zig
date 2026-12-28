@@ -198,7 +198,7 @@ const Changing = struct {
     mode: enum { fields, no_body, interim, fails, no_memory },
 
     fn change(a: *const ReverseProxy.Answered, _: Io, request: *const Request, answer: *ReverseProxy.Answer) anyerror!void {
-        const c: *const Changing = @fieldParentPtr("answered", a);
+        const c: *const Changing = @alignCast(@fieldParentPtr("answered", a));
         switch (c.mode) {
             .fields => {
                 answer.status = .accepted;
@@ -246,7 +246,7 @@ const Standing = struct {
     fails: bool = false,
 
     fn stand(h: *const ReverseProxy.Failed, io: Io, _: *const Request, response: *Response, failure: ReverseProxy.Failure) anyerror!void {
-        const s: *const Standing = @fieldParentPtr("failed", h);
+        const s: *const Standing = @alignCast(@fieldParentPtr("failed", h));
         if (s.fails) return error.Unexpected;
         var buf: [64]u8 = undefined;
         try response.send(io, try std.mem.print(&buf, "{t} {t}", .{ failure.status, failure.err }));
@@ -274,7 +274,7 @@ const Hurried = struct {
     time: Io.Duration,
 
     fn handle(h: *Server.Handler, io: Io, request: *Request, response: *Response) anyerror!void {
-        const s: *Hurried = @fieldParentPtr("handler", h);
+        const s: *Hurried = @alignCast(@fieldParentPtr("handler", h));
         request.limit(io, s.time);
         return s.next.handleFn(s.next, io, request, response);
     }
@@ -376,7 +376,7 @@ const Heard = struct {
     hop: bool = false,
 
     fn head(i: *@import("client/Request.zig").Interim, _: Io, status: std.http.Status, headers: *const @import("uplink.wire").fields.Headers) void {
-        const h: *Heard = @fieldParentPtr("interim", i);
+        const h: *Heard = @alignCast(@fieldParentPtr("interim", i));
         h.hop = h.hop or headers.get("keep-alive") != null;
         h.len += (std.mem.print(h.text[h.len..], "{d} {s}|", .{ @backingInt(status), headers.get("link") orelse "-" }) catch unreachable).len; // unreachable: the test's one fits
     }
@@ -414,7 +414,7 @@ fn echoing(io: Io, request: *Request, response: *Response) anyerror!void {
     }
     var accepted: ws.Accepted = undefined;
     ws.accept(&accepted, testing.allocator, io, request, response, .{ .protocols = &.{"echo"} }) catch return;
-    defer accepted.deinit(io);
+    defer accepted.deinit();
     while (try accepted.conn.readMessage(testing.allocator, io, .limited(64))) |message| {
         defer testing.allocator.free(message.bytes);
         try accepted.conn.send(io, message.kind, message.bytes);

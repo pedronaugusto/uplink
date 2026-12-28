@@ -20,6 +20,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `ReverseProxy` sends a request's trailer and a WebSocket's extended `CONNECT` on, the WebSocket as an `Upgrade` to an upstream that speaks HTTP/1.1 and the other way round, and passes 1xx answers back. `ReverseProxy.Options.answered` (`Answered`, `Answer`) changes an answer's status and fields before they go back; `ReverseProxy.Options.failed` (`Failed`, `Failure`) answers for an upstream that could not.
 - `ReverseProxy.Options.forwarded` (`Forwarded`) says which fields tell the upstream who asked: `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host` and `X-Forwarded-Proto`, both kinds by default.
+- `client.Response.peer` is the address a response came from, and `client.Response.tls` and `server.Request.tls` what TLS agreed (`tls.Info`): its version, suite, group, protocol and name.
+- `tls.ClientOptions` has `suites`, `groups` and `crls`, and `tls.ServerOptions` `min_version`, `suites`, `groups` and `signer`, which signs for credentials whose key is held elsewhere.
+- `Pool.Options.max_lifetime`: a connection open longer closes once the requests under way are done.
 - `Server.Options.proxy_protocol` reads the PROXY protocol, version 1 or 2, from the load balancers it names, so that `Request.remote` is who they connect for; `wire.proxy` reads its header.
 - `net.Networks`, addresses and ranges whose word is believed (`net.Networks.Range`).
 - `server.Response.interim` sends a 1xx answer before the response, `103 Early Hints` for one, and `client.Request.interim` hears those a server sends (`client.Request.Interim`), by HTTP/1.1 and HTTP/2.

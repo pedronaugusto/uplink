@@ -8,7 +8,7 @@
 //! is kept, so keeping and taking one allocate nothing after that. The most
 //! recently used connection is taken first: it is the one most likely still
 //! open at the server. One idle longer than `idle_timeout` is closed rather
-//! than used.
+//! than used, and so is one open longer than `max_lifetime`.
 //!
 //! With `max_per_route` set, an exchange that finds its route full waits,
 //! first come first served, for a connection to come back or close; the
@@ -118,6 +118,10 @@ pub const Options = struct {
     /// A connection idle longer is closed instead of used; null keeps it
     /// until the server closes it.
     idle_timeout: ?Io.Duration = .fromSeconds(90),
+    /// A connection open longer takes no new exchange, and closes once those
+    /// under way are done: a client that never rests then still finds a name's
+    /// new addresses. Null keeps one for as long as it is used.
+    max_lifetime: ?Io.Duration = null,
     /// What a finished response reads of a body left unread to keep its
     /// connection: a body that does not end within it closes the connection
     /// instead.
@@ -131,9 +135,13 @@ pub const Kind = union(enum) {
     h2: *H2,
 
     pub fn route(k: Kind) *const Route {
+        return &k.connection().route;
+    }
+
+    fn connection(k: Kind) *const Connection {
         return switch (k) {
-            .h1 => |c| &c.route,
-            .h2 => |h| &h.conn.route,
+            .h1 => |c| c,
+            .h2 => |h| h.conn,
         };
     }
 };
@@ -258,11 +266,11 @@ pub fn acquire(p: *Pool, io: Io, route: *const Route, deadline: ?Io.Timestamp, w
             const h = m.h;
             if (!h.conn.route.eql(route)) continue;
             // One idle past its time, or that can carry nothing more, goes.
-            if (m.unused() and (!h.usable(io) or p.expiredAt(m.since, awake.now(io)))) {
+            if (m.unused() and (!h.usable(io) or p.aged(io, h.conn) or p.expiredAt(m.since, awake.now(io)))) {
                 _ = s.multiplexed.swapRemove(i);
                 return .{ .expired = .{ .h2 = h } };
             }
-            if (!h.canOpen(io)) continue;
+            if (!p.takes(io, h)) continue;
             _ = h.users.fetchAddWrapping(.fromRaw(1), .monotonic);
             m.since = null;
             return .{ .shared = h };
@@ -313,7 +321,7 @@ fn takeLocked(p: *Pool, io: Io, s: *State, route: *const Route) ?Acquired {
         i -= 1;
         if (!s.idle[i].kind.route().eql(route)) continue;
         const entry = p.removeAt(s, i);
-        if (p.expired(io, entry)) return .{ .expired = entry.kind };
+        if (p.expired(io, entry) or p.aged(io, entry.kind.connection())) return .{ .expired = entry.kind };
         return .{ .idle = entry.kind };
     }
     return null;
@@ -331,6 +339,18 @@ fn expiredAt(p: *Pool, kept: ?awake.Instant, now: awake.Instant) bool {
     // A span too long to hold is far past any timeout, if it is forward.
     const idle = since.durationTo(now) catch |err| return err == error.Overflow;
     return !span.shorter(idle.toIoDuration(), aegis.units.clampSpan(limit));
+}
+
+/// Whether `conn` has been open past `max_lifetime`.
+fn aged(p: *const Pool, io: Io, conn: *const Connection) bool {
+    const limit = p.options.max_lifetime orelse return false;
+    const open = conn.opened.durationTo(awake.now(io)) catch |err| return err == error.Overflow;
+    return !span.shorter(open.toIoDuration(), aegis.units.clampSpan(limit));
+}
+
+/// Whether `h` takes another exchange now.
+fn takes(p: *const Pool, io: Io, h: *H2) bool {
+    return !p.aged(io, h.conn) and h.canOpen(io);
 }
 
 /// The state of a limited route, made when it is first asked for.
@@ -365,7 +385,8 @@ pub const Kept = struct {
     /// of all past the pool's, an HTTP/2 one no one uses among them, or the
     /// connection itself when none may be kept.
     evicted: ?Kind = null,
-    /// An idle connection past its time, the oldest or an HTTP/2 one no one
+    /// The connection itself when it is past its lifetime, else an idle one
+    /// past its time, the oldest or an HTTP/2 one no one
     /// uses: one per keep, so a pool in use never holds an expired one for
     /// long.
     expired: ?Kind = null,
@@ -376,6 +397,7 @@ pub fn keep(p: *Pool, io: Io, k: Kind) Kept {
     var held = p.state.acquireUncancelable(io);
     defer held.deinit(io);
     const s = held.value();
+    if (p.aged(io, k.connection())) return .{ .expired = k };
     if (findState(s, k.route())) |state| if (state.waiters.popFirst()) |node| {
         Waiter.of(node).grant(io, .{ .idle = k });
         return .{};
@@ -444,7 +466,7 @@ pub fn offer(p: *Pool, io: Io, h: *H2) Allocator.Error!?*H2 {
         var held = p.state.acquireUncancelable(io);
         defer held.deinit(io);
         for (held.value().multiplexed.items) |*m| {
-            if (!m.h.conn.route.eql(&h.conn.route) or !m.h.canOpen(io)) continue;
+            if (!m.h.conn.route.eql(&h.conn.route) or !p.takes(io, m.h)) continue;
             _ = m.h.users.fetchAddWrapping(.fromRaw(1), .monotonic);
             m.since = null;
             return m.h;
@@ -465,7 +487,7 @@ pub fn share(p: *Pool, io: Io, h: *H2) Allocator.Error!void {
 fn shareLocked(p: *Pool, io: Io, s: *State, h: *H2) Allocator.Error!void {
     try s.multiplexed.append(p.gpa, .{ .h = h });
     s.learn(&h.conn.route, true);
-    lend(io, s, &s.multiplexed.items[s.multiplexed.items.len - 1]);
+    p.lend(io, s, &s.multiplexed.items[s.multiplexed.items.len - 1]);
 }
 
 /// How the dial an exchange was given as `Acquired.dial` went, told after
@@ -483,7 +505,7 @@ pub fn dialed(p: *Pool, io: Io, route: *const Route, how: Dialed) void {
     const found = findState(s, route);
     aegis.assert.invariant(found != null and found.?.dialing, "a route keeps its state while its dial is under way");
     const state = found.?;
-    for (s.multiplexed.items) |*m| if (m.h.conn.route.eql(route)) lend(io, s, m);
+    for (s.multiplexed.items) |*m| if (m.h.conn.route.eql(route)) p.lend(io, s, m);
     state.dialing = false;
     while (p.hasRoom(state) and !state.dialing) {
         const node = state.waiters.popFirst() orelse break;
@@ -496,9 +518,9 @@ pub fn dialed(p: *Pool, io: Io, route: *const Route, how: Dialed) void {
 
 /// Hand a shared connection to the exchanges waiting for its route, first
 /// come first served, while it has room for another; under the lock.
-fn lend(io: Io, s: *State, m: *Shared) void {
+fn lend(p: *const Pool, io: Io, s: *State, m: *Shared) void {
     const state = findState(s, &m.h.conn.route) orelse return;
-    while (state.waiters.first != null and m.h.canOpen(io)) {
+    while (state.waiters.first != null and p.takes(io, m.h)) {
         const w: *Waiter = .of(state.waiters.popFirst().?);
         _ = m.h.users.fetchAddWrapping(.fromRaw(1), .monotonic);
         m.since = null;
@@ -519,11 +541,11 @@ pub fn unshare(p: *Pool, io: Io, h: *H2) void {
         const s = held.value();
         const last = h.users.fetchSubWrapping(.fromRaw(1), .acq_rel).eql(.fromRaw(1));
         for (s.multiplexed.items, 0..) |*m, i| if (m.h == h) {
-            if (last and !h.usable(io)) {
+            if (last and (p.aged(io, h.conn) or !h.usable(io))) {
                 _ = s.multiplexed.swapRemove(i);
                 break :blk true;
             }
-            lend(io, s, m);
+            p.lend(io, s, m);
             if (!m.unused()) break :blk false;
             m.turn = s.takeTurn();
             if (p.options.idle_timeout != null) {
@@ -732,6 +754,31 @@ test "a connection idle past its time is handed out to be closed, not used" {
             var waited = false;
             try expect.equal(&b, (try pool.acquire(io, &b.route, null, &waited)).expired.h1);
             try expect.equal(&c, (try pool.acquire(io, &c.route, null, &waited)).idle.h1);
+        }
+    }.inSim, .{});
+}
+
+test "a connection open past its lifetime takes no more exchanges, however busy it is" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            var clock: shakedown.Clock = .init(test_io.io(), .{});
+            const io = clock.io();
+            var pool: Pool = .init(testing.allocator, .{ .max_lifetime = .fromSeconds(60) });
+            defer pool.deinit(io);
+            var a: Connection = undefined;
+            a.route = try .init(false, "a", 80, null);
+            a.opened = awake.now(io);
+            var waited = false;
+            // Used every 20 seconds, never idle for long.
+            for (0..2) |_| {
+                clock.advance(.fromSeconds(20));
+                try expect.equal(Kept{}, pool.keep(io, .{ .h1 = &a }));
+                try expect.equal(&a, (try pool.acquire(io, &a.route, null, &waited)).idle.h1);
+            }
+            try expect.equal(Kept{}, pool.keep(io, .{ .h1 = &a }));
+            clock.advance(.fromSeconds(20));
+            try expect.equal(&a, (try pool.acquire(io, &a.route, null, &waited)).expired.h1);
+            try expect.equal(&a, pool.keep(io, .{ .h1 = &a }).expired.?.h1);
         }
     }.inSim, .{});
 }

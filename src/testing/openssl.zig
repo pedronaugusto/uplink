@@ -58,6 +58,22 @@ pub const Pki = struct {
         return p;
     }
 
+    /// `web.pem` and `web.key`, for 127.0.0.1 and from the clients' authority,
+    /// and two lists of what that revoked, in DER: `web.crl`, with it on, and
+    /// `none.crl`, empty.
+    pub fn makeRevoked(p: *Pki, io: Io) !void {
+        try p.dir.dir.writeFile(io, .{ .sub_path = "web.ext", .data = "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n" });
+        try p.openssl(io, &.{ "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-keyout", "web.key", "-subj", "/CN=127.0.0.1", "-out", "web.csr" });
+        try p.openssl(io, &.{ "x509", "-req", "-in", "web.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-set_serial", "9", "-days", "2", "-extfile", "web.ext", "-out", "web.pem" });
+        try p.dir.dir.writeFile(io, .{ .sub_path = "crl.cnf", .data = "[ca]\ndefault_ca=d\n[d]\ndatabase=index.txt\ncrlnumber=number.txt\ndefault_md=sha256\ncrl_extensions=e\n[e]\nauthorityKeyIdentifier=keyid:always\n" });
+        try p.dir.dir.writeFile(io, .{ .sub_path = "number.txt", .data = "01\n" });
+        for ([_][2][]const u8{ .{ "none.crl", "" }, .{ "web.crl", "R\t491231235959Z\t250101000000Z\t09\tunknown\t/CN=127.0.0.1\n" } }) |list| {
+            try p.dir.dir.writeFile(io, .{ .sub_path = "index.txt", .data = list[1] });
+            try p.openssl(io, &.{ "ca", "-config", "crl.cnf", "-gencrl", "-crldays", "2", "-keyfile", "ca.key", "-cert", "ca.pem", "-out", "crl.pem" });
+            try p.openssl(io, &.{ "crl", "-in", "crl.pem", "-outform", "DER", "-out", list[0] });
+        }
+    }
+
     fn clientKey(p: *Pki, io: Io, kind: []const u8) !void {
         var arena_state: std.heap.ArenaAllocator = .init(p.gpa);
         defer arena_state.deinit();

@@ -17,6 +17,30 @@ pub const Codec = cloak.tls.certificate_compression.Codec;
 /// The certificates of a server that changes them while it runs.
 pub const Certificates = @import("tls/Certificates.zig");
 
+/// What TLS agreed on a connection.
+pub const Info = struct {
+    version: cloak.tls.Version,
+    suite: cloak.tls.Suite,
+    /// The key exchange's group.
+    group: ?cloak.tls.Group,
+    /// The protocol agreed by ALPN; empty when none was.
+    protocol: []const u8,
+    /// The name the client asked the server for; empty for an address.
+    server_name: []const u8,
+    /// Whether the handshake resumed an earlier session: the peer is the one
+    /// that handshake authenticated.
+    resumed: bool,
+    /// Whether the name went hidden, in an Encrypted Client Hello.
+    ech: bool,
+
+    /// Of a session whose handshake is done; null once it failed. Its text is
+    /// the session's.
+    pub fn of(session: *const cloak.tls.Session) ?Info {
+        const i = session.info() orelse return null;
+        return .{ .version = i.version, .suite = i.suite, .group = i.group, .protocol = i.alpn, .server_name = i.server_name, .resumed = i.resumed, .ech = i.ech_accepted };
+    }
+};
+
 /// How a client's TLS connections are made.
 pub const ClientOptions = struct {
     /// The authorities servers are checked against, a snapshot the caller
@@ -31,6 +55,17 @@ pub const ClientOptions = struct {
     /// own TLS keeps both versions.
     min_version: cloak.tls.Version = .tls12,
     max_version: cloak.tls.Version = .tls13,
+    /// The cipher suites offered and the key exchange's groups, the client's
+    /// preference first. A proxy's own TLS keeps cloak's.
+    suites: []const cloak.tls.Suite = cloak.tls.Suite.default,
+    groups: []const cloak.tls.Group = cloak.tls.Group.default,
+    /// Certificate revocation lists (DER) a server's certificate is looked up
+    /// in, those of its own authority: one that is revoked fails the
+    /// handshake. A certificate none of them speaks of is taken. At most 64
+    /// lists, 256 KiB in all; one out of date fails the handshakes it speaks
+    /// for. The caller keeps them alive for as long as the client uses them,
+    /// and newer ones are another client's.
+    crls: []const []const u8 = &.{},
     /// The SHA-256 of each SubjectPublicKeyInfo a server's own certificate
     /// may hold, as curl's `CURLOPT_PINNEDPUBLICKEY` (git's
     /// `http.pinnedPubkey`); empty pins nothing. Checked beside the
@@ -111,6 +146,17 @@ pub const ServerOptions = struct {
     /// The certificate chains presented, each with the names it answers
     /// for; the first answers a name none lists.
     credentials: Credentials,
+    /// Signs for the credentials whose key is not here (cloak's
+    /// `Identity.initExternal`): one in a module, or in another process.
+    /// Asked on the connection's task, which waits; from several at once.
+    signer: ?*cloak.tls.Session.Signer = null,
+    /// The lowest TLS version spoken: `.tls13` refuses a client that speaks
+    /// only TLS 1.2.
+    min_version: cloak.tls.Version = .tls12,
+    /// The cipher suites and the key exchange's groups taken, the server's
+    /// preference first.
+    suites: []const cloak.tls.Suite = cloak.tls.Suite.default,
+    groups: []const cloak.tls.Group = cloak.tls.Group.default,
     /// Whether a client is asked for a certificate, and whether it must
     /// present one. The one it proves is each request's `peer_certificate`.
     client_certificate: cloak.tls.ClientCertificate = .none,

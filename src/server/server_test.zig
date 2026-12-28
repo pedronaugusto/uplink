@@ -1037,6 +1037,154 @@ test "certificates changed while a server runs are the next handshake's, and a c
     }.inSim, .{});
 }
 
+fn writeInfo(w: *Io.Writer, info: ?tls.Info) !void {
+    const i = info orelse return w.writeAll("plain");
+    try w.print("{t} {t} {t} {s} {s} {}", .{ i.version, i.suite, i.group.?, i.protocol, i.server_name, i.resumed });
+}
+
+fn agreed(io: Io, request: *Request, response: *Response) anyerror!void {
+    try writeInfo(try response.writer(io), request.tls);
+    try response.end(io);
+}
+
+/// Signs with a key the server's credentials are without.
+const Elsewhere = struct {
+    signer: cloak.tls.Session.Signer = .{ .sign = sign },
+    key: cloak.PrivateKey,
+    asked: std.atomic.Value(u32) = .init(0),
+
+    fn sign(s: *cloak.tls.Session.Signer, io: Io, request: cloak.tls.Session.SignRequest, out: []u8) cloak.tls.Session.SignError!usize {
+        const e: *Elsewhere = @fieldParentPtr("signer", s);
+        _ = e.asked.fetchAdd(1, .monotonic);
+        var noise: [128]u8 = undefined;
+        const fresh = noise[0..e.key.noiseLength()];
+        io.random(fresh);
+        return (try request.signWith(e.key, fresh, out[0..cloak.PrivateKey.max_signature])).len;
+    }
+};
+
+test "both ends are told what TLS agreed, as each end's settings had it, and the client whom it reached" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            var pki: Pki = undefined;
+            try pki.init();
+            defer pki.deinit();
+            var identity = try cloak.Identity.initExternal(gpa, &.{pki.server_leaf}, .{});
+            defer identity.deinit();
+            const elsewhere = [_]cloak.tls.Credential{.{ .identity = identity }};
+            var signing: Elsewhere = .{ .key = pki.server_key };
+            const Case = struct { server: ?tls.ServerOptions, client: tls.ClientOptions = .{}, http2: Client.Http2 = .negotiate, said: ?[]const u8 };
+            for ([_]Case{
+                .{ .server = null, .said = "plain" },
+                .{ .server = .{ .credentials = .{ .fixed = &pki.credentials }, .suites = &.{.chacha20_poly1305_sha256}, .groups = &.{.p256} }, .said = "tls13 chacha20_poly1305_sha256 p256 h2  false" },
+                .{ .server = .{ .credentials = .{ .fixed = &pki.credentials } }, .client = .{ .suites = &.{.aes_256_gcm_sha384}, .groups = &.{.x25519} }, .http2 = .off, .said = "tls13 aes_256_gcm_sha384 x25519 http/1.1  false" },
+                .{ .server = .{ .credentials = .{ .fixed = &pki.credentials }, .min_version = .tls13 }, .client = .{ .max_version = .tls12 }, .said = null },
+                .{ .server = .{ .credentials = .{ .fixed = &pki.credentials }, .suites = &.{.aes_128_gcm_sha256} }, .client = .{ .suites = &.{.aes_256_gcm_sha384} }, .said = null },
+                .{ .server = .{ .credentials = .{ .fixed = &elsewhere }, .signer = &signing.signer, .groups = &.{.x25519}, .suites = &.{.aes_128_gcm_sha256} }, .said = "tls13 aes_128_gcm_sha256 x25519 h2  false" },
+            }, 0..) |case, i| {
+                errdefer std.debug.print("case: {d}\n", .{i});
+                const running = try Running.start(gpa, .{ .tls = case.server }, .of(agreed));
+                defer running.stop();
+                var with = case.client;
+                with.trust = pki.trust;
+                var client: Client = .init(gpa, .{ .http2 = case.http2, .tls = with });
+                defer client.deinit(io);
+                var url_buf: [64]u8 = undefined;
+                const url = try std.mem.print(&url_buf, "{s}://127.0.0.1:{d}/", .{ if (case.server == null) "http" else "https", running.port });
+                const said = case.said orelse {
+                    try expect.failure(error.TlsFailed, client.send(io, .{ .url = url }));
+                    continue;
+                };
+                var response = try client.send(io, .{ .url = url });
+                defer response.deinit(io);
+                try expect.equal(running.port, response.peer.?.getPort());
+                const body = try response.collect(gpa, io, .limited(1 << 10));
+                defer gpa.free(body);
+                try testing.expectEqualStrings(said, body);
+                var buf: [256]u8 = undefined;
+                var w: Io.Writer = .fixed(&buf);
+                try writeInfo(&w, response.tls);
+                try testing.expectEqualStrings(said, w.buffered());
+            }
+            try expect.equal(@as(u32, 1), signing.asked.load(.monotonic));
+        }
+    }.inSim, .{});
+}
+
+test "a server's certificate on a revocation list the client was given is refused, and one on none is taken" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            const pki = try openssl.Pki.make(gpa, std.testing.io);
+            defer pki.destroy();
+            try pki.makeRevoked(std.testing.io);
+            const cert = try pki.read(std.testing.io, "web.pem");
+            defer gpa.free(cert);
+            const key_pem = try pki.read(std.testing.io, "web.key");
+            defer gpa.free(key_pem);
+            const key = try cloak.PrivateKey.parse(gpa, key_pem, .{});
+            defer key.deinit();
+            var identity = try cloak.Identity.initPem(gpa, cert, key, .{});
+            defer identity.deinit();
+            const ca = try pki.read(std.testing.io, "ca.pem");
+            defer gpa.free(ca);
+            var authorities: cloak.Trust = .init(gpa);
+            defer authorities.deinit();
+            try authorities.addPem(ca, .{});
+            var trust = try authorities.freeze();
+            defer trust.deinit();
+            const credentials = [_]cloak.tls.Credential{.{ .identity = identity }};
+            const running = try Running.start(gpa, .{ .tls = .{ .credentials = .{ .fixed = &credentials } } }, .of(whoami));
+            defer running.stop();
+            var url_buf: [64]u8 = undefined;
+            const url = try std.mem.print(&url_buf, "https://127.0.0.1:{d}/", .{running.port});
+            for ([_]struct { []const u8, bool }{ .{ "none.crl", true }, .{ "web.crl", false } }) |case| {
+                errdefer std.debug.print("list: {s}\n", .{case[0]});
+                const list = try pki.read(std.testing.io, case[0]);
+                defer gpa.free(list);
+                var client: Client = .init(gpa, .{ .tls = .{ .trust = trust, .crls = &.{list} } });
+                defer client.deinit(io);
+                var diagnostics: Diagnostics = .{};
+                if (case[1]) {
+                    var response = try client.send(io, .{ .url = url, .diagnostics = &diagnostics });
+                    response.deinit(io);
+                    continue;
+                }
+                try expect.failure(error.TlsFailed, client.send(io, .{ .url = url, .diagnostics = &diagnostics }));
+                try testing.expectEqualStrings("Revoked", @errorName(diagnostics.tls_verification.?));
+            }
+        }
+    }.inSim, .{});
+}
+
+test "a connection past its longest life serves no more requests, over either version" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            for ([_]bool{ false, true }) |http2| for ([_]?Io.Duration{ null, .zero }) |life| {
+                errdefer std.debug.print("HTTP/2: {}, life: {any}\n", .{ http2, life });
+                const running = try Running.start(gpa, .{ .h2c = if (http2) .only else .off }, .of(whoami));
+                defer running.stop();
+                var client: Client = .init(gpa, .{ .http2 = if (http2) .prior_knowledge else .off, .pool = .{ .max_lifetime = life } });
+                defer client.deinit(io);
+                var url_buf: [64]u8 = undefined;
+                for (0..3) |_| {
+                    var response = try client.send(io, .{ .url = running.url(&url_buf, "/") });
+                    defer response.deinit(io);
+                    const body = try response.collect(gpa, io, .limited(1 << 10));
+                    defer gpa.free(body);
+                    try testing.expectEqualStrings("plain", body);
+                }
+                try expect.equal(@as(u64, if (life == null) 1 else 3), client.stats().connections_opened);
+            };
+        }
+    }.inSim, .{});
+}
+
 /// Two early answers, then the answer; what may not go before one, or after.
 fn hinted(io: Io, _: *Request, response: *Response) anyerror!void {
     try response.interim(io, .early_hints, &.{.{ .name = "Link", .value = "</a.css>; rel=preload" }});

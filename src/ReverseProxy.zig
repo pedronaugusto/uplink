@@ -374,7 +374,7 @@ const Exchange = struct {
 
     /// A 1xx answer of the upstream's, to the client.
     fn passInterim(i: *ClientRequest.Interim, io: Io, status: std.http.Status, headers: *const fields.Headers) void {
-        const x: *Exchange = @fieldParentPtr("interim", i);
+        const x: *Exchange = @alignCast(@fieldParentPtr("interim", i));
         // Room of the call's own: an upstream may send any number of these.
         var passed: [64]std.http.Header = undefined;
         var n: usize = 0;
@@ -396,7 +396,7 @@ const Exchange = struct {
     /// The trailer that came after the request's body, but what may not
     /// follow one.
     fn passTrailers(a: *ClientRequest.Trailers.After, _: Io) []const std.http.Header {
-        const x: *Exchange = @fieldParentPtr("trailers", a);
+        const x: *Exchange = @alignCast(@fieldParentPtr("trailers", a));
         const came = x.request.trailers() orelse return &.{};
         var passed: std.ArrayList(std.http.Header) = .empty;
         for (came.fields) |f| if (Run.trails(f.name) and !hopByHop(&came, f.name) and !saysWhoAsked(f.name)) {

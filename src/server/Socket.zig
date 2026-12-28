@@ -44,6 +44,8 @@ output: SocketWriter,
 /// Private: TLS, when the server speaks it.
 session: cloak.tls.Session = undefined,
 secure: bool = false,
+/// What TLS agreed, once its handshake is done.
+tls_info: ?tls.Info = null,
 session_buffers: [2]BufferPool.Buffer = .{ &.{}, &.{} },
 /// Private: the certificates the session began with, where they may change:
 /// it points into them until it ends.
@@ -192,6 +194,7 @@ pub const Offline = struct {
     /// What the connection says of its peer.
     remote: ?Io.net.IpAddress = null,
     secure: bool = false,
+    tls: ?tls.Info = null,
     peer_certificate: ?[]const u8 = null,
 };
 
@@ -265,9 +268,7 @@ pub fn gaveUp(c: *Socket) bool {
 
 /// The protocol ALPN agreed, empty without TLS or without one.
 pub fn alpn(c: *const Socket) []const u8 {
-    if (!c.secure) return "";
-    const info = c.session.info() orelse return "";
-    return info.alpn;
+    return if (c.tls_info) |i| i.protocol else "";
 }
 
 /// Read what a request left of its body: until `time` from now.
@@ -492,6 +493,11 @@ fn linger(c: *Socket) void {
     }
 }
 
+/// What TLS agreed, for a request; null without it.
+pub fn tlsInfo(c: *const Socket) ?tls.Info {
+    return if (c.offline) |o| o.tls else c.tls_info;
+}
+
 /// The client's leaf certificate, on a TLS connection that asked for and
 /// kept one; valid until the connection closes.
 pub fn peerCertificate(c: *const Socket) ?[]const u8 {
@@ -570,6 +576,10 @@ pub fn handshake(c: *Socket, options: tls.ServerOptions) bool {
     var report: cloak.tls.Session.Diagnostics = .{};
     c.session.accept(s.gpa, io, .init(&c.input.interface, c, recordedCause), .init(&c.output.interface, c, recordedCause), read_buffer, write_buffer, .{
         .credentials = credentials,
+        .signer = options.signer,
+        .min_version = options.min_version,
+        .suites = options.suites,
+        .groups = options.groups,
         .alpn = if (s.options.http2) tls.server_protocols else tls.server_protocols_h1,
         .client_auth = options.client_certificate,
         // Kept only where a client is asked for one: `Request.peer_certificate`.
@@ -597,6 +607,7 @@ pub fn handshake(c: *Socket, options: tls.ServerOptions) bool {
     };
     c.session_buffers = .{ read_buffer, write_buffer };
     c.secure = true;
+    c.tls_info = .of(&c.session);
     return true;
 }
 

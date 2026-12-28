@@ -225,6 +225,7 @@ fn answer(session: *Session, handler: *Handler, st: *Stream) void {
         .host = host orelse "",
         .remote = session.socket.remote(),
         .secure = session.socket.secure,
+        .tls = session.socket.tlsInfo(),
         .peer_certificate = session.socket.peerCertificate(),
         .socket = session.socket,
         .body = .init(Io.Reader.ending, .none, &.{}),

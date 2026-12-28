@@ -30,6 +30,7 @@ const Connection = @import("Connection.zig");
 const Context = @import("Context.zig");
 const BufferPool = @import("BufferPool.zig");
 const span = @import("../span.zig");
+const TlsInfo = @import("../tls.zig").Info;
 const Outbox = @import("Outbox.zig");
 const Ring = @import("Ring.zig");
 const Timed = @import("../net/Timed.zig");
@@ -38,6 +39,8 @@ const H2 = @This();
 
 conn: *Connection,
 ctx: *Context,
+/// What TLS agreed on the connection, for its responses; null without it.
+tls: ?TlsInfo,
 /// Private: the protocol state and the streams, behind the write lock.
 shared: aegis.BlockingGuarded(Shared),
 /// The exchanges using the connection now.
@@ -244,6 +247,7 @@ fn allocate(ctx: *Context, conn: *Connection) Allocator.Error!*H2 {
     h.* = .{
         .conn = conn,
         .ctx = ctx,
+        .tls = conn.tlsInfo(),
         .memory = memory,
         .shared = .init(.{
             .proto = .init(.client, settings, .{

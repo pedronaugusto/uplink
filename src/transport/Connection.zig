@@ -37,6 +37,7 @@ const stream_owner = @import("../net/stream.zig");
 const Context = @import("Context.zig");
 const BufferPool = @import("BufferPool.zig");
 const span = @import("../span.zig");
+const awake = @import("awake.zig");
 const Diagnostics = @import("Diagnostics.zig");
 const Proxy = @import("Proxy.zig");
 const ProxyAuth = @import("ProxyAuth.zig");
@@ -54,6 +55,11 @@ io: Io,
 bottom: Bottom,
 /// Where the connection goes.
 route: Context.Route,
+/// The address at the other end, the server's or its proxy's; null for one
+/// that has none.
+peer: ?Io.net.IpAddress = null,
+/// When it was opened, for the pool (`Pool.Options.max_lifetime`).
+opened: awake.Instant,
 /// Private: the socket's reader and writer.
 input: SocketReader,
 output: SocketWriter,
@@ -352,6 +358,7 @@ fn openOnce(ctx: *Context, io: Io, route: Context.Route, options: OpenOptions, a
         return err;
     };
     conn.deadline = options.deadline;
+    conn.peer = dialed.peer;
     const offer: Offer = .{
         .alpn = if (record) |r| meet(protocols, r.service) else protocols,
         .ech = switch (ech) {
@@ -425,6 +432,7 @@ fn create(ctx: *Context, io: Io, route: Context.Route, over: union(enum) {
             .carrier => |c| .{ .carrier = c.carrier },
         },
         .route = route,
+        .opened = awake.now(io),
         .input = .init(read_buffer),
         .output = .init(write_buffer),
         .timed = undefined,
@@ -896,6 +904,12 @@ fn writerBelow(conn: *Connection, slot: usize) *Io.Writer {
         if (conn.session_on[i]) return conn.sessions[i].writer();
     }
     return &conn.output.interface;
+}
+
+/// What TLS agreed with the server; null without it.
+pub fn tlsInfo(conn: *const Connection) ?tls.Info {
+    // The server's session is the second; the first is a proxy's.
+    return if (conn.session_on[1]) .of(&conn.sessions[1]) else null;
 }
 
 /// Push everything written down through every layer to the socket.
@@ -1442,6 +1456,9 @@ fn startTls(conn: *Connection, slot: usize, host: []const u8, offer: Offer) (Ope
         .pins = if (target and !leaf_keys) ctx.tls.pins else &.{},
         .min_version = if (target) ctx.tls.min_version else .tls12,
         .max_version = if (target) ctx.tls.max_version else .tls13,
+        .suites = if (target) ctx.tls.suites else cloak.tls.Suite.default,
+        .groups = if (target) ctx.tls.groups else cloak.tls.Group.default,
+        .evidence = .{ .crls = if (target) ctx.tls.crls else &.{} },
         .credentials = if (auth != null) conn.credentials[slot .. slot + 1] else &.{},
         .key_log = if (ctx.key_log) |*sink| &sink.key_log else null,
         .alpn = offer.alpn,

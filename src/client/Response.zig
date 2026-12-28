@@ -28,6 +28,7 @@ const Pool = @import("../pool/Pool.zig");
 const Body = @import("../transport/Body.zig");
 const collecting = @import("../transport/collect.zig");
 const span = @import("../span.zig");
+const TlsInfo = @import("../tls.zig").Info;
 const Decoder = @import("../coding/Decoder.zig");
 const Upgraded = @import("Upgraded.zig");
 const Cache = @import("Cache.zig");
@@ -44,6 +45,12 @@ headers: fields.Headers,
 /// led. Valid until `deinit`; the request's own text when no redirect was
 /// followed.
 url: []const u8 = "",
+/// The address it came from, the server's or its proxy's: null for one from
+/// the cache, or over a Unix socket or a named pipe.
+peer: ?Io.net.IpAddress = null,
+/// What TLS agreed with the server: null without it, and for one from the
+/// cache. Its text is valid until `deinit`.
+tls: ?TlsInfo = null,
 
 /// Private: what the response came over: a connection of its own, or a
 /// stream of a shared HTTP/2 one.

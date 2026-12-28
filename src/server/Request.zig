@@ -8,6 +8,7 @@
 const std = @import("std");
 const place = @import("../place.zig");
 const span = @import("../span.zig");
+const TlsInfo = @import("../tls.zig").Info;
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const wire = @import("uplink.wire");
@@ -44,6 +45,9 @@ host: []const u8,
 remote: ?Io.net.IpAddress,
 /// Whether the request came over TLS.
 secure: bool,
+/// What TLS agreed: null without it. Its text is valid as long as the
+/// request.
+tls: ?TlsInfo = null,
 /// The client's leaf certificate (DER), when the server asked for one
 /// (`tls.ServerOptions.client_certificate`) and the client proved it in the
 /// handshake or, later, answering a post-handshake request: what RFC 8705

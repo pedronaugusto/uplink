@@ -88,7 +88,7 @@ const Again = struct {
     closed: u32 = 0,
 
     fn open(source: *Request.Source, _: Io) Request.Source.OpenError!*Io.Reader {
-        const a: *Again = @fieldParentPtr("source", source);
+        const a: *Again = @alignCast(@fieldParentPtr("source", source));
         if (a.fails) return error.BodyReadFailed;
         a.opened += 1;
         a.reader = .fixed("more");
@@ -96,7 +96,7 @@ const Again = struct {
     }
 
     fn close(source: *Request.Source, _: Io) void {
-        const a: *Again = @fieldParentPtr("source", source);
+        const a: *Again = @alignCast(@fieldParentPtr("source", source));
         a.closed += 1;
     }
 };

@@ -194,6 +194,7 @@ fn serveOne(c: *Connection) bool {
         .host = target.authority orelse host_field orelse "",
         .remote = c.socket.remote(),
         .secure = c.socket.overTls(),
+        .tls = c.socket.tlsInfo(),
         .peer_certificate = c.socket.peerCertificate(),
         .socket = &c.socket,
         .body = .initStrict(c.socket.reader(), framing, head.bodyBuffer()),

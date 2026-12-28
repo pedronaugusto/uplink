@@ -20,6 +20,7 @@ const Body = @import("../transport/Body.zig");
 const Context = @import("Context.zig");
 const Connection = @import("Connection.zig");
 const Handler = @import("Handler.zig");
+const tls = @import("../tls.zig");
 const Socket = @import("Socket.zig");
 
 const Trial = @This();
@@ -47,7 +48,7 @@ arena: std.heap.ArenaAllocator,
 pub const Ask = struct {
     method: wire.Method = .get,
     /// The path and query, escaped as they would be sent.
-    target: []const u8,
+    target: []const u8 = "/",
     host: []const u8 = "localhost",
     /// `Host`, `Content-Length` and `Transfer-Encoding` are written for you.
     headers: []const std.http.Header = &.{},
@@ -56,6 +57,7 @@ pub const Ask = struct {
     /// What the handler is told of the connection.
     remote: ?Io.net.IpAddress = null,
     secure: bool = false,
+    tls: ?tls.Info = null,
     peer_certificate: ?[]const u8 = null,
     /// The server's options, those of its connections (`tls`, HTTP/2, the
     /// timeouts) set aside.
@@ -84,7 +86,7 @@ pub fn run(gpa: Allocator, io: Io, handler: *Handler, ask: Ask) Error!Trial {
     var context: Context = .init(gpa, options);
     defer context.deinit(io);
     var sent: Io.Writer.Allocating = .init(arena.allocator());
-    var other: Socket.Offline = .{ .sink = &sent.writer, .remote = ask.remote, .secure = ask.secure, .peer_certificate = ask.peer_certificate };
+    var other: Socket.Offline = .{ .sink = &sent.writer, .remote = ask.remote, .secure = ask.secure, .tls = ask.tls, .peer_certificate = ask.peer_certificate };
     const marked = Connection.answerOnce(&context, handler, io, &other, request);
     if (watching.failed) |name| if (std.mem.eql(u8, name, @errorName(error.Canceled))) return error.Canceled;
     var t = try read(arena.allocator(), &context, io, ask.method, sent.written());

@@ -875,6 +875,17 @@ the lock, and say so where they are declared.
 - **The environment is never read by uplink.** `Proxy.fromEnvironment` takes the
   environment it is given. Programs differ in variables, default port and what
   `no_proxy` can name, so the rules are a parameter.
+- **What was agreed is said to both sides, as a value.** `tls.Info` is taken
+  once the handshake is done, so a request or a response tells its version,
+  suite and name while other tasks use the session. A client's certificate
+  stays in `Request.peer_certificate`: bytes, and no agreement. cloak's own types name the versions, suites and groups: a
+  second list of them here would be one to keep in step.
+- **A key may be elsewhere.** `ServerOptions.signer` is cloak's hook, asked on
+  the task of the connection that waits for it, and only for credentials
+  without a key.
+- **A connection may be given a longest life.** `Pool.Options.max_lifetime`
+  is checked where a connection is taken and where it comes back, never by a
+  timer: one in use is not cut, and HTTP/2 only takes no new stream on it.
 
 ## What std leaves to uplink
 
