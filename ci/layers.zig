@@ -10,6 +10,7 @@ pub const layers: []const gantry.rules.Layer = &.{
         "src/wire/form.zig",
         "src/wire/sse.zig",
         "src/wire/range.zig",
+        "src/wire/hsts.zig",
         "src/wire/netrc.zig",
         "src/wire/proxy.zig",
         "src/wire/dns.zig",
@@ -128,6 +129,7 @@ pub const layers: []const gantry.rules.Layer = &.{
     .{ .name = "client request", .patterns = &.{
         "src/client/Request.zig",
         "src/client/CookieJar.zig",
+        "src/client/Hsts.zig",
         "src/client/CacheStore.zig",
         "src/client/CacheDisk.zig",
         "src/client/Cache.zig",

@@ -16,6 +16,8 @@ pub const Upgraded = @import("client/Upgraded.zig");
 pub const policy = @import("client/policy.zig");
 /// A cookie store, and the Netscape cookie file.
 pub const CookieJar = @import("client/CookieJar.zig");
+/// The hosts that asked to be reached over TLS alone.
+pub const Hsts = @import("client/Hsts.zig");
 /// An HTTP cache (RFC 9111) for `Client.Options.cache`.
 pub const Cache = @import("client/Cache.zig");
 /// Where answers to servers' 401s come from.
@@ -34,6 +36,7 @@ test {
     _ = Upgraded;
     _ = policy;
     _ = CookieJar;
+    _ = Hsts;
     _ = Credentials;
     _ = Prepare;
     _ = Doh;

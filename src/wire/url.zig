@@ -237,6 +237,51 @@ pub fn withHost(text: []const u8, u: Url, host: []const u8, out: []u8) error{NoS
     return out[0..len];
 }
 
+/// `text`, an `http` URL that parsed as `u`, by `https`, into `out`: a port
+/// it names stays, but `http`'s own, which gives way to `https`'s (RFC 6797
+/// §8.3).
+pub fn withTls(text: []const u8, u: Url, out: []u8) error{NoSpaceLeft}![]u8 {
+    var from = @intFromPtr(u.host.ptr) - @intFromPtr(text.ptr); // safe: `parse` gave `u.host` as a slice of `text`, so it starts within it
+    var end = from + u.host.len;
+    if (from != 0 and text[from - 1] == '[') {
+        from -= 1;
+        end += 1;
+    }
+    const named = end;
+    if (end < text.len and text[end] == ':') while (end < text.len and std.mem.findScalar(u8, "/?#\\", text[end]) == null) {
+        end += 1;
+    };
+    var w: std.Io.Writer = .fixed(out);
+    w.print("https://{s}", .{text[from..named]}) catch return error.NoSpaceLeft;
+    if (u.port != 80) w.print(":{d}", .{u.port}) catch return error.NoSpaceLeft;
+    w.writeAll(text[end..]) catch return error.NoSpaceLeft;
+    return w.buffered();
+}
+
+test "a URL goes by https on its own port, or on https's when it named none" {
+    for ([_][2][]const u8{
+        .{ "http://a.example", "https://a.example" },
+        .{ "HTTP://a.example:80/b:80?c#d", "https://a.example/b:80?c#d" },
+        .{ "http://a.example:/b", "https://a.example/b" },
+        .{ "http://a.example:8080?q", "https://a.example:8080?q" },
+        .{ "http://[2001:db8::1]:80/", "https://[2001:db8::1]/" },
+        .{ "http://[2001:db8::1]:81/", "https://[2001:db8::1]:81/" },
+    }) |case| {
+        errdefer std.debug.print("url: {s}\n", .{case[0]});
+        const u = parse(case[0]) catch |err| switch (err) {
+            // An empty port may be no port to the parser.
+            error.InvalidUrl => continue,
+            else => return err,
+        };
+        var out: [64]u8 = undefined;
+        const by_tls = try withTls(case[0], u, &out);
+        try std.testing.expectEqualStrings(case[1], by_tls);
+        const again = try parse(by_tls);
+        try expect.equal(@as(u16, if (u.port == 80) 443 else u.port), again.port);
+        try expect.failure(error.NoSpaceLeft, withTls(case[0], u, out[0 .. by_tls.len - 1]));
+    }
+}
+
 test "a URL is written as a request for it reads, without its fragment" {
     for ([_][2][]const u8{
         .{ "HTTP://Example.COM:80#top", "http://example.com/" },

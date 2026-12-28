@@ -7,6 +7,7 @@ const testing = std.testing;
 const expect = @import("shakedown").expect;
 const test_io = @import("../testing/io.zig");
 const Client = @import("../client/Client.zig");
+const Http2 = @import("../client/Shared.zig").Http2;
 const FileBody = @import("../client/FileBody.zig");
 /// The client's, beside the server's of the same name.
 const Request_ = @import("../client/Request.zig");
@@ -1054,7 +1055,7 @@ const Elsewhere = struct {
     asked: std.atomic.Value(u32) = .init(0),
 
     fn sign(s: *cloak.tls.Session.Signer, io: Io, request: cloak.tls.Session.SignRequest, out: []u8) cloak.tls.Session.SignError!usize {
-        const e: *Elsewhere = @fieldParentPtr("signer", s);
+        const e: *Elsewhere = @alignCast(@fieldParentPtr("signer", s));
         _ = e.asked.fetchAdd(1, .monotonic);
         var noise: [128]u8 = undefined;
         const fresh = noise[0..e.key.noiseLength()];
@@ -1075,7 +1076,7 @@ test "both ends are told what TLS agreed, as each end's settings had it, and the
             defer identity.deinit();
             const elsewhere = [_]cloak.tls.Credential{.{ .identity = identity }};
             var signing: Elsewhere = .{ .key = pki.server_key };
-            const Case = struct { server: ?tls.ServerOptions, client: tls.ClientOptions = .{}, http2: Client.Http2 = .negotiate, said: ?[]const u8 };
+            const Case = struct { server: ?tls.ServerOptions, client: tls.ClientOptions = .{}, http2: Http2 = .negotiate, said: ?[]const u8 };
             for ([_]Case{
                 .{ .server = null, .said = "plain" },
                 .{ .server = .{ .credentials = .{ .fixed = &pki.credentials }, .suites = &.{.chacha20_poly1305_sha256}, .groups = &.{.p256} }, .said = "tls13 chacha20_poly1305_sha256 p256 h2  false" },
@@ -1160,6 +1161,59 @@ test "a server's certificate on a revocation list the client was given is refuse
     }.inSim, .{});
 }
 
+/// Asks for TLS alone, over whatever it is asked by; `/away` leads to `http`.
+fn strict(io: Io, request: *Request, response: *Response) anyerror!void {
+    try response.header("Strict-Transport-Security", "max-age=60");
+    // Of a second field nothing is taken.
+    try response.header("Strict-Transport-Security", "max-age=0");
+    if (std.mem.eql(u8, request.path, "/away")) {
+        var buf: [96]u8 = undefined;
+        response.status = .found;
+        try response.header("Location", try std.mem.print(&buf, "http://{s}/there", .{request.host}));
+        return response.send(io, "");
+    }
+    try response.send(io, if (request.secure) "secure" else "plain");
+}
+
+test "a host that asked for TLS alone is reached so, redirects too, once a checked certificate said it" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            var pki: Pki = undefined;
+            try pki.init();
+            defer pki.deinit();
+            const running = try Running.start(gpa, .{ .tls = .{ .credentials = .{ .fixed = &pki.credentials } } }, .of(strict));
+            defer running.stop();
+            const plain = try Running.start(gpa, .{}, .of(strict));
+            defer plain.stop();
+            var hsts: @import("../client/Hsts.zig") = .init(gpa, .{});
+            defer hsts.deinit(io);
+            var url_buf: [96]u8 = undefined;
+            var unchecked: Client = .init(gpa, .{ .hsts = &hsts, .tls = .{ .verify = .none } });
+            defer unchecked.deinit(io);
+            var client: Client = .init(gpa, .{ .hsts = &hsts, .tls = .{ .trust = pki.trust } });
+            defer client.deinit(io);
+            // Said in clear, or by a server nobody checked, or by an address, it is not taken.
+            for ([_]struct { *Client, []const u8, []const u8, u16 }{ .{ &client, "http", "localhost", plain.port }, .{ &unchecked, "https", "localhost", running.port }, .{ &client, "https", "127.0.0.1", running.port } }) |case| {
+                var response = try case[0].send(io, .{ .url = try std.mem.print(&url_buf, "{s}://{s}:{d}/", .{ case[1], case[2], case[3] }) });
+                defer response.deinit(io);
+                try expect.equal(@as(u32, 0), hsts.count());
+            }
+            for ([_][2][]const u8{ .{ "https", "away" }, .{ "http", "first" } }) |ask| {
+                errdefer std.debug.print("by {s} to {s}\n", .{ ask[0], ask[1] });
+                var response = try client.send(io, .{ .url = try std.mem.print(&url_buf, "{s}://localhost:{d}/{s}", .{ ask[0], running.port, ask[1] }) });
+                defer response.deinit(io);
+                const body = try response.collect(gpa, io, .limited(1 << 10));
+                defer gpa.free(body);
+                try testing.expectEqualStrings("secure", body);
+                try testing.expect(std.mem.startsWith(u8, response.url, "https://localhost:"));
+                try expect.equal(@as(u32, 1), hsts.count());
+            }
+        }
+    }.inSim, .{});
+}
+
 test "a connection past its longest life serves no more requests, over either version" {
     try test_io.simulated(struct {
         fn inSim() !void {
@@ -1203,7 +1257,7 @@ const Hearing = struct {
     len: usize = 0,
 
     fn head(i: *Request_.Interim, _: Io, status: std.http.Status, headers: *const @import("uplink.wire").fields.Headers) void {
-        const h: *Hearing = @fieldParentPtr("interim", i);
+        const h: *Hearing = @alignCast(@fieldParentPtr("interim", i));
         h.len += (std.mem.print(h.text[h.len..], "{d} {s}|", .{ @backingInt(status), headers.get("link") orelse "-" }) catch unreachable).len; // unreachable: the test's two fit
     }
 };
@@ -1259,7 +1313,7 @@ const Summed = struct {
     asked: u32 = 0,
 
     fn fields(after: *Request_.Trailers.After, _: Io) []const std.http.Header {
-        const s: *Summed = @fieldParentPtr("after", after);
+        const s: *Summed = @alignCast(@fieldParentPtr("after", after));
         s.asked += 1;
         s.list = .{.{ .name = "X-Sum", .value = std.mem.print(&s.text, "after {d}", .{s.asked}) catch unreachable }}; // unreachable: a u32 fits
         return &s.list;
@@ -2276,7 +2330,7 @@ const Neighbours = struct {
     asked: usize = 0,
 
     fn allows(j: *server_ns.Cors.Judge, _: Io, _: *const Request, from: []const u8) bool {
-        const n: *Neighbours = @fieldParentPtr("judge", j);
+        const n: *Neighbours = @alignCast(@fieldParentPtr("judge", j));
         n.asked += 1;
         return std.mem.endsWith(u8, from, ".example.com");
     }
@@ -2392,12 +2446,12 @@ const Page = struct {
     ends: usize = text.len,
 
     fn handled(h: *Server.Handler, io: Io, request: *Request, response: *Response) anyerror!void {
-        const p: *Page = @fieldParentPtr("answering", h);
+        const p: *Page = @alignCast(@fieldParentPtr("answering", h));
         return p.content.serve(io, request, response);
     }
 
     fn readFn(a: *server_ns.Content.At, _: Io, offset: u64, buffer: []u8) anyerror!usize {
-        const p: *Page = @fieldParentPtr("at", a);
+        const p: *Page = @alignCast(@fieldParentPtr("at", a));
         p.reads += 1;
         const from: usize = @intCast(offset);
         const n = @min(buffer.len, 7, p.ends -| from);
@@ -5745,7 +5799,7 @@ const Unproxied = struct {
     len: usize = 0,
 
     fn hear(o: *Server.Observer, event: Server.Observer.Event) void {
-        const r: *Unproxied = @fieldParentPtr("observer", o);
+        const r: *Unproxied = @alignCast(@fieldParentPtr("observer", o));
         if (event == .proxy_refused) r.len += (std.mem.print(r.names[r.len..], "{s}|", .{event.proxy_refused.error_name}) catch unreachable).len; // unreachable: each test refuses one
     }
 };
@@ -5818,7 +5872,7 @@ test "the PROXY protocol's header comes before TLS, and HTTP/2 hears who asked t
             defer pki.deinit();
             const running = try Running.start(gpa, .{ .tls = .{ .credentials = .{ .fixed = &pki.credentials } }, .proxy_protocol = .{ .ranges = &.{.of("127.0.0.1")} } }, .of(asker));
             defer running.stop();
-            for ([_]Client.Http2{ .off, .negotiate }) |http2| {
+            for ([_]Http2{ .off, .negotiate }) |http2| {
                 var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
                 defer listener.deinit(io);
                 var balancer = try io.concurrent(balance, .{ io, &listener, running.port, "PROXY TCP4 192.0.2.1 198.51.100.1 56324 443\r\n" });

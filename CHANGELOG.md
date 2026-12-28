@@ -21,6 +21,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `ReverseProxy` sends a request's trailer and a WebSocket's extended `CONNECT` on, the WebSocket as an `Upgrade` to an upstream that speaks HTTP/1.1 and the other way round, and passes 1xx answers back. `ReverseProxy.Options.answered` (`Answered`, `Answer`) changes an answer's status and fields before they go back; `ReverseProxy.Options.failed` (`Failed`, `Failure`) answers for an upstream that could not.
 - `ReverseProxy.Options.forwarded` (`Forwarded`) says which fields tell the upstream who asked: `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host` and `X-Forwarded-Proto`, both kinds by default.
+- `Hsts` (`client.Hsts`), the hosts that asked to be reached over TLS alone (RFC 6797), which a client given one in `Client.Options.hsts` keeps to and adds to; it reads and writes curl's file. `wire.hsts` reads the field, `wire.url.withTls` writes an `http` URL by `https`, and `wire.date.Civil` takes an instant apart.
 - `Proxy.Choice.chosen`: a hook of yours names the proxy for each request's URL (`Proxy.Chooser`).
 - `client.Response.peer` is the address a response came from, and `client.Response.tls` and `server.Request.tls` what TLS agreed (`tls.Info`): its version, suite, group, protocol and name.
 - `tls.ClientOptions` has `suites`, `groups` and `crls`, and `tls.ServerOptions` `min_version`, `suites`, `groups` and `signer`, which signs for credentials whose key is held elsewhere.

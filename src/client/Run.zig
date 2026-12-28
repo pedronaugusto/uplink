@@ -290,6 +290,8 @@ fn arrived(run: *Run, io: Io, response: *Response) Error!void {
     const c = run.shared;
     errdefer response.deinit(io);
     if (c.options.cookies) |jar| try jar.storeAll(io, run.url, &response.headers);
+    // The first field alone counts (RFC 6797 §8.1).
+    if (c.options.hsts) |hsts| if (run.url.secure and c.context.tls.verify == .full) if (response.headers.get("strict-transport-security")) |value| try hsts.learn(io, run.url.host, value);
     if (c.options.cache) |cache| if (!run.method.safe() and @backingInt(response.status) < 400) run.invalidate(io, cache, response);
 }
 
@@ -1362,7 +1364,26 @@ const AsciiUrl = struct { url: url_mod.Url, text: []const u8, buffer: BufferPool
 /// (`ascii_host.zig`): `text`
 /// itself when its host is that already, else a copy in a pooled buffer.
 /// A host IDNA refuses is an invalid URL.
+/// A host that asked for TLS alone is then reached by `https`.
 fn asciiUrl(c: *Shared, io: Io, text: []const u8, u: url_mod.Url) Error!AsciiUrl {
+    const plain = try asciiHost(c, io, text, u);
+    const hsts = c.options.hsts orelse return plain;
+    if (plain.url.secure or !hsts.covers(io, plain.url.host)) return plain;
+    const buffers = &c.context.buffers;
+    defer if (plain.buffer.len != 0) buffers.release(io, plain.buffer);
+    for ([_]BufferPool.Class{ .small, .record, .large }) |class| {
+        const buffer = try buffers.acquire(io, class);
+        const by_tls = url_mod.withTls(plain.text, plain.url, buffer) catch {
+            buffers.release(io, buffer);
+            continue;
+        };
+        const parsed = url_mod.parse(by_tls) catch aegis.assert.never("a URL that parsed by http parses by https");
+        return .{ .url = parsed, .text = by_tls, .buffer = buffer };
+    }
+    return error.InvalidUrl;
+}
+
+fn asciiHost(c: *Shared, io: Io, text: []const u8, u: url_mod.Url) Error!AsciiUrl {
     if (u.ipv6()) return .{ .url = u, .text = text, .buffer = &.{} };
     var host_bytes: [ascii_host.max_len]u8 = undefined;
     const host = try ascii_host.of(u.host, &host_bytes);

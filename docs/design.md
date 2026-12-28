@@ -88,6 +88,7 @@ because a module's tests run only from the build that has it as root.
 | Answers to servers' 401s | `client.OriginAuth`: per origin, counted by the requests using them, told to `Credentials` once |
 | Trusted authorities | cloak's `Trust.Snapshot`, immutable and shared between clients; the system's one is `transport.Context.SystemTrust`'s |
 | Cookies | `CookieJar`, the caller's, shareable between clients |
+| Hosts reached over TLS alone | `Hsts`, the caller's, shareable between clients |
 | Name answers | `net.Resolver.Cache` (a client's own) around the caller's or the system's resolver |
 | Body framing state | the exchange's `transport.Body` |
 | Everything a request of one client shares | `client.Shared` |
@@ -441,6 +442,17 @@ the lock, and say so where they are declared.
   another site's requests. A value is refused, never escaped: no coding of it
   is standard, so only its reader knows how it is coded. What a browser would
   drop without a word is an error where it is written.
+- **A host that asks for TLS is asked no other way.** With `Options.hsts` a
+  request's URL and each redirect's are looked up before anything else reads
+  them, so the cache, the cookies, the credentials' origin and the redirect
+  policy all see `https`. A host is believed over TLS that was checked, and
+  the first field alone, as RFC 6797 has it. The store is the caller's and in
+  curl's file format; a full one learns no more rather than forget a host
+  that is still in its time.
+- **A proxy per URL is a hook's, and known by its address.** The hook hands
+  out a pointer to a proxy that stays where it is, so that finding the
+  connections kept for it and its answer to a challenge costs one lookup, and
+  two proxies that read alike may still be two.
 
 ### A handler without a socket
 

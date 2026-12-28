@@ -42,8 +42,8 @@ version: Version,
 reason: []const u8,
 headers: fields.Headers,
 /// The URL the response came from: the request's, or where its redirects
-/// led. Valid until `deinit`; the request's own text when no redirect was
-/// followed.
+/// led, or by `https` where `Client.Options.hsts` had it so. Valid until
+/// `deinit`; the request's own text when neither changed it.
 url: []const u8 = "",
 /// The address it came from, the server's or its proxy's: null for one from
 /// the cache, or over a Unix socket or a named pipe.

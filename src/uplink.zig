@@ -36,6 +36,9 @@ pub const Redirects = client.policy.Redirects;
 pub const Retries = client.policy.Retries;
 /// A cookie store, shareable between clients.
 pub const CookieJar = client.CookieJar;
+/// The hosts that asked to be reached over TLS alone (RFC 6797), which a
+/// client learns and keeps to.
+pub const Hsts = client.Hsts;
 /// An HTTP cache (RFC 9111) a client consults before the network.
 pub const Cache = client.Cache;
 /// Where answers to servers' 401s come from: git's credential helpers.
