@@ -1602,8 +1602,8 @@ test "a file coded beforehand is sent for the one it stands beside, by the clien
             const dir = try Io.Dir.cwd().createDirPathOpen(io, "coded", .{});
             defer dir.close(io);
             // As long as each other: the coding alone tells their tags apart.
-            for ([_][2][]const u8{ .{ "app.js", "plain" }, .{ "app.js.br", "br br" }, .{ "app.js.gz", "gz gz" }, .{ "only.css", "a { }" } }) |file| {
-                try dir.writeFile(io, .{ .sub_path = file[0], .data = file[1] });
+            for ([_][2][]const u8{ .{ "app.js", "plain" }, .{ "app.js.br", "br br" }, .{ "app.js.gz", "gz gz" }, .{ "only.css", "a { }" } }) |entry| {
+                try dir.writeFile(io, .{ .sub_path = entry[0], .data = entry[1] });
             }
             try dir.createDirPath(io, "only.css.br");
             var files: server_ns.Files = .init(dir, .{ .precompressed = &.{ .zstd, .br, .gzip } });
@@ -1947,8 +1947,8 @@ test "bytes in memory and a source of the caller's are answered with ranges and 
         fn inSim() !void {
             const gpa = testing.allocator;
             for ([_]bool{ false, true }) |hooked| {
-                var page: Page = .{};
-                if (hooked) page.content.source = .{ .at = &page.at };
+                var held: Page = .{};
+                if (hooked) held.content.source = .{ .at = &held.at };
                 const cases = [_]struct { []const u8, []const u8, []const u8, []const u8, []const u8 }{
                     .{ "GET", "", "HTTP/1.1 200 ", "\r\nContent-Length: 100\r\n", Page.text },
                     .{ "HEAD", "", "HTTP/1.1 200 ", "\r\nContent-Length: 100\r\n", "" },
@@ -1962,11 +1962,11 @@ test "bytes in memory and a source of the caller's are answered with ranges and 
                 };
                 for (cases, 0..) |case, i| {
                     errdefer std.debug.print("hooked {}, case {d}\n", .{ hooked, i });
-                    page.reads = 0;
-                    const got = try page.ask(gpa, case[0], case[1]);
+                    held.reads = 0;
+                    const got = try held.ask(gpa, case[0], case[1]);
                     defer gpa.free(got);
                     try expectAnswer(got, case[2], case[3], case[4]);
-                    if (case[4].len == 0) try expect.equal(@as(usize, 0), page.reads);
+                    if (case[4].len == 0) try expect.equal(@as(usize, 0), held.reads);
                 }
             }
         }
@@ -1977,12 +1977,12 @@ test "several ranges of a source come as the parts of one body, as long as its l
     try test_io.simulated(struct {
         fn inSim() !void {
             const gpa = testing.allocator;
-            var page: Page = .{};
-            page.content.source = .{ .at = &page.at };
+            var held: Page = .{};
+            held.content.source = .{ .at = &held.at };
             // Longer than any buffer a part's head was made in.
             const media = "application/x-long; note=" ++ repeat("n", 600);
-            page.content.content_type = media;
-            const got = try page.ask(gpa, "GET", "Range: bytes=0-1, 10-12, -1\r\n");
+            held.content.content_type = media;
+            const got = try held.ask(gpa, "GET", "Range: bytes=0-1, 10-12, -1\r\n");
             defer gpa.free(got);
             const body = got[std.mem.find(u8, got, "\r\n\r\n").? + 4 ..];
             const name = "boundary=";
