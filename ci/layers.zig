@@ -184,6 +184,9 @@ pub const layers: []const gantry.rules.Layer = &.{
     .{ .name = "server comptime routing", .patterns = &.{
         "src/server/routes.zig",
     } },
+    .{ .name = "server content", .patterns = &.{
+        "src/server/Content.zig",
+    } },
     .{ .name = "server files", .patterns = &.{
         "src/server/Files.zig",
     } },

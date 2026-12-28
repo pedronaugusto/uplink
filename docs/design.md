@@ -442,6 +442,15 @@ the lock, and say so where they are declared.
   is standard, so only its reader knows how it is coded. What a browser would
   drop without a word is an error where it is written.
 
+### Content and files
+
+- **Conditions and ranges are written once** (`server/Content.zig`): a source of
+  bytes that can be read from any place, its type, tag and time. A file, bytes
+  in memory and a caller's own source differ in one function, the read.
+  `Files` finds the file and leaves the rest to it. What is not a 200, or does
+  not answer a `GET` or `HEAD`, goes whole: RFC 9110 has conditions and ranges
+  only there.
+
 ### The cache
 
 - **The cache sits in the run** (`client/Cache.zig`, RFC 9111): each hop of a

@@ -14,10 +14,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `Client.Options.headers` are sent with every request that does not name them itself. `Authorization` and `Cookie` are refused there, as they would go to every server.
 - `Client.Options.auth` (`Client.FixedAuth`) sends credentials to one origin from the first request on, and nowhere else: a redirect leaves them behind.
+- `server.Content` answers a request with bytes from memory, a file or a source of the caller's own (`Content.At`), with the conditions, ranges and tags `server.Files` has.
 - `server.Response.setCookie` sets a cookie on the client, and `wire.cookie.New` writes the `Set-Cookie` value: `Secure`, `HttpOnly`, `SameSite=Lax` and `Path=/` unless told otherwise. A name or value that is none, and a cookie a browser would not keep (`SameSite=None` without `Secure`, a `__Host-` name with a domain), is refused.
 
 ### Changed
 
+- `server.Files` reads `If-Match` and `If-None-Match` sent in several lines as one list; it read the first. Its 412 and 416, which have no body, have no `Content-Type`.
 - Pins reactor 0.12.0.
 
 ## [0.15.1] - 2026-12-28

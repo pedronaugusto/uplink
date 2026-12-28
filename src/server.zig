@@ -17,6 +17,9 @@ pub const Router = @import("server/Router.zig");
 pub const Routes = @import("server/routes.zig").Routes;
 /// The typed captures of a comptime route's pattern.
 pub const Captures = @import("server/routes.zig").Captures;
+/// Bytes from memory, a file or a source of the caller's own, with
+/// conditional and range requests.
+pub const Content = @import("server/Content.zig");
 /// Files from a directory, with conditional and range requests.
 pub const Files = @import("server/Files.zig");
 /// A route pattern and how two of them relate.
@@ -28,6 +31,7 @@ test {
     _ = Response;
     _ = Router;
     _ = Pattern;
+    _ = Content;
     _ = Files;
     _ = @import("server/routes.zig");
     _ = @import("server/routes_test.zig");

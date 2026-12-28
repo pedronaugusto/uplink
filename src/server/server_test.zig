@@ -1580,6 +1580,131 @@ test "a request's time is taken for an observer alone" {
     }.inSim, .{});
 }
 
+/// A page of a hundred bytes: in memory, or read a few at a time from a hook.
+const Page = struct {
+    const text = repeat("0123456789", 10);
+    answering: Server.Handler = .{ .handleFn = handled },
+    content: server_ns.Content = .{ .source = .{ .bytes = text }, .content_type = "text/plain", .etag = "\"v1\"" },
+    at: server_ns.Content.At = .{ .length = text.len, .readFn = readFn },
+    reads: usize = 0,
+    /// Where the hook's source ends, whatever its length says.
+    ends: usize = text.len,
+
+    fn handled(h: *Server.Handler, io: Io, request: *Request, response: *Response) anyerror!void {
+        const p: *Page = @fieldParentPtr("answering", h);
+        return p.content.serve(io, request, response);
+    }
+
+    fn readFn(a: *server_ns.Content.At, _: Io, offset: u64, buffer: []u8) anyerror!usize {
+        const p: *Page = @fieldParentPtr("at", a);
+        p.reads += 1;
+        const from: usize = @intCast(offset);
+        const n = @min(buffer.len, 7, p.ends -| from);
+        @memcpy(buffer[0..n], text[from..][0..n]);
+        return n;
+    }
+
+    fn ask(p: *Page, gpa: std.mem.Allocator, method: []const u8, line: []const u8) ![]u8 {
+        const running = try Running.start(gpa, .{}, &p.answering);
+        defer running.stop();
+        var buf: [256]u8 = undefined;
+        return running.raw(gpa, try std.mem.print(&buf, "{s} / HTTP/1.1\r\nHost: a\r\n{s}Connection: close\r\n\r\n", .{ method, line }));
+    }
+};
+
+fn expectAnswer(answer: []const u8, status: []const u8, field: []const u8, body: []const u8) !void {
+    errdefer std.debug.print("{s}\n", .{answer});
+    try testing.expect(std.mem.startsWith(u8, answer, status));
+    try testing.expect(std.mem.find(u8, answer, field) != null);
+    try testing.expectEqualStrings(body, answer[std.mem.find(u8, answer, "\r\n\r\n").? + 4 ..]);
+}
+
+test "bytes in memory and a source of the caller's are answered with ranges and conditions alike" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            for ([_]bool{ false, true }) |hooked| {
+                var page: Page = .{};
+                if (hooked) page.content.source = .{ .at = &page.at };
+                const cases = [_]struct { []const u8, []const u8, []const u8, []const u8, []const u8 }{
+                    .{ "GET", "", "HTTP/1.1 200 ", "\r\nContent-Length: 100\r\n", Page.text },
+                    .{ "HEAD", "", "HTTP/1.1 200 ", "\r\nContent-Length: 100\r\n", "" },
+                    .{ "GET", "Range: bytes=95-\r\n", "HTTP/1.1 206 ", "\r\nContent-Range: bytes 95-99/100\r\n", "56789" },
+                    .{ "GET", "Range: bytes=100-\r\n", "HTTP/1.1 416 ", "\r\nContent-Range: bytes */100\r\n", "" },
+                    .{ "GET", "Range: bytes=0-1\r\nIf-Range: \"v0\"\r\n", "HTTP/1.1 200 ", "\r\nAccept-Ranges: bytes\r\n", Page.text },
+                    .{ "GET", "If-None-Match: \"v1\"\r\n", "HTTP/1.1 304 ", "\r\nETag: \"v1\"\r\n", "" },
+                    .{ "GET", "If-Match: \"v0\"\r\n", "HTTP/1.1 412 ", "\r\nContent-Length: 0\r\n", "" },
+                    // Answered after the method did what it does: nothing is asked of it.
+                    .{ "POST", "Content-Length: 0\r\nIf-Match: \"v0\"\r\nRange: bytes=0-1\r\n", "HTTP/1.1 200 ", "\r\nContent-Length: 100\r\n", Page.text },
+                };
+                for (cases, 0..) |case, i| {
+                    errdefer std.debug.print("hooked {}, case {d}\n", .{ hooked, i });
+                    page.reads = 0;
+                    const got = try page.ask(gpa, case[0], case[1]);
+                    defer gpa.free(got);
+                    try expectAnswer(got, case[2], case[3], case[4]);
+                    if (case[4].len == 0) try expect.equal(@as(usize, 0), page.reads);
+                }
+            }
+        }
+    }.inSim, .{});
+}
+
+test "several ranges of a source come as the parts of one body, as long as its length says" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            var page: Page = .{};
+            page.content.source = .{ .at = &page.at };
+            // Longer than any buffer a part's head was made in.
+            const media = "application/x-long; note=" ++ repeat("n", 600);
+            page.content.content_type = media;
+            const got = try page.ask(gpa, "GET", "Range: bytes=0-1, 10-12, -1\r\n");
+            defer gpa.free(got);
+            const body = got[std.mem.find(u8, got, "\r\n\r\n").? + 4 ..];
+            const name = "boundary=";
+            const boundary = got[std.mem.find(u8, got, name).? + name.len ..][0..24];
+            const wanted = try gpa.print("--{0s}\r\nContent-Type: {1s}\r\nContent-Range: bytes 0-1/100\r\n\r\n01\r\n" ++
+                "--{0s}\r\nContent-Type: {1s}\r\nContent-Range: bytes 10-12/100\r\n\r\n012\r\n" ++
+                "--{0s}\r\nContent-Type: {1s}\r\nContent-Range: bytes 99-99/100\r\n\r\n9\r\n--{0s}--\r\n", .{ boundary, media });
+            defer gpa.free(wanted);
+            try testing.expectEqualStrings(wanted, body);
+            var length_buf: [64]u8 = undefined;
+            try testing.expect(std.mem.find(u8, got, try std.mem.print(&length_buf, "\r\nContent-Length: {d}\r\n", .{body.len})) != null);
+        }
+    }.inSim, .{});
+}
+
+test "content that cannot be what it says is refused before its head, or cut after it" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            var unquoted: Page = .{};
+            unquoted.content.etag = "v1";
+            const refused = try unquoted.ask(gpa, "GET", "");
+            defer gpa.free(refused);
+            try testing.expect(std.mem.startsWith(u8, refused, "HTTP/1.1 500 "));
+            var broken: Page = .{};
+            broken.content.content_type = "text/plain\r\nX: y";
+            const kept = try broken.ask(gpa, "GET", "Range: bytes=0-1, 3-4\r\n");
+            defer gpa.free(kept);
+            try testing.expect(std.mem.startsWith(u8, kept, "HTTP/1.1 500 "));
+            // A source that ends early: nothing says the body is whole.
+            var short: Page = .{ .ends = 40 };
+            short.content.source = .{ .at = &short.at };
+            const cut = try short.ask(gpa, "GET", "");
+            defer gpa.free(cut);
+            try testing.expect(std.mem.startsWith(u8, cut, "HTTP/1.1 500 ") or !std.mem.endsWith(u8, cut, Page.text));
+            // A page for what is not there is whole, whatever is asked of it.
+            var missing: Page = .{};
+            missing.content.status = .not_found;
+            const whole = try missing.ask(gpa, "GET", "Range: bytes=0-1\r\nIf-None-Match: \"v1\"\r\n");
+            defer gpa.free(whole);
+            try expectAnswer(whole, "HTTP/1.1 404 ", "\r\nContent-Length: 100\r\n", Page.text);
+        }
+    }.inSim, .{});
+}
+
 /// `answer` without its `Date` line.
 fn undated(gpa: std.mem.Allocator, answer: []const u8) ![]u8 {
     const line = std.mem.find(u8, answer, "\r\nDate: ") orelse return gpa.dupe(u8, answer);
