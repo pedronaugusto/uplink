@@ -67,6 +67,8 @@ closing: bool = false,
 /// Private: what the handler set that the server reads.
 has_date: bool = false,
 has_content_encoding: bool = false,
+/// Private: a `Vary` that names `Accept-Encoding` already.
+has_vary: bool = false,
 /// Private: the `Content-Type` is one compression covers.
 compressible: bool = false,
 /// Private: a write failed; the connection is closed after.
@@ -167,6 +169,7 @@ pub fn header(r: *Response, name: []const u8, value: []const u8) Error!void {
     if (std.ascii.eqlIgnoreCase(name, "content-length") or std.ascii.eqlIgnoreCase(name, "transfer-encoding")) return error.InvalidHeader;
     if (std.ascii.eqlIgnoreCase(name, "date")) r.has_date = true;
     if (std.ascii.eqlIgnoreCase(name, "content-encoding")) r.has_content_encoding = true;
+    if (std.ascii.eqlIgnoreCase(name, "vary") and fields.ListIterator.contains(value, "accept-encoding")) r.has_vary = true;
     if (std.ascii.eqlIgnoreCase(name, "content-type")) r.compressible = if (r.socket.context.options.compression) |c| c.covers(value) else false;
     if (std.ascii.eqlIgnoreCase(name, "connection") and fields.ListIterator.contains(value, "close")) r.closing = true;
     try r.appendField(&r.fields_buffer, &r.fields_len, name, value);
@@ -710,7 +713,7 @@ fn sendHeadWith(r: *Response, want: Framing, coded: ?Encoder.Coding, whole: []co
     }
     if (r.declared) |n| r.remaining = n;
     if (coded orelse streamed) |c| w.print("Content-Encoding: {s}\r\n", .{c.name()}) catch return r.fail();
-    if (r.compressible and !r.has_content_encoding) w.writeAll("Vary: Accept-Encoding\r\n") catch return r.fail();
+    if (r.compressible and !r.has_content_encoding and !r.has_vary) w.writeAll("Vary: Accept-Encoding\r\n") catch return r.fail();
     // An HTTP/1.0 client that asked for its connection to be kept reads to
     // the end unless it is told that it was (RFC 9112 §C.2.2).
     if (r.closing and code != 101) {
@@ -771,7 +774,7 @@ fn sendHeadH2(r: *Response, st: *Session.Stream, streamed: ?Encoder.Coding, code
         list[n] = .{ .name = "content-encoding", .value = c.name() };
         n += 1;
     }
-    if (r.compressible and !r.has_content_encoding) {
+    if (r.compressible and !r.has_content_encoding and !r.has_vary) {
         list[n] = .{ .name = "vary", .value = "accept-encoding" };
         n += 1;
     }

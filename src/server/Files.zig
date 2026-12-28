@@ -15,6 +15,7 @@ const std = @import("std");
 const aegis = @import("aegis");
 const airlock = @import("airlock");
 const Io = std.Io;
+const wire = @import("uplink.wire");
 const Content = @import("Content.zig");
 const Request = @import("Request.zig");
 const Response = @import("Response.zig");
@@ -38,6 +39,36 @@ pub const Options = struct {
     prefix: []const u8 = "/",
     /// Sent as `Cache-Control` with every file.
     cache_control: ?[]const u8 = null,
+    /// The codings a file may have been put under beforehand, this server's
+    /// preference first: `app.js` is answered with `app.js.br` where that is
+    /// there and the client takes `br`, its own weights deciding first. It is
+    /// sent whatever its age: who changes a file codes it again. Nothing is
+    /// coded for a request here (`Server.Options.compression` does that, for a
+    /// file with none beside it).
+    precompressed: []const Precompressed = &.{},
+};
+
+/// A coding a file may be under, by the ending its name then has.
+pub const Precompressed = enum {
+    br,
+    zstd,
+    gzip,
+
+    fn ending(p: Precompressed) []const u8 {
+        return switch (p) {
+            .br => ".br",
+            .zstd => ".zst",
+            .gzip => ".gz",
+        };
+    }
+
+    fn content(p: Precompressed) wire.coding.ContentCoding {
+        return switch (p) {
+            .br => .br,
+            .zstd => .zstd,
+            .gzip => .gzip,
+        };
+    }
 };
 
 /// Files under `root`.
@@ -140,17 +171,64 @@ fn redirectTo(io: Io, request: *Request, response: *Response, path: []const u8) 
     return Router.redirect(io, request, response, buffer, path.len + 1);
 }
 
-fn serveFile(f: *const Files, io: Io, request: *Request, response: *Response, relative: []const u8) anyerror!void {
-    const file = f.root.get().openFile(io, relative, .{}) catch |err| switch (err) {
-        error.Canceled => return error.Canceled,
-        else => return Router.plain(io, response, .not_found, "not found\n"),
+/// A file open to be sent, and the coding its bytes are under.
+const Found = struct { file: Io.File, stat: Io.File.Stat, coding: wire.coding.ContentCoding };
+
+/// The file `relative` names, or the one beside it that is under the coding
+/// the client rates highest; null when neither can be read.
+fn find(f: *const Files, io: Io, request: *const Request, relative: []const u8) Io.Cancelable!?Found {
+    var left: std.EnumSet(Precompressed) = .initMany(f.options.precompressed);
+    while (left.count() != 0) {
+        var offered: [std.enums.values(Precompressed).len]wire.coding.ContentCoding = undefined;
+        var n: usize = 0;
+        for (f.options.precompressed) |each| if (left.contains(each) and n < offered.len) {
+            offered[n] = each.content();
+            n += 1;
+        };
+        const chosen = wire.coding.negotiate(request.headers.get("accept-encoding"), offered[0..n]) orelse break;
+        for (f.options.precompressed) |each| if (each.content() == chosen) {
+            left.remove(each);
+            var name_buf: [4096]u8 = undefined;
+            const name = std.mem.print(&name_buf, "{s}{s}", .{ relative, each.ending() }) catch break;
+            if (try f.open(io, name)) |opened| return .{ .file = opened.file, .stat = opened.stat, .coding = chosen };
+            break;
+        };
+    }
+    const opened = try f.open(io, relative) orelse return null;
+    return .{ .file = opened.file, .stat = opened.stat, .coding = .identity };
+}
+
+const Opened = struct { file: Io.File, stat: Io.File.Stat };
+
+/// The file `relative` names, open; null when it is none or cannot be read.
+fn open(f: *const Files, io: Io, relative: []const u8) Io.Cancelable!?Opened {
+    const root = f.root.get();
+    const known = look(io, root, relative) catch |err| return gone(err);
+    if (known.kind != .file) return null;
+    const file = root.openFile(io, relative, .{}) catch |err| return gone(err);
+    const stat = file.stat(io) catch |err| {
+        file.close(io);
+        return gone(err);
     };
-    defer file.close(io);
-    const stat = try file.stat(io);
-    if (stat.kind != .file) return Router.plain(io, response, .not_found, "not found\n");
+    if (stat.kind == .file) return .{ .file = file, .stat = stat };
+    file.close(io);
+    return null;
+}
+
+/// Why a file was not had, told to nobody: whatever it is, the client is
+/// answered that nothing is there.
+fn gone(err: anyerror) Io.Cancelable!?Opened {
+    return if (err == error.Canceled) error.Canceled else null;
+}
+
+fn serveFile(f: *const Files, io: Io, request: *Request, response: *Response, relative: []const u8) anyerror!void {
+    const found = try f.find(io, request, relative) orelse return Router.plain(io, response, .not_found, "not found\n");
+    defer found.file.close(io);
+    if (f.options.precompressed.len != 0) try response.header("Vary", "Accept-Encoding");
     const content: Content = .{
-        .source = .{ .file = .{ .file = file, .stat = stat } },
+        .source = .{ .file = .{ .file = found.file, .stat = found.stat } },
         .content_type = typeOf(relative),
+        .coding = found.coding,
         .cache_control = f.options.cache_control,
     };
     return content.serve(io, request, response);

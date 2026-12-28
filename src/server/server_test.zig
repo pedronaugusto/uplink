@@ -1580,6 +1580,66 @@ test "a request's time is taken for an observer alone" {
     }.inSim, .{});
 }
 
+/// The first value of the field `name` in `answer`.
+fn fieldOf(answer: []const u8, name: []const u8) ?[]const u8 {
+    var lines = std.mem.splitSequence(u8, answer[0 .. std.mem.find(u8, answer, "\r\n\r\n") orelse answer.len], "\r\n");
+    while (lines.next()) |line| {
+        const colon = std.mem.findScalar(u8, line, ':') orelse continue;
+        if (std.ascii.eqlIgnoreCase(line[0..colon], name)) return std.mem.trim(u8, line[colon + 1 ..], " ");
+    }
+    return null;
+}
+
+fn bodyOf(answer: []const u8) []const u8 {
+    return answer[(std.mem.find(u8, answer, "\r\n\r\n") orelse return "") + 4 ..];
+}
+
+test "a file coded beforehand is sent for the one it stands beside, by the client's weights, with a tag of its own" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            const dir = try Io.Dir.cwd().createDirPathOpen(io, "coded", .{});
+            defer dir.close(io);
+            // As long as each other: the coding alone tells their tags apart.
+            for ([_][2][]const u8{ .{ "app.js", "plain" }, .{ "app.js.br", "br br" }, .{ "app.js.gz", "gz gz" }, .{ "only.css", "a { }" } }) |file| {
+                try dir.writeFile(io, .{ .sub_path = file[0], .data = file[1] });
+            }
+            try dir.createDirPath(io, "only.css.br");
+            var files: server_ns.Files = .init(dir, .{ .precompressed = &.{ .zstd, .br, .gzip } });
+            const running = try Running.start(gpa, .{ .compression = .{ .codecs = Server.offer(&.{.gzip}), .min_size = .fromRaw(0) } }, files.handler());
+            defer running.stop();
+            const cases = [_]struct { []const u8, []const u8, ?[]const u8, []const u8 }{
+                .{ "/app.js", "", null, "plain" },
+                .{ "/app.js", "Accept-Encoding: gzip, br\r\n", "br", "br br" },
+                .{ "/app.js", "Accept-Encoding: gzip, br;q=0.5\r\n", "gzip", "gz gz" },
+                .{ "/app.js", "Accept-Encoding: zstd, gzip;q=0.1\r\n", "gzip", "gz gz" },
+                .{ "/app.js", "Accept-Encoding: br;q=0, *;q=0.1\r\n", "gzip", "gz gz" },
+                .{ "/app.js", "Accept-Encoding: zstd\r\n", null, "plain" },
+                .{ "/app.js", "Accept-Encoding: br\r\nRange: bytes=0-1\r\n", "br", "br" },
+                // A directory of that name is no file under a coding.
+                .{ "/only.css", "Accept-Encoding: br\r\n", null, "a { }" },
+                .{ "/app.js.br", "Accept-Encoding: br\r\n", null, "br br" },
+            };
+            for (cases, 0..) |case, i| {
+                errdefer std.debug.print("case {d}\n", .{i});
+                var buf: [256]u8 = undefined;
+                const got = try running.raw(gpa, try std.mem.print(&buf, "GET {s} HTTP/1.1\r\nHost: x\r\n{s}Connection: close\r\n\r\n", .{ case[0], case[1] }));
+                defer gpa.free(got);
+                errdefer std.debug.print("{s}\n", .{got});
+                try testing.expectEqualStrings(case[3], bodyOf(got));
+                try expect.equal(@as(usize, 1), std.mem.count(u8, got, "\r\nVary: Accept-Encoding\r\n"));
+                if (case[2]) |coding| {
+                    try testing.expectEqualStrings(coding, fieldOf(got, "content-encoding").?);
+                    try testing.expectEqualStrings("text/javascript; charset=utf-8", fieldOf(got, "content-type").?);
+                    const tag = fieldOf(got, "etag").?;
+                    try testing.expect(std.mem.endsWith(u8, tag[0 .. tag.len - 1], coding));
+                } else try expect.equal(null, fieldOf(got, "content-encoding"));
+            }
+        }
+    }.inSim, .{});
+}
+
 /// A page of a hundred bytes: in memory, or read a few at a time from a hook.
 const Page = struct {
     const text = repeat("0123456789", 10);
