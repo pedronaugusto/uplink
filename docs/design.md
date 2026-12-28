@@ -430,6 +430,11 @@ the lock, and say so where they are declared.
 - **Cookies follow RFC 6265bis** and the Netscape cookie file. The public
   suffix list is a seam (`Options.public_suffix`), not a table in the package;
   without one a cookie for a domain of one label is refused.
+- **A cookie a server sets is the safe one unless told otherwise**
+  (`wire.cookie.New`): over TLS alone, hidden from scripts, not sent with
+  another site's requests. A value is refused, never escaped: no coding of it
+  is standard, so only its reader knows how it is coded. What a browser would
+  drop without a word is an error where it is written.
 
 ### The cache
 

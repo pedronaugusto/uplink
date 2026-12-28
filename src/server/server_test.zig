@@ -2587,6 +2587,33 @@ test "a request's cookies split over HTTP/2 fields reach the handler as one Cook
     }.inSim, .{});
 }
 
+/// Set two cookies, and say whether one that would add a field was refused.
+fn signsIn(io: Io, _: *Request, response: *Response) anyerror!void {
+    try response.setCookie(.{ .name = "__Host-id", .value = "31d4", .max_age = .literal("1h") });
+    try response.setCookie(.{ .name = "lang", .value = "en", .secure = false, .http_only = false });
+    response.setCookie(.{ .name = "x", .value = "1\r\nX-Added: yes" }) catch |err| switch (err) {
+        error.InvalidHeader => return response.send(io, "refused"),
+        else => |e| return e,
+    };
+    return response.send(io, "taken");
+}
+
+test "cookies a handler sets go out as a field each, and one that would add a field is refused" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const running = try Running.start(gpa, .{}, .of(signsIn));
+            defer running.stop();
+            const answer = try running.raw(gpa, "GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
+            defer gpa.free(answer);
+            try testing.expect(std.mem.find(u8, answer, "\r\nSet-Cookie: __Host-id=31d4; Max-Age=3600; Path=/; Secure; HttpOnly; SameSite=Lax\r\n") != null);
+            try testing.expect(std.mem.find(u8, answer, "\r\nSet-Cookie: lang=en; Path=/; SameSite=Lax\r\n") != null);
+            try testing.expect(std.mem.find(u8, answer, "X-Added") == null);
+            try testing.expect(std.mem.endsWith(u8, answer, "\r\n\r\nrefused"));
+        }
+    }.inSim, .{});
+}
+
 /// What `leaving` and its client leave unread at once: a stream's window on
 /// the server, and on the client.
 const left_up = 256 << 10;

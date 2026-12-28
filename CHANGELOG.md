@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `server.Response.setCookie` sets a cookie on the client, and `wire.cookie.New` writes the `Set-Cookie` value: `Secure`, `HttpOnly`, `SameSite=Lax` and `Path=/` unless told otherwise. A name or value that is none, and a cookie a browser would not keep (`SameSite=None` without `Secure`, a `__Host-` name with a domain), is refused.
+
 ### Changed
 
 - Pins reactor 0.12.0.

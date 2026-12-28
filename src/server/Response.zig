@@ -172,6 +172,19 @@ pub fn header(r: *Response, name: []const u8, value: []const u8) Error!void {
     try r.appendField(&r.fields_buffer, &r.fields_len, name, value);
 }
 
+/// Set a cookie on the client, a `Set-Cookie` field of its own beside any
+/// other: `InvalidHeader` for one that is not a cookie a server may set, or
+/// that a browser would not keep (`wire.cookie.New.check`).
+pub fn setCookie(r: *Response, cookie: wire.cookie.New) Error!void {
+    var buf: [wire.cookie.New.max_len]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    cookie.write(&w) catch |err| switch (err) {
+        error.InvalidCookie => return error.InvalidHeader,
+        error.WriteFailed => aegis.assert.never("a cookie that was checked has room in max_len"),
+    };
+    return r.header("Set-Cookie", w.buffered());
+}
+
 fn appendField(r: *Response, buffer: *BufferPool.Buffer, len: *usize, name: []const u8, value: []const u8) Error!void {
     const need = name.len + 2 + value.len + 2;
     try r.reserve(buffer, len.*, need);

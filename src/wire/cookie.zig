@@ -1,9 +1,9 @@
 //! Cookies on the wire (RFC 6265bis): a `Set-Cookie` value read into its
 //! name, value and attributes, the lenient date its `Expires` carries, the
-//! domain and path rules a cookie store decides with, and the pairs of a
-//! `Cookie` field as a server reads them. Storage, expiry and the `Cookie`
-//! field a request sends are a store's; this is the grammar it is built
-//! from.
+//! domain and path rules a cookie store decides with, the pairs of a
+//! `Cookie` field as a server reads them, and the `Set-Cookie` value a server
+//! writes (`New`). Storage, expiry and the `Cookie` field a request sends are
+//! a store's; this is the grammar it is built from.
 //!
 //! A `Set-Cookie` is read the way RFC 6265bis §5.6 tells a user agent to
 //! read it, which is more forgiving than the syntax a server must write: an
@@ -12,7 +12,9 @@
 
 const std = @import("std");
 const aegis = @import("aegis");
+const Io = std.Io;
 const date = @import("date.zig");
+const fields = @import("fields.zig");
 
 /// The pairs of a `Cookie` field, as a server reads them (RFC 6265bis
 /// §5.7.4 written, read leniently): split at `;`, each trimmed, its name
@@ -130,6 +132,109 @@ fn attribute(c: *SetCookie, av: []const u8) void {
         c.partitioned = true;
     }
 }
+
+/// A cookie a server sets, written as RFC 6265bis §4.1 has a server write
+/// one. What is left out is the safe choice: over TLS alone, hidden from
+/// scripts, and not sent with another site's requests but when its user
+/// follows a link.
+///
+/// A browser takes a `secure` cookie over TLS and, most of them, from
+/// `localhost`. A cookie is taken back by setting it again with the same
+/// name, `domain` and `path`, and a `max_age` of zero.
+pub const New = struct {
+    /// A token. One that starts with `__Secure-` or `__Host-`, in any case, is
+    /// held to what a browser asks of it: `secure`, and for `__Host-` no
+    /// `domain` and the path `/`.
+    name: []const u8,
+    /// Visible ASCII without a space, `"`, `,`, `;` or `\`, or that between
+    /// quotes. Anything else is refused, not escaped: how it is coded is for
+    /// who reads it to know.
+    value: []const u8,
+    /// How long the browser keeps it; with this and `expires` null, until it
+    /// closes. It wins over `expires`.
+    max_age: ?MaxAge = null,
+    expires: ?date.Second = null,
+    /// The domain it is sent to with all under it; null is the host that set
+    /// it alone.
+    domain: ?[]const u8 = null,
+    /// The path it is sent to with all under it; null is the directory of the
+    /// request it answers.
+    path: ?[]const u8 = "/",
+    secure: bool = true,
+    http_only: bool = true,
+    /// `.none` needs `secure`; `.default` says nothing and leaves it to the
+    /// browser.
+    same_site: SameSite = .lax,
+    /// Kept apart for each site that embeds this one; needs `secure`.
+    partitioned: bool = false,
+
+    /// Not a cookie a server may set, or one a browser would not keep.
+    pub const Error = error{InvalidCookie};
+
+    /// The longest value `write` writes of a cookie `check` takes.
+    pub const max_len = max_name_value + 2 * max_attribute + 256;
+
+    /// Whether every browser takes the cookie as it is meant.
+    pub fn check(c: New) Error!void {
+        if (!fields.isToken(c.name) or !isValue(c.value)) return error.InvalidCookie;
+        if (c.name.len + c.value.len > max_name_value) return error.InvalidCookie;
+        if (c.max_age) |age| if (age.compare(.fromRaw(std.math.maxInt(i32))) == .gt) return error.InvalidCookie;
+        if (c.domain) |d| if (d.len > max_attribute or !isDomain(d)) return error.InvalidCookie;
+        if (c.path) |p| if (p.len > max_attribute or !isPath(p)) return error.InvalidCookie;
+        if (!c.secure and (c.same_site == .none or c.partitioned)) return error.InvalidCookie;
+        if (std.ascii.startsWithIgnoreCase(c.name, "__secure-") and !c.secure) return error.InvalidCookie;
+        if (std.ascii.startsWithIgnoreCase(c.name, "__host-")) {
+            if (!c.secure or c.domain != null) return error.InvalidCookie;
+            if (!std.mem.eql(u8, c.path orelse "", "/")) return error.InvalidCookie;
+        }
+    }
+
+    /// The cookie as a `Set-Cookie` value, checked first.
+    pub fn write(c: New, w: *Io.Writer) (Error || Io.Writer.Error)!void {
+        try c.check();
+        try w.print("{s}={s}", .{ c.name, c.value });
+        if (c.max_age) |age| try w.print("; Max-Age={d}", .{age.raw()});
+        if (c.expires) |at| {
+            var buf: [date.formatted_len]u8 = undefined;
+            try w.print("; Expires={s}", .{date.format(at, &buf)});
+        }
+        if (c.domain) |d| try w.print("; Domain={s}", .{d});
+        if (c.path) |p| try w.print("; Path={s}", .{p});
+        if (c.secure) try w.writeAll("; Secure");
+        if (c.http_only) try w.writeAll("; HttpOnly");
+        switch (c.same_site) {
+            .default => {},
+            .strict => try w.writeAll("; SameSite=Strict"),
+            .lax => try w.writeAll("; SameSite=Lax"),
+            .none => try w.writeAll("; SameSite=None"),
+        }
+        if (c.partitioned) try w.writeAll("; Partitioned");
+    }
+
+    /// `cookie-value` (RFC 6265bis §4.1.1).
+    fn isValue(text: []const u8) bool {
+        const quoted = text.len >= 2 and text[0] == '"' and text[text.len - 1] == '"';
+        for (if (quoted) text[1 .. text.len - 1] else text) |c| switch (c) {
+            0x21, 0x23...0x2b, 0x2d...0x3a, 0x3c...0x5b, 0x5d...0x7e => {},
+            else => return false,
+        };
+        return true;
+    }
+
+    /// A host's name, no leading dot: a browser would drop it, and the cookie
+    /// is sent to the names under it either way.
+    fn isDomain(text: []const u8) bool {
+        if (text.len == 0 or text[0] == '.') return false;
+        for (text) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '.' and c != '_') return false;
+        return true;
+    }
+
+    fn isPath(text: []const u8) bool {
+        if (text.len == 0 or text[0] != '/') return false;
+        for (text) |c| if (c < 0x20 or c > 0x7e or c == ';') return false;
+        return text[text.len - 1] != ' ';
+    }
+};
 
 /// `Max-Age`: an optional `-` and digits; a huge one is clamped.
 fn parseMaxAge(text: []const u8) ?MaxAge {
@@ -375,4 +480,99 @@ test "a Cookie field's pairs are read as a server reads them" {
         try std.testing.expectEqualStrings(w.value, got.value);
     }
     try expect.equal(null, it.next());
+}
+
+fn expectWritten(want: []const u8, c: New) !void {
+    var buf: [New.max_len]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    try c.write(&w);
+    try testing.expectEqualStrings(want, w.buffered());
+}
+
+test "a cookie is written with the safe attributes, and with those asked for" {
+    try expectWritten("id=a1; Path=/; Secure; HttpOnly; SameSite=Lax", .{ .name = "id", .value = "a1" });
+    // The date is RFC 9110 §5.6.7's own example.
+    try expectWritten("id=; Max-Age=0; Expires=Sun, 06 Nov 1994 08:49:37 GMT; Domain=example.com; Path=/a; Secure; SameSite=None; Partitioned", .{
+        .name = "id",
+        .value = "",
+        .max_age = .fromRaw(0),
+        .expires = .fromRaw(784111777),
+        .domain = "example.com",
+        .path = "/a",
+        .http_only = false,
+        .same_site = .none,
+        .partitioned = true,
+    });
+    try expectWritten("q=\"a:b\"", .{ .name = "q", .value = "\"a:b\"", .path = null, .secure = false, .http_only = false, .same_site = .default });
+    try expectWritten("__Host-id=1; Path=/; Secure; HttpOnly; SameSite=Strict", .{ .name = "__Host-id", .value = "1", .same_site = .strict });
+}
+
+test "a cookie that is none, or that a browser would refuse or take for another, is refused" {
+    const long: [max_name_value]u8 = @splat('v');
+    const deep: [max_attribute + 1]u8 = @splat('/');
+    const bad = [_]New{
+        .{ .name = "", .value = "1" },
+        .{ .name = "a b", .value = "1" },
+        .{ .name = "a=b", .value = "1" },
+        .{ .name = "a", .value = "1; Domain=evil.example" },
+        .{ .name = "a", .value = "1\r\nX: y" },
+        .{ .name = "a", .value = "two words" },
+        .{ .name = "a", .value = "\"" },
+        .{ .name = "a", .value = "\"in\"side\"" },
+        .{ .name = "a", .value = "caf\xc3\xa9" },
+        .{ .name = "a", .value = &long },
+        .{ .name = "a", .value = "1", .domain = "" },
+        .{ .name = "a", .value = "1", .domain = ".example.com" },
+        .{ .name = "a", .value = "1", .domain = "e.com; Path=/" },
+        .{ .name = "a", .value = "1", .path = "" },
+        .{ .name = "a", .value = "1", .path = "relative" },
+        .{ .name = "a", .value = "1", .path = "/a;b" },
+        .{ .name = "a", .value = "1", .path = "/a " },
+        .{ .name = "a", .value = "1", .path = &deep },
+        .{ .name = "a", .value = "1", .max_age = .fromRaw(1 << 31) },
+        .{ .name = "a", .value = "1", .secure = false, .same_site = .none },
+        .{ .name = "a", .value = "1", .secure = false, .partitioned = true },
+        .{ .name = "__secure-a", .value = "1", .secure = false },
+        .{ .name = "__Host-a", .value = "1", .secure = false },
+        .{ .name = "__HOST-a", .value = "1", .domain = "example.com" },
+        .{ .name = "__Host-a", .value = "1", .path = "/a" },
+        .{ .name = "__Host-a", .value = "1", .path = null },
+    };
+    for (bad, 0..) |c, i| {
+        errdefer std.debug.print("cookie {d}\n", .{i});
+        try expect.failure(error.InvalidCookie, c.check());
+        var buf: [New.max_len]u8 = undefined;
+        var w: Io.Writer = .fixed(&buf);
+        try expect.failure(error.InvalidCookie, c.write(&w));
+        try expect.equal(@as(usize, 0), w.buffered().len);
+    }
+}
+
+test "the longest cookie there is has room in max_len, and what is written is read back the same" {
+    const name: [8]u8 = @splat('n');
+    const value: [max_name_value - name.len]u8 = @splat('v');
+    const domain: [max_attribute]u8 = @splat('d');
+    const path: [max_attribute]u8 = @splat('/');
+    const longest: New = .{
+        .name = &name,
+        .value = &value,
+        .max_age = .fromRaw(std.math.maxInt(i32)),
+        .expires = .fromRaw(784111777),
+        .domain = &domain,
+        .path = &path,
+        .same_site = .strict,
+        .partitioned = true,
+    };
+    var buf: [New.max_len]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    try longest.write(&w);
+    const read = parse(w.buffered()).?;
+    try testing.expectEqualStrings(&name, read.name);
+    try testing.expectEqualStrings(&value, read.value);
+    try testing.expectEqualStrings(&domain, read.domain.?);
+    try testing.expectEqualStrings(&path, read.path.?);
+    try expect.equal(longest.max_age.?, read.max_age.?);
+    try expect.equal(longest.expires.?, read.expires.?);
+    try expect.equal(SameSite.strict, read.same_site);
+    try testing.expect(read.secure and read.http_only and read.partitioned);
 }
