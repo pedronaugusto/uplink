@@ -158,10 +158,25 @@ the lock, and say so where they are declared.
 - **Framing follows RFC 9112 §6.3 in its order**, and a response whose framing
   is ambiguous (`Transfer-Encoding` beside `Content-Length`, differing lengths)
   is never trusted with another exchange: its connection is closed.
-- **Interim 1xx responses are skipped, except 101**, which is the caller's.
 - **The wire layer is public and sans-I/O** so the same grammar serves the
   client, tests (including a reference parser and differential tests) and
   anyone building another stack.
+- **A body that can go again says how.** `Body.source` is opened each time the
+  request is written and closed after, so a redirect, a retry or a challenge
+  sends it from its start. A reader has no start to go back to, and seeking one
+  would be a guess about the caller's stream. The source is opened before the
+  head goes: one that cannot be opened costs the connection nothing.
+- **A trailer's values are read when the body has gone.** A checksum is known
+  then and not before. The names go in `Trailer` ahead of the body, and a body
+  with trailers goes in chunks in HTTP/1.1, whatever its length. Fields that
+  frame the message or carry credentials are refused, as RFC 9110 §6.5.1 has
+  it.
+- **An answer before the answer is a hint.** A 1xx but 101, which is the
+  caller's response, is told to the request's
+  hook as it is read, in the order they came, and changes nothing of the
+  exchange. Over HTTP/2 at most sixteen wait for a request that has not come to
+  read them; past that they are dropped, as RFC 9110 §15.2 lets a client. A
+  server sends them only before its response, and none to HTTP/1.0.
 
 ### URIs
 

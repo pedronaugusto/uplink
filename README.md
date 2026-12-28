@@ -94,6 +94,52 @@ pub fn main(init: std.process.Init) !void {
 [examples/usage.zig](examples/usage.zig) starts a server with a router on
 loopback and sends it a request with a body, on a reactor runtime.
 
+A program's tests ask its handlers without a server:
+
+<!-- BEGIN GENERATED zig build docs -- trial -->
+```zig
+// A handler around another: which other origins' pages may read its answers.
+var cors: uplink.server.Cors = try .init(.of(count), .{ .origins = .{ .list = &.{"https://app.example"} } });
+
+// What it answers, by the server's own code and without a socket.
+var trial: uplink.server.Trial = try .run(gpa, io, &cors.handling, .{
+    .method = .post,
+    .headers = &.{.{ .name = "Origin", .value = "https://app.example" }},
+    .body = "hello",
+});
+defer trial.deinit();
+std.debug.assert(std.mem.eql(u8, trial.body, "5 bytes"));
+std.debug.assert(std.mem.eql(u8, trial.headers.get("access-control-allow-origin").?, "https://app.example"));
+```
+<!-- END GENERATED -->
+
+A client may be set up for the one service it talks to:
+
+<!-- BEGIN GENERATED zig build docs -- service -->
+```zig
+// A client for one service: `origin` is where it is, `https://api.example`.
+var hsts: uplink.Hsts = .init(gpa, .{});
+defer hsts.deinit(io);
+var client: uplink.Client = .init(gpa, .{
+    // Sent there from the first request on, and nowhere else.
+    .auth = .{ .origin = origin, .auth = .{ .bearer = "a-token" } },
+    .headers = &.{.{ .name = "Accept", .value = "text/plain" }},
+    // A host that asks for TLS alone is reached so from then on.
+    .hsts = &hsts,
+    // A server gone without a word is asked, not waited for.
+    .http2_settings = .{ .ping = .{ .after = .fromSeconds(20), .timeout = .fromSeconds(5) } },
+});
+defer client.deinit(io);
+
+// A body that is read from its start again when it has to go again.
+var buffer: [4096]u8 = undefined;
+var body: uplink.FileBody = try .init(io, file, &buffer);
+var response = try client.send(io, .{ .method = .put, .url = origin, .body = .{ .source = &body.source } });
+defer response.deinit(io);
+std.debug.assert(response.status == .ok);
+```
+<!-- END GENERATED -->
+
 <!-- BEGIN GENERATED zig build docs -- usage -->
 ```zig
 const uplink = @import("uplink");
@@ -211,7 +257,13 @@ read whole. `Response.cache` says where a response came from. A `Prepare` hook s
 signature is made again for each redirect and retry, and an `Observer` is
 told every step with its timing. `Response.url` is where the redirects led,
 `Response.trailers` a chunked body's trailer fields, and `Response.upgrade`
-the raw connection after a 101 or a `CONNECT`.
+the raw connection after a 101 or a `CONNECT`. `Request.trailers` go after a
+request's own body, their values read once it has gone, and
+`Request.interim` hears a server's 1xx answers, `103 Early Hints` among them.
+`Options.headers` go with every request, `Options.auth` to one origin. An
+`Hsts` (`Options.hsts`) keeps the hosts that asked to be reached over TLS alone
+and sends an `http` request to one by `https`; it is learned over checked TLS
+only, and reads and writes curl's file.
 
 **Connections.** A connection is a socket and the layers a route needs on it:
 TLS to an `https` proxy, a `CONNECT` tunnel or a SOCKS negotiation, TLS to the
@@ -439,6 +491,11 @@ request the server refused before it processed it goes again on another
 connection, unless some of its reader's body is gone. `CONNECT`, a request
 with `Upgrade` and one sent whole to an HTTP proxy go in HTTP/1.1.
 
+`Options.http2_settings`, on both ends, sets a connection's windows and how
+many requests it carries at once. Its `ping` asks an end that has been silent
+whether it is there, and ends the connection with one that does not answer; a
+client asks too before a request goes on a connection silent for that long.
+
 Over TLS both ends offer `h2` first by ALPN: one task reads the session
 while the streams write it, which cloak's `tls.Session` allows.
 
@@ -467,7 +524,8 @@ space is a 404 too.
 picks a proxy for a URL from an environment the caller passes, by one of two
 sets of rules (`Proxy.Rules`), which differ in their variables, their default
 port and what `no_proxy` can name; uplink never reads the process
-environment itself. `Proxy.http2` asks an HTTP or HTTPS proxy for its tunnels
+environment itself. A hook of yours may name the proxy for each URL instead
+(`.proxy = .{ .chosen = &chooser }`). `Proxy.http2` asks an HTTP or HTTPS proxy for its tunnels
 over HTTP/2, one proxy connection each, and a proxy that does not speak it is
 refused.
 
@@ -477,8 +535,8 @@ refused.
   uplink's own (TLS is cloak's), and HTTP/3 belongs to a QUIC package of its
   own.
 - No middleware framework, sessions, templating or JSON binding: a handler
-  is a function, and the rest is a program's own. The reverse proxy sends
-  no request trailer, and takes no WebSocket over HTTP/2 or `CONNECT`.
+  is a function, and the rest is a program's own. The reverse proxy opens no
+  tunnel: a `CONNECT` that is no WebSocket's is a 501.
 - A file is sent through the response's writer, read and written with the
   activity timeout kept: no `sendfile`, which no `Io` bounds by a deadline yet.
 - A client offers no Brotli for certificates unless given a decoder of its

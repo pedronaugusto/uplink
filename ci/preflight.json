@@ -17,6 +17,16 @@
       "imports": [
         "uplink"
       ]
+    },
+    "zig build docs -- trial": {
+      "source": "examples/service.zig",
+      "region": "trial",
+      "imports": []
+    },
+    "zig build docs -- service": {
+      "source": "examples/service.zig",
+      "region": "service",
+      "imports": []
     }
   },
   "checks": ["check-wire-consumer"]

@@ -181,6 +181,14 @@ pub fn dev(b: *std.Build, tools: type) void {
     run_quickstart.expectStdOutEqual("hello zig\n");
     examples_step.dependOn(&run_quickstart.step);
     check_step.dependOn(&quickstart.step);
+    const service = b.addExecutable(.{
+        .name = "service",
+        .root_module = b.createModule(.{ .root_source_file = p.path("examples/service.zig"), .target = target, .optimize = optimize, .imports = &.{.{ .name = "uplink", .module = module }} }),
+    });
+    const run_service = b.addRunArtifact(service);
+    run_service.setCwd(p.path("."));
+    examples_step.dependOn(&run_service.step);
+    check_step.dependOn(&service.step);
 
     // Conformance: the protocols' own suites, driven by Zig programs that
     // run the peers installed on the machine and read their reports. By
