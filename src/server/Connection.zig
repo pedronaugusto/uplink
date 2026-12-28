@@ -52,6 +52,18 @@ pub fn serve(context: *Context, handler: *Handler, io: Io, endpoint: Endpoint) v
     }
 }
 
+/// Answer `bytes`, one request in HTTP/1.1 that came from `other`, as a
+/// connection that has just been accepted would, and no more. False when only
+/// the connection's end would tell that the answer was cut short.
+pub fn answerOnce(context: *Context, handler: *Handler, io: Io, other: *Socket.Offline, bytes: []u8) bool {
+    var c: Connection = .{ .socket = .initOffline(context, io, other, bytes), .handler = handler };
+    defer c.socket.closeOffline();
+    c.socket.startHead(io);
+    // Whether it may carry another request is nothing to a connection that ends here.
+    _ = c.serveOne();
+    return !c.socket.reset_on_close;
+}
+
 /// Whether the connection starts with HTTP/2's preface: the client knows
 /// the server speaks it.
 fn priorKnowledge(c: *Connection) bool {
@@ -179,7 +191,7 @@ fn serveOne(c: *Connection) bool {
         .headers = rh.headers,
         .host = target.authority orelse host_field orelse "",
         .remote = c.socket.remote(),
-        .secure = c.socket.secure,
+        .secure = c.socket.overTls(),
         .peer_certificate = c.socket.peerCertificate(),
         .socket = &c.socket,
         .body = .initStrict(c.socket.reader(), framing, head.bodyBuffer()),

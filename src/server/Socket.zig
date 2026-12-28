@@ -11,6 +11,7 @@ const aegis = @import("aegis");
 const Io = std.Io;
 const cloak = @import("cloak");
 const tls = @import("../tls.zig");
+const place = @import("../place.zig");
 const span = @import("../span.zig");
 const sync = @import("../sync.zig");
 const Timed = @import("../net/Timed.zig");
@@ -32,6 +33,8 @@ stream: stream_owner.Owned,
 entry: Context.Entry,
 /// Private: the socket's operations, each ended at its deadline.
 timed: Timed,
+/// Private: there is no socket, and this stands for its other end.
+offline: ?*Offline = null,
 input: SocketReader,
 output: SocketWriter,
 /// Private: TLS, when the server speaks it.
@@ -170,6 +173,34 @@ pub fn init(context: *Context, io: Io, endpoint: stream_owner.Endpoint) Socket {
     };
 }
 
+/// The other end of a connection that has no socket: a request in memory, and
+/// where its answer is written. Nothing on such a connection waits, so no
+/// timeout runs on it.
+pub const Offline = struct {
+    /// Takes every byte the connection sends.
+    sink: *Io.Writer,
+    /// What the connection says of its peer.
+    remote: ?Io.net.IpAddress = null,
+    secure: bool = false,
+    peer_certificate: ?[]const u8 = null,
+};
+
+/// A connection to `other`, which has sent `request`. The caller keeps both
+/// until `closeOffline`, which it calls in place of `close`.
+pub fn initOffline(context: *Context, io: Io, other: *Offline, request: []u8) Socket {
+    var c: Socket = .init(context, io, .ofSocket(.{ .socket = .{ .handle = place.noSocket(), .address = .{ .ip4 = .loopback(0) } } }));
+    c.offline = other;
+    c.input.interface = .fixed(request);
+    c.output.interface.vtable = &.{ .drain = SocketWriter.drainOffline };
+    return c;
+}
+
+/// Give back what a connection without a socket borrowed.
+pub fn closeOffline(c: *Socket) void {
+    const buffer = c.output.reclaim();
+    if (buffer.len != 0) c.context.buffers.release(c.io, buffer);
+}
+
 /// Start the wait for a head: until the head timeout from now.
 pub fn startHead(c: *Socket, io: Io) void {
     c.enter(.head);
@@ -245,16 +276,23 @@ pub fn startAnswer(c: *Socket) void {
 /// The peer's address, when the connection is over IP: none for a Unix
 /// socket or a named pipe.
 pub fn remote(c: *Socket) ?Io.net.IpAddress {
+    if (c.offline) |o| return o.remote;
     const stream = c.stream.borrow().socketStream() orelse return null;
     const address = stream.socket.address;
     return if (address == .ip4 or address == .ip6) address else null;
+}
+
+/// Whether the client's bytes come over TLS.
+pub fn overTls(c: *const Socket) bool {
+    return if (c.offline) |o| o.secure else c.secure;
 }
 
 /// Wait up to `timeout` for the peer to send something; the wait ends
 /// nothing when nothing comes.
 pub fn awaitReadable(c: *Socket, io: Io, timeout: Io.Timeout) Io.Cancelable!Timed.Readiness {
     c.adopt(io);
-    if (c.reader().bufferedLen() != 0) return .ready;
+    // Without a socket everything there is has come: the end is for the reader.
+    if (c.reader().bufferedLen() != 0 or c.offline != null) return .ready;
     return Timed.awaitReadable(io, c.stream.borrow().*, &c.input.interface, timeout);
 }
 
@@ -268,6 +306,7 @@ pub fn awaitReadable(c: *Socket, io: Io, timeout: Io.Timeout) Io.Cancelable!Time
 pub fn awaitEnd(c: *Socket, io: Io, timeout: Io.Timeout) Io.Cancelable!bool {
     if (c.failed() != .none) return true;
     const until = aegis.units.clampTimeout(timeout).toDeadline(io);
+    if (c.offline != null) return waitOut(io, until);
     const r = &c.input.interface;
     const stream = c.stream.borrow().socketStream() orelse return c.awaitPipeEnd(io, until);
     while (true) {
@@ -443,6 +482,7 @@ fn linger(c: *Socket) void {
 /// The client's leaf certificate, on a TLS connection that asked for and
 /// kept one; valid until the connection closes.
 pub fn peerCertificate(c: *const Socket) ?[]const u8 {
+    if (c.offline) |o| return o.peer_certificate;
     if (!c.secure) return null;
     return c.session.peerLeaf();
 }
@@ -783,6 +823,16 @@ const SocketWriter = struct {
         const n = stream_owner.Endpoint.writeCount(result) catch {
             c.note(.broken);
             return error.WriteFailed;
+        };
+        return w.consume(n);
+    }
+
+    fn drainOffline(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
+        const sw: *SocketWriter = @alignCast(@fieldParentPtr("interface", w)); // safe: this vtable is installed only on a SocketWriter's interface
+        const c: *Socket = @alignCast(@fieldParentPtr("output", sw)); // safe: a SocketWriter lives only in a Socket's `output`
+        const n = c.offline.?.sink.writeSplatHeader(w.buffered(), data, splat) catch |err| {
+            c.note(.broken);
+            return err;
         };
         return w.consume(n);
     }

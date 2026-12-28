@@ -12,6 +12,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `server.Trial.run` gives what a handler answers to a request without a socket, for a program's own tests: the server's reader and writer run in memory, so what would go wrong on the wire goes wrong there.
 - `Client.Options.headers` are sent with every request that does not name them itself. `Authorization` and `Cookie` are refused there, as they would go to every server.
 - `Client.Options.auth` (`Client.FixedAuth`) sends credentials to one origin from the first request on, and nowhere else: a redirect leaves them behind.
 - `server.Cors` says which pages of other origins may read a handler's answers, and answers a browser that asks before it sends. Any origin together with credentials is refused.

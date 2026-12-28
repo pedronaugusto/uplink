@@ -442,6 +442,15 @@ the lock, and say so where they are declared.
   is standard, so only its reader knows how it is coded. What a browser would
   drop without a word is an error where it is written.
 
+### A handler without a socket
+
+- **`Trial` runs the server, not a likeness of it.** A request in memory is
+  parsed, checked and answered by `Connection`'s own code over a `Socket` whose
+  reader is those bytes and whose writer is a buffer. A stand-in for `Request`
+  and `Response` would be a second reading of HTTP that agrees with the first
+  until it does not. The socket's two adapters have a table of functions
+  already, so a connection that has a socket pays nothing for this.
+
 ### Pages of other origins
 
 - **CORS and the check against cross-site requests are two handlers**

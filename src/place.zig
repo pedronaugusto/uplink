@@ -29,6 +29,15 @@ pub fn one(comptime T: type, bytes: anytype, offset: usize) *T {
     return &many(T, bytes, offset, 1)[0];
 }
 
+/// A handle that names no socket: every bit set, which is -1 on POSIX and
+/// `INVALID_HANDLE_VALUE` on Windows.
+pub fn noSocket() std.Io.net.Socket.Handle {
+    const Handle = std.Io.net.Socket.Handle;
+    var bits: [@sizeOf(Handle)]u8 align(@alignOf(Handle)) = @splat(0xff);
+    const bytes: []align(@alignOf(Handle)) u8 = &bits;
+    return one(Handle, bytes, 0).*;
+}
+
 /// HTTP/2's decoded `fields` kept in `buffer`, a pooled buffer declared
 /// aligned for a field: their strings first, then the fields, as
 /// `message.Layout` lays them out; null when the buffer is too small.

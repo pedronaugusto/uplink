@@ -7,6 +7,8 @@ pub const Server = @import("server/Server.zig");
 pub const Handler = @import("server/Handler.zig");
 /// A request as the server received it.
 pub const Request = @import("server/Request.zig");
+/// What a handler answers to a request, without a socket: for its tests.
+pub const Trial = @import("server/Trial.zig");
 /// The answer to a request.
 pub const Response = @import("server/Response.zig");
 /// Routes requests to handlers by pattern, as Go 1.22's `ServeMux`.
@@ -35,6 +37,8 @@ test {
     _ = Response;
     _ = Router;
     _ = Pattern;
+    _ = Trial;
+    _ = @import("server/trial_test.zig");
     _ = Content;
     _ = Cors;
     _ = CrossSite;
