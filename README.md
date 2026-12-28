@@ -431,6 +431,13 @@ with `Upgrade` and one sent whole to an HTTP proxy go in HTTP/1.1.
 Over TLS both ends offer `h2` first by ALPN: one task reads the session
 while the streams write it, which cloak's `tls.Session` allows.
 
+**Browsers.** `server.Cors` and `server.CrossSite` are handlers around yours:
+the first says which pages of other origins may read its answers, and answers
+the browser that asks first; the second refuses a request that changes
+something, or opens a WebSocket, when a page of another site had it sent.
+`response.setCookie` sets a cookie with the safe attributes unless told
+otherwise, and `request.basic` reads a name and password.
+
 **Files.** `server.Files` serves a directory: `Content-Type` by extension,
 `Last-Modified` and a strong `ETag`, the conditional requests of RFC 9110 in
 their order, one byte range or several as `multipart/byteranges` (a request

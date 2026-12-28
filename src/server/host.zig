@@ -31,7 +31,7 @@ pub fn ofStream(authority: ?[]const u8, scheme: ?[]const u8, fields: []const Fie
 
 /// Whether two valid hosts are one: names compare without their case, and
 /// a port left out or empty is the scheme's own.
-fn same(a: []const u8, b: []const u8, scheme: ?[]const u8) bool {
+pub fn same(a: []const u8, b: []const u8, scheme: ?[]const u8) bool {
     const own = if (std.ascii.eqlIgnoreCase(scheme orelse "", "https")) "443" else "80";
     const host_a, const port_a = split(a) orelse return false;
     const host_b, const port_b = split(b) orelse return false;

@@ -20,6 +20,10 @@ pub const Captures = @import("server/routes.zig").Captures;
 /// Bytes from memory, a file or a source of the caller's own, with
 /// conditional and range requests.
 pub const Content = @import("server/Content.zig");
+/// Which pages of other origins may read a handler's answers (CORS).
+pub const Cors = @import("server/Cors.zig");
+/// Refuses what pages of other sites have a browser send to change something.
+pub const CrossSite = @import("server/CrossSite.zig");
 /// Files from a directory, with conditional and range requests.
 pub const Files = @import("server/Files.zig");
 /// A route pattern and how two of them relate.
@@ -32,6 +36,9 @@ test {
     _ = Router;
     _ = Pattern;
     _ = Content;
+    _ = Cors;
+    _ = CrossSite;
+    _ = @import("server/origin.zig");
     _ = Files;
     _ = @import("server/routes.zig");
     _ = @import("server/routes_test.zig");

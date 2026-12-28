@@ -1771,6 +1771,138 @@ test "a handler reads a request's Basic credentials, or that it has none" {
     }.inSim, .{});
 }
 
+/// Answers `GET / HTTP/1.1` and the like with what `handler` says, on one server for each call.
+fn answerOf(gpa: std.mem.Allocator, handler: *Server.Handler, line: []const u8, head: []const u8) ![]u8 {
+    const running = try Running.start(gpa, .{}, handler);
+    defer running.stop();
+    const request = try std.mem.concat(gpa, u8, &.{ line, "\r\nHost: api.example\r\n", head, "Connection: close\r\n\r\n" });
+    defer gpa.free(request);
+    return running.raw(gpa, request);
+}
+
+/// The `Access-Control-` and `Vary` lines of `answer`, in order.
+fn corsOf(gpa: std.mem.Allocator, answer: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var lines = std.mem.splitSequence(u8, answer[0..std.mem.find(u8, answer, "\r\n\r\n").?], "\r\n");
+    while (lines.next()) |line| if (std.mem.startsWith(u8, line, "Access-Control-") or std.mem.startsWith(u8, line, "Vary")) {
+        try out.appendSlice(gpa, line);
+        try out.append(gpa, '\n');
+    };
+    return out.toOwnedSlice(gpa);
+}
+
+/// Lets the pages of one origin's neighbours read.
+const Neighbours = struct {
+    judge: server_ns.Cors.Judge = .{ .allowsFn = allows },
+    asked: usize = 0,
+
+    fn allows(j: *server_ns.Cors.Judge, _: Io, _: *const Request, from: []const u8) bool {
+        const n: *Neighbours = @fieldParentPtr("judge", j);
+        n.asked += 1;
+        return std.mem.endsWith(u8, from, ".example.com");
+    }
+};
+
+test "a page of an origin that may is told so, any other is told nothing, and what a browser asks first stays here" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const Cors = server_ns.Cors;
+            var neighbours: Neighbours = .{};
+            const app: Cors.Options = .{
+                .origins = .{ .list = &.{"https://app.example"} },
+                .methods = &.{ "GET", "PUT" },
+                .request_headers = .{ .list = &.{"X-Api"} },
+                .response_headers = &.{"ETag"},
+                .credentials = true,
+                .max_age = .literal("10m"),
+            };
+            const from_app = "Origin: https://app.example\r\n";
+            const asks = "Access-Control-Request-Method: PUT\r\nAccess-Control-Request-Headers: authorization, x-api, b@d\r\n";
+            const vary_all = "Vary: Access-Control-Request-Method, Access-Control-Request-Headers\n";
+            const Case = struct { Cors.Options, []const u8, []const u8, []const u8, []const u8 };
+            for ([_]Case{
+                .{ app, "GET", from_app, "200", "Vary: Origin\nAccess-Control-Allow-Origin: https://app.example\nAccess-Control-Allow-Credentials: true\nAccess-Control-Expose-Headers: ETag\n" },
+                .{ app, "GET", "", "200", "Vary: Origin\n" },
+                .{ app, "GET", "Origin: https://app.example.evil.example\r\n", "200", "Vary: Origin\n" },
+                .{ app, "GET", "Origin: null\r\n", "200", "Vary: Origin\n" },
+                .{ app, "OPTIONS", from_app ++ asks, "204", "Vary: Origin\nAccess-Control-Allow-Origin: https://app.example\nAccess-Control-Allow-Credentials: true\n" ++ vary_all ++
+                    "Access-Control-Allow-Methods: GET\nAccess-Control-Allow-Methods: PUT\nAccess-Control-Allow-Headers: X-Api\nAccess-Control-Max-Age: 600\n" },
+                .{ app, "OPTIONS", "Origin: https://other.example\r\n" ++ asks, "204", "Vary: Origin\n" ++ vary_all },
+                // An `OPTIONS` that asks nothing of this kind is the handler's.
+                .{ app, "OPTIONS", from_app, "200", "Vary: Origin\nAccess-Control-Allow-Origin: https://app.example\nAccess-Control-Allow-Credentials: true\nAccess-Control-Expose-Headers: ETag\n" },
+                .{ .{ .origins = .any }, "GET", from_app, "200", "Access-Control-Allow-Origin: *\n" },
+                .{ .{ .origins = .any, .request_headers = .any, .methods = &.{} }, "OPTIONS", from_app ++ asks, "204", "Access-Control-Allow-Origin: *\n" ++ vary_all ++
+                    "Access-Control-Allow-Headers: authorization\nAccess-Control-Allow-Headers: x-api\n" },
+                .{ .{ .origins = .{ .judge = &neighbours.judge } }, "GET", "Origin: https://a.example.com\r\n", "200", "Vary: Origin\nAccess-Control-Allow-Origin: https://a.example.com\n" },
+                .{ .{ .origins = .{ .judge = &neighbours.judge } }, "GET", "Origin: null\r\n", "200", "Vary: Origin\n" },
+            }, 0..) |case, i| {
+                errdefer std.debug.print("case {d}\n", .{i});
+                var cors: Cors = try .init(.of(hello), case[0]);
+                var line_buf: [32]u8 = undefined;
+                const got = try answerOf(gpa, cors.handler(), try std.mem.print(&line_buf, "{s} / HTTP/1.1", .{case[1]}), case[2]);
+                defer gpa.free(got);
+                try testing.expectEqualStrings(case[3], got["HTTP/1.1 ".len..][0..3]);
+                const said = try corsOf(gpa, got);
+                defer gpa.free(said);
+                try testing.expectEqualStrings(case[4], said);
+                try testing.expectEqualStrings(if (std.mem.eql(u8, case[3], "200")) "hello" else "", bodyOf(got));
+            }
+            try expect.equal(@as(usize, 1), neighbours.asked);
+        }
+    }.inSim, .{});
+}
+
+test "what CORS cannot mean is refused as it is made" {
+    const Cors = server_ns.Cors;
+    const next: *Server.Handler = .of(hello);
+    try expect.failure(error.CredentialsForAnyOrigin, Cors.init(next, .{ .origins = .any, .credentials = true }));
+    for ([_][]const u8{ "https://app.example/", "*", "null", "app.example", "https://*.example/" }) |none| {
+        try expect.failure(error.InvalidOrigin, Cors.init(next, .{ .origins = .{ .list = &.{none} } }));
+        try expect.failure(error.InvalidOrigin, server_ns.CrossSite.init(next, .{ .trusted = &.{none} }));
+    }
+    try expect.failure(error.InvalidName, Cors.init(next, .{ .origins = .any, .methods = &.{"GET, PUT"} }));
+    try expect.failure(error.InvalidName, Cors.init(next, .{ .origins = .any, .request_headers = .{ .list = &.{"X\r\nY"} } }));
+    try expect.failure(error.InvalidName, Cors.init(next, .{ .origins = .any, .response_headers = &.{""} }));
+}
+
+test "a request that changes something is refused from a page of another site, and let through from anywhere else" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            var guard: server_ns.CrossSite = try .init(.of(hello), .{ .trusted = &.{"https://app.example"} });
+            const post = "POST / HTTP/1.1";
+            const ws = "Upgrade: websocket\r\n";
+            for ([_]struct { []const u8, []const u8, bool }{
+                .{ post, "", true },
+                .{ post, "Sec-Fetch-Site: same-origin\r\n", true },
+                .{ post, "Sec-Fetch-Site: none\r\n", true },
+                .{ post, "Sec-Fetch-Site: cross-site\r\n", false },
+                .{ post, "Sec-Fetch-Site: same-site\r\n", false },
+                // The browser's word goes before a comparison of names.
+                .{ post, "Sec-Fetch-Site: cross-site\r\nOrigin: http://api.example\r\n", false },
+                .{ post, "Sec-Fetch-Site: cross-site\r\nOrigin: https://app.example\r\n", true },
+                .{ post, "Origin: https://api.example\r\n", true },
+                .{ post, "Origin: https://api.example:8443\r\n", false },
+                .{ post, "Origin: https://evil.example\r\n", false },
+                .{ post, "Origin: null\r\n", false },
+                .{ "DELETE / HTTP/1.1", "Origin: https://evil.example\r\n", false },
+                .{ "GET / HTTP/1.1", "Sec-Fetch-Site: cross-site\r\n", true },
+                .{ "OPTIONS / HTTP/1.1", "Origin: https://evil.example\r\n", true },
+                .{ "GET / HTTP/1.1", ws ++ "Origin: https://evil.example\r\n", false },
+                .{ "GET / HTTP/1.1", ws ++ "Origin: https://api.example\r\n", true },
+                .{ "GET / HTTP/1.1", ws, true },
+            }, 0..) |case, i| {
+                errdefer std.debug.print("case {d}\n", .{i});
+                const got = try answerOf(gpa, guard.handler(), case[0], case[1]);
+                defer gpa.free(got);
+                try testing.expectEqualStrings(if (case[2]) "200" else "403", got["HTTP/1.1 ".len..][0..3]);
+            }
+        }
+    }.inSim, .{});
+}
+
 /// A page of a hundred bytes: in memory, or read a few at a time from a hook.
 const Page = struct {
     const text = repeat("0123456789", 10);

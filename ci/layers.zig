@@ -145,6 +145,9 @@ pub const layers: []const gantry.rules.Layer = &.{
     .{ .name = "server hosts", .patterns = &.{
         "src/server/host.zig",
     } },
+    .{ .name = "server origins", .patterns = &.{
+        "src/server/origin.zig",
+    } },
     .{ .name = "server patterns", .patterns = &.{
         "src/server/Pattern.zig",
     } },
@@ -180,6 +183,10 @@ pub const layers: []const gantry.rules.Layer = &.{
     } },
     .{ .name = "server routing", .patterns = &.{
         "src/server/Router.zig",
+    } },
+    .{ .name = "server guards", .patterns = &.{
+        "src/server/Cors.zig",
+        "src/server/CrossSite.zig",
     } },
     .{ .name = "server comptime routing", .patterns = &.{
         "src/server/routes.zig",

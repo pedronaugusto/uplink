@@ -442,6 +442,19 @@ the lock, and say so where they are declared.
   is standard, so only its reader knows how it is coded. What a browser would
   drop without a word is an error where it is written.
 
+### Pages of other origins
+
+- **CORS and the check against cross-site requests are two handlers**
+  (`server/Cors.zig`, `server/CrossSite.zig`), as they do opposite things: one
+  lets a page read what browsers keep from it, the other refuses what a page
+  sends. Each wraps the handler it is for, so a route that needs neither pays
+  nothing. An allowed origin is compared whole, as a browser writes it, and one
+  no browser would send is an error where the handler is made: `https://a/` in
+  a list would never match, and nobody would be told.
+- **No token against cross-site requests.** A browser says where a request
+  comes from, so nothing is put in forms and no state is kept. A WebSocket is
+  opened by a `GET` that no browser holds back, so it is checked as a `POST`.
+
 ### Content and files
 
 - **Conditions and ranges are written once** (`server/Content.zig`): a source of
