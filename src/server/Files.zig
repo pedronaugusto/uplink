@@ -92,10 +92,22 @@ pub fn serve(f: *const Files, io: Io, request: *Request, response: *Response) an
 /// fewer (an encrypted directory of Linux's eCryptfs 143), and this is under what each of those takes.
 const plain_segment = 128;
 
-/// What `relative` names in `dir`. A segment, or one of a link's target, can be longer than the file system's names may
-/// be: `access` has an error for that on every system and std's stat has not, so a name with a long segment is asked of
-/// `access` first, and in a Debug build every name is.
+/// The most UTF-16 units a path of Windows' has.
+const longest_windows_path = 32_767;
+
+/// What `relative` names in `dir`: the one way a name a client sent reaches the file system.
+///
+/// On POSIX a segment, or one of a link's target, can be longer than the file system's names may be: `access` has an
+/// error for that and std's stat has not, so a name with a long segment is asked of `access` first, and in a Debug build
+/// every name is. On Windows it is the other way about: the stat has an error for a name that is too long or holds a
+/// character no name may, and `access` has none. There std also takes no path longer than the system's longest, and a
+/// request may hold one.
 fn look(io: Io, dir: Io.Dir, relative: []const u8) (Io.Dir.AccessError || Io.Dir.StatFileError)!Io.File.Stat {
+    if (builtin.target.os.tag == .windows) {
+        // A path takes no more units than it has bytes.
+        if (relative.len > longest_windows_path) return error.NameTooLong;
+        return dir.statFile(io, relative, .{});
+    }
     if (builtin.optimize == .debug or longest(relative) > plain_segment) try dir.access(io, relative, .{});
     return dir.statFile(io, relative, .{});
 }

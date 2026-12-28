@@ -1795,7 +1795,7 @@ test "a file request whose task is canceled at its stat ends with no answer, not
     }.inSim, .{});
 }
 
-test "a file asked for by a name longer than any is a 404, and the name never reaches a stat" {
+test "a file asked for by a name longer than any is a 404, and on POSIX the name never reaches a stat" {
     try test_io.simulated(struct {
         fn inSim() !void {
             const gpa = testing.allocator;
@@ -1805,11 +1805,12 @@ test "a file asked for by a name longer than any is a 404, and the name never re
             defer dir.close(base);
             const long: [200]u8 = @splat('n');
             try dir.writeFile(base, .{ .sub_path = &long, .data = "text" });
-            // A stat would end the request unanswered.
-            const plan = [_]@import("shakedown").IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .dirStatFile, .n = 1 } }, .fault = .cancel }};
+            // A stat would end the request unanswered, where it is not what is asked first.
+            const all = [_]@import("shakedown").IoPlan.Entry{.{ .at = .{ .nth = .{ .call = .dirStatFile, .n = 1 } }, .fault = .cancel }};
+            const plan: []const @import("shakedown").IoPlan.Entry = if (@import("builtin").target.os.tag == .windows) &.{} else &all;
             const past: [256]u8 = @splat('n');
             for ([_][]const u8{ &past, "sub/" ++ &past, &past ++ "/a.txt", &past ++ "/" }) |name| {
-                const fio = try @import("shakedown").FaultIo.init(gpa, base, .{ .plan = &plan });
+                const fio = try @import("shakedown").FaultIo.init(gpa, base, .{ .plan = plan });
                 defer fio.deinit();
                 const answer = try asked(gpa, base, fio.io(), dir, name);
                 defer gpa.free(answer);
@@ -1818,7 +1819,7 @@ test "a file asked for by a name longer than any is a 404, and the name never re
             // A link that leads to such a name is one that leads nowhere.
             try dir.symLink(base, &past, "link", .{});
             if (@import("builtin").optimize == .debug) {
-                const fio = try @import("shakedown").FaultIo.init(gpa, base, .{ .plan = &plan });
+                const fio = try @import("shakedown").FaultIo.init(gpa, base, .{ .plan = plan });
                 defer fio.deinit();
                 const answer = try asked(gpa, base, fio.io(), dir, "link");
                 defer gpa.free(answer);
@@ -1848,6 +1849,45 @@ test "a file asked for by a name longer than any is a 404, and the name never re
             return r.raw(gpa, request);
         }
     }.inSim, .{});
+}
+
+test "a name this system has for no file is a 404 from the system's own disk, over HTTP/1.1 and HTTP/2" {
+    const gpa = testing.allocator;
+    const io = test_io.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "text" });
+    var files: server_ns.Files = .init(tmp.dir, .{});
+    const long: [300]u8 = @splat('n');
+    // Longer than any path of Windows', which is 32,767 units.
+    const longest: [40_000]u8 = @splat('n');
+    const cases = [_]struct { []const u8, std.http.Status }{
+        .{ &long, .not_found },
+        .{ "a%3Fb", .not_found },
+        .{ "a%22b", .not_found },
+        .{ "a%3Fb/c.txt", .not_found },
+        .{ "a%3Fb/", .not_found },
+        .{ &longest, .not_found },
+        .{ "a.txt", .ok },
+    };
+    // HTTP/2 takes a head of 64 KiB whatever `max_head` is.
+    for ([_]Server.Options{ .{ .limits = .{ .max_head = .literal("64KiB"), .max_fields = 100 } }, .{ .h2c = .only } }, [_]Client.Options{ .{ .http2 = .off }, .{ .http2 = .prior_knowledge } }) |options, client_options| {
+        const running = try Running.start(gpa, options, files.handler());
+        defer running.stop();
+        var client: Client = .init(gpa, client_options);
+        defer client.deinit(io);
+        for (cases) |case| {
+            const name, const status = case;
+            errdefer std.debug.print("{s}, {t}\n", .{ name[0..@min(name.len, 40)], client_options.http2 });
+            const url = try gpa.print("http://127.0.0.1:{d}/{s}", .{ running.port, name });
+            defer gpa.free(url);
+            var response = try client.send(io, .{ .url = url });
+            defer response.deinit(io);
+            try expect.equal(status, response.status);
+            const body = try response.collect(gpa, io, .limited(1 << 20));
+            defer gpa.free(body);
+        }
+    }
 }
 
 test "a handler takes the connection over after a 101, and speaks its own protocol" {

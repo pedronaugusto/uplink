@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.15.1] - 2026-12-28
+
+### Fixed
+
+- `server.Files` on Windows answers 404 for a name longer than 255 units, for one with a character no name there has (`a%3Fb`), and for a path longer than any that system has, 32,767 units, over HTTP/1.1 and HTTP/2.
+
 ## [0.15.0] - 2026-12-28
 
 ### Breaking
