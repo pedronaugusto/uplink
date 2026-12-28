@@ -5581,3 +5581,111 @@ test "an HTTP/2 request is routed by its host field when it has no authority, an
         }
     }.inSim, .{});
 }
+
+/// Says who asked, and whether over TLS.
+fn asker(io: Io, request: *Request, response: *Response) anyerror!void {
+    const w = try response.writer(io);
+    if (request.remote) |r| try w.print("{f}", .{r}) else try w.writeAll("none");
+    try w.print(" {}", .{request.secure});
+    try response.end(io);
+}
+
+/// Keeps why connections were refused for their PROXY header.
+const Unproxied = struct {
+    observer: Server.Observer = .{ .eventFn = hear },
+    names: [64]u8 = undefined,
+    len: usize = 0,
+
+    fn hear(o: *Server.Observer, event: Server.Observer.Event) void {
+        const r: *Unproxied = @fieldParentPtr("observer", o);
+        if (event == .proxy_refused) r.len += (std.mem.print(r.names[r.len..], "{s}|", .{event.proxy_refused.error_name}) catch unreachable).len; // unreachable: each test refuses one
+    }
+};
+
+test "the PROXY protocol says who asked, from the balancers named and from no one else" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const request = "GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n";
+            const v2 = "\r\n\r\n\x00\r\nQUIT\n" ++ "\x21\x11\x00\x11" ++ "\xc0\x00\x02\x01" ++ "\xc6\x33\x64\x01" ++ "\xdc\x04" ++ "\x01\xbb" ++ "\x04\x00\x02ab";
+            const Case = struct { sent: []const u8, said: ?[]const u8, refused: []const u8 = "", from: []const u8 = "127.0.0.0/8" };
+            for ([_]Case{
+                .{ .sent = "PROXY TCP4 192.0.2.1 198.51.100.1 56324 443\r\n" ++ request, .said = "192.0.2.1:56324 false" },
+                .{ .sent = "PROXY TCP6 2001:db8::1 2001:db8::2 56324 443\r\n" ++ request, .said = "[2001:db8::1]:56324 false" },
+                .{ .sent = v2 ++ request, .said = "192.0.2.1:56324 false" },
+                .{ .sent = "PROXY UNKNOWN\r\n" ++ request, .said = "127.0.0.1:" },
+                .{ .sent = request, .said = null, .refused = "InvalidProxyHeader|" },
+                .{ .sent = "PROXY TCP4 192.0.2.1", .said = null, .refused = "TimedOut|" },
+                .{ .sent = "PROXY TCP4 192.0.2.1 198.51.100.1 56324 443\r\n" ++ request, .said = null, .refused = "NotTrusted|", .from = "10.0.0.0/8" },
+            }, 0..) |case, i| {
+                errdefer std.debug.print("case: {d}\n", .{i});
+                var refusals: Unproxied = .{};
+                const running = try Running.start(gpa, .{ .observer = &refusals.observer, .proxy_protocol = .{ .ranges = &.{try .parse(case.from)} } }, .of(asker));
+                defer running.stop();
+                const got = try running.raw(gpa, case.sent);
+                defer gpa.free(got);
+                if (case.said) |said| {
+                    try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 200 OK\r\n"));
+                    const body = got[std.mem.find(u8, got, "\r\n\r\n").? + 4 ..];
+                    try testing.expect(std.mem.startsWith(u8, body, said));
+                } else try expect.equal(@as(usize, 0), got.len);
+                try testing.expectEqualStrings(case.refused, refusals.names[0..refusals.len]);
+            }
+        }
+    }.inSim, .{});
+}
+
+/// One connection carried on to `port` as a balancer does: `header`, then
+/// each side's bytes.
+fn balance(io: Io, listener: *Io.net.Server, port: u16, header: []const u8) anyerror!void {
+    const in = try listener.accept(io);
+    defer in.close(io);
+    const out = try (try Io.net.IpAddress.parse("127.0.0.1", port)).connect(io, .{ .mode = .stream });
+    defer out.close(io);
+    var up = try io.concurrent(carry, .{ io, in, out, header });
+    // Its end is the client's, which is no failure here.
+    defer up.cancel(io) catch {};
+    carry(io, out, in, "") catch {};
+}
+
+fn carry(io: Io, from: Io.net.Stream, to: Io.net.Stream, first: []const u8) anyerror!void {
+    var in: [1024]u8 = undefined;
+    var out: [1024]u8 = undefined;
+    var r = from.reader(io, &in);
+    var w = to.writer(io, &out);
+    try w.interface.writeAll(first);
+    while (true) {
+        try w.interface.flush();
+        _ = try r.interface.stream(&w.interface, .limited(out.len));
+    }
+}
+
+test "the PROXY protocol's header comes before TLS, and HTTP/2 hears who asked too" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            var pki: Pki = undefined;
+            try pki.init();
+            defer pki.deinit();
+            const running = try Running.start(gpa, .{ .tls = .{ .credentials = .{ .fixed = &pki.credentials } }, .proxy_protocol = .{ .ranges = &.{.of("127.0.0.1")} } }, .of(asker));
+            defer running.stop();
+            for ([_]Client.Http2{ .off, .negotiate }) |http2| {
+                var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
+                defer listener.deinit(io);
+                var balancer = try io.concurrent(balance, .{ io, &listener, running.port, "PROXY TCP4 192.0.2.1 198.51.100.1 56324 443\r\n" });
+                // Its end is the client's, which is no failure here.
+                defer balancer.cancel(io) catch {};
+                var client: Client = .init(gpa, .{ .http2 = http2, .tls = .{ .trust = pki.trust } });
+                defer client.deinit(io);
+                var buf: [64]u8 = undefined;
+                var response = try client.send(io, .{ .url = try std.mem.print(&buf, "https://127.0.0.1:{d}/", .{listener.socket.address.getPort()}) });
+                defer response.deinit(io);
+                try expect.equal(@as(@TypeOf(response.version), if (http2 == .off) .http1_1 else .h2), response.version);
+                const body = try response.collect(gpa, io, .limited(64));
+                defer gpa.free(body);
+                try testing.expectEqualStrings("192.0.2.1:56324 true", body);
+            }
+        }
+    }.inSim, .{});
+}

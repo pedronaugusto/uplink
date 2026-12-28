@@ -11,6 +11,7 @@ pub const layers: []const gantry.rules.Layer = &.{
         "src/wire/sse.zig",
         "src/wire/range.zig",
         "src/wire/netrc.zig",
+        "src/wire/proxy.zig",
         "src/wire/dns.zig",
         "src/wire/ws.zig",
         "src/wire/hpack/huffman_codes.zig",

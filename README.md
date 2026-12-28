@@ -389,6 +389,11 @@ extended `CONNECT` (RFC 8441), a stream of a shared connection carrying its
 frames: the client asks so when it speaks HTTP/2 and the server's settings
 allow it, and by HTTP/1.1's `Upgrade` otherwise.
 
+**Behind a balancer.** `Server.Options.proxy_protocol` names the load
+balancers that begin each connection with the PROXY protocol, version 1 or 2,
+and `Request.remote` is then who they connect for. A connection from anywhere
+else is closed.
+
 **Reverse proxy.** `ReverseProxy` is a server handler that sends each
 request on to an upstream through a `Client` and answers with what came
 back, as Go's `httputil.ReverseProxy` does. A connection's own fields stay

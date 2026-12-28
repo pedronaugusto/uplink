@@ -14,11 +14,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `ReverseProxy` passes on what a request's `Forwarded` and `X-Forwarded-` fields say only when it came from one of `ReverseProxy.Options.trusted`, and drops them from anyone else. Migration: name the proxies in front of this one, `.trusted = .{ .ranges = &.{.of("10.0.0.0/8")} }`.
 - `ReverseProxy` tells the upstream who asked in `X-Forwarded-For`, `X-Forwarded-Host` and `X-Forwarded-Proto` too. Migration: `.forwarded = .standard` sends `Forwarded` alone.
 - A `ReverseProxy.Rewrite` does not see the `Connection`, `Upgrade` and `Sec-WebSocket-Key` of a request that switches protocols, which are written after it, and `ReverseProxy.Error` has `AnsweredHookFailed` and `FailedHookFailed`. Migration: a `switch` that names each error of `ReverseProxy.forward` needs a case for both.
+- `Server.Observer.Event` (`server.Server.Observer.Event`) has `proxy_refused`. Migration: a `switch` that names each event needs a case for it.
 
 ### Added
 
 - `ReverseProxy` sends a request's trailer and a WebSocket's extended `CONNECT` on, the WebSocket as an `Upgrade` to an upstream that speaks HTTP/1.1 and the other way round, and passes 1xx answers back. `ReverseProxy.Options.answered` (`Answered`, `Answer`) changes an answer's status and fields before they go back; `ReverseProxy.Options.failed` (`Failed`, `Failure`) answers for an upstream that could not.
 - `ReverseProxy.Options.forwarded` (`Forwarded`) says which fields tell the upstream who asked: `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host` and `X-Forwarded-Proto`, both kinds by default.
+- `Server.Options.proxy_protocol` reads the PROXY protocol, version 1 or 2, from the load balancers it names, so that `Request.remote` is who they connect for; `wire.proxy` reads its header.
 - `net.Networks`, addresses and ranges whose word is believed (`net.Networks.Range`).
 - `server.Response.interim` sends a 1xx answer before the response, `103 Early Hints` for one, and `client.Request.interim` hears those a server sends (`client.Request.Interim`), by HTTP/1.1 and HTTP/2.
 - `client.Request.trailers` are sent after a request's body, by HTTP/1.1 and HTTP/2: fields known by name before it (`Trailers.fields`), their values read when it has gone, or asked for then (`Trailers.after`). `wire.h1.ChunkedWriter.endWith` writes them after a chunked body.

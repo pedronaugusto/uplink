@@ -575,6 +575,22 @@ the lock, and say so where they are declared.
   no deadline bounds; a file is read and written through the response's
   writer with the activity timeout kept, until reactor's deadlines cover it.
 
+### Who connects, behind a balancer
+
+- **The PROXY protocol is on or off for a whole listener.**
+  `Options.proxy_protocol` names the balancers, and then every connection
+  begins with a header: one that does not, or that comes from elsewhere, is
+  closed. A server that took both kinds would let a stranger write its own
+  address. The header is read before TLS, on the time a request's head has,
+  and `Request.remote` is what it says.
+- **What it does not say is the connection's own.** A balancer's own check
+  (`LOCAL`) and a family with no address keep the balancer's address, as the
+  protocol has it. What a version 2 header holds past the addresses is
+  skipped, whatever its length, and none of it is kept.
+- **Whom to believe is one type**, `net.Networks`, here and in
+  `ReverseProxy`: ranges, with an address that has bits past its range
+  refused, and IPv4 told from IPv6 however it is written.
+
 ### Routing
 
 - **Go 1.22's semantics, one implementation.** `Pattern` parses a pattern

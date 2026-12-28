@@ -13,6 +13,7 @@ const cloak = @import("cloak");
 const wire = @import("uplink.wire");
 const h1 = wire.h1;
 const tls = @import("../tls.zig");
+const Networks = @import("../net/Networks.zig");
 const span = @import("../span.zig");
 const Body = @import("../transport/Body.zig");
 const BufferPool = @import("../transport/BufferPool.zig");
@@ -75,6 +76,12 @@ pub const Options = struct {
     max_connections: ?u32 = null,
     /// TLS on every connection; null serves plain HTTP.
     tls: ?tls.ServerOptions = null,
+    /// The load balancers that begin each connection with the PROXY protocol,
+    /// version 1 or 2: `Request.remote` is then who they connect for. A
+    /// connection from there that does not begin so is closed, and so is one
+    /// from anywhere else: no request could say which it was. Read before
+    /// TLS, within `Timeouts.head`. Null reads none.
+    proxy_protocol: ?Networks = null,
     /// HTTP/2 to a client that asks for it by ALPN, over TLS.
     http2: bool = true,
     /// HTTP/2 over plain TCP, by prior knowledge (RFC 9113 §3.3), and beside
@@ -198,6 +205,10 @@ pub const Observer = struct {
         failed: struct { method: []const u8, path: []const u8, error_name: []const u8, head_sent: bool },
         /// A connection waited past a timeout and was closed.
         timed_out: struct { phase: Timeout },
+        /// A connection was closed for what `Options.proxy_protocol` asks:
+        /// `NotTrusted` for one from elsewhere, `InvalidProxyHeader` for one
+        /// that began otherwise, or why its header could not be read.
+        proxy_refused: struct { remote: ?Io.net.IpAddress, error_name: []const u8 },
         /// A TLS handshake failed.
         handshake_failed: struct { error_name: []const u8 },
         /// An accepted socket refused an option it was given, a field of

@@ -16,6 +16,8 @@ pub const auth = @import("wire/auth.zig");
 pub const sigv4 = @import("wire/sigv4.zig");
 /// SOCKS4, 4a, 5 and 5h CONNECT negotiation.
 pub const socks = @import("wire/socks.zig");
+/// The PROXY protocol's header, read: who a load balancer connects for.
+pub const proxy = @import("wire/proxy.zig");
 /// The parts of an `http` or `https` URL a request is made from, and
 /// references resolved against one.
 pub const url = @import("wire/url.zig");
@@ -57,6 +59,7 @@ test {
     _ = auth;
     _ = sigv4;
     _ = socks;
+    _ = proxy;
     _ = Method;
     _ = url;
     _ = date;

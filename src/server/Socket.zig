@@ -10,11 +10,13 @@ const std = @import("std");
 const aegis = @import("aegis");
 const Io = std.Io;
 const cloak = @import("cloak");
+const wire = @import("uplink.wire");
 const tls = @import("../tls.zig");
 const place = @import("../place.zig");
 const span = @import("../span.zig");
 const sync = @import("../sync.zig");
 const Timed = @import("../net/Timed.zig");
+const Networks = @import("../net/Networks.zig");
 const stream_owner = @import("../net/stream.zig");
 const reactor = @import("reactor");
 const Context = @import("Context.zig");
@@ -69,6 +71,9 @@ patience: ?Io.Timestamp = null,
 impatient: bool = false,
 /// The handler took the connection over.
 hijacked: bool = false,
+/// Who the balancer connects for, by the PROXY protocol; null when the
+/// connection is the client's own.
+source: ?Io.net.IpAddress = null,
 /// The final head of the request being answered went out, on HTTP/1.1.
 responded: bool = false,
 /// Private: `close` ends the connection with a reset (`resetOnClose`).
@@ -279,10 +284,11 @@ pub fn startAnswer(c: *Socket) void {
     c.responded = false;
 }
 
-/// The peer's address, when the connection is over IP: none for a Unix
-/// socket or a named pipe.
+/// The client's address: the one the PROXY protocol gave, else the peer's,
+/// when the connection is over IP: none for a Unix socket or a named pipe.
 pub fn remote(c: *Socket) ?Io.net.IpAddress {
     if (c.offline) |o| return o.remote;
+    if (c.source) |s| return s;
     const stream = c.stream.borrow().socketStream() orelse return null;
     const address = stream.socket.address;
     return if (address == .ip4 or address == .ip6) address else null;
@@ -492,6 +498,38 @@ pub fn peerCertificate(c: *const Socket) ?[]const u8 {
     if (c.offline) |o| return o.peer_certificate;
     if (!c.secure) return null;
     return c.session.peerLeaf();
+}
+
+/// Read the PROXY protocol's header, before anything else on the connection:
+/// whether it came, from one of `from`. One that did not is the observer's to
+/// hear (`proxy_refused`).
+pub fn takeProxyHeader(c: *Socket, from: Networks) bool {
+    c.startHead(c.io);
+    const peer = c.remote();
+    c.source = c.proxySource(peer, from) catch |err| {
+        if (c.context.options.observer) |o| o.emit(.{ .proxy_refused = .{ .remote = peer, .error_name = @errorName(err) } });
+        if (c.failed() == .timed_out) c.noteTimeout(.head);
+        return false;
+    };
+    return true;
+}
+
+fn proxySource(c: *Socket, peer: ?Io.net.IpAddress, from: Networks) (ReadError || error{ NotTrusted, InvalidProxyHeader, EndOfStream })!?Io.net.IpAddress {
+    if (!from.contains(peer)) return error.NotTrusted;
+    const r = &c.input.interface;
+    const header = while (true) {
+        if (try wire.proxy.parse(r.buffered())) |whole| break whole;
+        aegis.assert.invariant(r.bufferedLen() < wire.proxy.max_needed, "r.bufferedLen() < wire.proxy.max_needed");
+        r.fillMore() catch |err| return switch (err) {
+            error.EndOfStream => error.EndOfStream,
+            error.ReadFailed => c.readError(),
+        };
+    };
+    r.discardAll(header.len) catch |err| return switch (err) {
+        error.EndOfStream => error.EndOfStream,
+        error.ReadFailed => c.readError(),
+    };
+    return header.source;
 }
 
 /// Speak TLS's handshake as the server: whether it finished. One that did

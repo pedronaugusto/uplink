@@ -36,6 +36,7 @@ pub fn serve(context: *Context, handler: *Handler, io: Io, endpoint: Endpoint) v
     const in_class: BufferPool.Class = if (context.options.tls != null) .record else .small;
     // A connection no buffer is left for closes, counted.
     c.socket.input.give(context.buffers.acquire(io, in_class) catch return sync.bump(&context.counters.dropped));
+    if (context.options.proxy_protocol) |from| if (!c.socket.takeProxyHeader(from)) return;
     // A failed handshake ends its connection; the observer and the socket were told why.
     if (context.options.tls) |options| if (!c.socket.handshake(options)) return;
     if (std.mem.eql(u8, c.socket.alpn(), "h2")) return h2_serve.serve(context, handler, &c.socket);
