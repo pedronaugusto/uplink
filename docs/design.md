@@ -794,6 +794,15 @@ the lock, and say so where they are declared.
   Its reads end at the request's deadline without ending the socket, and what
   came of a frame, or of a TLS record, stays for the next reader, so a request
   that gives up gives up its turn and nothing else. A connection costs no task while it sits idle.
+- **Whoever reads asks after a silent end.** With `http2_settings.ping` a read
+  that brings nothing for that long sends a PING and goes on; any byte is an
+  answer, and none within the ping's own time ends the connection and the
+  writes under way on it. No task and no timer of its own is behind it: on the
+  server it is the reading task's wait, while a stream is open; on the client
+  the turn of whichever request reads. A client's connection that nobody read
+  for that long is asked before a request goes on it, so that one whose body
+  cannot go again does not find out by losing it. A pong does not count as
+  progress: a request's activity timeout and deadline run on.
 - **A stream's data waits in as much memory as it takes.** What came and is
   not read yet lies in a ring (`transport.Ring`) that starts in a pooled
   buffer and grows, up to the window, only when it is full: a small body

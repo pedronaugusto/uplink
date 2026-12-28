@@ -71,6 +71,11 @@ quiet: aegis.Atomic(Quiet) = .init(.busy),
 patience: ?Io.Timestamp = null,
 /// HTTP/2: the last read failed for `patience` alone (`gaveUp`).
 impatient: bool = false,
+/// HTTP/2: what asks a client that says nothing whether it is there, as
+/// `Options.http2_settings` has it; null asks nothing.
+pulse: ?*Pulse = null,
+/// HTTP/2: the client was asked and said nothing.
+unanswered: bool = false,
 /// The handler took the connection over.
 hijacked: bool = false,
 /// Who the balancer connects for, by the PROXY protocol; null when the
@@ -80,6 +85,13 @@ source: ?Io.net.IpAddress = null,
 responded: bool = false,
 /// Private: `close` ends the connection with a reset (`resetOnClose`).
 reset_on_close: bool = false,
+
+/// What asks an HTTP/2 client whether it is there: the session's, called by
+/// the task that reads.
+pub const Pulse = struct {
+    /// False when there is no reason to ask now.
+    askFn: *const fn (p: *Pulse) bool,
+};
 
 pub const Phase = enum {
     handshake,
@@ -746,10 +758,15 @@ fn readOnce(c: *Socket, data: [][]u8, limit: ?Io.Timestamp) error{Failed}!usize 
 /// A read on a multiplexed connection, by the one task that reads it: until
 /// the deadline of the wait at hand, which between frames moves as streams
 /// open and end while it waits, or until `patience`. Neither ends the
-/// socket: what the streams have written may still go.
+/// socket: what the streams have written may still go. A client that says
+/// nothing meanwhile is asked whether it is there, where the server asks.
 fn readMultiplexed(c: *Socket, data: [][]u8) error{Failed}!usize {
     const io = c.io;
     const fixed = c.deadline(c.stream.borrow().readOp(data));
+    const ping = if (c.pulse != null) c.context.options.http2_settings.ping else null;
+    // When it is asked, or having been asked is taken for gone.
+    var silent_at: ?Io.Timestamp = if (ping) |p| span.after(Io.Clock.awake.now(io), p.after) else null;
+    var asked = false;
     while (true) {
         if (c.failed() == .canceled) return error.Failed;
         const limit = fixed orelse c.quietEnd();
@@ -757,7 +774,7 @@ fn readMultiplexed(c: *Socket, data: [][]u8) error{Failed}!usize {
         // idle timeout, the soonest that one begun meanwhile runs out.
         const idle = c.context.options.timeouts.idle;
         const look = if (limit == null and idle != null) span.after(Io.Clock.awake.now(io), idle.?) else null;
-        const got = Timed.readWithin(io, c.stream.borrow().*, data, earliest(.{ limit, look, c.patience })) catch |err| switch (err) {
+        const got = Timed.readWithin(io, c.stream.borrow().*, data, earliest(.{ limit, look, c.patience, silent_at })) catch |err| switch (err) {
             error.Canceled => {
                 c.note(.canceled);
                 return error.Failed;
@@ -782,6 +799,15 @@ fn readMultiplexed(c: *Socket, data: [][]u8) error{Failed}!usize {
             c.note(.timed_out);
             return error.Failed;
         };
+        if (silent_at) |t| if (!span.before(now, t)) {
+            if (asked) {
+                c.unanswered = true;
+                c.note(.timed_out);
+                return error.Failed;
+            }
+            asked = c.pulse.?.askFn(c.pulse.?);
+            silent_at = span.after(Io.Clock.awake.now(io), if (asked) ping.?.timeout else ping.?.after);
+        };
     }
 }
 
@@ -793,7 +819,7 @@ fn quietEnd(c: *const Socket) ?Io.Timestamp {
     return span.after(since, idle);
 }
 
-fn earliest(times: [3]?Io.Timestamp) ?Io.Timestamp {
+fn earliest(times: [4]?Io.Timestamp) ?Io.Timestamp {
     var first: ?Io.Timestamp = null;
     for (times) |time| if (time) |t| {
         if (first == null or span.before(t, first.?)) first = t;

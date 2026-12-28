@@ -390,7 +390,7 @@ pub fn acquire(run: *Run, io: Io, r: Context.Route) Error!Lease {
         switch (got) {
             .expired => |k| c.pool.close(io, k),
             .shared => |h| {
-                const alive = h.alive(io) catch {
+                const alive = h.alive(io, run.deadline) catch {
                     c.pool.unshare(io, h);
                     return error.Canceled;
                 };
@@ -465,7 +465,7 @@ fn multiplex(run: *Run, io: Io, conn: *Connection) Error!Lease {
         c.pool.close(io, .{ .h2 = h });
     }
     while (try c.pool.offer(io, h)) |other| {
-        const alive = other.alive(io) catch |err| {
+        const alive = other.alive(io, run.deadline) catch |err| {
             c.pool.unshare(io, other);
             return err;
         };
@@ -1028,7 +1028,7 @@ pub fn writeHead(run: *Run, io: Io, conn: *Connection, r: Context.Route, framing
     if (r.protocol == .h2c_upgrade) {
         // curl's `Curl_http2_request_upgrade`, its fields as it writes them.
         var b64: [H2.upgrade_settings_len]u8 = undefined;
-        try w.print("Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: {s}\r\n", .{H2.upgradeSettings(&b64)});
+        try w.print("Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: {s}\r\n", .{H2.upgradeSettings(&run.shared.context, &b64)});
     }
     try run.writeFields(io, w, r, conn.absolute_form, framing, expect);
     try w.writeAll("\r\n");

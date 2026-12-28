@@ -95,7 +95,12 @@ pub const Options = struct {
     /// per route. A `CONNECT`, a request with `Upgrade` and one sent whole
     /// to an HTTP proxy go in HTTP/1.1 regardless.
     http2: Http2 = .negotiate,
+    /// The windows and the requests at once of an HTTP/2 connection, and
+    /// whether a silent server is asked if it is there.
+    http2_settings: Http2Settings = .{},
 };
+
+pub const Http2Settings = @import("../transport/http2.zig").Client;
 
 /// Credentials for one origin, sent there from the first request on and
 /// nowhere else.

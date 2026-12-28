@@ -62,6 +62,8 @@ fn run(context: *Context, handler: *Handler, socket: *Socket, upgrade: ?Upgrade)
     defer session.deinit();
     defer tasks.cancel(io);
     if (concurrent) session.startSending(&tasks);
+    if (context.options.http2_settings.ping != null) socket.pulse = &session.pulse;
+    defer socket.pulse = null;
     if (start(&session, upgrade)) {
         // The upgraded request is answered as any stream's is.
         if (upgrade) |u| if (upgraded(&session, u.fields)) |st| dispatch(&session, handler, &tasks, st);

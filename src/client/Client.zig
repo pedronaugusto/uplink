@@ -34,6 +34,7 @@ pub fn init(gpa: Allocator, options: Options) Client {
             .proxy = options.proxy,
             .tls = options.tls,
             .timeouts = options.timeouts,
+            .http2 = options.http2_settings,
             .dial = options.dial,
             .resolver = options.resolver,
             .dns_cache = options.dns_cache,
@@ -62,6 +63,10 @@ pub fn deinit(c: *Client, io: Io) void {
 
 /// How a client connects and what it does with what comes back.
 pub const Options = Shared.Options;
+
+/// What a client's HTTP/2 connections allow, and whether they ask after a
+/// silent server (`Options.http2_settings`).
+pub const Http2Settings = Shared.Http2Settings;
 
 /// Credentials for one origin (`Options.auth`).
 pub const FixedAuth = Shared.FixedAuth;

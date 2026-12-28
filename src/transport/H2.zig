@@ -43,6 +43,9 @@ ctx: *Context,
 tls: ?TlsInfo,
 /// Private: the protocol state and the streams, behind the write lock.
 shared: aegis.BlockingGuarded(Shared),
+/// Private: when the server was last asked whether it is there
+/// (`Context.http2.ping`). The reading token's.
+asked_at: ?Io.Timestamp = null,
 /// The exchanges using the connection now.
 users: sync.Gauge = .init(.fromRaw(0)),
 /// Private: what `create` allocated besides this value.
@@ -131,23 +134,22 @@ pub const Failure = union(enum) {
 /// How long a reader without a deadline waits for a frame at a time.
 const idle_wait = aegis.units.Duration(.second, u32).literal("1h").toIoDuration();
 
-/// The receive window each stream gets: what may wait in it for its reader.
-pub const stream_window: h2.Connection.Limits.Bytes = .literal("1MiB");
-
 /// The settings a client sends.
-const settings: h2.Settings = .{
-    .enable_push = false,
-    .initial_window_size = stream_window.raw(),
-    .max_header_list_size = Layout.field_bytes,
-};
+fn settings(ctx: *const Context) h2.Settings {
+    return .{
+        .enable_push = false,
+        .initial_window_size = aegis.int.cast(u31, ctx.http2.window.raw()) catch aegis.assert.never("`check` holds a window under 2^31"),
+        .max_header_list_size = Layout.field_bytes,
+    };
+}
 
 /// The value of `HTTP2-Settings` on a request that asks to upgrade: the
 /// settings the connection then sends, base64url-encoded without padding
 /// (RFC 7540 §3.2.1).
-pub fn upgradeSettings(out: *[upgrade_settings_len]u8) []const u8 {
+pub fn upgradeSettings(ctx: *const Context, out: *[upgrade_settings_len]u8) []const u8 {
     var buf: [64]u8 = undefined;
     var w: Io.Writer = .fixed(&buf);
-    settings.write(&w) catch aegis.assert.never("the settings are under 64 bytes");
+    settings(ctx).write(&w) catch aegis.assert.never("the settings are under 64 bytes");
     return std.base64.url_safe_no_pad.Encoder.encode(out, w.buffered());
 }
 
@@ -155,7 +157,6 @@ pub fn upgradeSettings(out: *[upgrade_settings_len]u8) []const u8 {
 pub const upgrade_settings_len = std.base64.url_safe_no_pad.Encoder.calcSize(64);
 
 const Layout = struct {
-    const streams = 128;
     const block = 64 << 10;
     const field_bytes = 64 << 10;
     const fields = 256;
@@ -206,8 +207,9 @@ pub fn upgraded(ctx: *Context, io: Io, conn: *Connection, head: bool) (Allocator
 
 /// The connection's memory and state, nothing sent yet.
 fn allocate(ctx: *Context, conn: *Connection) Allocator.Error!*H2 {
+    const most = ctx.http2.streams;
     const sizes = [_]usize{
-        partSize(h2.Connection.Stream, Layout.streams),
+        partSize(h2.Connection.Stream, most),
         partSize(u8, Layout.block),
         partSize(u8, Layout.field_bytes),
         partSize(hpack.Field, Layout.fields),
@@ -229,7 +231,7 @@ fn allocate(ctx: *Context, conn: *Connection) Allocator.Error!*H2 {
             return p;
         }
     }.slice;
-    const streams = take(h2.Connection.Stream, memory, &at, sizes[0], Layout.streams);
+    const streams = take(h2.Connection.Stream, memory, &at, sizes[0], most);
     @memset(streams, .{});
     const mem: h2.Connection.Memory = .{
         .streams = streams,
@@ -250,8 +252,9 @@ fn allocate(ctx: *Context, conn: *Connection) Allocator.Error!*H2 {
         .tls = conn.tlsInfo(),
         .memory = memory,
         .shared = .init(.{
-            .proto = .init(.client, settings, .{
-                .max_concurrent_streams = Layout.streams,
+            .proto = .init(.client, settings(ctx), .{
+                .max_concurrent_streams = most,
+                .connection_window = ctx.http2.connection_window,
                 .max_header_block = .fromRaw(Layout.block),
                 .max_header_list = .fromRaw(Layout.field_bytes),
             }, mem),
@@ -268,6 +271,7 @@ fn begin(h: *H2, io: Io) (Allocator.Error || error{ConnectionFailed})!void {
     // The connection is shared: no exchange's deadline bounds its socket,
     // and its `Io` stays this one.
     h.conn.share();
+    if (h.ctx.http2.ping != null) h.conn.last_byte = Io.Clock.awake.now(io);
     var held = h.shared.acquireUncancelable(io);
     defer held.deinit(io);
     const shared = held.value();
@@ -328,24 +332,26 @@ pub fn close(h: *H2, io: Io) void {
 pub fn canOpen(h: *H2, io: Io) bool {
     var held = h.shared.acquireUncancelable(io);
     defer held.deinit(io);
-    return holds(held.value(), @as(usize, h.users.load(.acquire).raw()) + 1);
+    return h.holds(held.value(), @as(usize, h.users.load(.acquire).raw()) + 1);
 }
 
 /// Whether the connection can carry `exchanges` at once, as the server
 /// allows them.
-fn holds(shared: *const Shared, exchanges: usize) bool {
+fn holds(h: *const H2, shared: *const Shared, exchanges: usize) bool {
     if (shared.over() or !shared.proto.opens()) return false;
-    const max = shared.proto.remote.max_concurrent_streams orelse Layout.streams;
-    return exchanges <= @min(max, Layout.streams);
+    const most = h.ctx.http2.streams;
+    return exchanges <= @min(shared.proto.remote.max_concurrent_streams orelse most, most);
 }
 
 /// Whether the exchange just given the connection, one of its users already,
 /// can go on it, after a look at what came while no task read it: the whole
 /// frames waiting are taken, a GOAWAY among them, and the connection's end
-/// is found. It waits for nothing more, and leaves the look to a task that
-/// is reading. Over TLS the session takes in the records that came, its own
-/// among them, so a close behind one is found too.
-pub fn alive(h: *H2, io: Io) Io.Cancelable!bool {
+/// is found. It leaves the look to a task that is reading, and waits for
+/// nothing more, but where a silent server is asked after: one silent for that
+/// long answers first, no longer than `deadline`. Over TLS the session takes in
+/// the records that came, its own among them, so a close behind one is found
+/// too.
+pub fn alive(h: *H2, io: Io, deadline: ?Io.Timestamp) Io.Cancelable!bool {
     var held = try h.shared.acquire(io);
     defer letGo(io, &held);
     if (!held.value().reading) {
@@ -370,7 +376,54 @@ pub fn alive(h: *H2, io: Io) Io.Cancelable!bool {
             }
         }
     }
-    return holds(held.value(), h.users.load(.acquire).raw());
+    while (!held.value().reading and !held.value().over() and h.silent(io)) h.pump(io, &held, .frame, null, .by(deadline)) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        // The exchange finds its own time over; any other end is `failure`'s.
+        else => break,
+    };
+    return h.holds(held.value(), h.users.load(.acquire).raw());
+}
+
+/// Whether the server has said nothing since it was asked if it is there.
+/// With the reading token, or under the lock with the token free, as the two
+/// after it.
+fn unanswered(h: *const H2) bool {
+    return span.before(h.conn.last_byte orelse return false, h.asked_at orelse return false);
+}
+
+/// When a server that goes on saying nothing is asked whether it is there, or
+/// having been asked is taken for gone; null where it is not asked.
+fn silentAt(h: *const H2) ?Io.Timestamp {
+    const ping = h.ctx.http2.ping orelse return null;
+    return if (h.unanswered()) span.after(h.asked_at.?, ping.timeout) else span.after(h.conn.last_byte.?, ping.after);
+}
+
+/// Whether the server has been silent for long enough to be asked, or was
+/// asked and has not answered.
+fn silent(h: *const H2, io: Io) bool {
+    return h.unanswered() or h.outOf(io);
+}
+
+/// Whether `silentAt` has come.
+fn outOf(h: *const H2, io: Io) bool {
+    return !span.before(Io.Clock.awake.now(io), h.silentAt() orelse return false);
+}
+
+/// The server has been silent until `silentAt`: it is asked whether it is
+/// there, or was asked, and the connection is over. Under the lock, by the
+/// reading task.
+fn ask(h: *H2, io: Io, shared: *Shared) void {
+    if (shared.over()) return;
+    if (h.unanswered()) {
+        shared.failure = .{ .io = error.ConnectionFailed };
+        h.conn.sever(io);
+        return;
+    }
+    shared.proto.ping(shared.outbox.writer(), @splat(0)) catch {
+        shared.failure = .out_of_memory;
+        return;
+    };
+    h.asked_at = Io.Clock.awake.now(io);
 }
 
 /// The most frames a look takes: a server that never stops sending holds
@@ -481,6 +534,15 @@ pub const Stream = struct {
     fn answered(st: *const Stream) bool {
         const status = st.status orelse return false;
         return st.recv_end or status >= 300;
+    }
+
+    /// Whether `interim` is kept, with its buffer, for the request to hear of:
+    /// one past `max_interims`, or that there is no memory for, is not, as a
+    /// client may drop any.
+    fn keep(st: *Stream, gpa: Allocator, interim: Interim) bool {
+        if (st.interims.items.len == max_interims) return false;
+        st.interims.append(gpa, interim) catch return false;
+        return true;
     }
 
     /// The response's data, as it comes.
@@ -992,17 +1054,23 @@ fn pump(h: *H2, io: Io, held: anytype, on: Awaited, st: ?*Stream, wait: Wait) Er
 /// reader starts at the next frame. Called and returns with the lock held.
 fn takeFrame(h: *H2, io: Io, held: anytype, wait: Wait) Error!void {
     held.value().reading = true;
+    // Nothing more is said to a server a write to has failed.
+    const asks = !held.value().over();
     held.deinit(io);
-    const read = h.readFrame(io, wait);
+    const read = h.readFrame(io, wait, asks);
     held.* = h.shared.acquireUncancelable(io);
     defer held.value().reading = false;
-    return h.handleFrame(io, held.value(), read);
+    const frame = read catch |err| switch (err) {
+        error.Silent => return h.ask(io, held.value()),
+        else => |e| return e,
+    };
+    return h.handleFrame(io, held.value(), frame);
 }
 
 /// Hand a frame read to the protocol state and its event to the streams,
 /// then take it off the reader; under the lock, with the reading token.
-fn handleFrame(h: *H2, io: Io, shared: *Shared, read: Error!struct { h2.Head, []const u8 }) Error!void {
-    const head, const payload = try read;
+fn handleFrame(h: *H2, io: Io, shared: *Shared, read: struct { h2.Head, []const u8 }) Error!void {
+    const head, const payload = read;
     defer h.conn.reader().toss(h2.head_len + payload.len);
     switch (head.type) {
         .headers, .continuation, .data => if (find(shared, head.stream)) |st| {
@@ -1031,25 +1099,33 @@ fn handleFrame(h: *H2, io: Io, shared: *Shared, read: Error!struct { h2.Head, []
 
 /// Read one whole frame, no longer than `wait`, and leave it in the
 /// reader's buffer. What came of one by the wait's end stays there for the
-/// next reader.
-fn readFrame(h: *H2, io: Io, wait: Wait) Error!struct { h2.Head, []const u8 } {
+/// next reader. `Silent` is a server that said nothing until `silentAt`, for a
+/// reader that `asks`.
+fn readFrame(h: *H2, io: Io, wait: Wait, asks: bool) (Error || error{Silent})!struct { h2.Head, []const u8 } {
     const conn = h.conn;
     const r = conn.reader();
     conn.patience = wait.patience;
+    if (asks) if (h.ctx.http2.ping) |ping| {
+        const quiet = if (h.unanswered()) ping.timeout else ping.after;
+        if (conn.patience.silence == null or span.shorter(quiet, conn.patience.silence.?)) conn.patience.silence = quiet;
+    };
     defer conn.patience = .{};
     // Wait for the frame to start without a read that ends the socket on
     // cancelation or time: either leaves the connection whole for the
     // other streams.
     while (r.bufferedLen() < h2.head_len) {
         if (wait.end) |t| if (!span.before(Io.Clock.awake.now(io), t)) return error.TimedOut;
-        const quiet: Io.Timeout = if (wait.end) |t| .{ .deadline = .{ .raw = t, .clock = .awake } } else span.within(idle_wait);
+        if (asks and h.outOf(io)) return error.Silent;
+        const ends = span.nearer(wait.end, if (asks) h.silentAt() else null);
+        const quiet: Io.Timeout = if (ends) |t| .{ .deadline = .{ .raw = t, .clock = .awake } } else span.within(idle_wait);
         switch (conn.awaitReadable(io, quiet) catch return error.Canceled) {
             .ready, .unbounded => break,
-            .timed_out => if (wait.end != null) return error.TimedOut,
+            // Which of the two it was the next round says.
+            .timed_out => {},
         }
     }
     const head_bytes = r.peek(h2.head_len) catch {
-        return h.readFailed(io);
+        return h.readFailed(io, asks);
     };
     const head = h2.Head.parse(head_bytes[0..h2.head_len]);
     const whole = h2.head_len + @as(usize, head.len);
@@ -1059,7 +1135,7 @@ fn readFrame(h: *H2, io: Io, wait: Wait) Error!struct { h2.Head, []const u8 } {
         return .{ head, &.{} };
     }
     const bytes = r.peek(whole) catch {
-        return h.readFailed(io);
+        return h.readFailed(io, asks);
     };
     return .{ head, bytes[h2.head_len..] };
 }
@@ -1067,8 +1143,8 @@ fn readFrame(h: *H2, io: Io, wait: Wait) Error!struct { h2.Head, []const u8 } {
 /// A read of the connection failed: it fails for every stream, as the
 /// connection names the failure; one the reader gave up, only for the
 /// reader.
-fn readFailed(h: *H2, io: Io) Error {
-    if (h.conn.gaveUp()) |why| return why;
+fn readFailed(h: *H2, io: Io, asks: bool) (Error || error{Silent}) {
+    if (h.conn.gaveUp()) |why| return if (asks and why == error.TimedOut and h.outOf(io)) error.Silent else why;
     const err = h.conn.readError();
     var held = h.shared.acquireUncancelable(io);
     defer held.deinit(io);
@@ -1103,9 +1179,8 @@ fn dispatch(h: *H2, io: Io, shared: *Shared, event: h2.Connection.Event) Allocat
                         return malformed(shared, st);
                     }
                     st.go_ahead = st.go_ahead or head.status == 100;
-                    const kept_for = st.hears and head.status != 100 and st.interims.items.len < max_interims;
-                    if (kept_for) if (st.interims.append(h.ctx.gpa, .{ .status = head.status, .buffer = buffer, .fields = head.fields })) |_| return else |_| {}; // a hint there is no memory for is dropped, as any may be
-                    h.ctx.buffers.release(io, buffer);
+                    const for_request = st.hears and head.status != 100 and st.keep(h.ctx.gpa, .{ .status = head.status, .buffer = buffer, .fields = head.fields });
+                    if (!for_request) h.ctx.buffers.release(io, buffer);
                     return;
                 }
                 const has_body = st.expects_body and head.status != 204 and head.status != 304;
@@ -1139,7 +1214,7 @@ fn dispatch(h: *H2, io: Io, shared: *Shared, event: h2.Connection.Event) Allocat
                 };
                 return;
             };
-            try st.recv.append(&h.ctx.buffers, io, d.bytes, st.content_length orelse 0, stream_window.raw());
+            try st.recv.append(&h.ctx.buffers, io, d.bytes, st.content_length orelse 0, h.ctx.http2.window.raw());
             if (d.end_stream) st.recv_end = true;
             wakeStream(io, shared, st);
         },
@@ -1164,7 +1239,9 @@ fn dispatch(h: *H2, io: Io, shared: *Shared, event: h2.Connection.Event) Allocat
         // A changed window is every stream's, and a task may wait for the
         // settings themselves.
         .settings => wakeAll(io, shared),
-        .settings_ack, .ping_ack => {},
+        // An exchange may wait for it before it goes on the connection.
+        .ping_ack => wakeAll(io, shared),
+        .settings_ack => {},
     }
 }
 

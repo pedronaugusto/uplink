@@ -452,7 +452,7 @@ pub fn receive(c: *Connection, w: *Io.Writer, h: Head, payload: []const u8) Erro
         .rst_stream => c.rstStream(w, h, payload),
         .settings => c.settings(w, h, payload),
         .push_promise => c.connectionError(w, .protocol_error),
-        .ping => c.ping(w, h, payload),
+        .ping => c.pinged(w, h, payload),
         .goaway => c.goawayFrame(w, h, payload),
         .window_update => c.windowUpdateFrame(w, h, payload),
         .continuation => c.connectionError(w, .protocol_error),
@@ -493,7 +493,7 @@ fn settings(c: *Connection, w: *Io.Writer, h: Head, payload: []const u8) Error!?
     return .settings;
 }
 
-fn ping(c: *Connection, w: *Io.Writer, h: Head, payload: []const u8) Error!?Event {
+fn pinged(c: *Connection, w: *Io.Writer, h: Head, payload: []const u8) Error!?Event {
     if (h.stream != 0) return c.connectionError(w, .protocol_error);
     if (payload.len != 8) return c.connectionError(w, .frame_size_error);
     if (h.has(Flags.ack)) return .{ .ping_ack = payload[0..8].* };
@@ -808,6 +808,13 @@ pub fn reset(c: *Connection, w: *Io.Writer, id: u31, code: ErrorCode) WriteError
     if (c.stream(id)) |s| if (s.state != .closed) c.move(s, .reset);
 }
 
+/// Ask the peer whether it is there (RFC 9113 §6.7): its answer brings
+/// `mark` back, as `Event.ping_ack`.
+pub fn ping(c: *Connection, w: *Io.Writer, mark: [8]u8) Io.Writer.Error!void {
+    aegis.assert.invariant(c.preface_seen, "a server asks once the client's preface came");
+    return h2.writeFrame(w, .{ .len = 8, .type = .ping, .flags = 0, .stream = 0 }, &.{&mark});
+}
+
 /// Tell the peer this end is going away: no stream past the last it
 /// opened will be processed.
 pub fn goaway(c: *Connection, w: *Io.Writer, code: ErrorCode) WriteError!void {
@@ -961,6 +968,24 @@ test "a frame on stream 0 that belongs to a stream, a lone CONTINUATION, and a f
     _ = try s3.receive(&out, .{ .len = 8, .type = .ping, .flags = 0, .stream = 0 }, &p);
     try expect.failure(error.ConnectionError, s3.receive(&out, .{ .len = 8, .type = .ping, .flags = 0, .stream = 0 }, &p));
     try expect.equal(ErrorCode.enhance_your_calm, s3.closed_with);
+}
+
+test "a ping comes back with its mark" {
+    var cm: TestMemory = .{};
+    var sm: TestMemory = .{};
+    var client: Connection = .init(.client, .{}, .{}, cm.memory());
+    var server: Connection = .init(.server, .{}, .{}, sm.memory());
+    var asked_buf: [64]u8 = undefined;
+    var asked: Io.Writer = .fixed(&asked_buf);
+    var said_buf: [64]u8 = undefined;
+    var said: Io.Writer = .fixed(&said_buf);
+    try client.ping(&asked, "are you?".*);
+    const question = asked.buffered();
+    try testing.expectEqualStrings("\x00\x00\x08\x06\x00\x00\x00\x00\x00are you?", question);
+    try expect.equal(null, try server.receive(&said, Head.parse(question[0..h2.head_len]), question[h2.head_len..]));
+    const answer = said.buffered();
+    const event = (try client.receive(&asked, Head.parse(answer[0..h2.head_len]), answer[h2.head_len..])).?;
+    try testing.expectEqualStrings("are you?", &event.ping_ack);
 }
 
 /// Hand `to` one frame of `payload`.

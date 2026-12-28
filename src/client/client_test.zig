@@ -2447,6 +2447,12 @@ const Leaving = struct {
         return on(c, event, true);
     }
 
+    /// Leaves never.
+    fn answering(c: *H2Server.Conn, event: RawH2.h2.Connection.Event) anyerror!bool {
+        _ = try on(c, event, false);
+        return true;
+    }
+
     fn silently(c: *H2Server.Conn, event: RawH2.h2.Connection.Event) anyerror!bool {
         return on(c, event, false);
     }
@@ -2475,6 +2481,117 @@ test "a request goes on a new HTTP/2 connection once the server left the one bef
                 defer response.deinit(io);
                 try expect.equal(.ok, response.status);
                 try expect.equal(2, client.stats().connections_opened);
+            }
+        }
+    }.inSim, .{});
+}
+
+/// Reads no more and says nothing on its first connection, from its first
+/// request on or once that is answered; answers the others' requests at their
+/// end.
+const Gone = struct {
+    fn on(c: *H2Server.Conn, event: RawH2.h2.Connection.Event, answers: bool) anyerror!bool {
+        const id, const ends = switch (event) {
+            .headers => |hd| .{ hd.stream, hd.end_stream },
+            .data => |d| .{ d.stream, d.end_stream },
+            else => return true,
+        };
+        if (!ends) return true;
+        if (c.number != 0 or answers) try c.answer(id, "200", true);
+        if (c.number != 0) return true;
+        try c.w.flush();
+        try test_io.io().sleep(.fromSeconds(3600), .awake);
+        return false;
+    }
+
+    fn atOnce(c: *H2Server.Conn, event: RawH2.h2.Connection.Event) anyerror!bool {
+        return on(c, event, false);
+    }
+
+    fn afterwards(c: *H2Server.Conn, event: RawH2.h2.Connection.Event) anyerror!bool {
+        return on(c, event, true);
+    }
+};
+
+test "a server that is gone without a word is asked, and a request that waits for it ends or goes again" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            for ([_]bool{ false, true }) |again| {
+                errdefer std.debug.print("goes again: {}\n", .{again});
+                const server = try H2Server.start(testing.allocator, io, .{ .on = Gone.atOnce });
+                defer server.stop();
+                var client: Client = .init(testing.allocator, .{
+                    .http2 = .prior_knowledge,
+                    .http2_settings = .{ .ping = .{ .after = .fromSeconds(2), .timeout = .fromSeconds(1) } },
+                    .retries = if (again) .{} else .none,
+                });
+                defer client.deinit(io);
+                var url_buf: [64]u8 = undefined;
+                const from = Io.Clock.awake.now(io);
+                const sent = client.send(io, .{ .url = server.url(&url_buf, "/") });
+                const took = from.durationTo(Io.Clock.awake.now(io));
+                if (again) {
+                    var response = try sent;
+                    defer response.deinit(io);
+                    try expect.equal(.ok, response.status);
+                } else try expect.failure(error.ConnectionFailed, sent);
+                try testing.expect(took.nanoseconds >= 3 * std.time.ns_per_s);
+                try testing.expect(took.nanoseconds < 5 * std.time.ns_per_s);
+            }
+        }
+    }.inSim, .{});
+}
+
+test "a connection long silent is asked before a request goes on it" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            for ([_]@FieldType(H2Server.Script, "on"){ Gone.afterwards, Leaving.answering }, [_]u64{ 2, 1 }) |on, opened| {
+                errdefer std.debug.print("connections: {d}\n", .{opened});
+                const server = try H2Server.start(testing.allocator, io, .{ .on = on });
+                defer server.stop();
+                var client: Client = .init(testing.allocator, .{ .http2 = .prior_knowledge, .http2_settings = .{ .ping = .{ .after = .fromSeconds(2), .timeout = .fromSeconds(1) } } });
+                defer client.deinit(io);
+                var url_buf: [64]u8 = undefined;
+                const url = server.url(&url_buf, "/");
+                var first = try client.send(io, .{ .url = url });
+                first.deinit(io);
+                try io.sleep(.fromSeconds(10), .awake);
+                // A body the caller streams cannot go again.
+                var outgoing = try client.begin(io, .{ .method = .post, .url = url, .body = .{ .streamed = .{} } });
+                defer outgoing.deinit(io);
+                try outgoing.writer().writeAll("once");
+                var response = try outgoing.finish(io);
+                defer response.deinit(io);
+                try expect.equal(.ok, response.status);
+                try expect.equal(opened, client.stats().connections_opened);
+            }
+        }
+    }.inSim, .{});
+}
+
+/// Answers 200 to a client that allows what the test set, else 500.
+fn weighed(c: *H2Server.Conn, event: RawH2.h2.Connection.Event) anyerror!bool {
+    if (event != .headers) return true;
+    const as_set = c.proto.remote.initial_window_size == 128 << 10 and c.proto.send_window == 256 << 10;
+    try c.answer(event.headers.stream, if (as_set) "200" else "500", true);
+    return true;
+}
+
+test "a client's HTTP/2 windows are those it was set" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            const server = try H2Server.start(testing.allocator, io, .{ .on = weighed });
+            defer server.stop();
+            for ([_]@import("Shared.zig").Http2Settings{ .{ .window = .literal("128KiB"), .connection_window = .literal("256KiB") }, .{} }, [_]std.http.Status{ .ok, .internal_server_error }) |settings, status| {
+                var client: Client = .init(testing.allocator, .{ .http2 = .prior_knowledge, .http2_settings = settings });
+                defer client.deinit(io);
+                var url_buf: [64]u8 = undefined;
+                var response = try client.send(io, .{ .url = server.url(&url_buf, "/") });
+                defer response.deinit(io);
+                try expect.equal(status, response.status);
             }
         }
     }.inSim, .{});

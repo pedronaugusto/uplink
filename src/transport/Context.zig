@@ -19,6 +19,7 @@ const Windows = @import("../coding/windows.zig").Windows;
 const Observer = @import("Observer.zig");
 const Proxy = @import("Proxy.zig");
 const ProxyAuth = @import("ProxyAuth.zig");
+const http2_settings = @import("http2.zig");
 
 const Context = @This();
 
@@ -34,6 +35,7 @@ system_trust: SystemTrust = .init,
 /// can use them.
 sessions: Sessions = .init,
 timeouts: Timeouts,
+http2: http2_settings.Client,
 dial: Dial,
 /// What looks names up: the cache when there is one, around the caller's
 /// resolver or the system's.
@@ -51,6 +53,7 @@ pub const Options = struct {
     proxy: Proxy.Choice = .none,
     tls: tls_mod.ClientOptions = .{},
     timeouts: Timeouts = .{},
+    http2: http2_settings.Client = .{},
     dial: Dial = .{},
     resolver: ?Resolver = null,
     dns_cache: ?Resolver.Cache.Options = .{},
@@ -71,6 +74,7 @@ pub fn init(gpa: Allocator, options: Options) Context {
         aegis.assert.invariant(r.per_server >= 1 and r.per_server <= 16, "a server keeps 1 to 16 tickets");
         aegis.assert.invariant(r.max_bytes.compare(.literal("4KiB")) != .lt, "a ticket cache holds at least 4 KiB");
     }
+    options.http2.check();
     return .{
         .gpa = gpa,
         .buffers = .init(gpa, options.max_free_buffers),
@@ -78,6 +82,7 @@ pub fn init(gpa: Allocator, options: Options) Context {
         .tls = options.tls,
         .key_log = if (options.tls.key_log) |w| .init(w) else null,
         .timeouts = options.timeouts,
+        .http2 = options.http2,
         .dial = options.dial,
         .resolver = options.resolver orelse .system,
         .dns_cache = if (options.dns_cache) |o| .init(gpa, options.resolver orelse .system, o) else null,

@@ -89,6 +89,9 @@ pub const Options = struct {
     /// HTTP/2 is for clients that know the server, such as a proxy in front
     /// of it.
     h2c: H2c = .off,
+    /// The windows and the requests at once of an HTTP/2 connection, and
+    /// whether a silent client is asked if it is there.
+    http2_settings: Http2Settings = .{},
     /// Decode a request body under gzip, deflate, zstd or Brotli, as the client
     /// decodes a response's, its checksums verified. Reading a body under any
     /// other coding fails, and its client is told 415; `Request.rawReader`
@@ -118,6 +121,8 @@ pub const Options = struct {
     /// compressors of WebSocket messages, of over 200 KiB each.
     max_free_buffers: u32 = 64,
 };
+
+pub const Http2Settings = @import("../transport/http2.zig").Server;
 
 /// Which responses go compressed, and how.
 pub const Compression = struct {
@@ -254,6 +259,7 @@ pub const Entry = struct {
 pub fn init(gpa: Allocator, options: Options) Context {
     aegis.assert.invariant(options.limits.max_head.compare(.literal("64KiB")) != .gt, "a request head is at most 64 KiB");
     aegis.assert.invariant(options.limits.max_fields <= Head.field_limit, "a request head has at most 256 fields");
+    options.http2_settings.check();
     const own: ?tls.ServerOptions.Rotation = if (options.tls) |t| switch (t.tickets) {
         .own => |r| r,
         .none, .keys => null,

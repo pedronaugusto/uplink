@@ -96,6 +96,9 @@ patience: span.Patience = .{},
 /// Private: why the last read of a shared connection was given up, the
 /// connection as it was (`gaveUp`).
 gave_up: ?GaveUp = null,
+/// When a byte last came on a shared connection that asks after a silent
+/// server; null for one that does not. The reading task's.
+last_byte: ?Io.Timestamp = null,
 /// Private: a read was given up before now, which a session keeps as its
 /// first failure.
 given_up: bool = false,
@@ -587,6 +590,7 @@ pub fn takeArrived(conn: *Connection, io: Io) Io.Cancelable!Look {
         const above = try conn.takeUp(0);
         if (above != .idle) return above;
         const below = try conn.fillArrived(io);
+        if (below == .waiting) conn.noteByte(io);
         if (below != .waiting or conn.topSession() == null) return below;
     }
     return conn.takeUp(0);
@@ -671,12 +675,15 @@ pub fn readable(conn: *Connection, io: Io, timeout: Io.Timeout) Io.Cancelable!bo
 pub fn awaitReadable(conn: *Connection, io: Io, timeout: Io.Timeout) Io.Cancelable!Timed.Readiness {
     if (!conn.shared) conn.io = io;
     if (conn.reader().bufferedLen() != 0) return .ready;
-    return switch (conn.bottom) {
+    // What a read left in the bottom reader may be all there is to come: a
+    // record read whole, and not yet taken by the session above.
+    if (conn.input.interface.bufferedLen() != 0) return .ready;
+    const found = try switch (conn.bottom) {
         .endpoint => |*owned| Timed.awaitReadable(io, owned.borrow().*, &conn.input.interface, timeout),
-        // What a read left in the bottom reader may be all there is to come:
-        // a record read whole, and not yet taken by the session above.
-        .carrier => |carrier| if (conn.input.interface.bufferedLen() != 0) .ready else carrier.vtable.awaitReadable(carrier, io, timeout),
+        .carrier => |carrier| carrier.vtable.awaitReadable(carrier, io, timeout),
     };
+    if (found == .ready) conn.noteByte(io);
+    return found;
 }
 
 /// The exchange is over, and what is left of its body must end by `until`
@@ -1016,6 +1023,20 @@ pub fn share(conn: *Connection) void {
     conn.diagnostics = null;
 }
 
+/// The peer of a shared connection is gone without a word: a write of it that
+/// another task is at ends, and no layer says goodbye. A tunnel's own
+/// connection is left to who shares that.
+pub fn sever(conn: *Connection, io: Io) void {
+    conn.note(.broken);
+    switch (conn.bottom) {
+        .endpoint => |*owned| switch (owned.borrow().*) {
+            .socket, .unix => |stream| reactor.net.abort(io, stream.get().socket.handle),
+            .pipe => |file| reactor.net.pipe.disconnect(io, file.get()),
+        },
+        .carrier => {},
+    }
+}
+
 fn noteTimedOut(conn: *Connection, kind: Diagnostics.Timeout) void {
     conn.failure.store(.timed_out, .monotonic);
     if (conn.diagnostics) |d| d.timeout = kind;
@@ -1173,6 +1194,18 @@ pub fn writeCanceled(conn: *Connection) bool {
 /// `patience` says, and by a cancelation, with the connection as it was for
 /// the others; only the low-speed limit, the connection's own, ends it.
 fn readShared(conn: *Connection, data: [][]u8) error{ EndOfStream, Failed }!usize {
+    const n = try conn.readTurn(data);
+    conn.noteByte(conn.io);
+    return n;
+}
+
+/// Something came on a shared connection: by a read, a wait or a look, each
+/// of which takes bytes off the socket.
+fn noteByte(conn: *Connection, io: Io) void {
+    if (conn.last_byte != null) conn.last_byte = Io.Clock.awake.now(io);
+}
+
+fn readTurn(conn: *Connection, data: [][]u8) error{ EndOfStream, Failed }!usize {
     if (conn.failed() == .canceled) return error.Failed;
     const io = conn.io;
     const until = conn.patience.end(io);

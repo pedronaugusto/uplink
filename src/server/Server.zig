@@ -61,6 +61,9 @@ pub const offer = @import("../coding/Encoder.zig").offer;
 pub const Observer = Context.Observer;
 /// How plain connections may speak HTTP/2.
 pub const H2c = Context.H2c;
+/// What the server's HTTP/2 connections allow, and whether they ask after a
+/// silent client (`Options.http2_settings`).
+pub const Http2Settings = Context.Http2Settings;
 /// Which limit a connection ran past.
 pub const Timeout = Context.Timeout;
 

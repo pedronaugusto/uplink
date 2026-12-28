@@ -59,6 +59,9 @@ memory: []align(64) u8,
 sender: bool = false,
 /// Private: a header block has begun and not ended, for the reading task.
 in_block: bool = false,
+/// Private: what asks a silent client whether it is there, for the reading
+/// task's waits.
+pulse: Socket.Pulse = .{ .askFn = askClient },
 /// There is no task to spare: the reading task answers the streams, one at
 /// a time, and reads the connection where one of them waits.
 alone: bool,
@@ -87,13 +90,11 @@ pub const Shared = struct {
     closed: bool = false,
 };
 
-/// The receive window a stream starts with: what may wait in it for its
-/// reader.
-pub const stream_window: h2.Connection.Limits.Bytes = .literal("256KiB");
-
 /// The memory a session takes, besides its streams' buffers.
 const Layout = struct {
-    const streams = 128;
+    /// Streams the client has open past those answered: one it is refused,
+    /// and those answered whose own end is still to come.
+    const spare_streams = 28;
     const block = 64 << 10;
     const field_bytes = 64 << 10;
     const fields = 256;
@@ -108,8 +109,11 @@ fn bytesOf(comptime T: type, n: usize) usize {
 /// A session on `socket`, its memory from `context`'s allocator. With
 /// `alone` its streams are answered one at a time, on the reading task.
 pub fn init(context: *Context, socket: *Socket, alone: bool) Allocator.Error!Session {
+    const given = context.options.http2_settings;
+    const max: u32 = if (alone) 1 else given.streams;
+    const slots = max + Layout.spare_streams;
     const sizes = [_]usize{
-        bytesOf(h2.Connection.Stream, Layout.streams),
+        bytesOf(h2.Connection.Stream, slots),
         bytesOf(u8, Layout.block),
         bytesOf(u8, Layout.field_bytes),
         bytesOf(hpack.Field, Layout.fields),
@@ -130,7 +134,7 @@ pub fn init(context: *Context, socket: *Socket, alone: bool) Allocator.Error!Ses
             return p;
         }
     }.slice;
-    const streams = take(h2.Connection.Stream, memory, &at, sizes[0], Layout.streams);
+    const streams = take(h2.Connection.Stream, memory, &at, sizes[0], slots);
     @memset(streams, .{});
     const block = take(u8, memory, &at, sizes[1], Layout.block);
     const field_bytes = take(u8, memory, &at, sizes[2], Layout.field_bytes);
@@ -140,14 +144,14 @@ pub fn init(context: *Context, socket: *Socket, alone: bool) Allocator.Error!Ses
     const eb = take(u8, memory, &at, sizes[6], hpack.Table.bytesFor(Layout.table));
     const ee = take(hpack.Table.Entry, memory, &at, sizes[7], hpack.Table.entriesFor(Layout.table));
     const scratch = take(u8, memory, &at, sizes[8], Layout.scratch);
-    const max: u32 = if (alone) 1 else 100;
     const conn: h2.Connection = .init(.server, .{
         .max_concurrent_streams = max,
-        .initial_window_size = stream_window.raw(),
+        .initial_window_size = aegis.int.cast(u31, given.window.raw()) catch aegis.assert.never("`check` holds a window under 2^31"),
         .max_header_list_size = Layout.field_bytes,
         .enable_connect_protocol = true,
     }, .{
         .max_concurrent_streams = max,
+        .connection_window = given.connection_window,
         .max_header_block = .fromRaw(Layout.block),
         .max_header_list = .fromRaw(Layout.field_bytes),
     }, .{
@@ -386,6 +390,23 @@ fn pump(s: *Session, until: Io.Timeout) (Io.Cancelable || error{TimedOut})!void 
     s.hangUp(held.value());
 }
 
+/// The client has said nothing for a while: ask it whether it is there.
+/// False when no request of its is open, or nothing more is said to it.
+fn askClient(pulse: *Socket.Pulse) bool {
+    const s: *Session = @alignCast(@fieldParentPtr("pulse", pulse)); // safe: this function is a Session's pulse's alone
+    const io = s.socket.io;
+    var held = s.shared.acquireUncancelable(io);
+    defer held.deinit(io);
+    const shared = held.value();
+    if (shared.closed or shared.streams.items.len == 0) return false;
+    shared.conn.ping(out(shared), @splat(0)) catch {
+        s.hangUp(shared);
+        return false;
+    };
+    s.post(shared);
+    return true;
+}
+
 /// What reading a frame came to.
 pub const Read = struct {
     /// The stream of a request the frame began, to be answered.
@@ -457,8 +478,10 @@ fn unread(s: *Session, err: Io.Reader.Error, within: bool) Read {
     const socket = s.socket;
     if (err == error.ReadFailed and socket.gaveUp()) return .{ .gave_up = true };
     if (err == error.ReadFailed and socket.failed() == .timed_out and !socket.timed.fired())
-        socket.noteTimeout(if (socket.phase.current() == .head) .head else .idle);
+        socket.noteTimeout(if (socket.unanswered) .activity else if (socket.phase.current() == .head) .head else .idle);
     if (within or err == error.ReadFailed) socket.noteBroken();
+    // A write to a client that is gone would wait for good.
+    if (socket.unanswered) socket.cut();
     return .{ .ended = true };
 }
 
@@ -554,7 +577,7 @@ pub fn retire(s: *Session, shared: *Shared, st: *Stream) void {
     st.recv.deinit(pool, io);
     st.* = undefined;
     // One there is no room to keep is freed.
-    if (shared.spare.items.len < Layout.streams) {
+    if (shared.spare.items.len < s.max_streams + Layout.spare_streams) {
         // glint-ignore: Z026 -- without memory for the list it is freed, as one there is no room for is
         if (shared.spare.append(s.context.gpa, st)) |_| return else |_| {}
     }
@@ -711,7 +734,7 @@ pub const Stream = struct {
     /// into its ring, which the window bounds.
     pub fn deliver(st: *Stream, bytes: []const u8, end: bool) Allocator.Error!void {
         const s = st.session;
-        try st.recv.append(&s.context.buffers, s.socket.io, bytes, st.content_length orelse 0, stream_window.raw());
+        try st.recv.append(&s.context.buffers, s.socket.io, bytes, st.content_length orelse 0, s.context.options.http2_settings.window.raw());
         if (end) st.recv_end = true;
     }
 

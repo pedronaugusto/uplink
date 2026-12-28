@@ -1516,6 +1516,28 @@ test "a request whose body comes too slowly ends at its time, however steadily i
     }.inSim, .{});
 }
 
+test "the time of a request that upgraded its connection to HTTP/2 is not the connection's" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            const running = try Running.start(testing.allocator, .{ .h2c = .alongside_http1, .timeouts = .{ .request = .fromSeconds(2) } }, .of(echoVersion));
+            defer running.stop();
+            var client: Client = .init(testing.allocator, .{ .http2 = .upgrade, .retries = .none });
+            defer client.deinit(io);
+            var url_buf: [64]u8 = undefined;
+            for (0..2) |_| {
+                var response = try client.send(io, .{ .url = running.url(&url_buf, "/") });
+                defer response.deinit(io);
+                const body = try response.collect(testing.allocator, io, .limited(64));
+                defer testing.allocator.free(body);
+                try testing.expectEqualStrings("h2 GET / ", body);
+                try io.sleep(.fromSeconds(5), .awake);
+            }
+            try expect.equal(@as(u64, 1), client.stats().connections_opened);
+        }
+    }.inSim, .{});
+}
+
 /// Connect to `running` over a fresh socket.
 fn dialRaw(running: *const Running) !Io.net.Stream {
     const address = try Io.net.IpAddress.parse("127.0.0.1", running.port);
@@ -4950,6 +4972,111 @@ const RawClient = struct {
         };
     }
 };
+
+/// Counts the connections that ran past the activity timeout, or whose client
+/// did not say it was there.
+const Unheard = struct {
+    observer: Server.Observer = .{ .eventFn = hear },
+    count: u32 = 0,
+
+    fn hear(o: *Server.Observer, event: Server.Observer.Event) void {
+        const u: *Unheard = @alignCast(@fieldParentPtr("observer", o));
+        if (event == .timed_out and event.timed_out.phase == .activity) u.count += 1;
+    }
+};
+
+/// Answers ten seconds later.
+fn unhurried(io: Io, _: *Request, response: *Response) anyerror!void {
+    try io.sleep(.fromSeconds(10), .awake);
+    try response.send(io, "done");
+}
+
+test "a silent client is asked whether it is there while its request is answered, and one that is gone is let go" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            for ([_]?Server.Http2Settings{ null, .{ .ping = .{ .after = .fromSeconds(2), .timeout = .fromSeconds(1) } } }) |settings| {
+                errdefer std.debug.print("asks: {}\n", .{settings != null});
+                var unheard: Unheard = .{};
+                const running = try Running.start(testing.allocator, .{ .h2c = .only, .observer = &unheard.observer, .http2_settings = settings orelse .{} }, .of(unhurried));
+                defer running.stop();
+                // One that waits for its answer says so when asked.
+                var client: Client = h2Client(testing.allocator);
+                defer client.deinit(io);
+                var url_buf: [64]u8 = undefined;
+                var response = try client.send(io, .{ .url = running.url(&url_buf, "/") });
+                defer response.deinit(io);
+                try expect.equal(.ok, response.status);
+                try expect.equal(@as(u32, 0), unheard.count);
+                // One that reads nothing does not.
+                var silent: RawClient = undefined;
+                try silent.connect(running, .{});
+                defer silent.close();
+                const id = try silent.request("GET", "/", &.{}, true);
+                try io.sleep(.fromSeconds(5), .awake);
+                try expect.equal(@as(u32, @intFromBool(settings != null)), unheard.count);
+                if (settings != null) {
+                    _ = try silent.ended();
+                } else try expect.equal(@as(u10, 200), (try silent.answer(id)).status);
+            }
+        }
+    }.inSim, .{});
+}
+
+test "a server that says it is there when asked is waited for" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            const running = try Running.start(testing.allocator, .{ .h2c = .only }, .of(unhurried));
+            defer running.stop();
+            var client: Client = .init(testing.allocator, .{ .http2 = .prior_knowledge, .retries = .none, .http2_settings = .{ .ping = .{ .after = .fromSeconds(2), .timeout = .fromSeconds(1) } } });
+            defer client.deinit(io);
+            var url_buf: [64]u8 = undefined;
+            for (0..2) |_| {
+                var response = try client.send(io, .{ .url = running.url(&url_buf, "/") });
+                defer response.deinit(io);
+                try expect.equal(.ok, response.status);
+                try io.sleep(.fromSeconds(5), .awake);
+            }
+            try expect.equal(@as(u64, 1), client.stats().connections_opened);
+        }
+    }.inSim, .{});
+}
+
+test "a server's HTTP/2 connections allow what it was set" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            const running = try Running.start(testing.allocator, .{ .h2c = .only, .http2_settings = .{ .window = .literal("128KiB"), .connection_window = .literal("256KiB"), .streams = 2 } }, .of(unhurried));
+            defer running.stop();
+            var raw: RawClient = undefined;
+            try raw.connect(running, .{});
+            defer raw.close();
+            while (raw.proto.send_window == 65_535) _ = try raw.next();
+            try expect.equal(@as(i64, 256 << 10), raw.proto.send_window);
+            try expect.equal(@as(u32, 128 << 10), raw.proto.remote.initial_window_size);
+            try expect.equal(@as(?u32, 2), raw.proto.remote.max_concurrent_streams);
+            // A client that sends one request at a time opens another
+            // connection for the second.
+            var client: Client = .init(testing.allocator, .{ .http2 = .prior_knowledge, .http2_settings = .{ .streams = 1 } });
+            defer client.deinit(io);
+            var url_buf: [64]u8 = undefined;
+            const url = running.url(&url_buf, "/");
+            const Twice = struct {
+                fn ask(c: *Client, to: []const u8) anyerror!void {
+                    var response = try c.send(test_io.io(), .{ .url = to });
+                    defer response.deinit(test_io.io());
+                    try expect.equal(.ok, response.status);
+                }
+            };
+            var other = io.concurrent(Twice.ask, .{ &client, url }) catch return error.SkipZigTest;
+            const own = Twice.ask(&client, url);
+            try other.await(io);
+            try own;
+            try expect.equal(@as(u64, 2), client.stats().connections_opened);
+        }
+    }.inSim, .{});
+}
 
 /// Waits for its client to leave, ends a task of its own and says how that
 /// ended; `/after` is answered.

@@ -84,6 +84,7 @@ pub const layers: []const gantry.rules.Layer = &.{
         "src/transport/Diagnostics.zig",
         "src/transport/BufferPool.zig",
         "src/transport/Ring.zig",
+        "src/transport/http2.zig",
         "src/transport/Scratch.zig",
         "src/transport/collect.zig",
         "src/transport/Observer.zig",

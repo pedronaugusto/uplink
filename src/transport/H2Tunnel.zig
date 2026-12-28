@@ -225,7 +225,7 @@ fn look(carrier: *Connection.Carrier, io: Io) Io.Cancelable!Connection.Look {
     const t = of(carrier);
     // The look at the proxy's connection takes the stream's frames too. A
     // proxy that is leaving takes the tunnel with it.
-    _ = try t.h2.alive(io);
+    _ = try t.h2.alive(io, null);
     // What came before the proxy's connection ended is there to read still.
     if (t.stream.waits(io)) return .waiting;
     if (!t.h2.usable(io)) return .ended;

@@ -54,6 +54,13 @@ pub const Patience = struct {
     }
 };
 
+/// The nearer of two moments, null being none.
+pub fn nearer(a: ?Io.Timestamp, b: ?Io.Timestamp) ?Io.Timestamp {
+    const x = a orelse return b;
+    const y = b orelse return a;
+    return if (before(y, x)) y else x;
+}
+
 /// How long ago `from` was, on the awake clock it was read from: zero when
 /// the clock stepped back since.
 pub fn since(io: Io, from: Io.Timestamp) Io.Duration {
