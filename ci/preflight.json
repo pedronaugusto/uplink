@@ -2,6 +2,7 @@
   "site": {"description": "HTTP for Zig: client and server, HTTP/1.1 and HTTP/2, WebSocket, caching and proxies", "category": "networking", "license": "MIT"},
   "policy": "family",
   "test_dependencies": [
+    "airlock.testing",
     "reactor.testing"
   ],
   "layout_exceptions": {},

@@ -244,6 +244,8 @@ pub const references: []const gantry.rules.ReferenceRule = &.{
     .{ .name = "named dependencies", .unresolved_only = true, .except_targets = &.{
         "aegis",
         "airlock",
+        "airlock.testing",
+        "almanac",
         "builtin",
         "cloak",
         "warp",
