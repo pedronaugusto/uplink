@@ -628,11 +628,10 @@ pub fn retire(s: *Session, shared: *Shared, st: *Stream) void {
     st.recv.deinit(pool, io);
     st.* = undefined;
     // One there is no room to keep is freed.
-    if (shared.spare.items.len < s.max_streams + Layout.spare_streams) {
-        // glint-ignore: Z026 -- without memory for the list it is freed, as one there is no room for is
-        if (shared.spare.append(s.context.gpa, st)) |_| return else |_| {}
-    }
-    s.context.gpa.destroy(st);
+    if (shared.spare.items.len >= s.max_streams + Layout.spare_streams) return s.context.gpa.destroy(st);
+    shared.spare.append(s.context.gpa, st) catch |err| switch (err) {
+        error.OutOfMemory => s.context.gpa.destroy(st),
+    };
 }
 
 /// A frame of a stream's was cut short in the outbox for want of memory:

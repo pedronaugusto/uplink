@@ -382,8 +382,13 @@ pub fn alive(h: *H2, io: Io, deadline: ?Io.Timestamp) Io.Cancelable!bool {
             held = h.shared.acquireUncancelable(io);
             switch (try found) {
                 .none => break,
-                // glint-ignore: Z026 -- `handleFrame` keeps why in `failure`, where every stream reads it
-                .frame => |frame| h.handleFrame(io, held.value(), frame) catch break,
+                .frame => |frame| {
+                    const taken = if (h.handleFrame(io, held.value(), frame)) |_| true else |err| switch (err) {
+                        // The connection's end, and `failure` says which.
+                        error.ConnectionFailed, error.OutOfMemory => false,
+                    };
+                    if (!taken) break;
+                },
                 .ended => {
                     const shared = held.value();
                     if (shared.failure == null) shared.failure = .{ .io = error.ConnectionFailed };
@@ -1158,8 +1163,9 @@ fn takeFrame(h: *H2, io: Io, held: anytype, wait: Wait) Error!void {
 }
 
 /// Hand a frame read to the protocol state and its event to the streams,
-/// then take it off the reader; under the lock, with the reading token.
-fn handleFrame(h: *H2, io: Io, shared: *Shared, read: struct { h2.Head, []const u8 }) Error!void {
+/// then take it off the reader; under the lock, with the reading token. One
+/// that ends the connection is kept in `failure`, where every stream reads it.
+fn handleFrame(h: *H2, io: Io, shared: *Shared, read: struct { h2.Head, []const u8 }) error{ ConnectionFailed, OutOfMemory }!void {
     const head, const payload = read;
     defer h.conn.reader().toss(h2.head_len + payload.len);
     switch (head.type) {

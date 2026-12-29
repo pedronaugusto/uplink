@@ -1179,9 +1179,10 @@ fn performWatched(conn: *Connection, op: Io.Operation) error{Failed}!?Io.Operati
 }
 
 /// `write` called with `args` in a task of its own, while this one looks for
-/// the server's answer: whether that came first, the write given up; if not,
-/// `result` is what the write returned. With no task to spare it is called as
-/// any other. A cancel gives the write up too.
+/// the server's answer: whether that came first, the write given up. `result`
+/// is what the write returned, of one given up how it ended, which is no matter
+/// once the answer is there. With no task to spare it is called as any other. A
+/// cancel gives the write up too.
 fn answeredBefore(conn: *Connection, comptime write: anytype, args: anytype, result: anytype) Io.Cancelable!bool {
     const io = conn.io;
     if (try conn.answerCame(null)) return true;
@@ -1205,8 +1206,7 @@ fn answeredBefore(conn: *Connection, comptime write: anytype, args: anytype, res
         };
         // A failure ends the wait as the answer does, and is what the caller is told.
         if (!(came catch true)) continue;
-        // glint-ignore: Z026 -- the answer is there, or the task was told to stop: how the write given up ended is no matter
-        if (writing.cancel(io)) |_| {} else |_| {}
+        result.* = writing.cancel(io);
         return came;
     }
     result.* = writing.await(io);

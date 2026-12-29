@@ -945,7 +945,7 @@ test "a chain of sixteen CNAMEs is followed, and a longer one gives no address" 
         const asked = try dns.Message.parse(query);
         var at = asked.answers_at;
         for (0..links + 1) |i| {
-            at += writeLink(bytes[at..], i);
+            at += try writeLink(bytes[at..], i);
             const last = i == links;
             const kind: dns.Type = if (last) .a else .cname;
             std.mem.writeInt(u16, bytes[at..][0..2], @backingInt(kind), .big);
@@ -955,7 +955,7 @@ test "a chain of sixteen CNAMEs is followed, and a longer one gives no address" 
             const len: usize = if (last) ip: {
                 data[0..4].* = .{ 192, 0, 2, 1 };
                 break :ip 4;
-            } else writeLink(data, i + 1);
+            } else try writeLink(data, i + 1);
             std.mem.writeInt(u16, bytes[at + 8 ..][0..2], @intCast(len), .big); // safe: a name of the test's
             at += 10 + len;
         }
@@ -970,9 +970,9 @@ test "a chain of sixteen CNAMEs is followed, and a longer one gives no address" 
 }
 
 /// `n<i>.test` in its wire form at the front of `out`; its length.
-fn writeLink(out: []u8, i: usize) usize {
+fn writeLink(out: []u8, i: usize) error{NoSpaceLeft}!usize {
     var text: [4]u8 = undefined;
-    const label = std.mem.print(&text, "n{d}", .{i}) catch unreachable; // glint-ignore: Z026 -- the test's numbers have two digits
+    const label = try std.mem.print(&text, "n{d}", .{i});
     out[0] = @intCast(label.len); // safe: at most three
     @memcpy(out[1..][0..label.len], label);
     @memcpy(out[1 + label.len ..][0..6], "\x04test\x00");

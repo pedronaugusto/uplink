@@ -465,8 +465,12 @@ pub fn readForStore(r: *Response, io: Io) void {
     const in = r.reader(io);
     const before = r.canceled();
     while (left != 0 and !t.dropped) {
-        // glint-ignore: Z026 -- the body's end, or a failure, which leaves it unended: `deinit` looks which
-        in.fillMore() catch break;
+        const more = if (in.fillMore()) |_| true else |err| switch (err) {
+            // A failure leaves the body unended, and `deinit` drops what was
+            // stored; a cancel is asked for again below.
+            error.EndOfStream, error.ReadFailed => false,
+        };
+        if (!more) break;
         left -|= in.bufferedLen();
         in.tossBuffered();
     }
