@@ -99,6 +99,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - An unsafe method's success removes what is stored for the `Location` and `Content-Location` it names, however long they are.
 - A Digest answer, to a server or a proxy, is made over the request target that is sent, however long it is.
 - `Server.shutdown` ends a connection that has sent no byte of a request yet at once, as it does one between two requests.
+- `wire.h2.message.checkRequest` and a server refuse an HTTP/2 request whose `:path` does not begin with `/`, but for the `*` of an `OPTIONS` (RFC 9113 §8.3.1): a host stands in `:authority` alone.
+- A request that switches to HTTP/2 with `Upgrade: h2c` is for the host its target names in absolute form, as one that stays in HTTP/1.1 is, and its `:path` is the path and query alone. A `CONNECT` is not switched.
 
 ## [0.15.1] - 2026-12-28
 

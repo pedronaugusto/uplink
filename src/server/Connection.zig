@@ -193,11 +193,11 @@ fn serveOne(c: *Connection) bool {
     };
     // A request with no body that asks to switch to HTTP/2 over plain TCP
     // has it, as Apache's and nghttpx's do; one with a body is answered in
-    // HTTP/1.1.
-    if (!c.socket.secure and options.h2c == .alongside_http1 and rh.version == .http1_1 and framing == .none) {
+    // HTTP/1.1, and so is a CONNECT, which asks for a tunnel.
+    if (!c.socket.secure and options.h2c == .alongside_http1 and rh.version == .http1_1 and framing == .none and !rh.method.eql(.connect)) {
         var settings_buf: [max_upgrade_settings]u8 = undefined;
         // unreachable: an HTTP/1.1 request without a Host was refused above
-        if (upgradeSettings(&rh.headers, &settings_buf)) |settings| return c.switchToH2(rh.method.name, rh.target, host_field orelse unreachable, &rh.headers, settings);
+        if (upgradeSettings(&rh.headers, &settings_buf)) |settings| return c.switchToH2(rh.method.name, target, target.authority orelse host_field orelse unreachable, &rh.headers, settings);
     }
     var request: Request = .{
         .method = rh.method,
@@ -327,10 +327,18 @@ fn upgradeSettings(headers: *const wire.fields.Headers, buf: *[max_upgrade_setti
 
 /// Answer a request's upgrade with a 101, then serve the connection in
 /// HTTP/2 to its end, the request on stream 1 as HTTP/2 fields: the
-/// pseudo-fields, then its own less a connection's (RFC 9113 §8.2.2),
-/// named in lower case. Always false: nothing more goes in HTTP/1.1.
-fn switchToH2(c: *Connection, method: []const u8, target: []const u8, host: []const u8, headers: *const wire.fields.Headers, client_settings: []const u8) bool {
+/// pseudo-fields, `host` and the path and query of `target` among them,
+/// then its own less a connection's (RFC 9113 §8.2.2), named in lower case.
+/// Always false: nothing more goes in HTTP/1.1.
+fn switchToH2(c: *Connection, method: []const u8, target: Request.Target, host: []const u8, headers: *const wire.fields.Headers, client_settings: []const u8) bool {
     const s = c.socket.context;
+    // An absolute target's path and query may not stand side by side in it.
+    const path = std.mem.concat(s.gpa, u8, &.{
+        if (target.path.len == 0) "*" else target.path,
+        if (target.query != null) "?" else "",
+        target.query orelse "",
+    }) catch return c.refuse(.service_unavailable, "out of memory");
+    defer s.gpa.free(path);
     var names_len: usize = 0;
     var it = headers.iterator();
     while (it.next()) |f| names_len += f.name.len;
@@ -342,7 +350,7 @@ fn switchToH2(c: *Connection, method: []const u8, target: []const u8, host: []co
         .{ .name = ":method", .value = method },
         .{ .name = ":scheme", .value = "http" },
         .{ .name = ":authority", .value = host },
-        .{ .name = ":path", .value = target },
+        .{ .name = ":path", .value = path },
     };
     var n: usize = 4;
     var at: usize = 0;

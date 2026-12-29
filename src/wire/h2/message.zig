@@ -92,8 +92,10 @@ pub fn checkRequest(fields: []const Field) ?Request {
         h.path = "";
     } else {
         h.path = path orelse return null;
-        // A request target's bytes, as h1's request line holds them.
+        // A path and query, in the bytes h1's request line holds, or the
+        // `*` of an OPTIONS: a host stands in `:authority` alone.
         if (!h1.isTarget(h.path) or h.scheme == null) return null;
+        if (h.path[0] != '/' and !(h.method.eql(.options) and std.mem.eql(u8, h.path, "*"))) return null;
         if (h.protocol != null and !h.method.eql(.connect)) return null;
     }
     return h;
@@ -275,6 +277,22 @@ test "a request block is checked as RFC 9113 asks" {
         &.{ .{ .name = ":method", .value = "GET" }, .{ .name = ":scheme", .value = "https" }, .{ .name = ":path", .value = "/" }, .{ .name = "content-length", .value = "1" }, .{ .name = "content-length", .value = "2" } },
     };
     for (bad) |b| try expect.equal(null, checkRequest(b));
+}
+
+test "a :path begins with a slash, but for the asterisk of an OPTIONS" {
+    const cases = [_]struct { []const u8, []const u8, bool }{
+        .{ "GET", "/x?q", true },
+        .{ "OPTIONS", "*", true },
+        .{ "GET", "*", false },
+        .{ "OPTIONS", "**", false },
+        .{ "GET", "http://a.example/x", false },
+        .{ "GET", "x", false },
+        .{ "GET", "?q", false },
+    };
+    for (cases) |case| {
+        const block = [_]Field{ .{ .name = ":method", .value = case[0] }, .{ .name = ":scheme", .value = "http" }, .{ .name = ":authority", .value = "b.example" }, .{ .name = ":path", .value = case[1] } };
+        try expect.equal(case[2], checkRequest(&block) != null);
+    }
 }
 
 test "a request's pseudo-fields hold what a field may, and its scheme and protocol are tokens" {

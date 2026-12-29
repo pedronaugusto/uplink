@@ -5230,6 +5230,94 @@ test "with no task to spare an HTTP/2 connection ends when its handler ends with
     }.inSim, .{});
 }
 
+/// Answer with where the request was for: its host, path and query.
+fn whereTo(io: Io, request: *Request, response: *Response) anyerror!void {
+    const w = try response.writer(io);
+    try w.print("{s} {s} {s}", .{ request.host, request.path, request.query orelse "-" });
+    try response.end(io);
+}
+
+/// The answer to `target` as a request to `running` that also asks to
+/// switch to HTTP/2, which it is sent in.
+fn switched(running: *const Running, target: []const u8, buffer: []u8) ![]const u8 {
+    const io = test_io.io();
+    const stream = try dialRaw(running);
+    var client: RawClient = undefined;
+    {
+        errdefer stream.close(io);
+        var wbuf: [256]u8 = undefined;
+        var w = stream.writer(io, &wbuf);
+        try w.interface.print("GET {s} HTTP/1.1\r\nHost: b.example\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n", .{target});
+        try w.interface.flush();
+        // Nothing follows the head until the client says its preface.
+        var rbuf: [256]u8 = undefined;
+        var rd = stream.reader(io, &rbuf);
+        try testing.expectEqualStrings("HTTP/1.1 101 Switching Protocols\r\n", try rd.interface.takeDelimiterInclusive('\n'));
+        while ((try rd.interface.takeDelimiterInclusive('\n')).len != 2) {}
+        try expect.equal(@as(usize, 0), rd.interface.bufferedLen());
+    }
+    try client.over(stream, .{});
+    defer client.close();
+    client.proto.upgradeClient();
+    var len: usize = 0;
+    while (true) switch ((try client.next()) orelse continue) {
+        .data => |d| {
+            @memcpy(buffer[len..][0..d.bytes.len], d.bytes);
+            len += d.bytes.len;
+            if (d.end_stream) return buffer[0..len];
+        },
+        .reset => return error.Reset,
+        else => {},
+    };
+}
+
+test "a request that switches to HTTP/2 is for the host, path and query its target names" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const running = try Running.start(testing.allocator, .{ .h2c = .alongside_http1 }, .of(whereTo));
+            defer running.stop();
+            var buffer: [64]u8 = undefined;
+            try testing.expectEqualStrings("b.example /x q=1", try switched(running, "/x?q=1", &buffer));
+            try testing.expectEqualStrings("a.example /x q=1", try switched(running, "http://a.example/x?q=1", &buffer));
+            try testing.expectEqualStrings("a.example / q", try switched(running, "http://a.example?q", &buffer));
+            try testing.expectEqualStrings("a.example / -", try switched(running, "http://a.example", &buffer));
+        }
+    }.inSim, .{});
+}
+
+test "a CONNECT that asks to switch to HTTP/2 is answered in HTTP/1.1" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const Router = @import("Router.zig");
+            var router: Router = .init(gpa);
+            defer router.deinit();
+            try router.add("GET /", .of(hello));
+            const running = try Running.start(gpa, .{ .h2c = .alongside_http1 }, router.handler());
+            defer running.stop();
+            const got = try running.raw(gpa, "CONNECT a:443 HTTP/1.1\r\nHost: a:443\r\nConnection: Upgrade, HTTP2-Settings, close\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n\r\n");
+            defer gpa.free(got);
+            try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 405 "));
+        }
+    }.inSim, .{});
+}
+
+test "an HTTP/2 request whose :path names a host is reset" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const running = try Running.start(testing.allocator, .{ .h2c = .only }, .of(whereTo));
+            defer running.stop();
+            var client: RawClient = undefined;
+            try client.connect(running, .{});
+            defer client.close();
+            const absolute = try client.request("GET", "http://a.example/x", &.{}, true);
+            try expect.equal(.protocol_error, (try client.answer(absolute)).reset.?);
+            const id = try client.request("GET", "/x", &.{}, true);
+            try expect.equal(@as(u10, 200), (try client.answer(id)).status);
+        }
+    }.inSim, .{});
+}
+
 test "a request that declares data and ends short of it is reset" {
     try test_io.simulated(struct {
         fn inSim() !void {
