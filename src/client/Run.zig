@@ -1821,8 +1821,13 @@ fn throughCache(run: *Run, io: Io, response: Response) Error!Response {
             return r;
         }
         if (status == 304) {
-            const merged = mergeHead(c.context.gpa, &v.stored, &r.headers) catch {
-                run.cacheFailed(error.OutOfMemory);
+            const merged = mergeHead(c.context.gpa, &v.stored, &r.headers) catch |err| {
+                // A 304 answers the client's question, not the caller's.
+                if (!run.conditional()) {
+                    r.deinit(io);
+                    return err;
+                }
+                run.cacheFailed(err);
                 return r;
             };
             defer c.context.gpa.free(merged);

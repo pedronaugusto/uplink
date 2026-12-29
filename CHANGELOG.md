@@ -69,6 +69,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A server without the memory for the trailers of an HTTP/2 request ends its connection, and the read of the request's body fails at once.
 - With `Pool.Options.max_per_route`, an unused HTTP/2 connection whose server allows it no more requests is closed to make room for the next request on its route, one that waits already too.
 - A server that closes a connection over a Unix socket hears its client's close on macOS and Windows as soon as it comes.
+- A request without conditions of its own is never answered with a 304: with no memory to bring the cached response up to date, it fails with `OutOfMemory`.
 
 ## [0.15.1] - 2026-12-28
 

@@ -261,6 +261,36 @@ fn revalidated(kind: Kind) !void {
     try expect.equal(@as(u64, 2), server.requests.load(.monotonic).raw());
 }
 
+test "a caller that asked no condition is given no 304, whichever allocation of its request fails" {
+    const io = test_io.io();
+    const server = try Server.start(testing.allocator, io, .{ .answer = Validating.answer });
+    defer server.stop();
+    var buf: [64]u8 = undefined;
+    const url = server.url(&buf, "/v");
+    var fail: usize = 0;
+    while (true) : (fail += 1) {
+        errdefer std.debug.print("allocation {d} fails\n", .{fail});
+        var memory: Cache.Memory = .init(testing.allocator, .literal("1MiB"));
+        defer memory.deinit(io);
+        var cache: Cache = .init(memory.store(), .{});
+        var failing: testing.FailingAllocator = .init(testing.allocator, .{});
+        var client: Client = .init(failing.allocator(), .{ .cache = &cache, .decompress = false });
+        defer client.deinit(io);
+        try expectGot(try ask(&client, io, .{ .url = url }), 200, .miss, "one");
+        failing.fail_index = failing.alloc_index + fail;
+        const got = ask(&client, io, .{ .url = url }) catch |err| {
+            try expect.equal(error.OutOfMemory, err);
+            continue;
+        };
+        defer testing.allocator.free(got.body);
+        try expect.equal(@as(u16, 200), got.status);
+        try testing.expectEqualStrings("one", got.body);
+        if (!failing.has_induced_failure) break;
+    }
+    // The merged head is an allocation of its own.
+    try testing.expect(fail > 0);
+}
+
 /// An origin whose 304 to any condition is as cacheable as its 200.
 fn conditional(_: ?*anyopaque, request: Server.Request) Server.Answer {
     if (Server.headerValue(request.head, "if-none-match") != null) return .{ .bytes = "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nCache-Control: max-age=60\r\n\r\n" };
