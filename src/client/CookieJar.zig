@@ -235,7 +235,7 @@ fn storeAt(jar: *CookieJar, io: Io, url: url_mod.Url, set_cookie: []const u8, no
     var held = jar.state.acquireUncancelable(io);
     defer held.deinit(io);
     const s = held.value();
-    if (!sc.secure and !secure and shadowsSecure(s, domain, sc.name, path)) return;
+    if (!sc.secure and !secure and shadowsSecure(s, domain, sc.name, path, now)) return;
     if (expires) |e| if (e <= now) return jar.remove(s, in);
     return jar.insert(s, in, .kept, now);
 }
@@ -342,13 +342,13 @@ fn isPublicSuffix(jar: *const CookieJar, domain: []const u8) bool {
 
 /// Whether a plain cookie `name` of `domain` at `path` would shadow a
 /// `Secure` one (RFC 6265bis §5.7, step 16): one of a domain that matches
-/// either way, at `path` or above it.
-fn shadowsSecure(s: *State, domain: []const u8, name: []const u8, path: []const u8) bool {
+/// either way, at `path` or above it, and not expired at `now`.
+fn shadowsSecure(s: *State, domain: []const u8, name: []const u8, path: []const u8, now: i64) bool {
     var node = s.secure.first;
     while (node) |n| : (node = n.next) {
         const c = State.cookieOf(n);
         s.look();
-        if (!std.mem.eql(u8, c.name, name)) continue;
+        if (c.expired(now) or !std.mem.eql(u8, c.name, name)) continue;
         if (!cookie.domainMatch(domain, c.domain) and !cookie.domainMatch(c.domain, domain)) continue;
         if (cookie.pathMatch(path, c.path)) return true;
     }
@@ -1026,6 +1026,23 @@ test "a Secure cookie is held from a plain one until it goes" {
         try testing.expectEqualStrings("Cookie: a=2\r\n", try field(&jar, io, "https://h.test/"));
         jar.clear(io);
     }
+}
+
+test "an expired Secure cookie holds no name" {
+    var clock: shakedown.Clock = .init(test_io.io(), .{});
+    const io = clock.io();
+    var jar: CookieJar = .init(testing.allocator, .{});
+    defer jar.deinit(io);
+    try jar.store(io, try url_mod.parse("https://a.example.com/"), "sid=1; Secure; Max-Age=60");
+    const plain = try url_mod.parse("http://a.example.com/");
+    clock.advance(.fromSeconds(59));
+    try jar.store(io, plain, "sid=2");
+    try testing.expectEqualStrings("Cookie: sid=1\r\n", try field(&jar, io, "https://a.example.com/"));
+    // Nothing has met the expired cookie when the plain one comes.
+    clock.advance(.fromSeconds(1));
+    try jar.store(io, plain, "sid=2");
+    try testing.expectEqualStrings("Cookie: sid=2\r\n", try field(&jar, io, "http://a.example.com/"));
+    try expect.equal(@as(u32, 1), jar.count());
 }
 
 test "a domain goes with its last cookie, whatever took it" {

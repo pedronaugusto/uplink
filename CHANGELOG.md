@@ -72,6 +72,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A request without conditions of its own is never answered with a 304: with no memory to bring the cached response up to date, it fails with `OutOfMemory`.
 - `wire.h2.Connection.giveBack` writes no WINDOW_UPDATE where nothing is owed.
 - A cookie set over a plain connection for a domain (`Domain`) is not taken by a `CookieJar` that has a `Secure` one of the same name for any host under that domain, at the same path or above it.
+- An expired `Secure` cookie in a `CookieJar` keeps no name from a plain one.
 - A full `CookieJar` lets go of expired cookies first, then of the oldest without `Secure`, then of the oldest, for `CookieJar.Options.max_per_domain` and `CookieJar.Options.max_total` alike.
 - `CookieJar` takes a host or a domain with the root's dot, `example.com.`, as the name without it, in requests, in `Domain` and in a cookie file: `Domain=com.` is a domain of one label, and `CookieJar.Options.public_suffix` is asked about the name without the dot. An address with a dot after it has no cookies.
 - A cookie in a `CookieJar` stays as it was when there is no memory for the one that would replace it, from a response or a cookie file.
