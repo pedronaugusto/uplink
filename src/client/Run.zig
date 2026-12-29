@@ -1300,8 +1300,10 @@ fn followRedirect(run: *Run, io: Io, response: *Response) Error!bool {
     const hop = policy.hop(code, run.method) orelse return false;
     const location = response.headers.getKnown(.location) orelse return false;
     const located = try run.resolveLocation(io, location);
-    const located_url = url_mod.parse(located.text) catch {
+    const located_url = url_mod.parse(located.text) catch |err| {
         run.shared.context.buffers.release(io, located.buffer);
+        // Another scheme's URL is no place of this origin.
+        if (err == error.UnsupportedScheme and follow.same_origin_only) return false;
         return error.InvalidRedirect;
     };
     // The name as DNS has it: the Location's text, or a copy with its host

@@ -152,6 +152,13 @@ test "redirects are followed as RFC 9110 has them, the method and body changed o
             try expect.failure(error.TooManyRedirects, client.send(io, .{ .url = server.url(&buf, "/loop") }));
             try expect.failure(error.TooManyRedirects, client.send(io, .{ .url = server.url(&buf, "/loop"), .redirects = .{ .follow = .{ .max = 2 } } }));
             try expect.failure(error.InvalidRedirect, client.send(io, .{ .url = server.url(&buf, "/gopher") }));
+            // A URL of another scheme is elsewhere, and its 3xx the caller's.
+            {
+                var response = try client.send(io, .{ .url = server.url(&buf, "/gopher"), .redirects = .{ .follow = .{ .same_origin_only = true } } });
+                defer response.deinit(io);
+                try expect.equal(std.http.Status.found, response.status);
+                try testing.expectEqualStrings("gopher://h/", response.headers.get("location").?);
+            }
             {
                 var response = try client.send(io, .{ .url = server.url(&buf, "/loop"), .redirects = .none });
                 defer response.deinit(io);

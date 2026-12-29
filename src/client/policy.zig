@@ -19,7 +19,9 @@ pub const Redirects = union(enum) {
     pub const Follow = struct {
         /// More than this many in a row fails with `TooManyRedirects`.
         max: u8 = 10,
-        /// Only to the request's own origin; a 3xx elsewhere is returned.
+        /// Only to the request's own origin; a 3xx elsewhere is returned,
+        /// whatever else would have refused it: past `max`, to an `http` URL
+        /// or to one of another scheme.
         same_origin_only: bool = false,
         /// Follow an `https` URL to an `http` one, which sends the request
         /// in the clear. Off by default: `InsecureRedirect`.
@@ -35,11 +37,12 @@ pub const RedirectError = error{ TooManyRedirects, InsecureRedirect };
 
 /// Whether a redirect from `from` to `to` is followed, `hops` having been
 /// followed already: an error ends the request, and false hands the 3xx to
-/// the caller.
+/// the caller. The origin comes first: what is not followed for it breaks no
+/// other rule.
 pub fn mayFollow(follow: Redirects.Follow, from: url_mod.Url, to: url_mod.Url, hops: u8) RedirectError!bool {
+    if (follow.same_origin_only and !url_mod.sameOrigin(from, to)) return false;
     if (hops >= follow.max) return error.TooManyRedirects;
     if (from.secure and !to.secure and !follow.allow_downgrade) return error.InsecureRedirect;
-    if (follow.same_origin_only and !url_mod.sameOrigin(from, to)) return false;
     return true;
 }
 
@@ -176,7 +179,8 @@ test "a redirect is refused past its count, from https to http, and off its orig
     try expect.failure(error.InsecureRedirect, mayFollow(.{}, a, plain, 0));
     try testing.expect(try mayFollow(.{ .allow_downgrade = true }, a, plain, 0));
     try testing.expect(try mayFollow(.{}, plain, a, 0));
-    try testing.expect(!try mayFollow(.{ .same_origin_only = true }, a, other, 0));
+    for ([_]url_mod.Url{ other, plain }) |to| for ([_]u8{ 0, 10 }) |hops| try testing.expect(!try mayFollow(.{ .same_origin_only = true }, a, to, hops));
+    try expect.failure(error.TooManyRedirects, mayFollow(.{ .same_origin_only = true }, a, a, 10));
     try expect.failure(error.TooManyRedirects, mayFollow(.{ .max = 0 }, a, a, 0));
 }
 

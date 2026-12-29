@@ -436,9 +436,10 @@ the lock, and say so where they are declared.
   301 and 302 turn a POST into a GET, 303 turns anything but HEAD into one,
   307 and 308 keep the method and send the body again, or fail with
   `BodyNotReplayable` when it came from a reader. `https` to `http` fails
-  with `InsecureRedirect` unless allowed. A hop that leaves the origin drops
-  the credentials and cookies, and the jar judges the cookies again for each
-  hop.
+  with `InsecureRedirect` unless allowed. A client that keeps to one origin has
+  every 3xx that leads elsewhere returned, before any other rule is asked. A
+  hop that leaves the origin drops the credentials and cookies, and the jar
+  judges the cookies again for each hop.
 - **Retries are opt-out for connections and opt-in for statuses.** A failure
   before any byte of a response is retried (three attempts, full-jitter
   backoff) when nothing of the request was sent or it is idempotent, by its
