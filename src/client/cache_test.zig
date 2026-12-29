@@ -1229,10 +1229,11 @@ test "the cache's own 504 is not tried again, whatever the retries cover" {
 }
 
 /// A store over another whose call `at` waits, and ends with the cancel it
-/// meets.
+/// meets, or fails at once.
 const Waiting = struct {
     under: *Cache.Store,
     at: Call,
+    fails: bool = false,
     reached: aegis.Signal(void) = .init(),
     storing: Cache.Store = .{ .vtable = &vtable },
 
@@ -1251,6 +1252,7 @@ const Waiting = struct {
 
     fn meet(w: *Waiting, io: Io, call: Call) Cache.Error!void {
         if (w.at != call) return;
+        if (w.fails) return error.StoreFailed;
         _ = w.reached.set(io, {});
         const never: aegis.Signal(void) = .init();
         _ = try never.wait(io);
@@ -1337,6 +1339,30 @@ fn canceledAt(call: Waiting.Call, method: Method, requests: u64) !void {
     _ = try waiting.reached.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(30), .clock = .awake } });
     try expect.failure(error.Canceled, task.cancel(io));
     try expect.equal(requests, server.requests.load(.monotonic).raw());
+}
+
+test "only-if-cached asks no server when the store fails, or keeps a head past the client's limits" {
+    const io = test_io.io();
+    const server = try Server.start(testing.allocator, io, Server.fixed("HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\nContent-Length: 3\r\n\r\none"));
+    defer server.stop();
+    var f: Fixture = undefined;
+    try f.init(io, .memory);
+    defer f.deinit(io);
+    const stored_only: []const std.http.Header = &.{.{ .name = "Cache-Control", .value = "only-if-cached" }};
+    var buf: [64]u8 = undefined;
+    const url = server.url(&buf, "/");
+    try expectGot(try get(&f, io, url, &.{}), 200, .miss, "one");
+    try expectGot(try get(&f, io, url, stored_only), 200, .hit, "one");
+    var failing: Waiting = .{ .under = f.cache.store, .at = .lookup, .fails = true };
+    f.cache.store = &failing.storing;
+    try expectGot(try get(&f, io, url, stored_only), 504, .synthesized, "");
+    try expect.equal(@as(u64, 1), server.requests.load(.monotonic).raw());
+    // One that says nothing of it goes to the server.
+    try expectGot(try get(&f, io, url, &.{}), 200, .miss, "one");
+    f.cache.store = failing.under;
+    f.client.shared.options.limits.max_fields = 0;
+    try expectGot(try get(&f, io, url, stored_only), 504, .synthesized, "");
+    try expect.equal(@as(u64, 2), server.requests.load(.monotonic).raw());
 }
 
 /// Closes the connection of a request without an answer.

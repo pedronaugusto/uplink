@@ -17,8 +17,8 @@
 //! goes to that request alone. One with a body and `only-if-cached` is a 504.
 //!
 //! A store that fails costs the cache, never the request: the request goes
-//! to the network, and the client's observer hears of it by name
-//! (`cache_failed`).
+//! to the network, or is the 504 of `only-if-cached` where it says that, and
+//! the client's observer hears of it by name (`cache_failed`).
 
 const std = @import("std");
 const aegis = @import("aegis");

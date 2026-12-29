@@ -1732,7 +1732,7 @@ fn fromCache(run: *Run, io: Io) Error!?Response {
     const n = cache.store.lookup(io, key, &found) catch |err| {
         if (err == error.Canceled) return error.Canceled;
         run.cacheFailed(err);
-        return null;
+        return if (asked.only_if_cached) try run.synthesized(io, cache) else null;
     };
     var chosen: ?Cache.Entry = null;
     for (found[0..n]) |*e| {
@@ -1746,7 +1746,7 @@ fn fromCache(run: *Run, io: Io) Error!?Response {
     var stored = run.readStored(io, entry.head) catch {
         cache.store.release(io, &entry);
         run.cacheFailed(error.StoreFailed);
-        return null;
+        return if (asked.only_if_cached) try run.synthesized(io, cache) else null;
     };
     const headers = &stored.parsed.headers;
     const now = span.calendar(io);
