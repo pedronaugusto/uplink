@@ -772,10 +772,7 @@ fn sendHeadWith(r: *Response, want: Framing, coded: ?Encoder.Coding, whole: []co
     if (streamed) |c| try r.startEncoder(c, .small);
     const w = r.out();
     h1.writeStatusLine(w, r.status) catch return r.fail();
-    if (!r.has_date) {
-        var date_buf: [span.http_date_len]u8 = undefined;
-        if (span.httpDateOf(span.calendar(r.socket.io), &date_buf)) |date| w.print("Date: {s}\r\n", .{date}) catch return r.fail();
-    }
+    if (!r.has_date) r.socket.writeDate() catch return r.fail();
     switch (r.framing) {
         .length => w.print("Content-Length: {d}\r\n", .{r.declared.?}) catch return r.fail(),
         .chunked => w.writeAll("Transfer-Encoding: chunked\r\n") catch return r.fail(),

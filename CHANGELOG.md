@@ -101,6 +101,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Server.shutdown` ends a connection that has sent no byte of a request yet at once, as it does one between two requests.
 - `wire.h2.message.checkRequest` and a server refuse an HTTP/2 request whose `:path` does not begin with `/`, but for the `*` of an `OPTIONS` (RFC 9113 §8.3.1): a host stands in `:authority` alone.
 - A request that switches to HTTP/2 with `Upgrade: h2c` is for the host its target names in absolute form, as one that stays in HTTP/1.1 is, and its `:path` is the path and query alone. A `CONNECT` is not switched.
+- A request the server refuses before its handler (a 400, 413, 414, 417, 431 or 505) is answered with a `Date`, as every other is.
 
 ## [0.15.1] - 2026-12-28
 

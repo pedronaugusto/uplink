@@ -652,6 +652,13 @@ pub fn sendContinue(c: *Socket) void {
     c.flush() catch return c.noteBroken();
 }
 
+/// Write the `Date` field of an HTTP/1.1 head going out now, which an
+/// origin with a clock sends in each answer (RFC 9110 §6.6.1).
+pub fn writeDate(c: *Socket) Io.Writer.Error!void {
+    var buf: [span.http_date_len]u8 = undefined;
+    if (span.httpDateOf(span.calendar(c.io), &buf)) |date| try c.writer().print("Date: {s}\r\n", .{date});
+}
+
 /// The reader of the top layer.
 pub fn reader(c: *Socket) *Io.Reader {
     return if (c.secure) c.session.reader() else &c.input.interface;

@@ -380,6 +380,7 @@ test "smuggling patterns, bad heads and limits are refused, each closing its con
                     return err;
                 };
                 try testing.expect(std.mem.find(u8, got, "Connection: close\r\n") != null);
+                try expect.equal(@as(usize, 1), std.mem.count(u8, got, "Date: "));
             }
         }
     }.inSim, .{});

@@ -399,6 +399,7 @@ fn refuse(c: *Connection, status: std.http.Status, reason: []const u8) bool {
     c.socket.startAnswer();
     const w = c.socket.writer();
     h1.writeStatusLine(w, status) catch return false;
+    c.socket.writeDate() catch return false;
     w.writeAll("Content-Length: 0\r\nConnection: close\r\n\r\n") catch return false;
     // The connection closes next; a flush that fails marks it broken.
     c.socket.flush() catch c.socket.noteBroken();
