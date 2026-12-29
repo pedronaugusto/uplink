@@ -76,8 +76,8 @@ pub const ServiceError = error{
 };
 
 /// An origin's HTTPS service binding: the ServiceMode records a client can
-/// use (every key they make mandatory known), the most preferred first,
-/// held past the answer they came in.
+/// use (every key they make mandatory known and there), the most preferred
+/// first, held past the answer they came in.
 pub const Binding = struct {
     records: []Record,
     /// Private: the records' targets and parameters.

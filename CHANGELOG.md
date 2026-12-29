@@ -74,6 +74,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `wire.multipart.Reader` refuses a part as `Malformed` whose `Content-Disposition` says `name` or `filename` twice, in any case, or has text between a closing quote and the next `;`. A backslash in a quoted name is the name's own, as a browser writes it.
 - `wire.multipart.Reader` refuses a part as `Malformed` whose `Content-Disposition` says `name` or `filename` twice, in any case, has text between a closing quote and the next `;`, or has a `"` in a value that is not quoted. A backslash in a quoted name is the name's own, as a browser writes it.
 - `wire.dns.Service.usable` is false for a service record that makes a key mandatory and does not carry it (RFC 9460 §8), and for one with `no-default-alpn` and no `alpn` (§7.1.1), so `net.Dns` leaves it out of a service binding.
+- `wire.dns.Service.usable` is false for a service record that makes a key mandatory and does not carry it (RFC 9460 §8), so `net.Dns` leaves it out of a service binding.
 - `client.policy.retryAfter` reads a count of seconds as digits alone, and holds one past 4,294,967,295 to that: a server that asks for a longer wait than `client.policy.Retries.max_wait`, however long, gets its response handed back.
 - A cookie set over a plain connection for a domain (`Domain`) is not taken by a `CookieJar` that has a `Secure` one of the same name for any host under that domain, at the same path or above it.
 - An expired `Secure` cookie in a `CookieJar` keeps no name from a plain one.

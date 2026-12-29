@@ -845,8 +845,8 @@ the lock, and say so where they are declared.
   system's lookup leaves null. The records live under the host on 443 and
   under `_port._https.host` elsewhere; AliasMode is followed, ServiceMode
   records beside an alias are ignored, and those a client can use (every
-  mandatory key known) come back most preferred first, a target of "." being
-  the record's own name. The dialer (`dial.dialHttps`) takes each endpoint
+  mandatory key known and there) come back most preferred first, a target of
+  "." being the record's own name. The dialer (`dial.dialHttps`) takes each endpoint
   that speaks a protocol the connection offers, at its target and port, the
   target's addresses or else its hints, all within the `connect` budget, and
   the connection offers by ALPN only the protocols both speak. When every

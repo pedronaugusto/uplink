@@ -380,15 +380,19 @@ pub const Service = struct {
     }
 
     /// Whether a client may use the record: every key it names mandatory
-    /// is one this reads (§8), and it is not AliasMode.
+    /// is one this reads and one the record carries (§8, §2.4.3), and it is
+    /// not AliasMode.
     pub fn usable(s: Service) bool {
         if (s.priority == 0) return false;
         const m = s.param(.mandatory) orelse return true;
         var i: usize = 0;
-        while (i + 2 <= m.len) : (i += 2) switch (@as(Key, @fromBackingInt(std.mem.readInt(u16, m[i..][0..2], .big)))) {
-            .alpn, .no_default_alpn, .port, .ipv4hint, .ech, .ipv6hint => {},
-            .mandatory, _ => return false,
-        };
+        while (i + 2 <= m.len) : (i += 2) {
+            const key: Key = @fromBackingInt(std.mem.readInt(u16, m[i..][0..2], .big));
+            switch (key) {
+                .alpn, .no_default_alpn, .port, .ipv4hint, .ech, .ipv6hint => if (s.param(key) == null) return false,
+                .mandatory, _ => return false,
+            }
+        }
         return true;
     }
 
@@ -775,6 +779,28 @@ test "an HTTPS record's parameters are read, and broken ones refused" {
     try expect.equal(0, al.priority);
     try testing.expectEqualStrings("svc.example", al.target);
     try testing.expect(!al.usable());
+}
+
+test "a record is usable only when it carries every key it makes mandatory" {
+    const start = "\x00\x01\x00"; // priority 1, the owner itself
+    const needs_port = "\x00\x00\x00\x02\x00\x03"; // mandatory: port
+    const needs_both = "\x00\x00\x00\x04\x00\x01\x00\x03"; // mandatory: alpn, port
+    const alpn = "\x00\x01\x00\x03\x02h2";
+    const port = "\x00\x03\x00\x02\x01\xbb";
+    for ([_]struct { []const u8, bool }{
+        .{ start ++ needs_port ++ port, true },
+        .{ start ++ needs_port ++ alpn, false },
+        .{ start ++ needs_port, false },
+        .{ start ++ needs_both ++ alpn ++ port, true },
+        .{ start ++ needs_both ++ alpn, false },
+        .{ start ++ needs_both ++ port, false },
+        .{ start ++ alpn, true },
+    }, 0..) |case, i| {
+        errdefer std.debug.print("record {d}\n", .{i});
+        var out: [max_name]u8 = undefined;
+        const s = try Service.parse(.{ .name_at = 0, .kind = .https, .class = 1, .ttl = 1, .data_at = 0, .data = case[0] }, &out);
+        try expect.equal(case[1], s.usable());
+    }
 }
 
 test "resolv.conf is read as the C library reads it, and names are tried in its order" {
