@@ -1477,6 +1477,8 @@ const Revalidating = struct {
     stored: Stored,
     etag: ?[]const u8,
     modified: ?[]const u8,
+    /// What the request asks of a cache.
+    asked: rules.Request,
 };
 
 /// A stored head, copied into a pooled buffer and parsed there once: the cache's
@@ -1716,7 +1718,7 @@ fn fromCache(run: *Run, io: Io) Error!?Response {
                 run.cacheSaid(.miss);
                 return null;
             }
-            run.revalidating = .{ .entry = entry, .stored = stored, .etag = etag, .modified = modified };
+            run.revalidating = .{ .entry = entry, .stored = stored, .etag = etag, .modified = modified, .asked = asked };
             return null;
         },
     }
@@ -1865,7 +1867,7 @@ fn throughCache(run: *Run, io: Io, response: Response) Error!Response {
             const stored = rules.readResponse(headers);
             const age = ageOf(headers, v.entry.meta, now);
             const life = rules.lifetime(cache.options.kind, @backingInt(v.stored.parsed.status), headers, cache.heuristicCap(), now) orelse 0;
-            if (stored.stale_if_error) |allowed| if (age -| life <= allowed and !stored.must_revalidate) {
+            if (stored.stale_if_error) |allowed| if (age -| life <= allowed and rules.mayServeStale(cache.options.kind, stored, v.asked)) {
                 const kept = v.*;
                 run.revalidating = null;
                 r.deinit(io);

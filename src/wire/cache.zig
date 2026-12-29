@@ -346,6 +346,16 @@ pub const Use = enum {
     revalidate,
 };
 
+/// Whether a stored response may answer a request though it is stale
+/// (§4.2.4): neither the request nor the response, by its directives `res`,
+/// has the origin asked first. For how long it may is what lets it, a
+/// request's `max-stale` or a response's `stale-if-error`.
+pub fn mayServeStale(kind: Kind, res: Response, request: Request) bool {
+    if (request.no_cache or res.no_cache or res.must_revalidate) return false;
+    // `s-maxage` says `proxy-revalidate` too (§5.2.2.10).
+    return kind == .private or !(res.proxy_revalidate or res.s_maxage != null);
+}
+
 /// How a stored response, with its lifetime and current age, answers a
 /// request's directives.
 pub fn use(kind: Kind, stored: *const fields.Headers, life: u32, current_age: u32, request: Request) Use {
@@ -356,7 +366,7 @@ pub fn use(kind: Kind, stored: *const fields.Headers, life: u32, current_age: u3
     if (left - @as(i64, request.min_fresh orelse 0) > 0) return .fresh;
     if (left > 0 and request.min_fresh != null) return .revalidate;
     // Stale.
-    if (res.must_revalidate or (kind == .shared and (res.proxy_revalidate or res.s_maxage != null))) return .revalidate;
+    if (!mayServeStale(kind, res, request)) return .revalidate;
     if (request.max_stale) |allowed| if (-left <= allowed) return .stale;
     return .revalidate;
 }
@@ -554,6 +564,23 @@ test "a stored response's use: fresh, stale under max-stale, revalidated under n
     try expect.equal(Use.revalidate, use(.shared, &proxy, 100, 150, .{ .max_stale = max_seconds }));
     const no_cache = headersOf(&.{.{ .name = "Cache-Control", .value = "no-cache, max-age=100" }});
     try expect.equal(Use.revalidate, use(.private, &no_cache, 100, 1, .{}));
+}
+
+test "a stale response answers where neither side has the origin asked first" {
+    const Case = struct { said: []const u8, asked: Request = .{}, private: bool, shared: bool };
+    for ([_]Case{
+        .{ .said = "max-age=1", .private = true, .shared = true },
+        .{ .said = "max-age=1", .asked = .{ .no_cache = true }, .private = false, .shared = false },
+        .{ .said = "no-cache", .private = false, .shared = false },
+        .{ .said = "no-cache=\"X-User\"", .private = false, .shared = false },
+        .{ .said = "must-revalidate", .private = false, .shared = false },
+        .{ .said = "proxy-revalidate", .private = true, .shared = false },
+        .{ .said = "s-maxage=1", .private = true, .shared = false },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.said});
+        try expect.equal(case.private, mayServeStale(.private, parse(case.said), case.asked));
+        try expect.equal(case.shared, mayServeStale(.shared, parse(case.said), case.asked));
+    }
 }
 
 test "fuzz: any request Cache-Control reads without fault, and a stored response's use never serves past what it allows" {

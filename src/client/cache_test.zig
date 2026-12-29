@@ -972,6 +972,41 @@ fn staleIfError(kind: Kind) !void {
     try expectGot(try get(&f, io, url, &.{}), 200, .stale, "kept");
 }
 
+/// An origin that gives a tagged answer once, with `said` as its
+/// `Cache-Control`, then fails.
+fn failingAfter(comptime said: []const u8) Server.Handler {
+    return .{ .answer = struct {
+        fn answer(_: ?*anyopaque, request: Server.Request) Server.Answer {
+            if (request.number != 0) return .{ .bytes = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n" };
+            return .{ .bytes = "HTTP/1.1 200 OK\r\nETag: \"a\"\r\nCache-Control: " ++ said ++ "\r\nContent-Length: 4\r\n\r\nkept" };
+        }
+    }.answer };
+}
+
+test "stale-if-error serves no response that is to be asked about first" {
+    try askedFirst(.private, "no-cache, stale-if-error=600", &.{});
+    try askedFirst(.private, "max-age=0, must-revalidate, stale-if-error=600", &.{});
+    try askedFirst(.shared, "max-age=0, proxy-revalidate, stale-if-error=600", &.{});
+    try askedFirst(.shared, "s-maxage=0, stale-if-error=600", &.{});
+    try askedFirst(.private, "max-age=60, stale-if-error=600", &.{.{ .name = "Cache-Control", .value = "no-cache" }});
+}
+
+fn askedFirst(held: Held, comptime said: []const u8, headers: []const std.http.Header) !void {
+    errdefer std.debug.print("{t}: {s}\n", .{ held, said });
+    const io = test_io.io();
+    const server = try Server.start(testing.allocator, io, failingAfter(said));
+    defer server.stop();
+    var f: Fixture = undefined;
+    try f.init(io, .memory);
+    defer f.deinit(io);
+    f.cache.options.kind = held;
+    f.client.shared.options.retries.max_attempts = 1;
+    var buf: [64]u8 = undefined;
+    const url = server.url(&buf, "/");
+    try expectGot(try get(&f, io, url, &.{}), 200, .miss, "kept");
+    try expectGot(try get(&f, io, url, headers), 503, .miss, "");
+}
+
 test "a store keeps no more than its bound, the least recently used evicted" {
     const io = test_io.io();
     const head = "HTTP/1.1 200 OK\r\n";
