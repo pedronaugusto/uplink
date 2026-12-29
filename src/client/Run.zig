@@ -1935,11 +1935,32 @@ fn throughCache(run: *Run, io: Io, response: Response) Error!Response {
     return r;
 }
 
-/// Fields a cache neither stores nor takes from a 304: the connection's
+/// Whether no cache stores the field nor takes it from a 304: the connection's
 /// own (RFC 9110 §7.6.1), the framing, which a stored body has its own of,
 /// and `Age`, which `Cache.Meta` has and the cache sets (§3.1, §3.2).
 fn notStored(name: []const u8) bool {
     for ([_][]const u8{ "connection", "keep-alive", "proxy-connection", "te", "transfer-encoding", "upgrade", "trailer", "proxy-authenticate", "proxy-authorization", "content-length", "age" }) |n| if (std.ascii.eqlIgnoreCase(name, n)) return true;
+    return false;
+}
+
+/// Fields a cache goes by, which stay whatever `Connection` says: they are for
+/// every recipient (RFC 9110 §7.6.1).
+const always_kept = [_][]const u8{ "cache-control", "date", "etag", "expires", "last-modified", "vary" };
+
+/// Whether a cache stores `f`, a field of `headers`: none of `notStored`, and
+/// none the message's `Connection` names as this connection's.
+fn stores(headers: *const fields.Headers, f: fields.Field) bool {
+    if (notStored(f.name)) return false;
+    for (always_kept) |name| if (std.ascii.eqlIgnoreCase(f.name, name)) return true;
+    var lines = headers.iterator();
+    while (lines.next()) |line| if (std.ascii.eqlIgnoreCase(line.name, "connection") and fields.ListIterator.contains(line.value, f.name)) return false;
+    return true;
+}
+
+/// Whether `headers` has a field `name` that a cache stores.
+fn storesNamed(headers: *const fields.Headers, name: []const u8) bool {
+    var it = headers.iterator();
+    while (it.next()) |f| if (std.ascii.eqlIgnoreCase(f.name, name) and stores(headers, f)) return true;
     return false;
 }
 
@@ -1951,7 +1972,7 @@ fn storedHead(gpa: std.mem.Allocator, r: *const Response) std.mem.Allocator.Erro
     const w = &out.writer;
     w.print("HTTP/1.1 {d} {s}\r\n", .{ @backingInt(r.status), if (r.reason.len != 0) r.reason else r.status.phrase() orelse "" }) catch return error.OutOfMemory;
     var it = r.headers.iterator();
-    while (it.next()) |f| if (!notStored(f.name)) h1.writeField(w, .{ .name = f.name, .value = f.value }) catch return error.OutOfMemory;
+    while (it.next()) |f| if (stores(&r.headers, f)) h1.writeField(w, .{ .name = f.name, .value = f.value }) catch return error.OutOfMemory;
     return out.toOwnedSlice() catch return error.OutOfMemory;
 }
 
@@ -1968,14 +1989,13 @@ fn mergeHead(gpa: std.mem.Allocator, stored: *const Stored, answered: *const fie
     w.writeAll(text[0..line_end]) catch return error.OutOfMemory;
     var kept = stored.parsed.headers.iterator();
     while (kept.next()) |f| {
-        if (notStored(f.name)) continue;
-        if (answered.get(f.name) != null and !notStored(f.name)) continue;
+        if (storesNamed(answered, f.name)) continue;
         var date: [span.http_date_len]u8 = undefined;
         const value = if (std.ascii.eqlIgnoreCase(f.name, "date")) span.httpDateOf(now, &date) orelse f.value else f.value;
         h1.writeField(w, .{ .name = f.name, .value = value }) catch return error.OutOfMemory;
     }
     var fresh = answered.iterator();
-    while (fresh.next()) |f| if (!notStored(f.name)) h1.writeField(w, .{ .name = f.name, .value = f.value }) catch return error.OutOfMemory;
+    while (fresh.next()) |f| if (stores(answered, f)) h1.writeField(w, .{ .name = f.name, .value = f.value }) catch return error.OutOfMemory;
     return out.toOwnedSlice() catch return error.OutOfMemory;
 }
 

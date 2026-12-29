@@ -90,6 +90,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A stored response is as old as its `Age` said when it arrived, and the time since: its lifetime ends and the `Age` it is served with counts by that. After a 304 it is as old as the 304 said.
 - `stale-if-error` serves no stored response where the response says `no-cache` or `must-revalidate`, the request says `no-cache`, or, in a shared cache, the response says `proxy-revalidate` or `s-maxage`.
 - A response the client answers with credentials, or tries again after, is not stored: the next attempt goes to the server. A redirect it follows is stored as any response is.
+- A field that a response's `Connection` names is not stored, nor taken from a 304.
 
 ## [0.15.1] - 2026-12-28
 

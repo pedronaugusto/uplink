@@ -536,6 +536,41 @@ fn authorizedNeverShared(kind: Kind) !void {
     }
 }
 
+/// An origin that says which of its fields are for the connection alone, in a
+/// 200 and in the 304 after it.
+fn hopping(_: ?*anyopaque, request: Server.Request) Server.Answer {
+    if (Server.headerValue(request.head, "if-none-match") != null)
+        return .{ .bytes = "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nConnection: x-kept\r\nX-Kept: later\r\nX-Other: later\r\nCache-Control: max-age=60\r\n\r\n" };
+    return .{ .bytes = "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nConnection: X-Hop, Cache-Control\r\nConnection: x-too\r\nX-Hop: 1\r\nX-Too: 1\r\nX-Kept: first\r\nX-Other: first\r\nCache-Control: max-age=0\r\nContent-Length: 3\r\n\r\none" };
+}
+
+test "a field its Connection names is the connection's, and not stored" {
+    for (kinds) |kind| try hopsUnstored(kind);
+}
+
+fn hopsUnstored(kind: Kind) !void {
+    const io = test_io.io();
+    const server = try Server.start(testing.allocator, io, .{ .answer = hopping });
+    defer server.stop();
+    var f: Fixture = undefined;
+    try f.init(io, kind);
+    defer f.deinit(io);
+    var buf: [64]u8 = undefined;
+    const url = server.url(&buf, "/");
+    try expectGot(try get(&f, io, url, &.{}), 200, .miss, "one");
+    // `Cache-Control` is for the cache whatever `Connection` says: the stored
+    // response is stale at once, and asked about.
+    for ([_]Response.CacheStatus{ .revalidated, .hit }) |said| {
+        var response = try f.client.send(io, .{ .url = url });
+        defer response.deinit(io);
+        try expect.equal(said, response.cache);
+        try expect.equal(null, response.headers.get("x-hop"));
+        try expect.equal(null, response.headers.get("x-too"));
+        try testing.expectEqualStrings("first", response.headers.get("x-kept").?);
+        try testing.expectEqualStrings("later", response.headers.get("x-other").?);
+    }
+}
+
 /// An origin whose 401, which has no body, may be kept for a minute as its
 /// 200 may.
 fn guardedForAMinute(_: ?*anyopaque, request: Server.Request) Server.Answer {
