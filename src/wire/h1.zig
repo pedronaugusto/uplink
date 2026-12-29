@@ -428,6 +428,9 @@ pub const ChunkedDecoder = struct {
     /// Digits of the size read so far, or bytes of the whitespace after it
     /// or of the current extension.
     count: u32 = 0,
+    /// Private: what the framing so far takes past what its chunks are free to
+    /// (`max_excess`).
+    excess: u32 = 0,
     /// Trailer bytes so far.
     trailer_len: u32 = 0,
     /// Where a strict read is inside a chunk extension.
@@ -442,6 +445,13 @@ pub const ChunkedDecoder = struct {
     /// The longest chunk extension skipped, the longest whitespace before
     /// it, and the most trailer bytes.
     pub const max_extension = 4 << 10;
+    /// The most a body's framing may take beside its data: this many bytes
+    /// past 16 for each chunk and twice the data's own length. A body of
+    /// one-byte chunks stays under it, and one that is mostly extensions does
+    /// not.
+    pub const max_excess = 16 << 10;
+    /// What a chunk's framing takes free of charge, beside its data's share.
+    const free_framing = 16;
     pub const max_trailer = 64 << 10;
 
     /// The states `feed` stops at come last, so one compare per byte tells
@@ -453,6 +463,8 @@ pub const ChunkedDecoder = struct {
         InvalidChunkSize,
         /// A size of more than `max_size_digits`.
         ChunkSizeOverflow,
+        /// An extension or the whitespace before one past `max_extension`, or
+        /// a body whose framing takes more than `max_excess` allows.
         ChunkExtensionTooLong,
         /// A chunk's data not followed by its line end.
         InvalidChunkEnd,
@@ -547,7 +559,7 @@ pub const ChunkedDecoder = struct {
                     if (d.lenience == .request) try d.extensionByte(c);
                 },
             },
-            .size_lf => if (c == '\n') d.sizeDone() else return error.InvalidChunkSize,
+            .size_lf => if (c == '\n') try d.sizeDone() else return error.InvalidChunkSize,
             .data => unreachable, // unreachable: `feed` returns before a data byte
             .data_cr => switch (c) {
                 '\r' => d.state = .data_lf,
@@ -621,6 +633,7 @@ pub const ChunkedDecoder = struct {
     }
 
     fn enter(d: *ChunkedDecoder, state: State) void {
+        d.excess += d.count + 1; // what was counted, and the byte that ended it
         d.state = state;
         d.count = 0;
         d.ext = .name_start;
@@ -655,10 +668,17 @@ pub const ChunkedDecoder = struct {
 
     fn lineFeedAfterSize(d: *ChunkedDecoder) Error!void {
         if (d.lenience == .request) return error.InvalidChunkSize;
-        d.sizeDone();
+        try d.sizeDone();
     }
 
-    fn sizeDone(d: *ChunkedDecoder) void {
+    /// The size line has ended: it and the data's line end are weighed against
+    /// the data they bring.
+    fn sizeDone(d: *ChunkedDecoder) Error!void {
+        const line_ends: u32 = 2 * "\r\n".len;
+        d.excess += d.count + line_ends;
+        const free = free_framing +| 2 *| d.remaining;
+        d.excess = if (free < d.excess) d.excess - @as(u32, @intCast(free)) else 0;
+        if (d.excess > max_excess) return error.ChunkExtensionTooLong;
         d.count = 0;
         d.state = if (d.remaining == 0) .trailer_start else .data;
     }
@@ -1071,6 +1091,35 @@ fn decodeAll(d: *ChunkedDecoder, in: []const u8, out: *std.ArrayList(u8), piece:
         at += step.consumed + step.data;
     }
     return at;
+}
+
+test "a chunked body's framing may take only so much beside its data" {
+    const gpa = testing.allocator;
+    const Case = struct { chunk: []const u8, count: usize, fits: bool };
+    const ext = ";" ++ repeat("e", 63);
+    for ([_]Case{
+        // A byte a chunk, and a name on every chunk, for as long as it goes on.
+        .{ .chunk = "1\r\na\r\n", .count = 40_000, .fits = true },
+        .{ .chunk = "1;ab=cdefghij\r\na\r\n", .count = 40_000, .fits = true },
+        // Long extensions are free beside enough data, and for a while without.
+        .{ .chunk = "40" ++ ext ++ "\r\n" ++ repeat("d", 64) ++ "\r\n", .count = 2_000, .fits = true },
+        .{ .chunk = "1" ++ ext ++ "\r\na\r\n", .count = 300, .fits = true },
+        .{ .chunk = "1" ++ ext ++ "\r\na\r\n", .count = 400, .fits = false },
+        .{ .chunk = "1" ++ repeat(" ", 64) ++ ext ++ "\r\na\r\n", .count = 200, .fits = false },
+    }) |case| {
+        errdefer std.debug.print("{d} of {s}\n", .{ case.count, case.chunk });
+        var body: std.ArrayList(u8) = .empty;
+        defer body.deinit(gpa);
+        for (0..case.count) |_| try body.appendSlice(gpa, case.chunk);
+        try body.appendSlice(gpa, "0\r\n\r\n");
+        for ([_]Lenience{ .request, .response }) |lenience| for ([_]usize{ 1, 7, body.items.len }) |piece| {
+            var out: std.ArrayList(u8) = .empty;
+            defer out.deinit(gpa);
+            var d: ChunkedDecoder = .{ .lenience = lenience };
+            const used = decodeAll(&d, body.items, &out, piece);
+            if (case.fits) try expect.equal(body.items.len, try used) else try expect.failure(error.ChunkExtensionTooLong, used);
+        };
+    }
 }
 
 test "a chunked body decodes the same whether it comes whole or a byte at a time" {

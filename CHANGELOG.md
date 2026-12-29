@@ -27,6 +27,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `server.Response.hijack` returns `server.Response.HijackError`, which has `BodyUnread` beside what `server.Response.Error` has. The private fields `server.Response.request` and `server.Response.stood_for` are new. Migration: a `switch` that names each error of `hijack` needs a case for `BodyUnread`.
 - The private field `ws.Conn.Reading.ended` is `ws.Conn.Reading.decoded`, where a compressed message's decoder stopped, and `ws.Conn.Reading.refused` is new. Migration: none, for no program had to read them.
 - `ws.Conn.MessageWriter` (`Conn.MessageWriter`) has the private field `kept`. Migration: none for a writer made with `ws.Conn.writer`.
+- `wire.h1.ChunkedDecoder` (`h1.ChunkedDecoder` in the module `uplink.wire`) has the private field `excess`. Migration: none for a decoder made with its defaults.
 
 ### Added
 
@@ -75,6 +76,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Response.hijack` on HTTP/1.1 reads the request's body to its end before it hands the connection over, a client that waits for `100 Continue` told to send it, so what the handler reads is the new protocol's. A body that does not end within `Server.Options.drain` fails it with `BodyUnread`, nothing sent.
 - `ws.accept` answers a handshake over HTTP/1.1 that has a body with a 400 and returns `NotWebSocket`.
 - With `Options.compression` a `HEAD` is answered with the head of the `GET` where that is compressed: `Content-Encoding`, the weak `ETag` and `Vary`, and no `Content-Length`, which is known only once the body is made.
+- A chunked body whose framing takes more than 16 KiB beyond 16 bytes a chunk and twice its data, as one of long chunk extensions does, is malformed: a 400 from the server, `HttpProtocolError` from the client (`wire.h1.ChunkedDecoder.max_excess`).
 
 ### Fixed
 

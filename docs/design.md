@@ -146,7 +146,8 @@ the lock, and say so where they are declared.
   place: a status is three digits, a `Content-Length` is digits only, `Connection`
   and `Transfer-Encoding` are read as the lists RFC 9110 defines, a chunk size is
   at most sixteen hex digits, a chunk extension is skipped under a cap
-  (4 KiB), and a head is capped (64 KiB). Heads are parsed in place, lines found
+  (4 KiB), a body's framing takes no more than 16 KiB past 16 bytes a chunk and
+  twice its data (Go's rule), and a head is capped (64 KiB). Heads are parsed in place, lines found
   thirty-two bytes at a time, values checked for control characters sixteen at
   a time, and the names uplink itself reads indexed once, so a lookup of
   `content-length` is a field read. The response parser is held, on fixed and
