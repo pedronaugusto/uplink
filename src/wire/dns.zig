@@ -574,10 +574,17 @@ pub const Config = struct {
         return c;
     }
 
+    /// The number after `prefix` in `option`, digits alone, held to `max`; null
+    /// for another option, and for one with anything else after it.
     fn number(option: []const u8, prefix: []const u8, max: u8) ?u8 {
-        if (!std.mem.startsWith(u8, option, prefix)) return null;
-        const n = std.fmt.parseUnsigned(u32, option[prefix.len..], 10) catch return null;
-        return @intCast(@min(n, max)); // safe: held to `max`, a u8
+        const digits = std.mem.cutPrefix(u8, option, prefix) orelse return null;
+        if (digits.len == 0) return null;
+        var n: u8 = 0;
+        for (digits) |d| {
+            if (!std.ascii.isDigit(d)) return null;
+            n = @min(n *| 10 +| (d - '0'), max);
+        }
+        return n;
     }
 
     pub fn serverList(c: *const Config) []const []const u8 {
@@ -840,6 +847,23 @@ test "resolv.conf is read as the C library reads it, and names are tried in its 
     var absolute = c.candidates("db.");
     try testing.expectEqualStrings("db.", absolute.next(&buf).?);
     try expect.equal(null, absolute.next(&buf));
+}
+
+test "a number in resolv.conf is digits alone, held to its limit however long it is" {
+    for ([_]struct { []const u8, u8, i64, u8 }{
+        .{ "ndots:15 timeout:30 attempts:5", 15, 30, 5 },
+        .{ "ndots:16 timeout:31 attempts:6", 15, 30, 5 },
+        .{ "ndots:4294967296 timeout:99999999999999999999999 attempts:4294967297", 15, 30, 5 },
+        .{ "ndots:007 timeout:0 attempts:0", 7, 1, 1 },
+        // Passed over, as an option not known is.
+        .{ "ndots:1_0 timeout:+9 attempts:", 1, 5, 2 },
+    }) |case| {
+        var buf: [128]u8 = undefined;
+        const c: Config = .parse(try std.mem.print(&buf, "options {s}", .{case[0]}));
+        try expect.equal(case[1], c.ndots);
+        try expect.equal(std.Io.Duration.fromSeconds(case[2]), c.timeout);
+        try expect.equal(case[3], c.attempts);
+    }
 }
 
 test "the root as a search domain is the name as it is, asked once, and no name with an empty label is made" {
