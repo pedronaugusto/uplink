@@ -544,12 +544,24 @@ the lock, and say so where they are declared.
   head stands, so it is written without a sync. Evicting syncs nothing either:
   a file that comes back is counted at the next `open`. The index (sizes, least
   recently used order) is held in memory and rebuilt from the directory's names
-  at `open`, newest first by write time; a crash's temps go then. What a file
-  says is read once, at one boundary (`Framing.parse`), and a file that is not
-  a variant of the key asked for is never served: the lookup fails by name and
-  the file goes. One in another version of the format is not stored: it goes
-  too, and the lookup goes on. A holder reads its body from the file it opened,
-  so an eviction or a replacement leaves it readable.
+  at `open`, newest first by write time; a crash's temps go then, and what is
+  past the bound. What a file says is read once, at one boundary
+  (`Framing.parse`), and a file that is not a variant of the key asked for is
+  never served: the lookup fails by name and the file goes. One in another
+  version of the format is not stored: it goes too, and the lookup goes on. A
+  holder reads its body from the file it opened, so an eviction or a
+  replacement leaves it readable.
+- **The disk store's index and files change together, under a lock per name.**
+  Publishing a variant, writing its head file and removing it each take the
+  lock of its name (one of sixteen, by the name's hash) around the rename or
+  the unlinks and the index's change, so a removal never takes the file of a
+  variant stored since, and a variant is in the index before it is in place:
+  want of memory fails a commit with nothing published. A cancel waits until
+  the section ends and stays asked for. No two names are locked at once, and a
+  body is written with none locked. A removal tries every file and reports the
+  first that would not go. Each file in place has a serial in the index: a
+  304's head for a variant replaced since is not written, and a file a lookup
+  could not read is removed only if it is still the one there.
 
 ### The server
 

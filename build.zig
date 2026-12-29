@@ -1,5 +1,6 @@
 const std = @import("std");
 const reactor_build = @import("reactor");
+const airlock_build = @import("airlock");
 
 /// What a project that depends on uplink is given: `uplink.wire`, the codecs, and `uplink`,
 /// the client over them. No option: a program compiles the module it imports.
@@ -82,6 +83,8 @@ pub fn dev(b: *std.Build, tools: type) void {
     // reactor's seam for the simulated network's tests: an `Io` whose sockets are not the
     // system's, where reactor's raw socket calls ask the test instead.
     const reactor_testing = reactor_build.testing(reactor_package, shakedown.module("shakedown"));
+    // airlock's, for the disk cache's tests: its file calls fail, or stand, as the test says.
+    const airlock_testing = airlock_build.testing(airlock_package, shakedown.module("shakedown"));
 
     const module = package.module("uplink");
     const wire = package.module("uplink.wire");
@@ -107,6 +110,7 @@ pub fn dev(b: *std.Build, tools: type) void {
         .imports = imports,
         .shakedown = shakedown.module("shakedown"),
         .reactor_testing = reactor_testing,
+        .airlock_testing = airlock_testing,
         .package = p,
         .filter = test_filter,
     };
@@ -287,6 +291,7 @@ const TestInputs = struct {
     imports: []const std.Build.Module.Import,
     shakedown: *std.Build.Module,
     reactor_testing: *std.Build.Module,
+    airlock_testing: *std.Build.Module,
     /// uplink's own build, which holds its files.
     package: *std.Build,
     filter: ?[]const u8,
@@ -307,6 +312,7 @@ fn addTests(b: *std.Build, name: []const u8, backend: ?[]const u8, inputs: TestI
     });
     tests.root_module.addImport("shakedown", inputs.shakedown);
     tests.root_module.addImport("reactor.testing", inputs.reactor_testing);
+    tests.root_module.addImport("airlock.testing", inputs.airlock_testing);
     const io = b.addOptions();
     io.addOption(?[]const u8, "backend", backend);
     tests.root_module.addOptions("test_io", io);

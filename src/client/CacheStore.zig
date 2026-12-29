@@ -83,9 +83,12 @@ pub const Store = struct {
         /// `Vary` values under its key.
         commit: *const fn (s: *Store, io: Io, writing: Writing) Error!void,
         abort: *const fn (s: *Store, io: Io, writing: Writing) void,
-        /// A held variant's head and times after a 304 (§3.2, §4.3.4).
+        /// A held variant's head, times and age after a 304 (§3.2, §4.3.4).
+        /// Its `Vary` values are those it was stored with, whatever
+        /// `meta.vary` says; one replaced or removed while held is left so.
         update: *const fn (s: *Store, io: Io, entry: *const Entry, meta: Meta, head: []const u8) Error!void,
-        /// Every variant under `key` (§4.4).
+        /// Every variant under `key` (§4.4): each is tried, and the first
+        /// failure returned.
         remove: *const fn (s: *Store, io: Io, key: []const u8) Error!void,
     };
 

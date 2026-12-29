@@ -8,9 +8,16 @@
 //! and renamed over the variant it replaces, the directory synced after,
 //! so a crash leaves the old variant or the whole new one, never a torn
 //! one. A head brought up to date by a 304 goes in a small file beside the
-//! variant's, which is not written again (`HeadFile`). The index is held in memory and rebuilt from the directory's names
-//! at `open`, newest first by the time each file was written; temps a
-//! crash left go then.
+//! variant's, which is not written again (`HeadFile`). The index is held in
+//! memory and rebuilt from the directory's names at `open`, newest first by
+//! the time each file was written; temps a crash left go then, and the least
+//! recently written variants past the bound.
+//!
+//! The index and the files change together: whoever publishes, brings up to
+//! date or removes a variant holds the lock of its name (`names`) from the
+//! first change to the last, and a cancel waits until then. The index's own
+//! lock (`state`) is held for no file, and taken inside a name's; no two
+//! names' are held at once. A body is written with no lock held.
 //!
 //! The directory is the store's alone. What a file says is read once, by
 //! `Framing.parse`; a file that does not read as a variant of the key
@@ -41,6 +48,8 @@ gpa: Allocator,
 dir: aegis.own.Unowned(Io.Dir),
 options: Options,
 state: aegis.BlockingGuarded(State),
+/// Private: the locks of the variants' names, each name's found by its hash.
+names: [name_locks]aegis.BlockingGuarded(void) = @splat(.init({})),
 /// Private: the store's functions.
 storing: Store = .{ .vtable = &vtable },
 
@@ -63,8 +72,8 @@ pub const Options = struct {
 /// or files that together count past what a `u64` holds.
 pub const OpenError = airlock.PruneError || Io.Dir.StatFileError || Allocator.Error || error{Overflow};
 
-/// The store kept in `dir`, its index read from the variants there and
-/// the temps a crash left removed. `dir` is opened with `.iterate = true`,
+/// The store kept in `dir`, its index read from the variants there, the
+/// temps a crash left removed and what is past `max_bytes`. `dir` is opened with `.iterate = true`,
 /// as its names are listed here, and is borrowed until `deinit`.
 pub fn open(gpa: Allocator, io: Io, dir: Io.Dir, options: Options) OpenError!Disk {
     // Any temp is a crash's: the directory is this store's alone, and no
@@ -104,7 +113,14 @@ pub fn open(gpa: Allocator, io: Io, dir: Io.Dir, options: Options) OpenError!Dis
             else => {},
         };
     }
-    return .{ .gpa = gpa, .dir = .of(dir), .options = options, .state = .init(index) };
+    var d: Disk = .{ .gpa = gpa, .dir = .of(dir), .options = options, .state = .init(index) };
+    d.trim(io) catch |err| switch (err) {
+        error.Canceled => io.recancel(),
+        // A file that would not go is counted by the next `open`, which tries
+        // it again.
+        error.OutOfMemory, error.StoreFailed => {},
+    };
+    return d;
 }
 
 /// Frees the index. The files stay for the next `open`. No variant may be
@@ -129,6 +145,10 @@ pub fn bytes(d: *Disk, io: Io) Size {
 
 /// What `open` lists the directory through: several hundred names at a time.
 const listing_len = 64 << 10;
+
+/// How many locks the names share: as many tasks as this may publish or
+/// remove at once, where their names' hashes differ.
+const name_locks = 16;
 
 /// The temps' prefix: never a variant's name, which is hex.
 const temp_prefix = ".uplink-cache-";
@@ -173,6 +193,21 @@ const State = struct {
     /// Least recently used first.
     order: std.DoublyLinkedList = .{},
     bytes: Size = .fromRaw(0),
+    /// The last `Record.serial` given.
+    serial: u64 = 0,
+
+    fn nextSerial(s: *State) u64 {
+        s.serial += 1;
+        return s.serial;
+    }
+
+    /// The files of `r` take `size` bytes from here on, with no head file.
+    fn resize(s: *State, r: *Record, size: Size) error{Overflow}!void {
+        const total = s.bytes.add(size) catch return error.Overflow;
+        s.bytes = total.sub(r.size) catch return error.Overflow;
+        r.size = size;
+        r.head = .fromRaw(0);
+    }
 
     /// `r`'s head file takes `size` bytes from here on.
     fn setHead(s: *State, r: *Record, size: Size) error{Overflow}!void {
@@ -192,6 +227,8 @@ const Record = struct {
     size: Size,
     /// What its head file takes of that; zero with none.
     head: Size = .fromRaw(0),
+    /// Of the variant's file now under the name: another once it is replaced.
+    serial: u64,
     next: ?*Record = null,
     node: std.DoublyLinkedList.Node = .{},
 
@@ -200,10 +237,15 @@ const Record = struct {
     }
 };
 
+/// A variant as the index named it to a lookup.
+const Seen = struct { name: Name, has_head: bool, serial: u64 };
+
 /// A variant a lookup gives out, until its release: its file open and its
 /// key, values and head read.
 const Held = struct {
     handle: Handle,
+    /// `Record.serial` before the file was opened.
+    serial: u64,
     file: aegis.own.File,
     framing: Framing,
     /// The key, the values and the head, one allocation.
@@ -429,7 +471,7 @@ fn insert(gpa: Allocator, s: *State, name: Name, size: Size) (Allocator.Error ||
     const r = try gpa.create(Record);
     errdefer gpa.destroy(r);
     const slot = try s.keys.getOrPut(gpa, name.key);
-    r.* = .{ .name = name, .size = size, .next = if (slot.found_existing) slot.value_ptr.* else null };
+    r.* = .{ .name = name, .size = size, .serial = s.nextSerial(), .next = if (slot.found_existing) slot.value_ptr.* else null };
     slot.value_ptr.* = r;
     s.order.append(&r.node);
     s.bytes = total;
@@ -442,18 +484,32 @@ fn drop(d: *Disk, s: *State, r: *Record) void {
     if (s.keys.getPtr(r.name.key)) |first| {
         if (first.* == r) {
             if (r.next) |n| first.* = n else _ = s.keys.remove(r.name.key);
-        } else {
-            var at = first.*;
-            while (at.next) |n| : (at = n) if (n == r) {
-                at.next = r.next;
-                break;
-            };
-        }
+        } else unlinkRecord(first.*, r);
     }
     s.order.remove(&r.node);
     // The count holds every record's size, this one's among them.
     s.bytes = s.bytes.sub(r.size) catch .fromRaw(0);
     d.gpa.destroy(r);
+}
+
+/// Takes `r` out of the variants that follow `first`, which it is not.
+fn unlinkRecord(first: *Record, r: *Record) void {
+    var at = first;
+    while (at.next) |n| : (at = n) if (n == r) {
+        at.next = r.next;
+        return;
+    };
+}
+
+/// `r` first of its key's variants and last to go: the newest.
+fn renew(s: *State, r: *Record) void {
+    s.order.remove(&r.node);
+    s.order.append(&r.node);
+    const first = s.keys.getPtr(r.name.key) orelse aegis.assert.never("a record's key is in the index");
+    if (first.* == r) return;
+    unlinkRecord(first.*, r);
+    r.next = first.*;
+    first.* = r;
 }
 
 fn find(s: *State, name: Name) ?*Record {
@@ -474,13 +530,79 @@ fn freeIndex(gpa: Allocator, s: *State) void {
     s.keys.deinit(gpa);
 }
 
+/// The lock of `name`.
+fn lockOf(d: *Disk, name: Name) *aegis.BlockingGuarded(void) {
+    return &d.names[(name.key[0] ^ name.vary[0]) % name_locks];
+}
+
+/// Why a variant goes.
+const Reason = union(enum) {
+    /// Its key's are removed.
+    removed,
+    /// A read found that the file of this serial is not a variant of its key.
+    misread: u64,
+    /// It is the least recently used and the store past its bound.
+    past_bound,
+};
+
+/// Takes the variant `name` out of the index and removes its files, unless
+/// `why` no longer holds once its lock is taken.
+fn discard(d: *Disk, io: Io, name: Name, why: Reason) Error!void {
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
+    var its = d.lockOf(name).acquireUncancelable(io);
+    defer its.deinit(io);
+    const has_head = has_head: {
+        var held = d.state.acquireUncancelable(io);
+        defer held.deinit(io);
+        const s = held.value();
+        const r = find(s, name) orelse return;
+        const goes = switch (why) {
+            .removed => true,
+            .misread => |serial| r.serial == serial,
+            .past_bound => s.order.first == &r.node and s.bytes.compare(d.options.max_bytes) == .gt,
+        };
+        if (!goes) return;
+        const with_head = r.hasHead();
+        d.drop(s, r);
+        break :has_head with_head;
+    };
+    return d.unlinkFiles(io, name, has_head);
+}
+
+/// Removes the least recently used variants until the store fits, with no
+/// sync. Every one is tried, and the first failure returned.
+fn trim(d: *Disk, io: Io) Error!void {
+    var result: Error!void = {};
+    while (d.leastUsed(io)) |name| result = both(result, d.discard(io, name, .past_bound));
+    return result;
+}
+
+/// The variant to go next while the store is past its bound; null once it
+/// fits.
+fn leastUsed(d: *Disk, io: Io) ?Name {
+    var held = d.state.acquireUncancelable(io);
+    defer held.deinit(io);
+    const s = held.value();
+    if (s.bytes.compare(d.options.max_bytes) != .gt) return null;
+    const node = s.order.first orelse return null;
+    const r: *Record = @fieldParentPtr("node", node);
+    return r.name;
+}
+
+/// The first failure of two steps that are both taken.
+fn both(first: Error!void, second: Error!void) Error!void {
+    try first;
+    return second;
+}
+
 /// Removes a variant's file, and its head file when it has one, with no sync:
 /// a removal that does not last leaves files the next `open` counts again.
-/// Already gone is what was asked.
+/// Already gone is what was asked. Both are tried.
 fn unlinkFiles(d: *Disk, io: Io, name: Name, has_head: bool) Error!void {
-    try d.unlink(io, &name.text());
+    const variant = d.unlink(io, &name.text());
     // Nothing without its variant, so it goes second.
-    if (has_head) try d.unlink(io, &HeadFile.nameOf(name));
+    return both(variant, if (has_head) d.unlink(io, &HeadFile.nameOf(name)) else {});
 }
 
 fn unlink(d: *Disk, io: Io, file_name: []const u8) Error!void {
@@ -500,8 +622,7 @@ fn syncRemoved(d: *Disk, io: Io) Error!void {
 
 fn lookup(iface: *Store, io: Io, key: []const u8, out: []Entry) Error!usize {
     const d = of(iface);
-    var names: [Cache.max_variants]Name = undefined;
-    var has_head: [Cache.max_variants]bool = undefined;
+    var seen: [Cache.max_variants]Seen = undefined;
     var count: usize = 0;
     {
         var held = d.state.acquireUncancelable(io);
@@ -509,29 +630,28 @@ fn lookup(iface: *Store, io: Io, key: []const u8, out: []Entry) Error!usize {
         const s = held.value();
         var r = s.keys.get(Name.hash(key));
         while (r) |at| : (r = at.next) {
-            if (count == @min(out.len, names.len)) break;
+            if (count == @min(out.len, seen.len)) break;
             s.order.remove(&at.node);
             s.order.append(&at.node);
-            names[count] = at.name;
-            has_head[count] = at.hasHead();
+            seen[count] = .{ .name = at.name, .has_head = at.hasHead(), .serial = at.serial };
             count += 1;
         }
     }
     var n: usize = 0;
     errdefer for (out[0..n]) |*e| release(iface, io, e);
-    for (names[0..count], has_head[0..count]) |name, newer| {
-        // Evicted since the index was read: no longer stored.
-        out[n] = (try d.read(io, key, name, newer)) orelse continue;
+    for (seen[0..count]) |one| {
+        // Evicted since the index was read, or not published yet: not stored.
+        out[n] = (try d.read(io, key, one)) orelse continue;
         n += 1;
     }
     return n;
 }
 
-/// The variant `name` of `key`, open; null when its file is gone, or is in
+/// The variant `seen` of `key`, open; null when its file is gone, or is in
 /// another version of the format, and then removed. A file that is not a
 /// variant fails the lookup by name and is removed.
-fn read(d: *Disk, io: Io, key: []const u8, name: Name, has_head: bool) Error!?Entry {
-    const text_name = name.text();
+fn read(d: *Disk, io: Io, key: []const u8, seen: Seen) Error!?Entry {
+    const text_name = seen.name.text();
     var file: aegis.own.File = .init(d.dir.get().openFile(io, &text_name, .{}) catch |err| return switch (err) {
         error.FileNotFound => null,
         error.Canceled => error.Canceled,
@@ -541,12 +661,12 @@ fn read(d: *Disk, io: Io, key: []const u8, name: Name, has_head: bool) Error!?En
     const framing = d.frame(io, file.borrow().*, key) catch |err| switch (err) {
         error.Canceled, error.OutOfMemory, error.StoreFailed => |e| return e,
         error.OtherVersion => {
-            try d.forget(io, name);
+            try d.forget(io, seen);
             file.deinit(io);
             return null;
         },
         error.NotAVariant => {
-            try d.forget(io, name);
+            try d.forget(io, seen);
             return error.StoreFailed;
         },
     };
@@ -557,11 +677,11 @@ fn read(d: *Disk, io: Io, key: []const u8, name: Name, has_head: bool) Error!?En
     try readAt(io, file.borrow().*, text, layout.header_len);
     // Another key whose hash is this one's.
     if (!std.mem.eql(u8, text[0..framing.key_len], key)) {
-        try d.forget(io, name);
+        try d.forget(io, seen);
         return error.StoreFailed;
     }
-    const raw: []u8 = if (has_head) try d.readHead(io, name) else &.{};
-    held.* = .{ .handle = .{ .store = &d.storing }, .file = undefined, .framing = framing, .text = text, .newer = raw };
+    const raw: []u8 = if (seen.has_head) try d.readHead(io, seen.name) else &.{};
+    held.* = .{ .handle = .{ .store = &d.storing }, .serial = seen.serial, .file = undefined, .framing = framing, .text = text, .newer = raw };
     file.moveInto(&held.file);
     const open_file = held.file.borrow().*;
     const own: HeadFile.Newer = .{ .requested = framing.requested, .received = framing.received, .age = framing.age, .head = text[framing.key_len + framing.vary_len ..] };
@@ -595,20 +715,13 @@ fn frame(d: *Disk, io: Io, file: Io.File, key: []const u8) (Error || Framing.Not
     return Framing.Unread.init(ends).parse(key.len, Framing.parse);
 }
 
-/// Takes `name` out of the index and its file away, after a read found it
-/// was not a variant of the key it was asked for. A removal that fails
-/// leaves a file the next `open` counts and finds again.
-fn forget(d: *Disk, io: Io, name: Name) Error!void {
-    var has_head = false;
-    {
-        var held = d.state.acquireUncancelable(io);
-        defer held.deinit(io);
-        if (find(held.value(), name)) |r| {
-            has_head = r.hasHead();
-            d.drop(held.value(), r);
-        }
-    }
-    try d.unlinkFiles(io, name, has_head);
+/// Takes `seen` out of the index and its file away, after a read found it
+/// was not a variant of the key it was asked for; one published since stays. A
+/// removal that fails leaves a file the next `open` counts and finds again.
+fn forget(d: *Disk, io: Io, seen: Seen) Error!void {
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
+    try d.discard(io, seen.name, .{ .misread = seen.serial });
     try d.syncRemoved(io);
 }
 
@@ -675,59 +788,72 @@ fn commit(iface: *Store, io: Io, writing: Writing) Error!void {
     var trailer: [layout.trailer_len]u8 = undefined;
     layout.trailer(&trailer, w.body);
     w.writer.writeAll(&trailer) catch return writeFailed(w);
+    // The last of the body, before its name is locked.
+    w.writer.flush() catch return writeFailed(w);
+    try d.publish(io, w);
+    return d.trim(io);
+}
+
+/// Renames the variant `w` wrote over the one with its name, whose head file
+/// goes, and indexes it as the newest.
+fn publish(d: *Disk, io: Io, w: *Written) Error!void {
+    // `append` kept the sum within `max_bytes`.
+    const size = w.framing.add(w.body) catch return error.StoreFailed;
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
+    var its = d.lockOf(w.name).acquireUncancelable(io);
+    defer its.deinit(io);
+    // In the index before it is in place, with no bytes yet, so that nothing
+    // is published that could not be counted.
+    const before = try d.reserve(io, w.name);
     _ = w.pending.commit(io, .{ .level = d.options.level, .blocking = d.options.blocking }) catch |err| switch (err) {
         // In place, its directory's sync not done: stored, kept as stored.
         error.PublishedNotDurable => {},
-        error.Canceled => return error.Canceled,
-        else => return error.StoreFailed,
+        else => {
+            if (before == .none) d.unreserve(io, w.name);
+            return ioError(err);
+        },
     };
-    // `append` kept the sum within `max_bytes`.
-    try d.account(io, w.name, w.framing.add(w.body) catch return error.StoreFailed);
-}
-
-/// Puts the variant `name`, of `size` bytes and just written, in the index
-/// in place of the one with its name, whose head file goes, then evicts until
-/// the store fits.
-fn account(d: *Disk, io: Io, name: Name, size: Size) Error!void {
-    var evicted: std.ArrayList(Evicted) = .empty;
-    defer evicted.deinit(d.gpa);
-    var had_head = false;
+    const result: Error!void = if (before == .with_head) d.unlink(io, &HeadFile.nameOf(w.name)) else {};
     {
         var held = d.state.acquireUncancelable(io);
         defer held.deinit(io);
         const s = held.value();
-        if (find(s, name)) |old| {
-            had_head = old.hasHead();
-            d.drop(s, old);
+        const r = find(s, w.name) orelse aegis.assert.never("a record goes only under its name's lock");
+        if (s.resize(r, size)) |_| {
+            r.serial = s.nextSerial();
+            renew(s, r);
+            return result;
+        } else |err| switch (err) {
+            // Past what is counted: it goes, below.
+            error.Overflow => d.drop(s, r),
         }
-        _ = insert(d.gpa, s, name, size) catch |err| {
-            // Stored but not indexed: it would never be counted, so it goes. A
-            // removal that fails fails the commit by its own cause, and leaves a
-            // file the next `open` counts.
-            try d.unlinkFiles(io, name, had_head);
-            return switch (err) {
-                error.OutOfMemory => error.OutOfMemory,
-                error.Overflow => error.StoreFailed,
-            };
-        };
-        try d.evict(s, &evicted);
     }
-    if (had_head) try d.unlink(io, &HeadFile.nameOf(name));
-    for (evicted.items) |e| try d.unlinkFiles(io, e.name, e.has_head);
+    try d.unlink(io, &w.name.text());
+    return error.StoreFailed;
 }
 
-/// A variant taken out of the index, its files still to be removed.
-const Evicted = struct { name: Name, has_head: bool };
+/// What the index had under a name about to be published.
+const Before = enum { none, variant, with_head };
 
-/// Takes the least recently used variants out of the index until the store
-/// fits, into `out`.
-fn evict(d: *Disk, s: *State, out: *std.ArrayList(Evicted)) Allocator.Error!void {
-    while (s.bytes.compare(d.options.max_bytes) == .gt) {
-        const node = s.order.first orelse break;
-        const r: *Record = @fieldParentPtr("node", node);
-        try out.append(d.gpa, .{ .name = r.name, .has_head = r.hasHead() });
-        d.drop(s, r);
-    }
+/// Sees that `name` has a record: a new one, of no bytes, where it had none.
+fn reserve(d: *Disk, io: Io, name: Name) Error!Before {
+    var held = d.state.acquireUncancelable(io);
+    defer held.deinit(io);
+    const s = held.value();
+    if (find(s, name)) |r| return if (r.hasHead()) .with_head else .variant;
+    _ = insert(d.gpa, s, name, .fromRaw(0)) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Overflow => error.StoreFailed,
+    };
+    return .none;
+}
+
+/// Takes back the record `reserve` made.
+fn unreserve(d: *Disk, io: Io, name: Name) void {
+    var held = d.state.acquireUncancelable(io);
+    defer held.deinit(io);
+    if (find(held.value(), name)) |r| d.drop(held.value(), r);
 }
 
 fn finish(d: *Disk, io: Io, w: *Written) void {
@@ -747,86 +873,68 @@ fn update(iface: *Store, io: Io, entry: *const Entry, meta: Meta, head: []const 
     const f = held.framing;
     const key = held.text[0..f.key_len];
     const vary = held.text[f.key_len..][0..f.vary_len];
-    if (!std.mem.eql(u8, vary, meta.vary)) return d.rewrite(io, held, meta, head);
     if (framingOf(key, vary, head) == null) return error.StoreFailed;
     const size: Size = .fromRaw(HeadFile.overhead + head.len);
     const variant = (framingOf(key, vary, held.text[f.key_len + f.vary_len ..]) orelse return error.StoreFailed).add(f.body) catch return error.StoreFailed;
-    // The new head made it larger than the whole store: it cannot stay.
+    // With this head the variant is larger than the whole store: it keeps the
+    // one it has.
     if (!fits(variant, size, d.options.max_bytes)) return error.StoreFailed;
-    const name: Name = .{ .key = Name.hash(key), .vary = Name.hash(vary) };
     const text = try HeadFile.write(d.gpa, HeadFile.variantOf(f, held.text), meta, head);
     defer d.gpa.free(text);
+    try d.publishHead(io, .{ .key = Name.hash(key), .vary = Name.hash(vary) }, held.serial, text, size);
+    return d.trim(io);
+}
+
+/// Writes the head file of the variant `name`, `text` of `size` bytes, over
+/// the one it has. Nothing where the variant of `serial` was replaced or went
+/// while it was held: the head is not the one's that is there now.
+fn publishHead(d: *Disk, io: Io, name: Name, serial: u64, text: []const u8, size: Size) Error!void {
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
+    var its = d.lockOf(name).acquireUncancelable(io);
+    defer its.deinit(io);
+    {
+        var held = d.state.acquireUncancelable(io);
+        defer held.deinit(io);
+        const r = find(held.value(), name) orelse return;
+        if (r.serial != serial) return;
+    }
     _ = airlock.writeFile(io, d.dir.get(), &HeadFile.nameOf(name), text, .{
         .create = .{ .temp = .{ .random = temp_prefix } },
         .commit = .{ .level = .none },
     }) catch |err| return ioError(err);
-
-    var evicted: std.ArrayList(Evicted) = .empty;
-    defer evicted.deinit(d.gpa);
-    const stored = stored: {
-        var state = d.state.acquireUncancelable(io);
-        defer state.deinit(io);
-        const s = state.value();
-        const r = find(s, name) orelse break :stored false;
-        s.setHead(r, size) catch return error.StoreFailed;
-        try d.evict(s, &evicted);
-        break :stored true;
-    };
-    // Evicted or removed while it was held: nothing is left to head.
-    if (!stored) try d.unlink(io, &HeadFile.nameOf(name));
-    for (evicted.items) |e| try d.unlinkFiles(io, e.name, e.has_head);
-}
-
-/// `update` with other `Vary` values, which are another variant's name: the
-/// variant written again whole, its body copied from the file this holder has
-/// open.
-fn rewrite(d: *Disk, io: Io, held: *Held, meta: Meta, head: []const u8) Error!void {
-    const iface = &d.storing;
-    const key = held.text[0..held.framing.key_len];
-    const writing = (try begin(iface, io, key, meta, head)) orelse return error.StoreFailed;
-    const w = d.writtenOf(writing.handle);
-    // The new head made it larger than the whole store: it cannot stay.
-    if (!fits(w.framing, held.framing.body, d.options.max_bytes)) {
-        abort(iface, io, writing);
-        return error.StoreFailed;
-    }
-    copyBody(io, held, w) catch |err| {
-        abort(iface, io, writing);
-        return err;
-    };
-    w.body = held.framing.body;
-    return commit(iface, io, writing);
-}
-
-/// The held variant's body into the variant being written, a piece at a
-/// time, each a point a cancel ends it at.
-fn copyBody(io: Io, held: *Held, w: *Written) Error!void {
-    var reader = held.file.borrow().reader(io, &.{});
-    reader.seekTo(held.framing.bodyOffset()) catch |err| return ioError(err);
-    var left = held.framing.body;
-    const piece: Size = .fromRaw(64 << 10);
-    while (left.compare(.fromRaw(0)) == .gt) {
-        try io.checkCancel();
-        const step = if (left.compare(piece) == .lt) left else piece;
-        reader.interface.streamExact64(w.writer, step.raw()) catch
-            return if (reader.err) |e| ioError(e) else writeFailed(w);
-        left = left.sub(step) catch return error.StoreFailed;
-    }
-}
-
-fn remove(iface: *Store, io: Io, key: []const u8) Error!void {
-    const d = of(iface);
-    var names: std.ArrayList(Evicted) = .empty;
-    defer names.deinit(d.gpa);
     {
         var held = d.state.acquireUncancelable(io);
         defer held.deinit(io);
         const s = held.value();
-        while (s.keys.get(Name.hash(key))) |r| {
-            try names.append(d.gpa, .{ .name = r.name, .has_head = r.hasHead() });
-            d.drop(s, r);
+        const r = find(s, name) orelse aegis.assert.never("a record goes only under its name's lock");
+        // Past what is counted: it goes, below, and the one it replaced has.
+        if (s.setHead(r, size)) |_| return else |err| switch (err) {
+            error.Overflow => s.setHead(r, .fromRaw(0)) catch aegis.assert.never("no bytes more are counted"),
         }
     }
-    for (names.items) |n| try d.unlinkFiles(io, n.name, n.has_head);
-    if (names.items.len != 0) try d.syncRemoved(io);
+    try d.unlink(io, &HeadFile.nameOf(name));
+    return error.StoreFailed;
+}
+
+fn remove(iface: *Store, io: Io, key: []const u8) Error!void {
+    const d = of(iface);
+    // A removal begun is carried through, its sync included.
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
+    var result: Error!void = {};
+    var any = false;
+    while (d.newestOf(io, Name.hash(key))) |name| {
+        result = both(result, d.discard(io, name, .removed));
+        any = true;
+    }
+    return both(result, if (any) d.syncRemoved(io) else {});
+}
+
+/// The newest variant of the key with this hash.
+fn newestOf(d: *Disk, io: Io, key: Name.Hash) ?Name {
+    var held = d.state.acquireUncancelable(io);
+    defer held.deinit(io);
+    const r = held.value().keys.get(key) orelse return null;
+    return r.name;
 }
