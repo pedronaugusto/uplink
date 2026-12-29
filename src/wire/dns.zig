@@ -380,10 +380,12 @@ pub const Service = struct {
     }
 
     /// Whether a client may use the record: every key it names mandatory
-    /// is one this reads and one the record carries (§8, §2.4.3), and it is
-    /// not AliasMode.
+    /// is one this reads and one the record carries (§8, §2.4.3), it has
+    /// `alpn` where it has `no-default-alpn` (§7.1.1), and it is not
+    /// AliasMode.
     pub fn usable(s: Service) bool {
         if (s.priority == 0) return false;
+        if (s.noDefaultAlpn() and s.param(.alpn) == null) return false;
         const m = s.param(.mandatory) orelse return true;
         var i: usize = 0;
         while (i + 2 <= m.len) : (i += 2) {
@@ -781,11 +783,12 @@ test "an HTTPS record's parameters are read, and broken ones refused" {
     try testing.expect(!al.usable());
 }
 
-test "a record is usable only when it carries every key it makes mandatory" {
+test "a record is usable only when it carries the keys its others ask for" {
     const start = "\x00\x01\x00"; // priority 1, the owner itself
     const needs_port = "\x00\x00\x00\x02\x00\x03"; // mandatory: port
     const needs_both = "\x00\x00\x00\x04\x00\x01\x00\x03"; // mandatory: alpn, port
     const alpn = "\x00\x01\x00\x03\x02h2";
+    const no_default = "\x00\x02\x00\x00"; // no-default-alpn
     const port = "\x00\x03\x00\x02\x01\xbb";
     for ([_]struct { []const u8, bool }{
         .{ start ++ needs_port ++ port, true },
@@ -795,6 +798,9 @@ test "a record is usable only when it carries every key it makes mandatory" {
         .{ start ++ needs_both ++ alpn, false },
         .{ start ++ needs_both ++ port, false },
         .{ start ++ alpn, true },
+        .{ start ++ alpn ++ no_default, true },
+        .{ start ++ no_default, false },
+        .{ start ++ no_default ++ port, false },
     }, 0..) |case, i| {
         errdefer std.debug.print("record {d}\n", .{i});
         var out: [max_name]u8 = undefined;
