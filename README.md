@@ -461,11 +461,15 @@ speaks. One upstream URL is the common case; a `Rewrite` changes where each
 request goes and what it carries, an `Answered` what comes back, and a
 `Failed` answers for an upstream that could not.
 
+<!-- BEGIN GENERATED zig build docs -- proxy -->
 ```zig
 var through: uplink.Client = .init(gpa, .{});
+defer through.deinit(io);
 var proxy: uplink.ReverseProxy = try .init(gpa, &through, .{ .upstream = "http://127.0.0.1:9000/api" });
 var server: uplink.Server = .init(gpa, &proxy.handler, .{});
+defer server.deinit(io);
 ```
+<!-- END GENERATED -->
 
 **HTTP/2.** The server speaks HTTP/2 by ALPN over TLS, and over plain TCP by
 prior knowledge when `Options.h2c` says so, where `.alongside_http1` answers a

@@ -86,4 +86,16 @@ pub fn main(init: std.process.Init) !void {
     defer gpa.free(body);
     std.debug.assert(std.mem.eql(u8, body, "from ping: hello"));
     // --- README:usage ---
+    try proxying(gpa, io);
+}
+
+/// A server that passes every request on, made and not run.
+fn proxying(gpa: std.mem.Allocator, io: Io) !void {
+    // --- README:proxy ---
+    var through: uplink.Client = .init(gpa, .{});
+    defer through.deinit(io);
+    var proxy: uplink.ReverseProxy = try .init(gpa, &through, .{ .upstream = "http://127.0.0.1:9000/api" });
+    var server: uplink.Server = .init(gpa, &proxy.handler, .{});
+    defer server.deinit(io);
+    // --- README:proxy ---
 }

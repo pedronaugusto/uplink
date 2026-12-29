@@ -27,6 +27,11 @@
       "source": "examples/service.zig",
       "region": "service",
       "imports": []
+    },
+    "zig build docs -- proxy": {
+      "source": "examples/usage.zig",
+      "region": "proxy",
+      "imports": []
     }
   },
   "checks": ["check-wire-consumer"]
