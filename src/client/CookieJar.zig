@@ -14,12 +14,15 @@
 //! names keep their promises; the longest path is sent first. Expired
 //! cookies are dropped as they are met. There is no public suffix list in
 //! uplink: `Options.public_suffix` plugs one in, and without one a domain
-//! of a single label (`com`, `local`) is taken as a suffix.
+//! of a single label (`com`, `local`) is taken as a suffix. A name with the
+//! root's dot at its end (`example.com.`) is the name without it, in a
+//! request's host, in a `Domain` and in a file.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const span = @import("../span.zig");
 const sync = @import("../sync.zig");
+const ascii_host = @import("ascii_host.zig");
 const aegis = @import("aegis");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -76,7 +79,8 @@ pub const Options = struct {
 /// A public suffix list, the caller's: a field of the type that holds the
 /// list, which `isFn` finds by `@fieldParentPtr`.
 pub const PublicSuffix = struct {
-    /// Whether `domain`, lower-cased, is a public suffix.
+    /// Whether `domain`, lower-cased and without the root's dot, is a public
+    /// suffix.
     isFn: *const fn (ps: *const PublicSuffix, domain: []const u8) bool,
 };
 
@@ -84,7 +88,7 @@ pub const PublicSuffix = struct {
 pub const Cookie = struct {
     name: []const u8,
     value: []const u8,
-    /// Lower-cased.
+    /// Lower-cased, without the root's dot.
     domain: []const u8,
     path: []const u8,
     /// Seconds since the epoch; null for a session cookie, which goes with
@@ -178,14 +182,12 @@ pub fn storeAll(jar: *CookieJar, io: Io, url: url_mod.Url, headers: *const field
 fn storeAt(jar: *CookieJar, io: Io, url: url_mod.Url, set_cookie: []const u8, now: i64) Allocator.Error!void {
     const sc = cookie.parse(set_cookie) orelse return;
     var host_buf: [Io.net.HostName.max_len]u8 = undefined;
-    if (url.host.len > host_buf.len) return;
-    const host = std.ascii.lowerString(&host_buf, url.host);
+    const host = nameOf(&host_buf, url.host) orelse return;
     var domain_buf: [Io.net.HostName.max_len]u8 = undefined;
     var domain: []const u8 = host;
     var host_only = true;
     if (sc.domain) |d| {
-        if (d.len > domain_buf.len) return;
-        const lower = std.ascii.lowerString(&domain_buf, d);
+        const lower = nameOf(&domain_buf, d) orelse return;
         if (jar.isPublicSuffix(lower)) {
             if (!std.mem.eql(u8, lower, host)) return;
         } else {
@@ -240,7 +242,18 @@ fn storeAt(jar: *CookieJar, io: Io, url: url_mod.Url, set_cookie: []const u8, no
     jar.enforceLimits(s, gop.key_ptr.*, now);
 }
 
-/// Whether a request to `url`, whose lower-cased host is `host`, may set and
+/// A host or a domain as the jar has it, in `buf`: lower-cased, without the
+/// root's dot. Null for what no cookie is kept for: an empty name or an empty
+/// last label, a name past the longest there is, and an address with a dot
+/// after it, which is looked up as a name and may lead anywhere.
+fn nameOf(buf: *[Io.net.HostName.max_len]u8, text: []const u8) ?[]const u8 {
+    const bare = ascii_host.withoutRoot(text);
+    if (bare.len == 0 or bare.len > buf.len or bare[bare.len - 1] == '.') return null;
+    if (bare.len != text.len and cookie.isAddress(bare)) return null;
+    return std.ascii.lowerString(buf, bare);
+}
+
+/// Whether a request to `url`, whose name in the jar is `host`, may set and
 /// be sent `Secure` cookies: over TLS, or to the loopback host by name or
 /// address, as curl and RFC 6265bis treat it.
 fn secureContext(url: url_mod.Url, host: []const u8) bool {
@@ -357,8 +370,7 @@ fn dropEmpty(jar: *CookieJar, s: *State, domain: []const u8) void {
 pub fn writeField(jar: *CookieJar, io: Io, w: *Io.Writer, url: url_mod.Url) Io.Writer.Error!bool {
     if (jar.total.load(.monotonic).eql(.fromRaw(0))) return false;
     var host_buf: [Io.net.HostName.max_len]u8 = undefined;
-    if (url.host.len > host_buf.len) return false;
-    const host = std.ascii.lowerString(&host_buf, url.host);
+    const host = nameOf(&host_buf, url.host) orelse return false;
     const path = cookie.pathOf(url.target);
     const secure = secureContext(url, host);
     const now = nowOf(io);
@@ -515,7 +527,8 @@ fn loadLine(jar: *CookieJar, io: Io, line: []const u8, now: i64) Allocator.Error
     var it = std.mem.splitScalar(u8, text, '\t');
     for (&parts) |*p| p.* = it.next() orelse return;
     const domain_raw = if (parts[0].len != 0 and parts[0][0] == '.') parts[0][1..] else parts[0];
-    if (domain_raw.len == 0 or domain_raw.len > Io.net.HostName.max_len) return;
+    var domain_buf: [Io.net.HostName.max_len]u8 = undefined;
+    const domain = nameOf(&domain_buf, domain_raw) orelse return;
     const name = parts[5];
     // The last, to the line's end: a value may hold a tab.
     const value = it.rest();
@@ -527,8 +540,6 @@ fn loadLine(jar: *CookieJar, io: Io, line: []const u8, now: i64) Allocator.Error
     const expires_n: i64 = (std.fmt.parseInt(i64, parts[4], 10) catch null) orelse return;
     const expires: ?i64 = if (expires_n == 0) null else expires_n;
     if (expires) |e| if (e <= now) return;
-    var domain_buf: [Io.net.HostName.max_len]u8 = undefined;
-    const domain = std.ascii.lowerString(&domain_buf, domain_raw);
     const sc: cookie.SetCookie = .{
         .name = name,
         .value = value,
@@ -548,10 +559,7 @@ fn loadHeader(jar: *CookieJar, io: Io, text: []const u8, now: i64) Allocator.Err
     const sc = cookie.parse(text) orelse return;
     var domain_buf: [Io.net.HostName.max_len]u8 = undefined;
     var domain: []const u8 = no_domain;
-    if (sc.domain) |d| {
-        if (d.len > domain_buf.len) return;
-        domain = std.ascii.lowerString(&domain_buf, d);
-    }
+    if (sc.domain) |d| domain = nameOf(&domain_buf, d) orelse return;
     // curl's `__Host-` asks for a path written as `/`, which a cookie with
     // none has not.
     if (!prefixKept(sc, sc.domain == null, sc.path orelse "")) return;
@@ -682,6 +690,71 @@ test "the store's rules refuse what a browser refuses" {
     // A domain of one label is a suffix, but may still be the host's own.
     const local = try url_mod.parse("http://localhost/");
     try jar.store(io, local, "l=1; Domain=localhost");
+    try testing.expectEqualStrings("Cookie: l=1\r\n", try field(&jar, io, "http://localhost/"));
+}
+
+test "a name with the root's dot is the name without it" {
+    var clock: shakedown.Clock = .init(test_io.io(), .{});
+    const io = clock.io();
+    var jar: CookieJar = .init(testing.allocator, .{});
+    defer jar.deinit(io);
+    // A domain of one label is one with a dot after it too.
+    const dotted = try url_mod.parse("http://Example.com./");
+    try jar.store(io, dotted, "a=1; Domain=com.");
+    try jar.store(io, dotted, "a=1; Domain=com");
+    try jar.store(io, dotted, "a=1; Domain=..");
+    try expect.equal(@as(u32, 0), jar.count());
+    // Kept once, and sent to the name however it is written.
+    try jar.store(io, dotted, "h=1");
+    try jar.store(io, try url_mod.parse("http://example.com/"), "h=2");
+    try jar.store(io, dotted, "w=3; Domain=example.com.; Max-Age=60");
+    try expect.equal(@as(u32, 2), jar.count());
+    for ([_][]const u8{ "http://example.com/", "http://example.com./" }) |url| try testing.expectEqualStrings("Cookie: h=2; w=3\r\n", try field(&jar, io, url));
+    for ([_][]const u8{ "http://www.example.com/", "http://www.example.com./" }) |url| try testing.expectEqualStrings("Cookie: w=3\r\n", try field(&jar, io, url));
+    var buf: [256]u8 = undefined;
+    var w: Io.Writer = .fixed(&buf);
+    try jar.save(io, &w, .{});
+    try testing.expect(std.mem.find(u8, w.buffered(), "\n.example.com\tTRUE\t/\tFALSE\t") != null);
+    // In a file too.
+    jar.clear(io);
+    var in: Io.Reader = .fixed(".example.com.\tTRUE\t/\tFALSE\t0\tf\t1\n" ++
+        "Set-Cookie: g=2; Domain=example.com.\n" ++
+        "Set-Cookie: none=3; Domain=..\n");
+    try jar.load(io, &in);
+    try expect.equal(@as(u32, 2), jar.count());
+    try testing.expectEqualStrings("Cookie: f=1; g=2\r\n", try field(&jar, io, "http://www.example.com/"));
+}
+
+test "a list of public suffixes is asked about a domain without the root's dot" {
+    var clock: shakedown.Clock = .init(test_io.io(), .{});
+    const io = clock.io();
+    const suffixes: PublicSuffix = .{ .isFn = struct {
+        fn is(_: *const PublicSuffix, domain: []const u8) bool {
+            return std.mem.eql(u8, domain, "co.uk");
+        }
+    }.is };
+    var jar: CookieJar = .init(testing.allocator, .{ .public_suffix = &suffixes });
+    defer jar.deinit(io);
+    const url = try url_mod.parse("http://www.a.co.uk./");
+    try jar.store(io, url, "s=1; Domain=co.uk.");
+    try jar.store(io, url, "s=1; Domain=CO.UK");
+    try expect.equal(@as(u32, 0), jar.count());
+    try jar.store(io, url, "s=1; Domain=a.co.uk.");
+    try testing.expectEqualStrings("Cookie: s=1\r\n", try field(&jar, io, "http://a.co.uk/"));
+}
+
+test "an address with a dot after it is no address, and has no cookies" {
+    var clock: shakedown.Clock = .init(test_io.io(), .{});
+    const io = clock.io();
+    var jar: CookieJar = .init(testing.allocator, .{});
+    defer jar.deinit(io);
+    try jar.store(io, try url_mod.parse("http://127.0.0.1/"), "a=1; Secure");
+    try jar.store(io, try url_mod.parse("http://127.0.0.1./"), "b=2");
+    try expect.equal(@as(u32, 1), jar.count());
+    try testing.expectEqualStrings("", try field(&jar, io, "http://127.0.0.1./"));
+    try testing.expectEqualStrings("Cookie: a=1\r\n", try field(&jar, io, "http://127.0.0.1/"));
+    // The loopback host's name is looked up as that host with its dot too.
+    try jar.store(io, try url_mod.parse("http://localhost./"), "l=1; Secure");
     try testing.expectEqualStrings("Cookie: l=1\r\n", try field(&jar, io, "http://localhost/"));
 }
 

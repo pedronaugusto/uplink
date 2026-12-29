@@ -71,6 +71,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A server that closes a connection over a Unix socket hears its client's close on macOS and Windows as soon as it comes.
 - A request without conditions of its own is never answered with a 304: with no memory to bring the cached response up to date, it fails with `OutOfMemory`.
 - `wire.h2.Connection.giveBack` writes no WINDOW_UPDATE where nothing is owed.
+- `CookieJar` takes a host or a domain with the root's dot, `example.com.`, as the name without it, in requests, in `Domain` and in a cookie file: `Domain=com.` is a domain of one label, and `CookieJar.Options.public_suffix` is asked about the name without the dot. An address with a dot after it has no cookies.
 
 ## [0.15.1] - 2026-12-28
 

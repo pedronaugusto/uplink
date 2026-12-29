@@ -12,6 +12,7 @@ const aegis = @import("aegis");
 const wire = @import("uplink.wire");
 const span = @import("../span.zig");
 const sync = @import("../sync.zig");
+const ascii_host = @import("ascii_host.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const almanac = @import("almanac");
@@ -94,7 +95,7 @@ pub fn learn(h: *Hsts, io: Io, host: []const u8, value: []const u8) Allocator.Er
 /// `host` as the store has it, in `buf`: lower-cased, without a root's dot;
 /// null for an address or for what is no name.
 fn nameOf(buf: *[Io.net.HostName.max_len]u8, host: []const u8) ?[]const u8 {
-    const bare = if (std.mem.endsWith(u8, host, ".")) host[0 .. host.len - 1] else host;
+    const bare = ascii_host.withoutRoot(host);
     if (bare.len == 0 or bare.len > buf.len) return null;
     // What does not parse as an address is a name.
     return if (Io.net.IpAddress.parse(bare, 0)) |_| null else |_| std.ascii.lowerString(buf, bare);

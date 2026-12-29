@@ -30,6 +30,13 @@ pub fn of(host: []const u8, buffer: *[max_len]u8) error{InvalidUrl}![]const u8 {
     return w.buffered();
 }
 
+/// `host` without the dot of DNS's root at its end: `example.com.` and
+/// `example.com` are one name. One dot alone is taken off, and what is left
+/// may be empty.
+pub fn withoutRoot(host: []const u8) []const u8 {
+    return std.mem.cutSuffix(u8, host, ".") orelse host;
+}
+
 /// Whether `host` is its own ASCII form for all to see: labels of lower-case
 /// letters, digits, `-` and `_`, none empty and none in Punycode, whose form
 /// has rules of its own. Any other host is IDNA's to judge.
@@ -48,6 +55,13 @@ fn plain(host: []const u8) bool {
 
 const testing = std.testing;
 const expect = @import("shakedown").expect;
+
+test "one dot at a name's end is the root's" {
+    for ([_][2][]const u8{ .{ "example.com.", "example.com" }, .{ "example.com", "example.com" }, .{ "a..", "a." }, .{ ".", "" }, .{ "", "" } }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try testing.expectEqualStrings(case[1], withoutRoot(case[0]));
+    }
+}
 
 test "a plain host is its own ASCII form, and IDNA is not asked" {
     var buffer: [max_len]u8 = undefined;
