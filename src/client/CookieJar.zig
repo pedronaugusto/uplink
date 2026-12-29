@@ -235,7 +235,7 @@ fn storeAt(jar: *CookieJar, io: Io, url: url_mod.Url, set_cookie: []const u8, no
     var held = jar.state.acquireUncancelable(io);
     defer held.deinit(io);
     const s = held.value();
-    if (!sc.secure and !secure and shadowsSecure(s, host, sc.name, path)) return;
+    if (!sc.secure and !secure and shadowsSecure(s, domain, sc.name, path)) return;
     if (expires) |e| if (e <= now) return jar.remove(s, in);
     return jar.insert(s, in, .kept, now);
 }
@@ -340,15 +340,16 @@ fn isPublicSuffix(jar: *const CookieJar, domain: []const u8) bool {
     return std.mem.findScalar(u8, domain, '.') == null;
 }
 
-/// Whether a plain cookie `name` for `host` at `path` would shadow a
-/// `Secure` one (RFC 6265bis §5.7, step 16).
-fn shadowsSecure(s: *State, host: []const u8, name: []const u8, path: []const u8) bool {
+/// Whether a plain cookie `name` of `domain` at `path` would shadow a
+/// `Secure` one (RFC 6265bis §5.7, step 16): one of a domain that matches
+/// either way, at `path` or above it.
+fn shadowsSecure(s: *State, domain: []const u8, name: []const u8, path: []const u8) bool {
     var node = s.secure.first;
     while (node) |n| : (node = n.next) {
         const c = State.cookieOf(n);
         s.look();
         if (!std.mem.eql(u8, c.name, name)) continue;
-        if (!cookie.domainMatch(host, c.domain) and !cookie.domainMatch(c.domain, host)) continue;
+        if (!cookie.domainMatch(domain, c.domain) and !cookie.domainMatch(c.domain, domain)) continue;
         if (cookie.pathMatch(path, c.path)) return true;
     }
     return false;
@@ -990,6 +991,23 @@ test "a full jar stores a cookie and saves its own without a walk through all of
     _ = lookedAt(&jar, io);
     try jar.store(io, try url_mod.parse("http://four-more.test/"), "a=1");
     try testing.expect(lookedAt(&jar, io) <= 1);
+}
+
+test "a plain cookie for a domain does not shadow a Secure one of any host under it" {
+    var clock: shakedown.Clock = .init(test_io.io(), .{});
+    const io = clock.io();
+    var jar: CookieJar = .init(testing.allocator, .{});
+    defer jar.deinit(io);
+    try jar.store(io, try url_mod.parse("https://b.example.com/"), "sid=1; Secure; Path=/login");
+    const beside = try url_mod.parse("http://a.example.com/");
+    try jar.store(io, beside, "sid=2; Domain=example.com; Path=/login");
+    try jar.store(io, beside, "sid=2; Domain=example.com; Path=/login/en");
+    try expect.equal(@as(u32, 1), jar.count());
+    // Its own host alone, and a path the `Secure` one is not sent to, are free.
+    try jar.store(io, beside, "sid=3; Path=/login");
+    try jar.store(io, beside, "sid=4; Domain=example.com; Path=/");
+    try testing.expectEqualStrings("Cookie: sid=1; sid=4\r\n", try field(&jar, io, "https://b.example.com/login"));
+    try testing.expectEqualStrings("Cookie: sid=3; sid=4\r\n", try field(&jar, io, "http://a.example.com/login"));
 }
 
 test "a Secure cookie is held from a plain one until it goes" {
