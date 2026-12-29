@@ -1409,6 +1409,62 @@ test "a head that would be past the client's limits as it is stored is not store
     try expect.equal(@as(u64, 0), bytesOf(&f.store.memory, io));
 }
 
+/// What the observer hears of the cache for `requests`, one after another, by
+/// a store whose call `fails` does.
+fn hears(want: []const u8, handler: Server.Handler, fails: ?Waiting.Call, requests: []const Request) !void {
+    errdefer std.debug.print("{s}\n", .{want});
+    const io = test_io.io();
+    const server = try Server.start(testing.allocator, io, handler);
+    defer server.stop();
+    var f: Fixture = undefined;
+    try f.init(io, .memory);
+    defer f.deinit(io);
+    var failing: Waiting = .{ .under = f.cache.store, .at = fails orelse .lookup, .fails = true };
+    if (fails != null) f.cache.store = &failing.storing;
+    var heard: Heard = .{};
+    var client: Client = .init(testing.allocator, .{ .cache = &f.cache, .observer = &heard.observing, .retries = .{ .max_attempts = 2, .base = .fromMilliseconds(1) } });
+    defer client.deinit(io);
+    var buf: [64]u8 = undefined;
+    const url = server.url(&buf, "/");
+    for (requests) |request| {
+        var asked = request;
+        asked.url = url;
+        const got = ask(&client, io, asked) catch |err| switch (err) {
+            error.ConnectionFailed => continue,
+            else => |e| return e,
+        };
+        testing.allocator.free(got.body);
+    }
+    try testing.expectEqualStrings(want, heard.text());
+}
+
+test "the observer hears of the cache once for each response, and once for a request that has none" {
+    const fresh = Server.fixed("HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\nContent-Length: 3\r\n\r\none");
+    const unavailable = comptime statusAlone("503 Service Unavailable");
+    const plain: Request = .{ .url = "" };
+    const stored_only: Request = .{ .url = "", .headers = &.{.{ .name = "Cache-Control", .value = "only-if-cached" }} };
+    const unstored: Request = .{ .url = "", .headers = &.{.{ .name = "Cache-Control", .value = "no-store" }} };
+    const twice: []const Request = &.{ plain, plain };
+    try hears("miss hit ", fresh, null, twice);
+    try hears("miss miss ", fresh, null, &.{ plain, unstored });
+    try hears("miss revalidated ", .{ .answer = Validating.answer }, null, twice);
+    // Replaced by a new response, and asked again without a condition.
+    try hears("miss miss ", .{ .answer = changing }, null, twice);
+    try hears("miss miss ", checkedBy("ETag: \"v0\"\r\n"), null, twice);
+    // An error answered for, and one that is not, each after a retry.
+    try hears("miss stale ", failingAfter("max-age=0, stale-if-error=600", unavailable), null, twice);
+    try hears("miss stale ", failingAfter("max-age=0, stale-if-error=600", gone), null, twice);
+    try hears("miss miss ", failingAfter("max-age=0", gone), null, twice);
+    try hears("synthesized ", fresh, null, &.{stored_only});
+    try hears("miss synthesized ", failingAfter("max-age=0", gone), null, &.{ plain, stored_only });
+    // A store that fails is told of by itself.
+    try hears("StoreFailed miss ", fresh, .lookup, &.{plain});
+    try hears("StoreFailed synthesized ", fresh, .lookup, &.{stored_only});
+    try hears("StoreFailed miss ", fresh, .begin, &.{plain});
+    try hears("miss StoreFailed revalidated ", .{ .answer = Validating.answer }, .update, twice);
+    try hears("", fresh, null, &.{ .{ .url = "", .method = .post }, .{ .url = "", .body = .{ .bytes = "red" } } });
+}
+
 /// Closes the connection of a request without an answer.
 const gone: Server.Answer = .{ .close = true };
 

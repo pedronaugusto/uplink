@@ -272,18 +272,30 @@ pub fn complete(run: *Run, io: Io, first: ?Response) Error!Response {
             var r = answered;
             try run.arrived(io, &r);
             break :written r;
-        } else try run.fromCache(io) orelse network: {
-            run.requested_at = span.calendar(io);
-            var r = run.attempt(io) catch |err| {
-                if (try run.retryFailure(io, err)) continue;
-                break :network try run.insteadOf(io, err) orelse return err;
-            };
-            try run.arrived(io, &r);
-            break :network try run.throughCache(io, r) orelse continue;
-        };
+        } else (run.nextResponse(io) catch |err| {
+            // Nothing the cache had answered.
+            if (run.cacheable()) run.cacheSaid(.miss);
+            return err;
+        }) orelse continue;
+        run.cacheSaid(response.cache);
         if (try run.decide(io, &response)) continue;
         return run.finish(response);
     }
+}
+
+/// The next response, from the cache or from the network through it; null when
+/// both are to be asked again: after a failure that is tried again, or without
+/// a condition.
+fn nextResponse(run: *Run, io: Io) Error!?Response {
+    if (try run.fromCache(io)) |kept| return kept;
+    run.requested_at = span.calendar(io);
+    var r = run.attempt(io) catch |err| {
+        if (try run.retryFailure(io, err)) return null;
+        if (try run.insteadOf(io, err)) |kept| return kept;
+        return err;
+    };
+    try run.arrived(io, &r);
+    return run.throughCache(io, r);
 }
 
 /// A response came from the network: the jar takes its cookies, which a
@@ -1564,7 +1576,11 @@ fn storeFailed(run: *Run, io: Io, err: Cache.Error) void {
     run.cacheFailed(err);
 }
 
+/// Tell the observer what the cache gave for the current URL, unless it had no
+/// part. Said by `complete` alone: once for each response, and once for a
+/// request that ends without one.
 fn cacheSaid(run: *Run, status: Response.CacheStatus) void {
+    if (run.shared.options.cache == null or status == .none) return;
     if (run.shared.context.observer) |o| o.emit(.{ .cache = .{ .url = run.url_text, .status = @tagName(status) } });
 }
 
@@ -1740,11 +1756,7 @@ fn fromCache(run: *Run, io: Io) Error!?Response {
     for (found[0..n]) |*e| {
         if (chosen == null and Cache.varyMatches(e.meta.vary, &request, Asking.value)) chosen = e.* else cache.store.release(io, e);
     }
-    const entry = chosen orelse {
-        if (asked.only_if_cached) return try run.synthesized(io, cache);
-        run.cacheSaid(.miss);
-        return null;
-    };
+    const entry = chosen orelse return if (asked.only_if_cached) try run.synthesized(io, cache) else null;
     var stored = run.readStored(io, entry.head) catch {
         cache.store.release(io, &entry);
         run.cacheFailed(error.StoreFailed);
@@ -1755,7 +1767,7 @@ fn fromCache(run: *Run, io: Io) Error!?Response {
     const age = ageOf(headers, entry.meta, now);
     const life = rules.lifetime(cache.options.kind, @backingInt(stored.parsed.status), headers, cache.heuristicCap(), now) orelse 0;
     switch (rules.use(cache.options.kind, headers, life, age, asked)) {
-        .fresh, .stale => |use| return try run.serve(io, cache, entry, stored, age, if (use == .fresh) .hit else .stale),
+        .fresh, .stale => |use| return try run.fromStored(io, cache, entry, stored, age, if (use == .fresh) .hit else .stale),
         .revalidate => {
             if (asked.only_if_cached) {
                 stored.release(io);
@@ -1784,18 +1796,10 @@ fn storeKey(gpa: std.mem.Allocator, u: url_mod.Url) std.mem.Allocator.Error![]u8
     return out.toOwnedSlice();
 }
 
-/// A stored variant served, `age` seconds old (§4, §5.1): its head `stored`
-/// with `Age` and its body's length, its body from the store. Both are the
-/// response's from here, or released.
-fn serve(run: *Run, io: Io, cache: *Cache, entry: Cache.Entry, stored: Stored, age: u32, status: Response.CacheStatus) Error!Response {
-    const response = try run.fromStored(io, cache, entry, stored, age, status);
-    run.cacheSaid(status);
-    return response;
-}
-
 /// A response from `stored`, a head the store kept, with `Age` when `age` says
-/// one and the body's length: its body the variant's, which it holds until
-/// `deinit`; with no variant, a response the cache made, with no body.
+/// one (§4, §5.1) and the body's length: its body the variant's, which it holds
+/// until `deinit`; with no variant, a response the cache made, with no body.
+/// Both are the response's from here, or released.
 fn fromStored(run: *const Run, io: Io, cache: *Cache, entry: ?Cache.Entry, stored: Stored, age: ?u32, status: Response.CacheStatus) error{OutOfMemory}!Response {
     errdefer if (entry) |e| cache.store.release(io, &e);
     var s = stored;
@@ -1845,9 +1849,7 @@ fn synthesized(run: *Run, io: Io, cache: *Cache) Error!Response {
         error.OutOfMemory => return error.OutOfMemory,
         error.HttpProtocolError => unreachable, // unreachable: the head is this file's own, and parses
     };
-    const response = try run.fromStored(io, cache, null, stored, null, .synthesized);
-    run.cacheSaid(.synthesized);
-    return response;
+    return run.fromStored(io, cache, null, stored, null, .synthesized);
 }
 
 /// What a 304 does to the variant it was asked about (§4.3.4), whose head
@@ -1924,7 +1926,6 @@ fn notModified(run: *Run, io: Io, cache: *Cache, response: Response) Error!?Resp
     const callers = run.conditional();
     if (callers and !answersFor(v, &r.headers)) {
         run.endRevalidating(io);
-        run.cacheSaid(.miss);
         return r;
     }
     const now = span.calendar(io);
@@ -1946,7 +1947,6 @@ fn notModified(run: *Run, io: Io, cache: *Cache, response: Response) Error!?Resp
     if (callers) {
         if (verdict.fresh) |*f| f.release(io, gpa);
         run.endRevalidating(io);
-        run.cacheSaid(.miss);
         return r;
     }
     r.deinit(io);
@@ -1960,7 +1960,7 @@ fn notModified(run: *Run, io: Io, cache: *Cache, response: Response) Error!?Resp
     const entry = v.entry;
     v.stored.release(io);
     run.revalidating = null;
-    return try run.serve(io, cache, entry, fresh.stored, ageOf(&fresh.stored.parsed.headers, meta, now), .revalidated);
+    return try run.fromStored(io, cache, entry, fresh.stored, ageOf(&fresh.stored.parsed.headers, meta, now), .revalidated);
 }
 
 /// What answers in place of an attempt that failed with `err` and is not made
@@ -1989,7 +1989,7 @@ fn staleIfError(run: *Run, io: Io, cache: *Cache) Error!?Response {
     const life = rules.lifetime(cache.options.kind, @backingInt(v.stored.parsed.status), headers, cache.heuristicCap(), now) orelse 0;
     if (age -| life > allowed) return null;
     run.revalidating = null;
-    return try run.serve(io, cache, v.entry, v.stored, age, .stale);
+    return try run.fromStored(io, cache, v.entry, v.stored, age, .stale);
 }
 
 /// Whether `status` is one of those `stale-if-error` counts as an error (RFC
@@ -2034,31 +2034,19 @@ fn throughCache(run: *Run, io: Io, response: Response) Error!?Response {
         run.cacheFailed(error.OutOfMemory);
         return r;
     };
-    if (!rules.storable(cache.options.kind, true, status, &request.headers, &r.headers) or !run.foreseen(&request, vary_field orelse "")) {
-        run.cacheSaid(.miss);
-        return r;
-    }
-    if (r.headers.get("content-length")) |text| if (h1.parseLength(text)) |n| if (aegis.units.Bytes(u64).fromRaw(n).compare(cache.options.max_entry) == .gt) {
-        run.cacheSaid(.miss);
-        return r;
-    };
+    if (!rules.storable(cache.options.kind, true, status, &request.headers, &r.headers) or !run.foreseen(&request, vary_field orelse "")) return r;
+    if (r.headers.get("content-length")) |text| if (h1.parseLength(text)) |n| if (aegis.units.Bytes(u64).fromRaw(n).compare(cache.options.max_entry) == .gt) return r;
     const vary = (Cache.varyOf(arena.allocator(), vary_field, &request, Asking.value) catch {
         run.cacheFailed(error.OutOfMemory);
         return r;
-    }) orelse {
-        run.cacheSaid(.miss);
-        return r;
-    };
+    }) orelse return r;
     const head = storedHead(c.context.gpa, &r) catch {
         run.cacheFailed(error.OutOfMemory);
         return r;
     };
     defer c.context.gpa.free(head);
     // Written out, it may be longer than it came, and past what is read again.
-    if (!Head.restores(head.len, c.options.limits)) {
-        run.cacheSaid(.miss);
-        return r;
-    }
+    if (!Head.restores(head.len, c.options.limits)) return r;
     const meta: Cache.Meta = .{ .requested = run.requested_at, .received = span.calendar(io), .age = rules.age(&r.headers), .vary = vary };
     const key = storeKey(arena.allocator(), run.url) catch {
         run.cacheFailed(error.OutOfMemory);
@@ -2080,7 +2068,6 @@ fn throughCache(run: *Run, io: Io, response: Response) Error!?Response {
         aegis.assert.invariant(r.stored == null, "r.stored == null");
         r.tee = .{ .cache = cache, .writing = w, .observer = c.context.observer };
     }
-    run.cacheSaid(.miss);
     return r;
 }
 

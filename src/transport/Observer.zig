@@ -55,9 +55,12 @@ pub const Event = union(enum) {
     /// (2 for the first retry): for a failed connection, `error_name` says
     /// why; for a status, `status` says which.
     retry: struct { attempt: u8, delay: Io.Duration, status: ?u16, error_name: ?[]const u8 },
-    /// The cache was asked about `url`: `status` is what it gave (`hit`,
-    /// `stale`, `revalidated`, `synthesized`, or `miss` when it went to
-    /// the network), as `Response.cache` names it.
+    /// What the cache gave for `url`: `hit`, `stale`, `revalidated`,
+    /// `synthesized`, or `miss` when it was the network's to answer, as
+    /// `Response.cache` names it. Told once for each response, when it has come,
+    /// a redirect or a status that is tried again too, and once, a `miss`, for a
+    /// request that ends without one. Not told of a request the cache has no
+    /// part in.
     cache: struct { url: []const u8, status: []const u8 },
     /// The cache's store refused a call, by name; the request went on
     /// without it.

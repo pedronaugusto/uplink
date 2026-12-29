@@ -95,6 +95,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A cache stores no response whose head, as the store writes it, is past the client's limits.
 - `Redirects.Follow.same_origin_only` returns every 3xx that leads elsewhere, as it says: one past `max`, one from `https` to `http` and one to a URL of another scheme, as a sign-in for a native program ends with, failed with `TooManyRedirects`, `InsecureRedirect` and `InvalidRedirect`.
 - A number in `resolv.conf` past its limit is held to it however long it is, and one that is not digits alone is passed over (`wire.dns.Config.parse`). One past 4,294,967,295 left the default in place, and `ndots:1_0` was ten.
+- `Observer.Event.cache` is told once for each response, when it has come, and once for a request that ends without one. A plain miss was told twice, and a request that failed while a stored response was asked about not at all.
 - A removal from `Cache.Disk` takes the variants its key had when it began: one stored meanwhile is kept, as `Cache.Memory` keeps it.
 - Closing a client's connection says TLS's close_notify within 100 ms, whatever the activity timeout, and a cancel that comes meanwhile is there at the task's next cancelation point, over HTTP/1.1 as over HTTP/2.
 - `Cache.Disk.open` finds its variants in a directory on a file system that lists names without saying what each is, as some do. It passed over them, so what earlier runs had stored was not served, counted or evicted, and the directory grew past `Cache.Disk.Options.max_bytes`.
