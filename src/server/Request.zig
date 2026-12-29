@@ -92,7 +92,13 @@ captured_len: usize = 0,
 
 /// Captures by name, at most `max` of them; a value is the path's segment
 /// with its escapes undone, or for a `{name...}` capture the rest of the
-/// path.
+/// path, so too.
+///
+/// A value is the client's text and no checked path: escapes may have put any
+/// byte in it, a `/`, a `\`, a NUL or a `..` segment among them, in a
+/// one-segment capture as in `{name...}`. Do not join one to a directory's path:
+/// `Files` serves a directory by names no path leaves, and airlock's `Root`
+/// (0.11.0 on) opens, creates and lists beneath one.
 pub const Params = struct {
     names: [max][]const u8 = undefined,
     values: [max][]const u8 = undefined,
@@ -180,7 +186,8 @@ pub fn release(r: *Request, io: Io) void {
     r.captured_len = 0;
 }
 
-/// The value captured as `name` by the router.
+/// The value captured as `name` by the router: the client's text, its escapes
+/// undone, which is no safe path (`Params`).
 pub fn param(r: *const Request, name: []const u8) ?[]const u8 {
     return r.params.get(name);
 }

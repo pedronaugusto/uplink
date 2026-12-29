@@ -5,7 +5,8 @@
 //! clean is redirected to its clean form, a path that names a subtree
 //! without its trailing `/` is redirected to it, and anything else is a
 //! 404. Segments are matched with their escapes undone, so `%2F` stays
-//! inside its segment; a capture's value has its escapes undone too.
+//! inside its segment; a capture's value has its escapes undone too, and is
+//! not safe to join to a file's path (`Request.Params`).
 //!
 //! The patterns live in a tree of path segments: a node's literal children
 //! in sorted order for a binary search, one wildcard child whatever the

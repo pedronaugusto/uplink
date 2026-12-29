@@ -67,7 +67,8 @@ fn wildcardNames(comptime p: Pattern) []const []const u8 {
 }
 
 /// The captures of `pattern`: a `[]const u8` field per wildcard, with its
-/// escapes undone.
+/// escapes undone: the client's text, not safe to join to a file's path
+/// (`Request.Params`).
 pub fn Captures(comptime pattern: []const u8) type {
     const names = wildcardNames(parsed(pattern));
     const types: [names.len]type = @splat([]const u8);

@@ -38,7 +38,8 @@ pub const Segment = struct {
         /// `{name}`: one segment, not empty.
         wildcard,
         /// `{name...}` or a trailing `/`: the rest of the path, possibly
-        /// nothing.
+        /// nothing, and possibly with a `..` in it once its escapes are undone
+        /// (`Request.Params`).
         multi,
         /// `{$}`: the end of a path whose last character is `/`.
         end,

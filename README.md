@@ -419,7 +419,9 @@ The most specific pattern wins whatever the order they were added in, two
 that conflict are refused at `add` naming the first, `GET` serves `HEAD`, a
 path that matches only under other methods is a 405 with `Allow`, a path that
 is not clean or names a subtree without its `/` is redirected, and segments
-are matched with their escapes undone. Patterns live in a tree of segments,
+are matched with their escapes undone. A capture is the client's text, which
+may hold a `/` or a `..`: join it to no file's path, but serve files with
+`server.Files` or open them beneath airlock's `Root`. Patterns live in a tree of segments,
 and a match allocates nothing. `server.Routes` takes the patterns at compile
 time: a conflict is a compile error, and each handler takes its captures as
 a struct, so `captures.id` exists or the program does not build. A handler
