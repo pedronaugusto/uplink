@@ -67,6 +67,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A `%` that a sign and a digit follow, `%+1` or `%-0`, is no escape and stays as it is in `wire.url.percentDecode` and in the path and query that `wire.sigv4.Signer` signs. It was read as a byte: a proxy's password with one in its URL was sent as another, and a request signed for another path or query than the one sent.
 - A URL's port is digits alone, as RFC 3986 has it: `wire.url.parse` and `wire.url.parts` refuse `http://h:+80/` and `http://h:8_0/`.
 - A server without the memory for the trailers of an HTTP/2 request ends its connection, and the read of the request's body fails at once.
+- With `Pool.Options.max_per_route`, an unused HTTP/2 connection whose server allows it no more requests is closed to make room for the next request on its route, one that waits already too.
 
 ## [0.15.1] - 2026-12-28
 

@@ -228,7 +228,8 @@ pub fn deinit(p: *Pool, io: Io) void {
 pub const Acquired = union(enum) {
     /// An idle connection, now the caller's.
     idle: Kind,
-    /// A connection idle past its time: the caller closes it, tells
+    /// A connection idle past its time, or one no one uses that takes no
+    /// exchange and has the room this one needs: the caller closes it, tells
     /// `closed`, and asks again.
     expired: Kind,
     /// Room for a new connection, which the caller opens; when it cannot,
@@ -284,6 +285,7 @@ pub fn acquire(p: *Pool, io: Io, route: *const Route, deadline: ?Io.Timestamp, w
             state.dialing = h2;
             return if (h2) .dial else .open;
         }
+        if (!state.dialing) if (p.takeRefusing(io, s, route)) |h| return .{ .expired = .{ .h2 = h } };
         state.waiters.append(&w.node);
         break :enlist state;
     };
@@ -351,6 +353,17 @@ fn aged(p: *const Pool, io: Io, conn: *const Connection) bool {
 /// Whether `h` takes another exchange now.
 fn takes(p: *const Pool, io: Io, h: *H2) bool {
     return !p.aged(io, h.conn) and h.canOpen(io);
+}
+
+/// An HTTP/2 connection of `route` that no one uses and whose server allows
+/// it no exchange, taken out for the caller to close, under the lock: on a
+/// full route it holds the room of one that would carry some.
+fn takeRefusing(p: *const Pool, io: Io, s: *State, route: *const Route) ?*H2 {
+    for (s.multiplexed.items, 0..) |*m, i| {
+        if (!m.h.conn.route.eql(route) or !m.unused() or p.takes(io, m.h)) continue;
+        return s.multiplexed.swapRemove(i).h;
+    }
+    return null;
 }
 
 /// The state of a limited route, made when it is first asked for.
@@ -530,7 +543,8 @@ fn lend(p: *const Pool, io: Io, s: *State, m: *Shared) void {
 
 /// An exchange is done with `h`: its place goes to the first exchange
 /// waiting for the route, `h` is kept for the next while it can carry one,
-/// and the last user closes it once it cannot. One that no one uses and is
+/// and the last user closes it once it cannot, or where it takes none of
+/// those who wait. One that no one uses and is
 /// past its time is closed too, or the one idle longest where `h`, idle now,
 /// is one too many.
 pub fn unshare(p: *Pool, io: Io, h: *H2) void {
@@ -547,6 +561,12 @@ pub fn unshare(p: *Pool, io: Io, h: *H2) void {
             }
             p.lend(io, s, m);
             if (!m.unused()) break :blk false;
+            // Those who wait still are allowed no exchange on it: its room
+            // is theirs.
+            if (findState(s, &h.conn.route)) |state| if (state.waiters.first != null) {
+                _ = s.multiplexed.swapRemove(i);
+                break :blk true;
+            };
             m.turn = s.takeTurn();
             if (p.options.idle_timeout != null) {
                 const now = awake.now(io);

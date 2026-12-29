@@ -1773,6 +1773,60 @@ test "with no memory for an HTTP/2 response's data, each request on the connecti
     }.inSim, .{});
 }
 
+/// Allows its first connection no request after the one it answers there:
+/// `/` whole, any other path with a body that never ends.
+const LastRequest = struct {
+    fn on(c: *H2Server.Conn, event: RawH2.h2.Connection.Event) anyerror!bool {
+        if (event != .headers) return true;
+        if (c.number == 0) {
+            var none: [6]u8 = undefined;
+            std.mem.writeInt(u16, none[0..2], 3, .big); // SETTINGS_MAX_CONCURRENT_STREAMS
+            std.mem.writeInt(u32, none[2..6], 0, .big);
+            try RawH2.h2.writeFrame(c.w, .{ .len = none.len, .type = .settings, .flags = 0, .stream = 0 }, &.{&none});
+        }
+        const root = for (event.headers.fields) |f| {
+            if (std.mem.eql(u8, f.name, ":path")) break std.mem.eql(u8, f.value, "/");
+        } else false;
+        try c.answer(event.headers.stream, "200", root);
+        return true;
+    }
+};
+
+test "on a full route, a connection whose server allows no more requests makes room for the next, come or waiting" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            const limit: Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
+            for ([_]bool{ false, true }) |waits| {
+                errdefer std.debug.print("the second waits: {}\n", .{waits});
+                const server = try H2Server.start(testing.allocator, io, .{ .on = LastRequest.on });
+                defer server.stop();
+                var client: Client = .init(testing.allocator, .{ .http2 = .prior_knowledge, .pool = .{ .max_per_route = 1 } });
+                defer client.deinit(io);
+                var first_buf: [64]u8 = undefined;
+                var second_buf: [64]u8 = undefined;
+                var first = try client.send(io, .{ .url = server.url(&first_buf, if (waits) "/unended" else "/") });
+                var second: Sending = .{};
+                const request: Sending.Request = .{ .url = server.url(&second_buf, "/"), .timeout = limit };
+                if (waits) {
+                    errdefer first.deinit(io);
+                    var waiting = io.concurrent(Sending.run, .{ &second, &client, request }) catch return error.SkipZigTest;
+                    defer waiting.cancel(io);
+                    try io.sleep(.fromMilliseconds(100), .awake);
+                    first.deinit(io);
+                    waiting.await(io);
+                } else {
+                    first.deinit(io);
+                    second.run(&client, request);
+                }
+                try expect.equal(null, second.failure);
+                try expect.equal(.ok, second.status.?);
+                try expect.equal(@as(u64, 2), client.stats().connections_opened);
+            }
+        }
+    }.inSim, .{});
+}
+
 /// Answers `/`, says of the first request for any other path that it was not
 /// processed, by a reset or with `leaving` by a GOAWAY, and answers the next.
 const Unprocessed = struct {
