@@ -37,7 +37,8 @@ pub const Compression = struct {
 /// How a server accepts.
 pub const AcceptOptions = struct {
     conn: Conn.Options = .{},
-    /// The subprotocols the server speaks, its preference first.
+    /// The subprotocols the server speaks, its preference first: the first
+    /// the client names too, letter for letter, is agreed.
     protocols: []const []const u8 = &.{},
     /// permessage-deflate, when the client offers it; null declines it.
     compression: ?Compression = .{ .no_context_takeover = true },
@@ -103,13 +104,9 @@ pub fn accept(out: *Accepted, gpa: Allocator, io: Io, request: *ServerRequest, r
         response.header("Sec-WebSocket-Version", "13") catch return error.WriteFailed;
         return refuse(io, response, .upgrade_required, error.UnsupportedVersion);
     }
-    var protocol: ?[]const u8 = null;
-    if (options.protocols.len != 0) for (options.protocols) |p| {
-        if (h.hasToken("sec-websocket-protocol", p)) {
-            protocol = p;
-            break;
-        }
-    };
+    const protocol = for (options.protocols) |p| {
+        if (offers(h, p)) break p;
+    } else null;
     const agreed = if (options.compression) |c| agreeDeflate(h, c) else null;
     response.status = if (over_h2) .ok else .switching_protocols;
     // A header the upgrade needs that cannot be set refuses it: an answer without one is no
@@ -144,6 +141,14 @@ pub fn accept(out: *Accepted, gpa: Allocator, io: Io, request: *ServerRequest, r
         out.conn.deinit();
         return err;
     };
+}
+
+/// Whether the client offered the subprotocol `name`, whose case counts: the
+/// client looks for the very name it sent (RFC 6455 §4.1).
+fn offers(h: *const fields.Headers, name: []const u8) bool {
+    var it = h.values("sec-websocket-protocol");
+    while (it.next()) |offered| if (std.mem.eql(u8, offered, name)) return true;
+    return false;
 }
 
 /// The accepted connection whose transport `t` is.

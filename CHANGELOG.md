@@ -112,6 +112,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A 304 of `server.Files` or `server.Content` has the `ETag` and `Vary` of the 200 it stands for where that is compressed.
 - `server.Files` and `server.Content` answer a `HEAD` with a `Range` as one without: a 200 with the whole length. Ranges are a `GET`'s alone (RFC 9110 §14.2).
 - A compressed WebSocket message whose data ends inside a DEFLATE block is refused with 1007.
+- A WebSocket subprotocol is agreed only by the exact name the client offered: `Chat` is not `chat`.
 
 ## [0.15.1] - 2026-12-28
 

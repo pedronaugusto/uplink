@@ -498,6 +498,33 @@ test "a WebSocket handshake with a body is a 400" {
     }.inSim, .{});
 }
 
+test "a subprotocol is agreed by its exact name, the server's preference first" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const running = try Running.start(gpa, .of(echo));
+            defer running.stop();
+            var buf: [16]u8 = undefined;
+            const close = clientFrame(&buf, 0x88, "\x03\xe8");
+            for ([_]struct { []const u8, ?[]const u8 }{
+                .{ "echo, chat", "chat" },
+                .{ "Chat, echo", "echo" },
+                .{ "Chat, ECHO", null },
+            }) |case| {
+                errdefer std.debug.print("{s}\n", .{case[0]});
+                var head_buf: [512]u8 = undefined;
+                const got = try rawAnswer(running, gpa, try std.mem.print(&head_buf, "GET / HTTP/1.1\r\nHost: x\r\nSec-WebSocket-Protocol: {s}\r\n" ++ handshake_fields ++ "\r\n", .{case[0]}), close);
+                defer gpa.free(got);
+                try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 101 "));
+                const name = "Sec-WebSocket-Protocol: ";
+                const at = std.mem.find(u8, got, name);
+                try expect.equal(case[1] != null, at != null);
+                if (case[1]) |want| try testing.expect(std.mem.startsWith(u8, got[at.? + name.len ..], want) and got[at.? + name.len + want.len] == '\r');
+            }
+        }
+    }.inSim, .{});
+}
+
 test "frames RFC 6455 forbids are refused with the close code it names" {
     try test_io.simulated(struct {
         fn inSim() !void {
