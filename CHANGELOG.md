@@ -63,6 +63,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `wire.cache.neverStored` says whether a response's directives keep it out of every cache, and `Cache.varyCovers` whether a variant's `Vary` values are kept for every field a later `Vary` names.
 - `wire.fields.mayTrail` (`fields.mayTrail` in the module `uplink.wire`) says whether a field may follow a body in its trailer.
 - `net.Resolver.fit` puts the addresses a resolver of one's own has at hand in the room it was given, and `net.Resolver.Room` says how many of each family that is.
+- `client.Request.idempotent` says that sending the request twice does what sending it once does, whatever its method (RFC 9110 §9.2.2): a `POST` that says so goes again where a `PUT` would, after a kept connection that failed and under `client.policy.Retries`. It is false by default, and a `ReverseProxy` never says so of a request it passes on.
 
 ### Changed
 

@@ -1046,6 +1046,69 @@ test "a request a kept connection fails under goes once more, prepared again, on
     }.inSim, .{});
 }
 
+test "a POST a kept connection fails under goes once more when its caller says it is idempotent and its body can go again" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            const Case = struct { says: bool, taken: bool = false };
+            for ([_]Case{ .{ .says = true }, .{ .says = false }, .{ .says = true, .taken = true } }, 0..) |case, number| {
+                errdefer std.debug.print("case {d}\n", .{number});
+                const server = try Server.start(gpa, io, .{ .answer = onceEach });
+                defer server.stop();
+                var client: Client = .init(gpa, .{ .retries = .{ .max_attempts = 1 } });
+                defer client.deinit(io);
+                var buf: [64]u8 = undefined;
+                gpa.free(try get(&client, io, .{ .url = server.url(&buf, "/") }));
+                var source: Io.Reader = .fixed("x");
+                const second = get(&client, io, .{
+                    .method = .post,
+                    .url = server.url(&buf, "/"),
+                    .body = if (case.taken) .{ .reader = .{ .reader = &source, .length = 1 } } else .{ .bytes = "x" },
+                    .idempotent = case.says,
+                });
+                const goes = case.says and !case.taken;
+                if (goes) {
+                    const body = try second;
+                    defer gpa.free(body);
+                    try testing.expectEqualStrings("POST|x|-|-|-", body);
+                } else try expect.failure(error.ConnectionFailed, second);
+                // The `GET`, and the `POST` once or twice.
+                try expect.equal(@as(u64, if (goes) 3 else 2), server.requests.load(.monotonic).raw());
+                try expect.equal(@as(u64, if (goes) 2 else 1), server.accepted.load(.monotonic).raw());
+            }
+        }
+    }.inSim, .{});
+}
+
+/// The first request is answered with a 502.
+fn badGatewayFirst(_: ?*anyopaque, request: Server.Request) Server.Answer {
+    if (request.number == 0) return .{ .bytes = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n" };
+    return echoOf(request);
+}
+
+test "a POST its caller says is idempotent is tried again after a failure and a status, as its retries have it" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            for ([_]@FieldType(Server.Handler, "answer"){ hangUpFirst, badGatewayFirst }) |answer| {
+                const server = try Server.start(gpa, io, .{ .answer = answer });
+                defer server.stop();
+                var client: Client = .init(gpa, .{ .retries = .{ .base = .fromMilliseconds(1), .statuses = policy.Retries.transient } });
+                defer client.deinit(io);
+                var buf: [64]u8 = undefined;
+                var d: Diagnostics = .{};
+                const body = try get(&client, io, .{ .method = .post, .url = server.url(&buf, "/"), .body = .{ .bytes = "x" }, .idempotent = true, .diagnostics = &d });
+                defer gpa.free(body);
+                try testing.expectEqualStrings("POST|x|-|-|-", body);
+                try expect.equal(@as(u8, 1), d.retries);
+                try expect.equal(@as(u64, 2), server.requests.load(.monotonic).raw());
+            }
+        }
+    }.inSim, .{});
+}
+
 /// Over HTTP/2, what `onceEach` does; notes the number each request was
 /// prepared under.
 const OnceEach = struct {

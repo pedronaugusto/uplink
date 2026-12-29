@@ -238,7 +238,9 @@ the lock, and say so where they are declared.
   costs a failed write; the look is the fast path and a single resend stays for
   the race between the look and the write, which every HTTP client has, allowed
   only when no response byte arrived and the request is idempotent, its body
-  none or in memory: the server may have acted on one it did not answer.
+  none or in memory: the server may have acted on one it did not answer. A
+  request is idempotent by its method, or because its caller says so
+  (`Request.idempotent`, RFC 9110 §9.2.2): no rule of the client's can tell.
 - **An HTTP/2 connection is looked at too, by reading it.** Bytes are no fault
   there: settings, pings and window updates come between requests, and so does
   the GOAWAY that ends the connection. A request about to share one takes the
@@ -439,8 +441,10 @@ the lock, and say so where they are declared.
   hop.
 - **Retries are opt-out for connections and opt-in for statuses.** A failure
   before any byte of a response is retried (three attempts, full-jitter
-  backoff) when nothing of the request was sent or its method is idempotent
-  and its body replayable. A status is retried only when `Retries.statuses`
+  backoff) when nothing of the request was sent or it is idempotent, by its
+  method or its caller's word, and its body replayable. A redirect's change of
+  method and the cache go by the method alone, and a `ReverseProxy`, which
+  cannot know, gives no such word for a request it passes on. A status is retried only when `Retries.statuses`
   names it, after `Retry-After` when there is one; a wait that does not fit
   the request's deadline returns the response instead. The resend on a stale
   kept connection is outside the attempt count, and falls under

@@ -67,9 +67,9 @@ pub const Retries = struct {
     max_attempts: u8 = 3,
     /// Try again when the connection failed before any byte of a response
     /// arrived, and the request can be sent again: nothing of it went out,
-    /// or its method is idempotent and its body can be sent twice. One that
-    /// a kept connection fails under goes once more on another at once, not
-    /// counted among the attempts.
+    /// or it is idempotent, by its method or as `Request.idempotent` says, and
+    /// its body can be sent twice. One that a kept connection fails under goes
+    /// once more on another at once, not counted among the attempts.
     ///
     /// A request an HTTP/2 server says it did not process, by a reset with
     /// REFUSED_STREAM or by a GOAWAY, goes again whatever this says: the
@@ -77,8 +77,9 @@ pub const Retries = struct {
     connection: bool = true,
     /// Try again on these statuses, waiting what `Retry-After` asks when it
     /// asks no more than `max_wait`. Only for a request whose body can be
-    /// sent again, and whose method is idempotent, or whose status says the
-    /// server did not act on it (429, 503). `transient` is the usual list.
+    /// sent again, and that is idempotent, by its method or as
+    /// `Request.idempotent` says, or whose status says the server did not act
+    /// on it (429, 503). `transient` is the usual list.
     statuses: []const std.http.Status = &.{},
     /// The first wait; each later one may be twice the last, up to `cap`.
     /// The wait is a random time up to that ("full jitter"), so many
@@ -145,8 +146,8 @@ fn delaySeconds(text: []const u8) ?u32 {
     return n;
 }
 
-/// Whether a status says the server did not act on the request, so even a
-/// method that is not idempotent may be sent again.
+/// Whether a status says the server did not act on the request, so even one
+/// that is not idempotent may be sent again.
 pub fn notActedOn(status: std.http.Status) bool {
     return status == .too_many_requests or status == .service_unavailable;
 }

@@ -518,7 +518,7 @@ fn attempt(run: *Run, io: Io) Error!Response {
                 else => |e| e,
             };
             // The server may have acted on what it did not answer.
-            const replayable = run.method.idempotent() and run.body.replayable();
+            const replayable = run.mayRepeat() and run.body.replayable();
             if (err == error.ConnectionFailed and run.retries.connection and lease.reused and !resent and !run.progress and replayable) {
                 resent = true;
                 continue;
@@ -528,6 +528,12 @@ fn attempt(run: *Run, io: Io) Error!Response {
         if (lease.reused) sync.bump(&c.context.counters.reused);
         return response;
     }
+}
+
+/// Whether the server may act on the request twice, as one that failed may
+/// have been acted on: its method says so, or its caller.
+fn mayRepeat(run: *const Run) bool {
+    return run.request.idempotent or run.method.idempotent();
 }
 
 /// Whether the whole body is still there to send: bytes and a source always,
@@ -1442,7 +1448,7 @@ fn retryStatus(run: *Run, io: Io, response: *Response) Error!Next {
     const r = run.retries;
     if (!r.retriesStatus(response.status)) return .done;
     if (run.tries >= r.max_attempts or !run.body.replayable()) return .done;
-    if (!run.method.idempotent() and !policy.notActedOn(response.status)) return .done;
+    if (!run.mayRepeat() and !policy.notActedOn(response.status)) return .done;
     var wait = r.backoff(run.tries + 1, random(io));
     if (response.headers.getKnown(.@"retry-after")) |value| if (policy.retryAfter(value, span.calendar(io))) |asked| {
         if (span.shorter(aegis.units.clampSpan(r.max_wait), asked)) return .done;
@@ -1459,7 +1465,7 @@ fn retryFailure(run: *Run, io: Io, err: Error) Error!bool {
     if (run.tries >= r.max_attempts or run.progress) return false;
     // Some of it may have gone: only an idempotent request whose body can
     // go again. None went: anything whose body has not been read.
-    if (run.sent and !(run.method.idempotent() and run.body.replayable())) return false;
+    if (run.sent and !(run.mayRepeat() and run.body.replayable())) return false;
     if (!run.sent and !run.bodyWhole()) return false;
     const wait = r.backoff(run.tries + 1, random(io));
     if (!run.withinDeadline(io, wait)) return false;

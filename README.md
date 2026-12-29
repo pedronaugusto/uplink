@@ -236,8 +236,9 @@ read from a reader. A `.source` is opened again each time it is sent, and
 `InsecureRedirect` unless allowed, and one that leaves the origin drops the
 caller's `Authorization`, `Cookie` and `Proxy-Authorization`. A connection
 that fails before any byte of a response comes back is tried again, up to
-three attempts with a random backoff, when nothing of the request went or its
-method is idempotent; statuses such as 429 and 503 are tried again when the
+three attempts with a random backoff, when nothing of the request went or it is
+idempotent, by its method or because `Request.idempotent` says so; statuses such
+as 429 and 503 are tried again when the
 retries name them, after `Retry-After`. A 401 is answered from the caller's
 `Credentials`, asked once per origin, and the answer, Basic, Digest or
 Bearer, is sent with every later request to that origin and no other; the
@@ -284,7 +285,8 @@ key update leaves it in use and a server's close behind one is seen. An HTTP/2
 connection no request is reading is looked at too: the frames waiting are
 taken, so one the server sent a GOAWAY on is left for a new one. A close still
 on its way when the request goes out cannot be seen, as in every HTTP client:
-a `POST` that crosses it fails, since the server may have acted on it. An
+a `POST` that crosses it fails, since the server may have acted on it, unless
+`Request.idempotent` says that sending it twice does no more than once. An
 idempotent request, with no body or one held in memory, that still fails on a
 kept connection before a byte of the response arrives is sent again on a new
 one, once, unless its retries leave out a failed connection, as `.none` does.

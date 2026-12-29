@@ -35,6 +35,11 @@ timeout: Io.Timeout = .none,
 redirects: ?policy.Redirects = null,
 /// The client's retry policy, for this request.
 retries: ?policy.Retries = null,
+/// Sending this request twice does what sending it once does, whatever its
+/// method says: a `POST` with a key its server knows it by, or one that only
+/// reads (RFC 9110 §9.2.2). It may then go again as an idempotent method's
+/// may, the rest of the conditions kept. False: as the method says.
+idempotent: bool = false,
 /// Send the head with `Expect: 100-continue` and wait, up to the client's
 /// `expect_continue_timeout`, for the server's go-ahead before the body,
 /// so a refusal costs no upload. Only with a body.
