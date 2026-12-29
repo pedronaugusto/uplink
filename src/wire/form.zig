@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const Io = std.Io;
+const url = @import("url.zig");
 
 /// One name and value.
 pub const Pair = struct { name: []const u8, value: []const u8 };
@@ -101,8 +102,8 @@ pub fn decode(text: []u8) []u8 {
         if (c == '+') {
             text[out] = ' ';
             i += 1;
-        } else if (c == '%' and i + 2 < text.len and hexValue(text[i + 1]) != null and hexValue(text[i + 2]) != null) {
-            text[out] = (hexValue(text[i + 1]).? << 4) | hexValue(text[i + 2]).?;
+        } else if (url.percentByte(text[i..])) |byte| {
+            text[out] = byte;
             i += 3;
         } else {
             text[out] = c;
@@ -110,15 +111,6 @@ pub fn decode(text: []u8) []u8 {
         }
     }
     return text[0..out];
-}
-
-fn hexValue(c: u8) ?u8 {
-    return switch (c) {
-        '0'...'9' => c - '0',
-        'a'...'f' => c - 'a' + 10,
-        'A'...'F' => c - 'A' + 10,
-        else => null,
-    };
 }
 
 const testing = std.testing;

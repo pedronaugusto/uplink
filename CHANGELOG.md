@@ -46,6 +46,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `server.Files.Options.fallback` names the page answered with for a name that is not there, under 200 or a status of your own.
 - `server.Files.Options.precompressed` answers with the file beside the one asked for that is under a coding the client takes: `app.js.br` for `app.js`.
 - `server.Response.setCookie` sets a cookie on the client, and `wire.cookie.New` writes the `Set-Cookie` value: `Secure`, `HttpOnly`, `SameSite=Lax` and `Path=/` unless told otherwise. A name or value that is none, and a cookie a browser would not keep (`SameSite=None` without `Secure`, a `__Host-` name with a domain), is refused.
+- `wire.url.percentByte` is the byte that the escape a text starts with stands for: `%` and two hex digits.
 
 ### Changed
 
@@ -57,6 +58,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - `Cache.Disk.open` finds its variants in a directory on a file system that lists names without saying what each is, as some do. It passed over them, so what earlier runs had stored was not served, counted or evicted, and the directory grew past `Cache.Disk.Options.max_bytes`.
+- A `%` that a sign and a digit follow, `%+1` or `%-0`, is no escape and stays as it is in `wire.url.percentDecode` and in the path and query that `wire.sigv4.Signer` signs. It was read as a byte: a proxy's password with one in its URL was sent as another, and a request signed for another path or query than the one sent.
 
 ## [0.15.1] - 2026-12-28
 

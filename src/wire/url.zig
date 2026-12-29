@@ -197,22 +197,28 @@ pub fn parts(text: []const u8) error{InvalidUrl}!Parts {
     return p;
 }
 
+/// The byte that the escape `text` starts with stands for: `%` and two hex
+/// digits, in either case. Null when `text` starts with none.
+pub fn percentByte(text: []const u8) ?u8 {
+    if (text.len < 3 or text[0] != '%') return null;
+    const high = std.fmt.charToDigit(text[1], 16) catch return null;
+    const low = std.fmt.charToDigit(text[2], 16) catch return null;
+    return (high << 4) | low;
+}
+
 /// `text` with each `%` and two hex digits undone, into `out`, at least as
 /// long; a `%` without them is kept. `out` may be `text`.
 pub fn percentDecode(out: []u8, text: []const u8) []u8 {
     var n: usize = 0;
     var i: usize = 0;
     while (i < text.len) : (n += 1) {
-        if (text[i] == '%' and text.len - i >= 3) {
-            // A `%` without two hex digits is kept as it is.
-            if (std.fmt.parseInt(u8, text[i + 1 ..][0..2], 16) catch null) |byte| {
-                out[n] = byte;
-                i += 3;
-                continue;
-            }
+        if (percentByte(text[i..])) |byte| {
+            out[n] = byte;
+            i += 3;
+        } else {
+            out[n] = text[i];
+            i += 1;
         }
-        out[n] = text[i];
-        i += 1;
     }
     return out[0..n];
 }
@@ -678,6 +684,8 @@ test "differential: parse and parts read every text as the standard library's UR
             };
             try expect.equal(written.ptr, got.?.ptr);
             try expect.equal(written.len, got.?.len);
+            // std reads a sign as a hex digit: `%+1` is an escape to it, and none to RFC 3986.
+            if (std.mem.find(u8, written, "%+") != null or std.mem.find(u8, written, "%-") != null) return;
             var want_buf: [96]u8 = undefined;
             var writer: std.Io.Writer = .fixed(&want_buf);
             try w.formatRaw(&writer);
@@ -727,4 +735,11 @@ test "parts reads a URL's userinfo, bracketed host and port as written" {
     }
     var buf: [16]u8 = undefined;
     try testing.expectEqualStrings("a b%2%zz%", percentDecode(&buf, "a%20b%2%zz%"));
+}
+
+test "an escape is a percent sign and two hex digits, and a sign is no digit" {
+    try expect.equal(@as(?u8, 0xaf), percentByte("%aF1"));
+    for ([_][]const u8{ "", "%", "%4", "a41", "%+1", "%-0", "%1_", "% 1", "%g0" }) |none| try expect.equal(null, percentByte(none));
+    var buf: [16]u8 = undefined;
+    try testing.expectEqualStrings("p%+1%-0A", percentDecode(&buf, "p%+1%-0%41"));
 }

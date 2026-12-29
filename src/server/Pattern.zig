@@ -15,6 +15,7 @@
 //! second.
 
 const std = @import("std");
+const percentByte = @import("uplink.wire").url.percentByte;
 
 const Pattern = @This();
 
@@ -155,10 +156,7 @@ pub fn unescape(text: []const u8, out: []u8) ?[]const u8 {
     while (i < text.len) : (n += 1) {
         if (n == out.len) return null;
         if (text[i] == '%') {
-            if (i + 2 >= text.len) return null;
-            const hi = hexValue(text[i + 1]) orelse return null;
-            const lo = hexValue(text[i + 2]) orelse return null;
-            out[n] = (hi << 4) | lo;
+            out[n] = percentByte(text[i..]) orelse return null;
             i += 3;
         } else {
             out[n] = text[i];
@@ -166,15 +164,6 @@ pub fn unescape(text: []const u8, out: []u8) ?[]const u8 {
         }
     }
     return out[0..n];
-}
-
-fn hexValue(c: u8) ?u8 {
-    return switch (c) {
-        '0'...'9' => c - '0',
-        'a'...'f' => c - 'a' + 10,
-        'A'...'F' => c - 'A' + 10,
-        else => null,
-    };
 }
 
 /// Whether `escaped`, a request path's segment, is `literal` once its
@@ -186,10 +175,7 @@ pub fn eqlEscaped(literal: []const u8, escaped: []const u8) bool {
         if (i == literal.len) return false;
         var c = escaped[j];
         if (c == '%') {
-            if (j + 2 >= escaped.len) return false;
-            const hi = hexValue(escaped[j + 1]) orelse return false;
-            const lo = hexValue(escaped[j + 2]) orelse return false;
-            c = (hi << 4) | lo;
+            c = percentByte(escaped[j..]) orelse return false;
             j += 3;
         } else j += 1;
         if (c != literal[i]) return false;

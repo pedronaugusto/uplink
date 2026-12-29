@@ -329,12 +329,10 @@ const Canonical = struct {
             var i: usize = 0;
             while (i < text.len) : (i += 1) {
                 var byte = text[i];
-                if (byte == '%' and i + 2 < text.len) {
-                    // A percent sign followed by no hex is kept as it is.
-                    if (std.fmt.parseInt(u8, text[i + 1 .. i + 3], 16) catch null) |b| {
-                        byte = b;
-                        i += 2;
-                    }
+                // A percent sign without two hex digits is kept as it is.
+                if (url_mod.percentByte(text[i..])) |b| {
+                    byte = b;
+                    i += 2;
                 }
                 encodeByte(&w, byte, .query) catch return error.RequestTooLarge;
             }
@@ -383,12 +381,10 @@ const Canonical = struct {
         var i: usize = 0;
         while (i < raw_path.len) : (i += 1) {
             var byte = raw_path[i];
-            if (byte == '%' and i + 2 < raw_path.len) {
-                // A percent sign followed by no hex is kept as it is.
-                if (std.fmt.parseInt(u8, raw_path[i + 1 .. i + 3], 16) catch null) |b| {
-                    byte = b;
-                    i += 2;
-                }
+            // A percent sign without two hex digits is kept as it is.
+            if (url_mod.percentByte(raw_path[i..])) |b| {
+                byte = b;
+                i += 2;
             }
             switch (path) {
                 .once => try encodeByte(w, byte, .path),
@@ -540,6 +536,27 @@ test "a GET with a query is signed as AWS's example signs it" {
         .payload = empty_payload,
     }, example_time, &signed);
     try std.testing.expect(std.mem.endsWith(u8, signed.authorization(), "Signature=fea454ca298b7da1c68078a5d1bdbfbbe0d65c699e0f91ac7a200a0136783543"));
+}
+
+/// Whether a GET of `a` and one of `b` have one signature.
+fn signedAlike(a: []const u8, b: []const u8) !bool {
+    var signed: [2]Signed = undefined;
+    for ([_][]const u8{ a, b }, &signed) |text, *s| {
+        try example.sign(.{ .method = "GET", .url = try url_mod.parse(text), .payload = empty_payload }, example_time, s);
+    }
+    return std.mem.eql(u8, signed[0].authorization(), signed[1].authorization());
+}
+
+test "a path is signed with a percent sign that starts no escape as that sign" {
+    try std.testing.expect(try signedAlike("https://b.example/a%41", "https://b.example/aA"));
+    try std.testing.expect(try signedAlike("https://b.example/50%+1", "https://b.example/50%25%2B1"));
+    try std.testing.expect(try signedAlike("https://b.example/50%-0", "https://b.example/50%25-0"));
+}
+
+test "a query is signed with a percent sign that starts no escape as that sign" {
+    try std.testing.expect(try signedAlike("https://b.example/?a=%41", "https://b.example/?a=A"));
+    try std.testing.expect(try signedAlike("https://b.example/?a=50%+1", "https://b.example/?a=50%25%2B1"));
+    try std.testing.expect(try signedAlike("https://b.example/?a=50%-0", "https://b.example/?a=50%25-0"));
 }
 
 test "a field sent twice is signed once, its values joined; a Host of the caller's is refused" {
