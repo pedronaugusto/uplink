@@ -34,6 +34,7 @@ pub fn init(gpa: Allocator, options: Options) Client {
             .proxy = options.proxy,
             .tls = options.tls,
             .timeouts = options.timeouts,
+            .limits = o.limits,
             .http2 = options.http2_settings,
             .dial = options.dial,
             .resolver = options.resolver,

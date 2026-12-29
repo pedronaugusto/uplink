@@ -2149,6 +2149,76 @@ const ManyFields = struct {
     }
 };
 
+/// A response of `count` fields beside its status, each of the value `value`,
+/// by HTTP/1.1 and by HTTP/2.
+const Headed = struct {
+    var count: usize = 0;
+    var value: []const u8 = "1";
+    threadlocal var text: [16 << 10]u8 = undefined;
+
+    fn answer(_: ?*anyopaque, _: Server.Request) Server.Answer {
+        var w: Io.Writer = .fixed(&text);
+        w.writeAll("HTTP/1.1 204 No Content\r\n") catch unreachable; // unreachable: the tests' heads fit
+        for (0..count) |_| w.print("x-one: {s}\r\n", .{value}) catch unreachable; // unreachable: as above
+        w.writeAll("\r\n") catch unreachable; // unreachable: as above
+        return .{ .bytes = w.buffered() };
+    }
+
+    fn on(c: *H2Server.Conn, event: RawH2.h2.Connection.Event) anyerror!bool {
+        if (event != .headers) return true;
+        var head: [128]RawH2.hpack.Field = @splat(.{ .name = "x-one", .value = value });
+        head[0] = .{ .name = ":status", .value = "204" };
+        var scratch: [16 << 10]u8 = undefined;
+        try c.proto.writeHeaders(c.w, event.headers.stream, head[0 .. count + 1], true, &scratch);
+        return true;
+    }
+};
+
+test "a response head past the client's limits is refused over HTTP/2 as over HTTP/1.1" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            const long = shakedown.corpus.repeat("b", 2 << 10);
+            const Case = struct { count: usize, value: []const u8 = "1", limits: @FieldType(Client.Options, "limits") = .{}, taken: bool };
+            for ([_]Case{
+                .{ .count = 100, .taken = true },
+                .{ .count = 101, .taken = false },
+                .{ .count = 5, .limits = .{ .max_fields = 5 }, .taken = true },
+                .{ .count = 6, .limits = .{ .max_fields = 5 }, .taken = false },
+                .{ .count = 1, .value = long, .limits = .{ .max_head = .literal("4KiB") }, .taken = true },
+                .{ .count = 1, .value = long, .limits = .{ .max_head = .literal("1KiB") }, .taken = false },
+            }) |case| {
+                errdefer std.debug.print("{d} fields of {d} bytes\n", .{ case.count, case.value.len });
+                Headed.count = case.count;
+                Headed.value = case.value;
+                const plain = try Server.start(testing.allocator, io, .{ .answer = Headed.answer });
+                defer plain.stop();
+                const framed = try H2Server.start(testing.allocator, io, .{ .on = Headed.on });
+                defer framed.stop();
+                var client: Client = .init(testing.allocator, .{ .limits = case.limits, .retries = .none });
+                defer client.deinit(io);
+                var client2: Client = .init(testing.allocator, .{ .http2 = .prior_knowledge, .limits = case.limits, .retries = .none });
+                defer client2.deinit(io);
+                var buf: [64]u8 = undefined;
+                var buf2: [64]u8 = undefined;
+                const url = plain.url(&buf, "/");
+                const url2 = framed.url(&buf2, "/");
+                if (!case.taken) {
+                    try expect.failure(error.HttpProtocolError, client.send(io, .{ .url = url }));
+                    try expect.failure(error.ConnectionFailed, client2.send(io, .{ .url = url2 }));
+                    continue;
+                }
+                var response = try client.send(io, .{ .url = url });
+                defer response.deinit(io);
+                var response2 = try client2.send(io, .{ .url = url2 });
+                defer response2.deinit(io);
+                try expect.equal(case.count, response.headers.fields.len);
+                try expect.equal(case.count, response2.headers.fields.len);
+            }
+        }
+    }.inSim, .{});
+}
+
 test "a request whose HTTP/2 response has too many fields to take is not sent again" {
     try test_io.simulated(struct {
         fn inSim() !void {

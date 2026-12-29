@@ -146,7 +146,7 @@ fn settings(ctx: *const Context) h2.Settings {
     return .{
         .enable_push = false,
         .initial_window_size = aegis.int.cast(u31, ctx.http2.window.raw()) catch aegis.assert.never("`check` holds a window under 2^31"),
-        .max_header_list_size = Layout.field_bytes,
+        .max_header_list_size = ctx.limits.max_head.raw(),
     };
 }
 
@@ -166,7 +166,6 @@ pub const upgrade_settings_len = std.base64.url_safe_no_pad.Encoder.calcSize(64)
 const Layout = struct {
     const block = 64 << 10;
     const field_bytes = 64 << 10;
-    const fields = 256;
     const table = 4096;
     const scratch = 64 << 10;
 };
@@ -216,11 +215,13 @@ pub fn upgraded(ctx: *Context, io: Io, conn: *Connection, head: bool) Connection
 /// The connection's memory and state, nothing sent yet.
 fn allocate(ctx: *Context, conn: *Connection) Allocator.Error!*H2 {
     const most = ctx.http2.streams;
+    // A head's `:status` stands beside its fields.
+    const most_fields = @as(usize, ctx.limits.max_fields) + 1;
     const sizes = [_]usize{
         partSize(h2.Connection.Stream, most),
         partSize(u8, Layout.block),
         partSize(u8, Layout.field_bytes),
-        partSize(hpack.Field, Layout.fields),
+        partSize(hpack.Field, most_fields),
         partSize(u8, hpack.Table.bytesFor(Layout.table)),
         partSize(hpack.Table.Entry, hpack.Table.entriesFor(Layout.table)),
         partSize(u8, hpack.Table.bytesFor(Layout.table)),
@@ -245,7 +246,7 @@ fn allocate(ctx: *Context, conn: *Connection) Allocator.Error!*H2 {
         .streams = streams,
         .block = take(u8, memory, &at, sizes[1], Layout.block),
         .field_bytes = take(u8, memory, &at, sizes[2], Layout.field_bytes),
-        .fields = take(hpack.Field, memory, &at, sizes[3], Layout.fields),
+        .fields = take(hpack.Field, memory, &at, sizes[3], most_fields),
         .decoder_bytes = take(u8, memory, &at, sizes[4], hpack.Table.bytesFor(Layout.table)),
         .decoder_entries = take(hpack.Table.Entry, memory, &at, sizes[5], hpack.Table.entriesFor(Layout.table)),
         .encoder_bytes = take(u8, memory, &at, sizes[6], hpack.Table.bytesFor(Layout.table)),
@@ -264,7 +265,7 @@ fn allocate(ctx: *Context, conn: *Connection) Allocator.Error!*H2 {
                 .max_concurrent_streams = most,
                 .connection_window = ctx.http2.connection_window,
                 .max_header_block = .fromRaw(Layout.block),
-                .max_header_list = .fromRaw(Layout.field_bytes),
+                .max_header_list = ctx.limits.max_head,
             }, mem),
             .outbox = .init(ctx.gpa),
             .scratch = scratch,

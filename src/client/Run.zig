@@ -2052,6 +2052,11 @@ fn throughCache(run: *Run, io: Io, response: Response) Error!?Response {
         return r;
     };
     defer c.context.gpa.free(head);
+    // Written out, it may be longer than it came, and past what is read again.
+    if (!Head.restores(head.len, c.options.limits)) {
+        run.cacheSaid(.miss);
+        return r;
+    }
     const meta: Cache.Meta = .{ .requested = run.requested_at, .received = span.calendar(io), .age = rules.age(&r.headers), .vary = vary };
     const key = storeKey(arena.allocator(), run.url) catch {
         run.cacheFailed(error.OutOfMemory);

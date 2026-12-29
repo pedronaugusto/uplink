@@ -123,19 +123,45 @@ fn gatherLong(io: Io, pool: *BufferPool, r: *Io.Reader, limits: h1.Limits) Error
 pub const restored_fields = 2;
 const restored_spare = 40;
 
+/// What ends a head that is kept without its blank line.
+const blank_line = "\r\n";
+
 /// A copy of `text`, a head kept with no blank line after it, its blank line
 /// added: a response made of it may have `restored_fields` more fields, their
 /// values in `spareBytes`.
 pub fn restore(io: Io, pool: *BufferPool, text: []const u8, limits: h1.Limits) Error!Head {
-    return place(io, pool, text, "\r\n", .{ .max_fields = limits.max_fields + restored_fields, .spare = restored_spare });
+    return place(io, pool, text, blank_line, .restored(limits));
 }
+
+/// Whether a head kept with no blank line after it, `len` bytes of no more
+/// fields than `limits` has, is within `limits` and `restore` has a buffer for
+/// it.
+pub fn restores(len: usize, limits: h1.Limits) bool {
+    const whole = len + blank_line.len;
+    if (aegis.units.Bytes(usize).fromRaw(whole).compare(limits.max_head.convert(usize)) == .gt) return false;
+    return Room.restored(limits).with(whole) <= BufferPool.Class.large.len();
+}
+
+/// What a head's buffer has room for past the head.
+const Room = struct {
+    max_fields: u16,
+    spare: usize = 0,
+
+    fn restored(limits: h1.Limits) Room {
+        return .{ .max_fields = limits.max_fields + restored_fields, .spare = restored_spare };
+    }
+
+    /// The bytes it takes with a head of `len` bytes and a body reader buffer.
+    fn with(room: Room, len: usize) usize {
+        return std.mem.alignForward(usize, len + room.spare, @alignOf(Field)) + fieldsBytes(room.max_fields) + min_body_buffer;
+    }
+};
 
 /// Copy a whole head, `start` and `end`, into a pooled buffer that fits it,
 /// what `room` asks for and a body reader buffer.
-fn place(io: Io, pool: *BufferPool, start: []const u8, end: []const u8, room: struct { max_fields: u16, spare: usize = 0 }) Error!Head {
+fn place(io: Io, pool: *BufferPool, start: []const u8, end: []const u8, room: Room) Error!Head {
     const len = start.len + end.len;
-    const need = std.mem.alignForward(usize, len + room.spare, @alignOf(Field)) + fieldsBytes(room.max_fields) + min_body_buffer;
-    const class = BufferPool.Class.fitting(@max(need, BufferPool.Class.record.len())) orelse return error.HeadTooLarge;
+    const class = BufferPool.Class.fitting(@max(room.with(len), BufferPool.Class.record.len())) orelse return error.HeadTooLarge;
     const buffer = try pool.acquire(io, class);
     @memcpy(buffer[0..start.len], start);
     @memcpy(buffer[start.len..len], end);
@@ -174,6 +200,24 @@ const testing = std.testing;
 const expect = @import("shakedown").expect;
 const test_io = @import("../testing/io.zig");
 const repeat = @import("shakedown").corpus.repeat;
+
+test "a head within the limits is restored, or known to have no buffer that fits it with its fields" {
+    const io = test_io.io();
+    var pool: BufferPool = .init(testing.allocator, 2);
+    defer pool.deinit(io);
+    const text = repeat("a", 64 << 10);
+    const usual: h1.Limits = .{};
+    const crowded: h1.Limits = .{ .max_fields = field_limit };
+    try testing.expect(restores(text.len - blank_line.len, usual));
+    try testing.expect(!restores(text.len - blank_line.len + 1, usual));
+    try testing.expect(restores(60 << 10, crowded));
+    try testing.expect(!restores(text.len - blank_line.len, crowded));
+    var whole = try restore(io, &pool, text[0 .. text.len - blank_line.len], usual);
+    whole.release(io, &pool);
+    var most = try restore(io, &pool, text[0 .. 60 << 10], crowded);
+    most.release(io, &pool);
+    try expect.failure(error.HeadTooLarge, restore(io, &pool, text[0 .. text.len - blank_line.len], crowded));
+}
 
 test "a head is taken exactly from what follows it, short or longer than the reader's buffer" {
     const io = test_io.io();

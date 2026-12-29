@@ -35,6 +35,8 @@ system_trust: SystemTrust = .init,
 /// can use them.
 sessions: Sessions = .init,
 timeouts: Timeouts,
+/// The largest response head, and the most fields in one.
+limits: wire.h1.Limits,
 http2: http2_settings.Client,
 dial: Dial,
 /// What looks names up: the cache when there is one, around the caller's
@@ -53,6 +55,7 @@ pub const Options = struct {
     proxy: Proxy.Choice = .none,
     tls: tls_mod.ClientOptions = .{},
     timeouts: Timeouts = .{},
+    limits: wire.h1.Limits = .{},
     http2: http2_settings.Client = .{},
     dial: Dial = .{},
     resolver: ?Resolver = null,
@@ -82,6 +85,7 @@ pub fn init(gpa: Allocator, options: Options) Context {
         .tls = options.tls,
         .key_log = if (options.tls.key_log) |w| .init(w) else null,
         .timeouts = options.timeouts,
+        .limits = options.limits,
         .http2 = options.http2,
         .dial = options.dial,
         .resolver = options.resolver orelse .system,

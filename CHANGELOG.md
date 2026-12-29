@@ -91,6 +91,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `stale-if-error` serves the stored response, once the retries are used up, for a server that cannot be reached or does not answer in time (`ConnectionFailed`, `TimedOut`) as for one that answers with an error, which is a 500, 502, 503 or 504 (RFC 5861 §4) and no other status.
 - `stale-if-error` serves a stored response that has no `ETag` and no `Last-Modified` as one that has.
 - `only-if-cached` asks no server when the cache's store fails or keeps a head that cannot be read: it is a 504, as with nothing stored.
+- `Client.Options.limits` holds over HTTP/2 as over HTTP/1.1: a response with more fields than `max_fields`, or whose names and values are more than `max_head` together, fails its request with `ConnectionFailed`, which is not sent again. HTTP/2 took 255 fields and 64 KiB whatever the option said, and a cache kept heads that no later request could read.
+- A cache stores no response whose head, as the store writes it, is past the client's limits.
 - A removal from `Cache.Disk` takes the variants its key had when it began: one stored meanwhile is kept, as `Cache.Memory` keeps it.
 - Closing a client's connection says TLS's close_notify within 100 ms, whatever the activity timeout, and a cancel that comes meanwhile is there at the task's next cancelation point, over HTTP/1.1 as over HTTP/2.
 - `Cache.Disk.open` finds its variants in a directory on a file system that lists names without saying what each is, as some do. It passed over them, so what earlier runs had stored was not served, counted or evicted, and the directory grew past `Cache.Disk.Options.max_bytes`.

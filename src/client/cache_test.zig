@@ -21,6 +21,8 @@ const Method = @import("uplink.wire").Method;
 const Server = @import("../testing/Server.zig");
 const policy = @import("policy.zig");
 const Diagnostics = @import("../transport/Diagnostics.zig");
+const Observer = @import("../transport/Observer.zig");
+const repeat = shakedown.corpus.repeat;
 
 /// The stores every exchange below runs over.
 const Kind = enum { memory, disk };
@@ -1363,6 +1365,48 @@ test "only-if-cached asks no server when the store fails, or keeps a head past t
     f.client.shared.options.limits.max_fields = 0;
     try expectGot(try get(&f, io, url, stored_only), 504, .synthesized, "");
     try expect.equal(@as(u64, 2), server.requests.load(.monotonic).raw());
+}
+
+/// What an observer hears of the cache, in order.
+const Heard = struct {
+    buf: [256]u8 = undefined,
+    len: usize = 0,
+    observing: Observer = .{ .eventFn = on },
+
+    fn on(o: *Observer, event: Observer.Event) void {
+        const h: *Heard = @alignCast(@fieldParentPtr("observing", o));
+        const word = switch (event) {
+            .cache => |c| c.status,
+            .cache_failed => |c| c.error_name,
+            else => return,
+        };
+        const line = std.mem.print(h.buf[h.len..], "{s} ", .{word}) catch unreachable; // unreachable: the tests' events fit
+        h.len += line.len;
+    }
+
+    fn text(h: *const Heard) []const u8 {
+        return h.buf[0..h.len];
+    }
+};
+
+test "a head that would be past the client's limits as it is stored is not stored" {
+    // Its lines end in LF alone, and no space follows a colon: the store's are
+    // longer.
+    const head = "HTTP/1.1 200 OK\nCache-Control:max-age=60\n" ++ repeat("X:1\n", 20) ++ "Content-Length:3\n\n";
+    const io = test_io.io();
+    const server = try Server.start(testing.allocator, io, Server.fixed(head ++ "one"));
+    defer server.stop();
+    var f: Fixture = undefined;
+    try f.init(io, .memory);
+    defer f.deinit(io);
+    var heard: Heard = .{};
+    var client: Client = .init(testing.allocator, .{ .cache = &f.cache, .observer = &heard.observing, .limits = .{ .max_head = .fromRaw(head.len) } });
+    defer client.deinit(io);
+    var buf: [64]u8 = undefined;
+    const url = server.url(&buf, "/");
+    for (0..2) |_| try expectGot(try ask(&client, io, .{ .url = url }), 200, .miss, "one");
+    try testing.expect(std.mem.find(u8, heard.text(), "StoreFailed") == null);
+    try expect.equal(@as(u64, 0), bytesOf(&f.store.memory, io));
 }
 
 /// Closes the connection of a request without an answer.

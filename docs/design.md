@@ -912,7 +912,11 @@ the lock, and say so where they are declared.
   and says that the fields were not kept; the server answers 431 and resets a
   request whose body is to come with NO_ERROR (RFC 9113 §8.1). REFUSED_STREAM
   would invite the same request again. A block past 64 KiB before it is decoded
-  ends the connection, since it is gathered no further.
+  ends the connection, since it is gathered no further. A client's own limits
+  (`Options.limits`) are those of its HTTP/2 connections too: whether a head is
+  taken does not depend on what carried it, and a cache can read again what it
+  stored. A head that grows past them as the store writes it, a space after each
+  colon, is not stored.
 - **One way to say what HTTP/2 refuses.** `wire.h2.message` checks request,
   response and trailer blocks and turns HTTP/1.1 field lines into fields,
   dropping those of a connection's own; the server and the client both use
