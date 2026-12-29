@@ -170,8 +170,9 @@ the lock, and say so where they are declared.
 - **A trailer's values are read when the body has gone.** A checksum is known
   then and not before. The names go in `Trailer` ahead of the body, and a body
   with trailers goes in chunks in HTTP/1.1, whatever its length. Fields that
-  frame the message or carry credentials are refused, as RFC 9110 §6.5.1 has
-  it.
+  are needed before the body (framing, routing, credentials, conditions, the
+  content's type) are refused, as RFC 9110 §6.5.1 has it, by the one rule
+  (`wire.fields.mayTrail`) a server's response and the proxy keep to as well.
 - **An answer before the answer is a hint.** A 1xx but 101, which is the
   caller's response, is told to the request's
   hook as it is read, in the order they came, and changes nothing of the

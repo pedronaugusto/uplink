@@ -60,6 +60,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `wire.url.percentByte` is the byte that the escape a text starts with stands for: `%` and two hex digits.
 - `wire.cache.mayServeStale` says whether a stored response may answer a request though it is stale.
 - `wire.cache.neverStored` says whether a response's directives keep it out of every cache, and `Cache.varyCovers` whether a variant's `Vary` values are kept for every field a later `Vary` names.
+- `wire.fields.mayTrail` (`fields.mayTrail` in the module `uplink.wire`) says whether a field may follow a body in its trailer.
 
 ### Changed
 
@@ -77,6 +78,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `ws.accept` answers a handshake over HTTP/1.1 that has a body with a 400 and returns `NotWebSocket`.
 - With `Options.compression` a `HEAD` is answered with the head of the `GET` where that is compressed: `Content-Encoding`, the weak `ETag` and `Vary`, and no `Content-Length`, which is known only once the body is made.
 - A chunked body whose framing takes more than 16 KiB beyond 16 bytes a chunk and twice its data, as one of long chunk extensions does, is malformed: a 400 from the server, `HttpProtocolError` from the client (`wire.h1.ChunkedDecoder.max_excess`).
+- `server.Response.trailer` refuses with `InvalidHeader`, and `client.Request.Trailers` too, a field that is needed before the body: what frames the message, routes it, carries credentials or a cookie, conditions it, controls its caching or names its content's type or coding (`wire.fields.mayTrail`). `ReverseProxy` leaves such a field out of the trailer it passes on.
 
 ### Fixed
 

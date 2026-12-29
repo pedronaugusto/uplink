@@ -612,6 +612,32 @@ test "a streamed answer comes back streamed, with its trailer and without its co
     }.inSim, .{});
 }
 
+/// Answers with a trailer that holds fields that may not follow a body.
+fn misplaced(_: ?*anyopaque, _: Scripted.Request) Scripted.Answer {
+    return .{ .bytes = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nContent-Length: 9\r\nX-Sum: 2\r\nSet-Cookie: a=b\r\nKeep-Alive: 5\r\n\r\n" };
+}
+
+test "what may not follow a body is left out of the trailer that comes back" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            const upstream = try Scripted.start(gpa, io, .{ .answer = misplaced });
+            defer upstream.stop();
+            var through: Client = .init(gpa, .{});
+            defer through.deinit(io);
+            var upstream_buf: [64]u8 = undefined;
+            var proxy: ReverseProxy = try .init(gpa, &through, .{ .upstream = upstream.url(&upstream_buf, "") });
+            const front = try Running.start(gpa, .{}, &proxy.handler);
+            defer front.stop();
+            const got = try front.raw(gpa, "GET / HTTP/1.1\r\nHost: x\r\nTE: trailers\r\nConnection: close\r\n\r\n");
+            defer gpa.free(got);
+            try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 200 OK\r\n"));
+            try testing.expect(std.mem.endsWith(u8, got, "\r\n0\r\nX-Sum: 2\r\n\r\n"));
+        }
+    }.inSim, .{});
+}
+
 /// A mebibyte, its length not said.
 fn undeclared(io: Io, _: *Request, response: *Response) anyerror!void {
     const w = try response.writer(io);

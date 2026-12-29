@@ -94,8 +94,9 @@ pub const Source = struct {
     pub const OpenError = error{ BodyReadFailed, OutOfMemory, Canceled };
 };
 
-/// What follows the body. `Host`, `Content-Length`, `Transfer-Encoding`,
-/// `Trailer` and the caller's credentials are refused in it.
+/// What follows the body. A field that is needed before it, as `Host`,
+/// `Content-Length`, `Content-Type` and the caller's credentials are, is
+/// refused in it (`wire.fields.mayTrail`).
 pub const Trailers = union(enum) {
     none,
     /// These, which a `Trailer` field announces. The values are read when the

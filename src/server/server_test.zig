@@ -1392,7 +1392,7 @@ test "a request's trailers follow its body, whatever kind of body, over either v
                 defer gpa.free(back);
                 try testing.expectEqualStrings("7|X-Sum|known", back);
                 // What has no place in a trailer, and a body with none for it.
-                for ([_][]const u8{ "Content-Length", "host", "Authorization", "Trailer", "a b", "" }) |name| {
+                for ([_][]const u8{ "Content-Length", "host", "Authorization", "Trailer", "Content-Type", "If-Match", "a b", "" }) |name| {
                     try expect.failure(error.InvalidHeader, client.send(io, .{ .method = .post, .url = url, .body = .{ .bytes = "x" }, .trailers = .{ .fields = &.{.{ .name = name, .value = "1" }} } }));
                 }
                 try expect.failure(error.InvalidHeader, client.send(io, .{ .method = .post, .url = url, .body = .{ .bytes = "x" }, .trailers = .{ .fields = &.{.{ .name = "X-Sum", .value = "a\r\nb" }} } }));
@@ -3191,6 +3191,29 @@ test "a trailer follows a body that fits the buffer, an empty one too, and is re
             const late = try running.raw(gpa, "GET /late HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
             defer gpa.free(late);
             try testing.expect(std.mem.endsWith(u8, late, "Content-Length: 4\r\nConnection: close\r\n\r\nbody"));
+        }
+    }.inSim, .{});
+}
+
+/// Tries a trailer of fields that are needed before the body, then one of its
+/// own.
+fn misplacing(io: Io, _: *Request, response: *Response) anyerror!void {
+    for ([_][]const u8{ "Content-Length", "transfer-encoding", "Set-Cookie", "Content-Type", "Trailer", "a b" }) |name| {
+        try expect.failure(error.InvalidHeader, response.trailer(name, "1"));
+    }
+    try response.trailer("X-Sum", "4");
+    try response.send(io, "body");
+}
+
+test "a field that is needed before the body is refused in the trailer" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const running = try Running.start(gpa, .{}, .of(misplacing));
+            defer running.stop();
+            const got = try running.raw(gpa, "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+            defer gpa.free(got);
+            try testing.expect(std.mem.endsWith(u8, got, "\r\n\r\n4\r\nbody\r\n0\r\nX-Sum: 4\r\n\r\n"));
         }
     }.inSim, .{});
 }

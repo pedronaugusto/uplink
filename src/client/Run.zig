@@ -144,7 +144,7 @@ pub fn init(c: *Shared, io: Io, request: Request) Error!Run {
     if (request.protocol) |p| if (!request.method.eql(.connect) or !fields.isToken(p)) return error.InvalidHeader;
     for (request.headers) |h| try checkOwn(h);
     if (request.trailers != .none and request.body == .none) return error.InvalidBody;
-    if (request.trailers == .fields) for (request.trailers.fields) |t| if (!fields.isToken(t.name) or !trails(t.name)) return error.InvalidHeader;
+    if (request.trailers == .fields) for (request.trailers.fields) |t| if (!fields.isToken(t.name) or !fields.mayTrail(t.name)) return error.InvalidHeader;
     for (c.options.headers) |h| {
         try checkOwn(h);
         if (isCredential(h.name)) return error.InvalidHeader;
@@ -189,12 +189,6 @@ fn isOwn(name: []const u8) bool {
     return false;
 }
 
-/// Whether a field may come after the body: not one that says how the message
-/// is framed, where it goes or for whom (RFC 9110 §6.5.1).
-pub fn trails(name: []const u8) bool {
-    return !isOwn(name) and !isCredential(name) and !std.ascii.eqlIgnoreCase(name, "trailer");
-}
-
 /// Whether trailers follow the body the current attempt sends.
 pub fn sendsTrailers(run: *const Run) bool {
     if (run.body == .none) return false;
@@ -214,7 +208,7 @@ fn trailerFields(run: *const Run, io: Io) error{InvalidHeader}![]const std.http.
     };
     for (list) |t| {
         h1.checkHeader(t) catch return error.InvalidHeader;
-        if (!trails(t.name)) return error.InvalidHeader;
+        if (!fields.mayTrail(t.name)) return error.InvalidHeader;
     }
     return list;
 }

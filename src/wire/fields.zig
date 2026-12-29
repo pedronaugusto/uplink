@@ -38,6 +38,23 @@ pub fn isFieldValue(text: []const u8) bool {
     return !hasControl(text);
 }
 
+/// Whether the field `name` may come after a body, in the trailer section: not
+/// one that says how the message is framed, where it goes and for whom, who
+/// asks, on what condition, how the answer is kept or what the content is
+/// (RFC 9110 §6.5.1), each of which is needed before the body.
+pub fn mayTrail(name: []const u8) bool {
+    const needed_before = [_][]const u8{
+        "content-length",   "transfer-encoding",   "trailer",          "te",
+        "connection",       "keep-alive",          "proxy-connection", "upgrade",
+        "host",             "expect",              "max-forwards",     "pragma",
+        "authorization",    "proxy-authorization", "www-authenticate", "proxy-authenticate",
+        "cookie",           "set-cookie",          "cache-control",    "vary",
+        "content-encoding", "content-type",        "content-range",    "range",
+    };
+    for (needed_before) |n| if (std.ascii.eqlIgnoreCase(name, n)) return false;
+    return !std.ascii.startsWithIgnoreCase(name, "if-");
+}
+
 /// Whether `text` holds a control character other than a horizontal tab:
 /// NUL, CR, LF, DEL and the rest of C0. Sixteen bytes at a time.
 pub fn hasControl(text: []const u8) bool {
@@ -290,6 +307,13 @@ test "tokens, values and control characters are told apart as RFC 9110 says" {
         }
     }
     try testing.expect(!hasControl("a\tb" ++ "a\tb" ++ "a\tb" ++ "a\tb" ++ "a\tb" ++ "a\tb" ++ "a\tb" ++ "a\tb" ++ "a\tb" ++ "a\tb"));
+}
+
+test "a trailer holds no field that is needed before the body" {
+    for ([_][]const u8{ "Content-Length", "transfer-encoding", "Host", "Authorization", "Cookie", "Set-Cookie", "Trailer", "Connection", "Content-Type", "Cache-Control", "If-Match", "if-range", "Range" }) |name| {
+        try testing.expect(!mayTrail(name));
+    }
+    for ([_][]const u8{ "X-Checksum", "ETag", "Digest", "Server-Timing", "Grpc-Status", "Iffy" }) |name| try testing.expect(mayTrail(name));
 }
 
 test "known names are found without case, and only whole" {

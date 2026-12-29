@@ -329,7 +329,9 @@ pub fn flush(r: *Response, io: Io) Error!void {
     r.flushOut() catch return r.fail();
 }
 
-/// Add a field to the trailer, sent after the body at `end`. `HeadSent` once
+/// Add a field to the trailer, sent after the body at `end`. `InvalidHeader`
+/// also for a field that is needed before the body, as `Content-Length`,
+/// `Content-Type` and `Set-Cookie` are (`wire.fields.mayTrail`). `HeadSent` once
 /// the head has gone out in a form that leaves no place for one: on HTTP/1.1
 /// with a declared length, on either version with no body. A `HEAD`'s answer
 /// carries none, nor does an HTTP/1.0 client's, whose protocol has none.
@@ -340,6 +342,7 @@ pub fn trailer(r: *Response, name: []const u8, value: []const u8) Error!void {
         if (!open) return error.HeadSent;
     }
     h1.checkHeader(.{ .name = name, .value = value }) catch return error.InvalidHeader;
+    if (!fields.mayTrail(name)) return error.InvalidHeader;
     try r.appendField(&r.trailer_buffer, &r.trailer_len, name, value);
 }
 

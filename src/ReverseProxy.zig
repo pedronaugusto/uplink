@@ -26,7 +26,7 @@ const Client = @import("client/Client.zig");
 const ClientRequest = @import("client/Request.zig");
 const ClientResponse = @import("client/Response.zig");
 const ClientUpgraded = @import("client/Upgraded.zig");
-const Run = @import("client/Run.zig");
+
 const Handler = @import("server/Handler.zig");
 const Request = @import("server/Request.zig");
 const Response = @import("server/Response.zig");
@@ -400,7 +400,7 @@ const Exchange = struct {
         const x: *Exchange = @alignCast(@fieldParentPtr("trailers", a));
         const came = x.request.trailers() orelse return &.{};
         var passed: std.ArrayList(std.http.Header) = .empty;
-        for (came.fields) |f| if (Run.trails(f.name) and !hopByHop(&came, f.name) and !saysWhoAsked(f.name)) {
+        for (came.fields) |f| if (fields.mayTrail(f.name) and !hopByHop(&came, f.name) and !saysWhoAsked(f.name)) {
             passed.append(x.arena, .{ .name = f.name, .value = f.value }) catch {
                 x.trailers_lost = true;
                 return &.{};
@@ -539,7 +539,10 @@ const Exchange = struct {
         }
         if (upstream.trailers()) |t| {
             if (length != null and !announced) return error.TrailerAfterLength;
-            for (t.fields) |f| response.trailer(f.name, f.value) catch |err| return sendFailed(err);
+            // What may not follow a body is left out, and what is a hop's.
+            for (t.fields) |f| if (fields.mayTrail(f.name) and !hopByHop(&t, f.name)) {
+                response.trailer(f.name, f.value) catch |err| return sendFailed(err);
+            };
         }
         // A HEAD's answer with no length declared goes as a streamed body's head
         // does: ended with nothing written, it would say the length is zero.
