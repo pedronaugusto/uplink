@@ -140,7 +140,8 @@ pub fn stats(s: *Server, io: Io) Stats {
 
 /// Why `serve` stopped before `shutdown`.
 pub const ServeError = error{
-    /// The listener failed: its socket was closed or the system refused.
+    /// The listener failed: its socket was closed, or does not listen. What
+    /// fails one connection as it comes never ends the server.
     AcceptFailed,
     Canceled,
 };
@@ -254,6 +255,39 @@ fn acceptingStopped(s: *Server, io: Io) void {
 const shortest_retry = aegis.units.Duration(.millisecond, u32).literal("5ms").toIoDuration();
 const longest_retry = aegis.units.Duration(.second, u32).literal("1s").toIoDuration();
 
+/// What an accept fails with, whichever listener it is asked of.
+const AcceptError = Io.net.Server.AcceptError || reactor.net.pipe.AcceptError;
+
+/// Whether to ask for the next connection after `err`, waited for where it is
+/// likely to come again at once. False when the loop is to stop, `result`
+/// said: for a cancelation, or for what fails the listener itself. `unix` is
+/// what the listener's socket said it is.
+fn asksAgain(s: *Server, io: Io, listener: Listener, unix: ?bool, err: AcceptError, delay: *Io.Duration, result: *ServeError!void) bool {
+    switch (err) {
+        error.Canceled => {
+            if (!s.context.isStopping()) result.* = error.Canceled;
+            return false;
+        },
+        // The one that came has gone or failed.
+        error.ConnectionAborted, error.ProtocolFailure => return true,
+        // Nothing to take a connection with, or a rule against this one,
+        // which may be against every one.
+        error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded, error.SystemResources, error.BlockedByFirewall => return s.waitToRetry(io, delay, result),
+        // Among what has no name of its own are the network errors of a
+        // connection still queued, which Linux tells its accept. A listener that
+        // has gone no longer says what it is.
+        error.Unexpected => switch (listener) {
+            .socket => |l| if (unix == null or reactor.net.isUnix(io, l.socket.handle) != null) return s.waitToRetry(io, delay, result),
+            .pipe => return s.waitToRetry(io, delay, result),
+        },
+        // The listener's own: it does not listen or does not wait, there is no
+        // network, or a hooked `Io` has no named pipes.
+        error.SocketNotListening, error.WouldBlock, error.NetworkDown, error.NamedPipeUnsupported => {},
+    }
+    result.* = error.AcceptFailed;
+    return false;
+}
+
 /// The system has no descriptor or memory for a connection, and says so at
 /// once while one is queued: wait `delay` before asking again, or until a
 /// connection ends and gives some back, and double it for the next time.
@@ -285,40 +319,16 @@ fn acceptLoop(s: *Server, io: Io, listener: Listener, result: *ServeError!void) 
         const endpoint: Endpoint = switch (listener) {
             .socket => |l| ofKind(
                 unix,
-                l.accept(io) catch |err| switch (err) {
-                    error.Canceled => {
-                        if (!s.context.isStopping()) result.* = error.Canceled;
-                        return;
-                    },
-                    // A peer gone before its accept: the next is asked for.
-                    error.ConnectionAborted => continue,
-                    error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded, error.SystemResources => {
-                        if (s.waitToRetry(io, &delay, result)) continue;
-                        return;
-                    },
-                    else => {
-                        result.* = error.AcceptFailed;
-                        return;
-                    },
+                l.accept(io) catch |err| {
+                    if (s.asksAgain(io, listener, unix, err, &delay, result)) continue;
+                    return;
                 },
             ),
             .pipe => |l| .ofPipe(
                 pipe: {
-                    var accepted = l.accept(io) catch |err| switch (err) {
-                        error.Canceled => {
-                            if (!s.context.isStopping()) result.* = error.Canceled;
-                            return;
-                        },
-                        error.SystemResources => {
-                            if (s.waitToRetry(io, &delay, result)) continue;
-                            return;
-                        },
-                        // A hooked `Io` has no named pipes to accept on: as
-                        // the system's refusal, the listener has failed.
-                        error.NamedPipeUnsupported, error.Unexpected => {
-                            result.* = error.AcceptFailed;
-                            return;
-                        },
+                    var accepted = l.accept(io) catch |err| {
+                        if (s.asksAgain(io, listener, unix, err, &delay, result)) continue;
+                        return;
                     };
                     // The endpoint's owner closes it from here.
                     var file: Io.File = undefined;

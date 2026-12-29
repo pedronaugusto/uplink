@@ -3348,26 +3348,13 @@ test "past max_connections a connection waits for one to end" {
     }.inSim, .{});
 }
 
-/// Has no descriptor for the first connections asked for.
-const Short = struct {
-    const L = @import("shakedown").Layer(struct { refusals: u32 }, .{ .netAccept = netAccept });
-
-    fn netAccept(userdata: ?*anyopaque, server: Io.net.Socket.Handle, options: Io.net.Server.AcceptOptions) Io.net.Server.AcceptError!Io.net.Socket {
-        const l = L.of(userdata);
-        if (l.state.refusals != 0) {
-            l.state.refusals -= 1;
-            return error.ProcessFdQuotaExceeded;
-        }
-        return l.base.vtable.netAccept(l.base.userdata, server, options);
-    }
-};
-
 test "a server the system has no descriptor for waits longer between accepts, and serves once it has one" {
     try test_io.simulated(struct {
         fn inSim() !void {
             const gpa = testing.allocator;
             const base = test_io.io();
-            var short: Short.L = .init(base, .{ .refusals = 10 });
+            const none: [10]Io.net.Server.AcceptError = @splat(error.ProcessFdQuotaExceeded);
+            var short: Failing.L = .init(base, .{ .left = &none });
             const r = try gpa.create(Running);
             defer gpa.destroy(r);
             r.listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(base, .{ .reuse_address = true });
@@ -3386,6 +3373,53 @@ test "a server the system has no descriptor for waits longer between accepts, an
             const took = started.durationTo(Io.Clock.awake.now(base));
             try testing.expect(took.nanoseconds >= Io.Duration.fromMilliseconds(3_275).nanoseconds);
             try testing.expect(took.nanoseconds < Io.Duration.fromSeconds(5).nanoseconds);
+        }
+    }.inSim, .{});
+}
+
+/// Fails the accepts asked for with `left`, one after another, and then
+/// accepts.
+const Failing = struct {
+    const L = @import("shakedown").Layer(struct { left: []const Io.net.Server.AcceptError }, .{ .netAccept = netAccept });
+
+    fn netAccept(userdata: ?*anyopaque, server: Io.net.Socket.Handle, options: Io.net.Server.AcceptOptions) Io.net.Server.AcceptError!Io.net.Socket {
+        const l = L.of(userdata);
+        if (l.state.left.len != 0) {
+            defer l.state.left = l.state.left[1..];
+            return l.state.left[0];
+        }
+        return l.base.vtable.netAccept(l.base.userdata, server, options);
+    }
+};
+
+test "a connection that fails as it is accepted leaves the server serving, and a listener that fails ends it" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const base = test_io.io();
+            const one = [_]Io.net.Server.AcceptError{ error.ConnectionAborted, error.ProtocolFailure, error.BlockedByFirewall, error.Unexpected, error.Unexpected };
+            var first: Failing.L = .init(base, .{ .left = &one });
+            const r = try gpa.create(Running);
+            defer gpa.destroy(r);
+            r.listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(base, .{ .reuse_address = true });
+            defer r.listener.deinit(base);
+            r.port = r.listener.socket.address.getPort();
+            r.server = .init(gpa, .of(hello), .{});
+            defer r.server.deinit(base);
+            var seamed: test_io.Seamed = .{};
+            r.task = base.concurrent(Server.serve, .{ &r.server, seamed.over(first.io()), &r.listener }) catch return error.SkipZigTest;
+            defer r.halt();
+            const got = try r.raw(gpa, "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+            defer gpa.free(got);
+            try testing.expect(std.mem.endsWith(u8, got, "hello"));
+            try expect.equal(@as(usize, 0), first.state.left.len);
+
+            const listeners = [_]Io.net.Server.AcceptError{error.SocketNotListening};
+            var gone: Failing.L = .init(base, .{ .left = &listeners });
+            var server: Server = .init(gpa, .of(hello), .{});
+            defer server.deinit(base);
+            var over_gone: test_io.Seamed = .{};
+            try expect.failure(error.AcceptFailed, server.serve(over_gone.over(gone.io()), &r.listener));
         }
     }.inSim, .{});
 }

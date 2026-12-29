@@ -618,6 +618,10 @@ the lock, and say so where they are declared.
   follows from that: a handler that computes, or waits for something else, is
   not stopped. `Request.deadline` is for the second, and nothing in this server
   could stop the first.
+- **One connection's failure is not the listener's.** An accept that fails for
+  the connection that came asks for the next; one the system has nothing for,
+  or fails without a name of its own, is asked again after a wait that doubles
+  to a second; only what the listener itself is to blame for ends `serve`.
 - **Shutdown knows which connections are idle.** The live list marks a
   connection idle under its lock while it waits for a request, from its
   accept to the first byte of its first one too, a PROXY header and TLS's

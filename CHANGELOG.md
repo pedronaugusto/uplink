@@ -118,6 +118,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A WebSocket subprotocol is agreed only by the exact name the client offered: `Chat` is not `chat`.
 - A flush of `ws.Conn.MessageWriter.interface` sends all of the message written so far for the peer to read before the message ends, compressed or not.
 - After what a WebSocket peer sent was refused (`ws.Conn.failure`), `ws.Conn.next` and `ws.Conn.readMessage` return `error.ProtocolError` every time, and read nothing that follows.
+- An error of the one connection being accepted, such as a network error Linux passes on or a firewall's refusal, no longer ends `server.Server.serve` with `AcceptFailed`: the server goes on accepting, after a wait where the error may come again at once.
 
 ## [0.15.1] - 2026-12-28
 
