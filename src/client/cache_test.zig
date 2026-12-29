@@ -109,6 +109,68 @@ fn freshServed(kind: Kind) !void {
     try expect.equal(@as(u64, 1), server.requests.load(.monotonic).raw());
 }
 
+test "a response is as old as its Age said when it came, and stale by it" {
+    for (kinds) |kind| {
+        try agedServed(kind, "50", .hit);
+        try agedServed(kind, "60", .miss);
+        try agedServed(kind, "4294967296", .miss);
+    }
+}
+
+/// A response with `Age: said` and a minute to live, asked for twice.
+fn agedServed(kind: Kind, comptime said: []const u8, second: Response.CacheStatus) !void {
+    const io = test_io.io();
+    const server = try Server.start(testing.allocator, io, Server.fixed("HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\nAge: " ++ said ++ "\r\nContent-Length: 3\r\n\r\none"));
+    defer server.stop();
+    var f: Fixture = undefined;
+    try f.init(io, kind);
+    defer f.deinit(io);
+    var buf: [64]u8 = undefined;
+    const url = server.url(&buf, "/a");
+    try expectGot(try get(&f, io, url, &.{}), 200, .miss, "one");
+    var response = try f.client.send(io, .{ .url = url });
+    defer response.deinit(io);
+    try expect.equal(second, response.cache);
+    if (second == .hit) try testing.expect(try ageIn(&response) >= 50);
+}
+
+fn ageIn(response: *const Response) !u32 {
+    return std.fmt.parseUnsigned(u32, response.headers.get("age").?, 10);
+}
+
+/// A stale 200 from long ago, and a 304 that came through another cache half
+/// a minute after its origin gave it, with no `Date`.
+fn agedCheck(_: ?*anyopaque, request: Server.Request) Server.Answer {
+    if (Server.headerValue(request.head, "if-none-match") != null)
+        return .{ .bytes = "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nCache-Control: max-age=60\r\nAge: 30\r\n\r\n" };
+    return .{ .bytes = "HTTP/1.1 200 OK\r\nDate: Sun, 06 Nov 1994 08:49:37 GMT\r\nETag: \"v1\"\r\nCache-Control: max-age=0\r\nContent-Length: 3\r\n\r\none" };
+}
+
+test "a response a 304 brought up to date is as old as the 304" {
+    for (kinds) |kind| try agedByCheck(kind);
+}
+
+fn agedByCheck(kind: Kind) !void {
+    const io = test_io.io();
+    const server = try Server.start(testing.allocator, io, .{ .answer = agedCheck });
+    defer server.stop();
+    var f: Fixture = undefined;
+    try f.init(io, kind);
+    defer f.deinit(io);
+    var buf: [64]u8 = undefined;
+    const url = server.url(&buf, "/a");
+    try expectGot(try get(&f, io, url, &.{}), 200, .miss, "one");
+    for ([_]Response.CacheStatus{ .revalidated, .hit }) |said| {
+        var response = try f.client.send(io, .{ .url = url });
+        defer response.deinit(io);
+        try expect.equal(said, response.cache);
+        const age = try ageIn(&response);
+        try testing.expect(age >= 30);
+        try testing.expect(age < 60);
+    }
+    try expect.equal(@as(u64, 2), server.requests.load(.monotonic).raw());
+}
+
 test "a response served from memory allocates nothing" {
     const io = test_io.io();
     const server = try Server.start(testing.allocator, io, Server.fixed("HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\nETag: \"v1\"\r\nContent-Length: 3\r\n\r\none"));
@@ -922,7 +984,7 @@ test "a store keeps no more than its bound, the least recently used evicted" {
     defer memory.deinit(io);
     const store = memory.store();
     for ([_][]const u8{ "a", "b", "c" }) |key| {
-        const w = (try store.begin(io, key, .{ .requested = .fromRaw(0), .received = .fromRaw(0), .vary = "" }, head)).?;
+        const w = (try store.begin(io, key, .{ .requested = .fromRaw(0), .received = .fromRaw(0), .age = 0, .vary = "" }, head)).?;
         try testing.expect(try store.append(io, w, &body));
         try store.commit(io, w);
     }
@@ -942,7 +1004,7 @@ test "a variant revalidated many times holds one head, and what it replaced is c
     var memory: Cache.Memory = .init(counting.allocator(), .literal("1MiB"));
     defer memory.deinit(io);
     const store = memory.store();
-    const meta: Cache.Meta = .{ .requested = .fromRaw(0), .received = .fromRaw(0), .vary = "" };
+    const meta: Cache.Meta = .{ .requested = .fromRaw(0), .received = .fromRaw(0), .age = 0, .vary = "" };
     const head = "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\n";
     const writing = (try store.begin(io, "http://a.test/", meta, head)).?;
     try testing.expect(try store.append(io, writing, "body"));
@@ -971,7 +1033,7 @@ test "a variant kept in memory holds the bytes it is counted as" {
         var memory: Cache.Memory = .init(counting.allocator(), .literal("1MiB"));
         defer memory.deinit(io);
         const store = memory.store();
-        const meta: Cache.Meta = .{ .requested = .fromRaw(0), .received = .fromRaw(0), .vary = "" };
+        const meta: Cache.Meta = .{ .requested = .fromRaw(0), .received = .fromRaw(0), .age = 0, .vary = "" };
         var live: usize = 0;
         // The second takes the first's place, and no more room than it.
         for (0..2) |i| {

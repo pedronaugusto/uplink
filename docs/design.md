@@ -520,8 +520,8 @@ the lock, and say so where they are declared.
   answer, the jar's cookies, a `Prepare` hook's). A store keeps a digest where
   the value is a credential.
 - **A store on disk is one file per variant** (`client/CacheDisk.zig`): named by
-  the key's hash and the `Vary` values' hash, a header with the times and
-  lengths, the key, the values, the head, the body as it came and a trailer
+  the key's hash and the `Vary` values' hash, a header with the format's
+  version, the times, the age it came with and the lengths, the key, the values, the head, the body as it came and a trailer
   with the body's length. airlock writes it under a temp name and renames it
   over the variant it replaces, the directory synced after (`Options.level`),
   so a crash leaves the old variant or the whole new one. A 304 changes a
@@ -535,7 +535,8 @@ the lock, and say so where they are declared.
   directory's names at `open`, newest first by write time; a crash's temps go
   then. What a file says is read once, at one boundary (`Framing.parse`), and
   a file that is not a variant of the key asked for is never served: the
-  lookup fails by name and the file goes. A holder reads its body from the
+  lookup fails by name and the file goes. One in another version of the format
+  is not stored: it goes too, and the lookup goes on. A holder reads its body from the
   file it opened, so an eviction or a replacement leaves it readable.
 
 ### The server

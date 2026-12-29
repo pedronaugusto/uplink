@@ -1702,7 +1702,7 @@ fn fromCache(run: *Run, io: Io) Error!?Response {
     };
     const headers = &stored.parsed.headers;
     const now = span.calendar(io);
-    const age = rules.currentAge(headers, .{ .requested = entry.meta.requested, .received = entry.meta.received }, now);
+    const age = ageOf(headers, entry.meta, now);
     const life = rules.lifetime(cache.options.kind, @backingInt(stored.parsed.status), headers, cache.heuristicCap(), now) orelse 0;
     switch (rules.use(cache.options.kind, headers, life, age, asked)) {
         .fresh, .stale => |use| return try run.serve(io, cache, entry, stored, age, if (use == .fresh) .hit else .stale),
@@ -1720,6 +1720,11 @@ fn fromCache(run: *Run, io: Io) Error!?Response {
             return null;
         },
     }
+}
+
+/// How old a stored response is at `now` (§4.2.3), in seconds.
+fn ageOf(headers: *const fields.Headers, meta: Cache.Meta, now: wire.Second) u32 {
+    return rules.currentAge(headers, .{ .requested = meta.requested, .received = meta.received, .age = meta.age }, now);
 }
 
 /// What a store keeps the responses of `u` under: the URL as the server is
@@ -1821,7 +1826,7 @@ fn throughCache(run: *Run, io: Io, response: Response) Error!Response {
             return r;
         }
         if (status == 304) {
-            const merged = mergeHead(c.context.gpa, &v.stored, &r.headers) catch |err| {
+            const merged = mergeHead(c.context.gpa, &v.stored, &r.headers, now) catch |err| {
                 // A 304 answers the client's question, not the caller's.
                 if (!run.conditional()) {
                     r.deinit(io);
@@ -1831,7 +1836,7 @@ fn throughCache(run: *Run, io: Io, response: Response) Error!Response {
                 return r;
             };
             defer c.context.gpa.free(merged);
-            const meta: Cache.Meta = .{ .requested = run.requested_at, .received = now, .vary = v.entry.meta.vary };
+            const meta: Cache.Meta = .{ .requested = run.requested_at, .received = now, .age = rules.age(&r.headers), .vary = v.entry.meta.vary };
             // What a shared cache may not store of a 200 it may not take
             // from a 304 either: this request is given the fields, and the
             // variant stays as it was, to be asked about again.
@@ -1853,12 +1858,12 @@ fn throughCache(run: *Run, io: Io, response: Response) Error!Response {
                 if (err == error.HttpProtocolError) run.cacheFailed(error.StoreFailed);
                 return err;
             };
-            return try run.serve(io, cache, entry, served, 0, .revalidated);
+            return try run.serve(io, cache, entry, served, ageOf(&served.parsed.headers, meta, now), .revalidated);
         }
         if (status >= 500) {
             const headers = &v.stored.parsed.headers;
             const stored = rules.readResponse(headers);
-            const age = rules.currentAge(headers, .{ .requested = v.entry.meta.requested, .received = v.entry.meta.received }, now);
+            const age = ageOf(headers, v.entry.meta, now);
             const life = rules.lifetime(cache.options.kind, @backingInt(v.stored.parsed.status), headers, cache.heuristicCap(), now) orelse 0;
             if (stored.stale_if_error) |allowed| if (age -| life <= allowed and !stored.must_revalidate) {
                 const kept = v.*;
@@ -1899,7 +1904,7 @@ fn throughCache(run: *Run, io: Io, response: Response) Error!Response {
         return r;
     };
     defer c.context.gpa.free(head);
-    const meta: Cache.Meta = .{ .requested = run.requested_at, .received = span.calendar(io), .vary = vary };
+    const meta: Cache.Meta = .{ .requested = run.requested_at, .received = span.calendar(io), .age = rules.age(&r.headers), .vary = vary };
     const key = storeKey(arena.allocator(), run.url) catch {
         run.cacheFailed(error.OutOfMemory);
         return r;
@@ -1922,7 +1927,7 @@ fn throughCache(run: *Run, io: Io, response: Response) Error!Response {
 
 /// Fields a cache neither stores nor takes from a 304: the connection's
 /// own (RFC 9110 §7.6.1), the framing, which a stored body has its own of,
-/// and `Age`, which the cache sets (§3.1, §3.2).
+/// and `Age`, which `Cache.Meta` has and the cache sets (§3.1, §3.2).
 fn notStored(name: []const u8) bool {
     for ([_][]const u8{ "connection", "keep-alive", "proxy-connection", "te", "transfer-encoding", "upgrade", "trailer", "proxy-authenticate", "proxy-authorization", "content-length", "age" }) |n| if (std.ascii.eqlIgnoreCase(name, n)) return true;
     return false;
@@ -1941,8 +1946,10 @@ fn storedHead(gpa: std.mem.Allocator, r: *const Response) std.mem.Allocator.Erro
 }
 
 /// The stored head brought up to date by a 304's fields (§3.2): each field
-/// the 304 sends replaces the stored ones of its name; the rest stay.
-fn mergeHead(gpa: std.mem.Allocator, stored: *const Stored, answered: *const fields.Headers) std.mem.Allocator.Error![]u8 {
+/// the 304 sends replaces the stored ones of its name; the rest stay. A
+/// stored `Date` is `now`, when the 304 came, where the 304 has none (RFC
+/// 9110 §6.6.1): the response is as old as its last check.
+fn mergeHead(gpa: std.mem.Allocator, stored: *const Stored, answered: *const fields.Headers, now: wire.Second) std.mem.Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(gpa);
     errdefer out.deinit();
     const w = &out.writer;
@@ -1953,7 +1960,9 @@ fn mergeHead(gpa: std.mem.Allocator, stored: *const Stored, answered: *const fie
     while (kept.next()) |f| {
         if (notStored(f.name)) continue;
         if (answered.get(f.name) != null and !notStored(f.name)) continue;
-        h1.writeField(w, .{ .name = f.name, .value = f.value }) catch return error.OutOfMemory;
+        var date: [span.http_date_len]u8 = undefined;
+        const value = if (std.ascii.eqlIgnoreCase(f.name, "date")) span.httpDateOf(now, &date) orelse f.value else f.value;
+        h1.writeField(w, .{ .name = f.name, .value = value }) catch return error.OutOfMemory;
     }
     var fresh = answered.iterator();
     while (fresh.next()) |f| if (!notStored(f.name)) h1.writeField(w, .{ .name = f.name, .value = f.value }) catch return error.OutOfMemory;

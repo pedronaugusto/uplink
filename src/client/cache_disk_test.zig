@@ -13,7 +13,7 @@ const Cache = @import("Cache.zig");
 const head = "HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\n";
 
 fn meta(vary: []const u8) Cache.Meta {
-    return .{ .requested = .fromRaw(1_700_000_000), .received = .fromRaw(1_700_000_001), .vary = vary };
+    return .{ .requested = .fromRaw(1_700_000_000), .received = .fromRaw(1_700_000_001), .age = 7, .vary = vary };
 }
 
 /// Stores `body` under `key` with the `Vary` values `vary`.
@@ -73,7 +73,7 @@ const Syncs = struct {
     }
 };
 
-test "a variant outlives its store: a second open finds it, its head, times and body" {
+test "a variant outlives its store: a second open finds it, its head, times, age and body" {
     const io = test_io.io();
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -90,7 +90,9 @@ test "a variant outlives its store: a second open finds it, its head, times and 
     defer disk.store().release(io, &out[0]);
     try testing.expectEqualStrings(head, out[0].head);
     try testing.expectEqualStrings("accept-language:fr\n", out[0].meta.vary);
+    try expect.equal(@as(i64, 1_700_000_000), out[0].meta.requested.raw());
     try expect.equal(@as(i64, 1_700_000_001), out[0].meta.received.raw());
+    try expect.equal(@as(u32, 7), out[0].meta.age);
     const body = try bodyOf(io, out[0]);
     defer testing.allocator.free(body);
     try testing.expectEqualStrings("bonjour", body);
@@ -208,7 +210,7 @@ test "a 304's head replaces a held variant's, its body kept" {
     var out: [Cache.max_variants]Cache.Entry = undefined;
     try expect.equal(@as(usize, 1), try store.lookup(io, "k", &out));
     const newer = "HTTP/1.1 200 OK\r\nCache-Control: max-age=600\r\nX-Checked: yes\r\n";
-    try store.update(io, &out[0], .{ .requested = .fromRaw(1_800_000_000), .received = .fromRaw(1_800_000_001), .vary = "" }, newer);
+    try store.update(io, &out[0], .{ .requested = .fromRaw(1_800_000_000), .received = .fromRaw(1_800_000_001), .age = 9, .vary = "" }, newer);
     store.release(io, &out[0]);
     const taken = disk.bytes(io);
     // The store that wrote it finds it, and so does the next to open.
@@ -218,6 +220,7 @@ test "a 304's head replaces a held variant's, its body kept" {
             defer store.release(io, &out[0]);
             try testing.expectEqualStrings(newer, out[0].head);
             try expect.equal(@as(i64, 1_800_000_001), out[0].meta.received.raw());
+            try expect.equal(@as(u32, 9), out[0].meta.age);
             const body = try bodyOf(io, out[0]);
             defer testing.allocator.free(body);
             try testing.expectEqualStrings("body", body);
@@ -331,6 +334,29 @@ test "a file that is not a variant is never served: the lookup fails by name and
     try expect.equal(@as(usize, 0), try disk.store().lookup(io, "k", &out));
     try expect.equal(@as(usize, 0), try files(io, tmp.dir));
     try expect.equal(@as(u64, 0), disk.bytes(io).raw());
+}
+
+test "a variant in another version of the format is not stored: the lookup finds the others, and its file goes" {
+    const io = test_io.io();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var disk: Cache.Disk = try .open(testing.allocator, io, tmp.dir, .{ .max_bytes = .literal("1MiB") });
+    defer disk.deinit(io);
+    const store = disk.store();
+    try put(store, io, "k", "lang:fr\n", "bonjour");
+    {
+        // The version is the eighth byte.
+        var it = tmp.dir.iterate();
+        const file = try tmp.dir.openFile(io, (try it.next(io)).?.name, .{ .mode = .read_write });
+        defer file.close(io);
+        try file.writePositionalAll(io, "1", 7);
+    }
+    try put(store, io, "k", "lang:en\n", "hello");
+    var out: [Cache.max_variants]Cache.Entry = undefined;
+    try expect.equal(@as(usize, 1), try store.lookup(io, "k", &out));
+    defer store.release(io, &out[0]);
+    try testing.expectEqualStrings("lang:en\n", out[0].meta.vary);
+    try expect.equal(@as(usize, 1), try files(io, tmp.dir));
 }
 
 test "open removes a write a crash left and passes over names that are not a variant's" {

@@ -16,7 +16,8 @@
 //! `Framing.parse`; a file that does not read as a variant of the key
 //! asked for (another key whose hash collides, or bytes not written here)
 //! is never served: the lookup fails by name (`StoreFailed`) and the file
-//! goes, so the next asks the network.
+//! goes, so the next asks the network. A variant written in another version
+//! of the format is one that is not stored: its file goes when it is met.
 
 const std = @import("std");
 const span = @import("../span.zig");
@@ -254,10 +255,13 @@ fn writtenOf(d: *const Disk, handle: *Handle) *Written {
 
 /// The file's layout. Integers little-endian.
 const layout = struct {
-    const magic = "uplinkc1";
+    /// What every version of the format begins with.
+    const kind = "uplinkc";
+    /// The kind, and the version written and read here.
+    const magic = kind ++ "2";
     const trailer_magic = "uplinkc.";
-    /// magic, requested, received, key length, values length, head length.
-    const header_len = magic.len + 8 + 8 + 4 + 4 + 4;
+    /// magic, requested, received, age, key length, values length, head length.
+    const header_len = magic.len + 8 + 8 + 4 + 4 + 4 + 4;
     /// The body's length, then the trailer's magic.
     const trailer_len = 8 + trailer_magic.len;
     /// The longest key, values and head together a store keeps: longer
@@ -268,9 +272,10 @@ const layout = struct {
         out[0..magic.len].* = magic.*;
         std.mem.writeInt(i64, out[magic.len..][0..8], meta.requested.raw(), .little);
         std.mem.writeInt(i64, out[magic.len + 8 ..][0..8], meta.received.raw(), .little);
-        std.mem.writeInt(u32, out[magic.len + 16 ..][0..4], key_len, .little);
-        std.mem.writeInt(u32, out[magic.len + 20 ..][0..4], vary_len, .little);
-        std.mem.writeInt(u32, out[magic.len + 24 ..][0..4], head_len, .little);
+        std.mem.writeInt(u32, out[magic.len + 16 ..][0..4], meta.age, .little);
+        std.mem.writeInt(u32, out[magic.len + 20 ..][0..4], key_len, .little);
+        std.mem.writeInt(u32, out[magic.len + 24 ..][0..4], vary_len, .little);
+        std.mem.writeInt(u32, out[magic.len + 28 ..][0..4], head_len, .little);
     }
 
     fn trailer(out: *[trailer_len]u8, body: Size) void {
@@ -284,6 +289,7 @@ const layout = struct {
 const Framing = struct {
     requested: i64,
     received: i64,
+    age: u32,
     key_len: usize,
     vary_len: usize,
     head_len: usize,
@@ -298,17 +304,22 @@ const Framing = struct {
     /// The ends as nothing has read them yet.
     const Unread = aegis.input.Untrusted(Ends);
 
-    const NotAVariant = error{NotAVariant};
+    const NotAVariant = error{
+        NotAVariant,
+        /// Written in another version of the format.
+        OtherVersion,
+    };
 
     fn parse(key_len: usize, raw: Ends) NotAVariant!Framing {
         const h = &raw.header;
-        if (!std.mem.eql(u8, h[0..layout.magic.len], layout.magic)) return error.NotAVariant;
+        if (!std.mem.startsWith(u8, h, layout.kind)) return error.NotAVariant;
+        if (!std.mem.eql(u8, h[0..layout.magic.len], layout.magic)) return error.OtherVersion;
         if (!std.mem.eql(u8, raw.trailer[8..], layout.trailer_magic)) return error.NotAVariant;
         const at = layout.magic.len;
         const lengths = [3]u32{
-            std.mem.readInt(u32, h[at + 16 ..][0..4], .little),
             std.mem.readInt(u32, h[at + 20 ..][0..4], .little),
             std.mem.readInt(u32, h[at + 24 ..][0..4], .little),
+            std.mem.readInt(u32, h[at + 28 ..][0..4], .little),
         };
         // Together no longer than a store keeps.
         var text: aegis.int.Ranged(u64, 0, layout.max_text) = .literal(0);
@@ -321,6 +332,7 @@ const Framing = struct {
         return .{
             .requested = std.mem.readInt(i64, h[at..][0..8], .little),
             .received = std.mem.readInt(i64, h[at + 8 ..][0..8], .little),
+            .age = std.mem.readInt(u32, h[at + 16 ..][0..4], .little),
             .key_len = lengths[0],
             .vary_len = lengths[1],
             .head_len = lengths[2],
@@ -347,9 +359,9 @@ const Framing = struct {
 /// power cut can take is a head's freshness, not a variant.
 const HeadFile = struct {
     const suffix = ".head";
-    const magic = "uplinkh1";
-    /// magic, the variant's digest, requested, received.
-    const header_len = magic.len + @sizeOf(Name.Hash) + 8 + 8;
+    const magic = "uplinkh2";
+    /// magic, the variant's digest, requested, received, age.
+    const header_len = magic.len + @sizeOf(Name.Hash) + 8 + 8 + 4;
     const overhead = header_len + @sizeOf(Name.Hash);
 
     fn nameOf(name: Name) [Name.text_len + suffix.len]u8 {
@@ -360,7 +372,7 @@ const HeadFile = struct {
     /// head, from another under its name.
     fn variantOf(framing: Framing, text: []const u8) Name.Hash {
         var h: Sha256 = .init(.{});
-        for ([_]u64{ @bitCast(framing.requested), @bitCast(framing.received), framing.key_len, framing.vary_len, framing.head_len, framing.body.raw() }) |n| {
+        for ([_]u64{ @bitCast(framing.requested), @bitCast(framing.received), framing.age, framing.key_len, framing.vary_len, framing.head_len, framing.body.raw() }) |n| {
             h.update(&std.mem.toBytes(std.mem.nativeToLittle(u64, n)));
         }
         h.update(text);
@@ -373,12 +385,13 @@ const HeadFile = struct {
         out[magic.len..][0..variant.len].* = variant;
         std.mem.writeInt(i64, out[magic.len + variant.len ..][0..8], meta.requested.raw(), .little);
         std.mem.writeInt(i64, out[magic.len + variant.len + 8 ..][0..8], meta.received.raw(), .little);
+        std.mem.writeInt(u32, out[magic.len + variant.len + 16 ..][0..4], meta.age, .little);
         @memcpy(out[header_len..][0..head.len], head);
         out[header_len + head.len ..][0..@sizeOf(Name.Hash)].* = Name.hash(out[0 .. header_len + head.len]);
         return out;
     }
 
-    const Newer = struct { requested: i64, received: i64, head: []const u8 };
+    const Newer = struct { requested: i64, received: i64, age: u32, head: []const u8 };
 
     /// What `raw` says for `variant`, or null when it is not that variant's.
     fn parse(variant: Name.Hash, raw: []const u8) ?Newer {
@@ -390,6 +403,7 @@ const HeadFile = struct {
         return .{
             .requested = std.mem.readInt(i64, raw[magic.len + variant.len ..][0..8], .little),
             .received = std.mem.readInt(i64, raw[magic.len + variant.len + 8 ..][0..8], .little),
+            .age = std.mem.readInt(u32, raw[magic.len + variant.len + 16 ..][0..4], .little),
             .head = said[header_len..],
         };
     }
@@ -513,8 +527,9 @@ fn lookup(iface: *Store, io: Io, key: []const u8, out: []Entry) Error!usize {
     return n;
 }
 
-/// The variant `name` of `key`, open; null when its file is gone. A file
-/// that is not one fails the lookup by name and is removed.
+/// The variant `name` of `key`, open; null when its file is gone, or is in
+/// another version of the format, and then removed. A file that is not a
+/// variant fails the lookup by name and is removed.
 fn read(d: *Disk, io: Io, key: []const u8, name: Name, has_head: bool) Error!?Entry {
     const text_name = name.text();
     var file: aegis.own.File = .init(d.dir.get().openFile(io, &text_name, .{}) catch |err| return switch (err) {
@@ -525,6 +540,11 @@ fn read(d: *Disk, io: Io, key: []const u8, name: Name, has_head: bool) Error!?En
     errdefer file.deinit(io);
     const framing = d.frame(io, file.borrow().*, key) catch |err| switch (err) {
         error.Canceled, error.OutOfMemory, error.StoreFailed => |e| return e,
+        error.OtherVersion => {
+            try d.forget(io, name);
+            file.deinit(io);
+            return null;
+        },
         error.NotAVariant => {
             try d.forget(io, name);
             return error.StoreFailed;
@@ -544,11 +564,11 @@ fn read(d: *Disk, io: Io, key: []const u8, name: Name, has_head: bool) Error!?En
     held.* = .{ .handle = .{ .store = &d.storing }, .file = undefined, .framing = framing, .text = text, .newer = raw };
     file.moveInto(&held.file);
     const open_file = held.file.borrow().*;
-    const own: HeadFile.Newer = .{ .requested = framing.requested, .received = framing.received, .head = text[framing.key_len + framing.vary_len ..] };
+    const own: HeadFile.Newer = .{ .requested = framing.requested, .received = framing.received, .age = framing.age, .head = text[framing.key_len + framing.vary_len ..] };
     const last = if (raw.len != 0) HeadFile.parse(HeadFile.variantOf(framing, text), raw) orelse own else own;
     return .{
         .handle = &held.handle,
-        .meta = .{ .requested = .fromRaw(last.requested), .received = .fromRaw(last.received), .vary = text[framing.key_len..][0..framing.vary_len] },
+        .meta = .{ .requested = .fromRaw(last.requested), .received = .fromRaw(last.received), .age = last.age, .vary = text[framing.key_len..][0..framing.vary_len] },
         .head = last.head,
         .body = .{ .file = .{ .file = .of(open_file), .offset = framing.bodyOffset(), .length = framing.body.raw() } },
     };

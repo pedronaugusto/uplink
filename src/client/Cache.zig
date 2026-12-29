@@ -137,6 +137,7 @@ pub const Memory = struct {
         retired_bytes: u64 = 0,
         requested: wire.Second,
         received: wire.Second,
+        age: u32,
         /// The next older variant of the same key.
         next: ?*Item = null,
         node: std.DoublyLinkedList.Node = .{},
@@ -204,7 +205,7 @@ pub const Memory = struct {
     }
 
     fn entryOf(i: *Item) Entry {
-        return .{ .handle = &i.handle, .meta = .{ .requested = i.requested, .received = i.received, .vary = i.vary }, .head = i.head, .body = .{ .bytes = i.body.items } };
+        return .{ .handle = &i.handle, .meta = .{ .requested = i.requested, .received = i.received, .age = i.age, .vary = i.vary }, .head = i.head, .body = .{ .bytes = i.body.items } };
     }
 
     fn free(m: *Memory, i: *Item) void {
@@ -259,7 +260,7 @@ pub const Memory = struct {
         errdefer m.gpa.free(owned_key);
         const vary = try m.gpa.dupe(u8, meta.vary);
         errdefer m.gpa.free(vary);
-        i.* = .{ .key = owned_key, .vary = vary, .head = try m.gpa.dupe(u8, head), .body = .empty, .requested = meta.requested, .received = meta.received, .handle = .{ .store = &m.storing } };
+        i.* = .{ .key = owned_key, .vary = vary, .head = try m.gpa.dupe(u8, head), .body = .empty, .requested = meta.requested, .received = meta.received, .age = meta.age, .handle = .{ .store = &m.storing } };
         return .{ .handle = &i.handle };
     }
 
@@ -376,6 +377,7 @@ pub const Memory = struct {
         i.head = fresh;
         i.requested = meta.requested;
         i.received = meta.received;
+        i.age = meta.age;
         s.bytes += i.size();
         m.evict(s);
     }

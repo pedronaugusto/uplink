@@ -313,18 +313,23 @@ fn secondsOf(span: aegis.units.Duration(.second, i64)) u32 {
     return @intCast(std.math.clamp(span.raw(), 0, max_seconds)); // safe: clamped into u32 above
 }
 
-/// When a response was asked for and arrived, by the cache's own clock.
+/// When a response was asked for and arrived, by the cache's own clock, and
+/// how old its `Age` said it was then.
 pub const Times = struct {
     requested: Second,
     received: Second,
+    /// `age` of the response as it arrived, in seconds.
+    age: u32,
 };
 
-/// A stored response's current age at `now` (§4.2.3), in seconds.
+/// A stored response's current age at `now` (§4.2.3), in seconds: by the
+/// `Date` in `headers`, and by `times` alone for the rest, an `Age` among
+/// `headers` not read.
 pub fn currentAge(headers: *const fields.Headers, times: Times, now: Second) u32 {
     const dated = if (headers.get("date")) |d| dateIn(d, now) orelse times.received else times.received;
     const apparent: u64 = secondsOf(dated.saturatingDurationTo(times.received));
     const delay: u64 = secondsOf(times.requested.saturatingDurationTo(times.received));
-    const corrected: u64 = @as(u64, age(headers)) + delay;
+    const corrected: u64 = @as(u64, times.age) + delay;
     const initial = @max(apparent, corrected);
     const resident: u64 = secondsOf(times.received.saturatingDurationTo(now));
     return @intCast(@min(initial + resident, max_seconds)); // safe: at most max_seconds, a u32
@@ -516,18 +521,20 @@ test "a date is one of HTTP's three forms, blanks around it and any weekday, its
 }
 
 test "the current age: the larger of the apparent and the corrected age, plus the time resident" {
-    const h = headersOf(&.{
-        .{ .name = "Date", .value = "Sun, 06 Nov 1994 08:49:37 GMT" },
-        .{ .name = "Age", .value = "10" },
-    });
+    const h = headersOf(&.{.{ .name = "Date", .value = "Sun, 06 Nov 1994 08:49:37 GMT" }});
     const dated: Second = .fromRaw(784111777);
     // Arrived 30 s after its Date, asked for 2 s before: apparent 30, corrected 12.
-    const times: Times = .{ .requested = dated.saturatingAdd(.fromRaw(28)), .received = dated.saturatingAdd(.fromRaw(30)) };
+    const times: Times = .{ .requested = dated.saturatingAdd(.fromRaw(28)), .received = dated.saturatingAdd(.fromRaw(30)), .age = 10 };
     try expect.equal(@as(u32, 30), currentAge(&h, times, dated.saturatingAdd(.fromRaw(30))));
     try expect.equal(@as(u32, 130), currentAge(&h, times, dated.saturatingAdd(.fromRaw(130))));
     // A Date in the future of arrival: the corrected age stands.
-    const early: Times = .{ .requested = dated.saturatingSub(.fromRaw(5)), .received = dated.saturatingSub(.fromRaw(3)) };
+    const early: Times = .{ .requested = dated.saturatingSub(.fromRaw(5)), .received = dated.saturatingSub(.fromRaw(3)), .age = 10 };
     try expect.equal(@as(u32, 12), currentAge(&h, early, dated.saturatingSub(.fromRaw(3))));
+    // No Date: the age it came with, and the time since.
+    const none = headersOf(&.{});
+    try expect.equal(@as(u32, 112), currentAge(&none, early, dated.saturatingAdd(.fromRaw(97))));
+    const oldest: Times = .{ .requested = dated, .received = dated, .age = std.math.maxInt(u32) };
+    try expect.equal(max_seconds, currentAge(&none, oldest, dated.saturatingAdd(.fromRaw(97))));
 }
 
 test "a stored response's use: fresh, stale under max-stale, revalidated under no-cache, max-age, min-fresh and must-revalidate" {

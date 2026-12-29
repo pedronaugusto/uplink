@@ -20,6 +20,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `wire.date` is gone: HTTP's dates are almanac's `text.http`. Migration: `almanac.text.http.read(text, now, .{ .weekday = .ignore })` for `wire.date.parse(text)`, with no blanks around the text; `almanac.text.http.write(w, at)` for `wire.date.format`, `almanac.text.http.text_len` for `wire.date.formatted_len`, `almanac.instant.fromDateTime` for `wire.date.civil`, `wire.Second` for `wire.date.Second` and `aegis.units.Duration(.second, i64)` for `wire.date.Seconds`.
 - `wire.cache.freshFor` and `wire.cache.lifetime` take the time now as their last argument, which tells the century of a date whose year has two digits. Migration: pass the instant the cache reckons the response's age at.
 - `wire.Second` is the name of the instants in `Cache.Meta.requested`, `Cache.Meta.received`, `client.policy.retryAfter`, `wire.cache.Times.requested`, `wire.cache.Times.received`, `wire.cache.currentAge`, `wire.cookie.SetCookie.expires` and `wire.cookie.parseDate`. It is the type they had: no program needs a change.
+- `Cache.Meta` has `age`, what a response's `Age` said when it arrived, in seconds. Migration: a `Cache.Store` of yours keeps it with `requested` and `received` and gives it back in `Cache.Entry.meta`; code that makes a `Cache.Meta` writes `.age = 0` for a response without one.
+- `wire.cache.Times` has `age`, and `wire.cache.currentAge` reckons by it, not by an `Age` among the headers. Migration: write `.age = wire.cache.age(&headers)`, of the headers as they arrived.
 
 ### Added
 
@@ -60,6 +62,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A server's response has no `Date` or `Last-Modified` for a time past the year 9999, which such a date cannot name. It named the last second of 9999.
 - `uplink.wire` stands on almanac beside `std` and aegis.
 - Pins reactor 0.12.0.
+- `Cache.Disk` writes version 2 of its file format. A variant in another version is not stored: its file goes when its URL is next asked for, or as the least recently used.
 
 ### Fixed
 
@@ -82,6 +85,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A full `CookieJar` lets go of expired cookies first, then of the oldest without `Secure`, then of the oldest, for `CookieJar.Options.max_per_domain` and `CookieJar.Options.max_total` alike.
 - `CookieJar` takes a host or a domain with the root's dot, `example.com.`, as the name without it, in requests, in `Domain` and in a cookie file: `Domain=com.` is a domain of one label, and `CookieJar.Options.public_suffix` is asked about the name without the dot. An address with a dot after it has no cookies.
 - A cookie in a `CookieJar` stays as it was when there is no memory for the one that would replace it, from a response or a cookie file.
+- A stored response is as old as its `Age` said when it arrived, and the time since: its lifetime ends and the `Age` it is served with counts by that. After a 304 it is as old as the 304 said.
 
 ## [0.15.1] - 2026-12-28
 

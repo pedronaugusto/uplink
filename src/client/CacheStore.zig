@@ -11,11 +11,14 @@ const wire = @import("uplink.wire");
 pub const Error = error{ OutOfMemory, StoreFailed, Canceled };
 
 /// When a stored response was asked for and arrived, on the calendar
-/// clock, and the request's values of the fields its `Vary` names
-/// (`varyOf`).
+/// clock, how old it was then, and the request's values of the fields its
+/// `Vary` names (`varyOf`).
 pub const Meta = struct {
     requested: wire.Second,
     received: wire.Second,
+    /// What its `Age` said when it arrived (§5.1), in seconds, zero with
+    /// none: the head a store keeps has no such field.
+    age: u32,
     vary: []const u8,
 };
 
