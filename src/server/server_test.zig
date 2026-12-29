@@ -1403,6 +1403,40 @@ test "a request's trailers follow its body, whatever kind of body, over either v
     }.inSim, .{});
 }
 
+/// Says what trailer the request had before its body was read, all of it come
+/// by then, and after.
+fn trailedTwice(io: Io, request: *Request, response: *Response) anyerror!void {
+    try io.sleep(.fromSeconds(1), .awake);
+    const before = request.trailers() != null;
+    const body = try request.collect(testing.allocator, io, .limited(1 << 10));
+    defer testing.allocator.free(body);
+    const after = request.trailers() orelse return error.TestUnexpectedResult;
+    var buf: [64]u8 = undefined;
+    try response.send(io, try std.mem.print(&buf, "{} {s} {s}", .{ before, body, after.get("x-sum").? }));
+}
+
+test "a request's trailer is had once its body is read, however early it came" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            for ([_]bool{ false, true }) |http2| {
+                errdefer std.debug.print("HTTP/2: {}\n", .{http2});
+                const running = try Running.start(gpa, .{ .h2c = if (http2) .only else .off }, .of(trailedTwice));
+                defer running.stop();
+                var client: Client = .init(gpa, .{ .http2 = if (http2) .prior_knowledge else .off });
+                defer client.deinit(io);
+                var url_buf: [64]u8 = undefined;
+                var response = try client.send(io, .{ .method = .post, .url = running.url(&url_buf, "/"), .body = .{ .bytes = "abc" }, .trailers = .{ .fields = &.{.{ .name = "X-Sum", .value = "7" }} } });
+                defer response.deinit(io);
+                const back = try response.collect(gpa, io, .limited(1 << 10));
+                defer gpa.free(back);
+                try testing.expectEqualStrings("false abc 7", back);
+            }
+        }
+    }.inSim, .{});
+}
+
 /// Sends a POST to `/first` on to `/second`, which says its body back.
 fn onward(io: Io, request: *Request, response: *Response) anyerror!void {
     const body = try request.collect(testing.allocator, io, .limited(1 << 20));

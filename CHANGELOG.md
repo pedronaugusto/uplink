@@ -106,6 +106,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A request that switches to HTTP/2 with `Upgrade: h2c` is for the host its target names in absolute form, as one that stays in HTTP/1.1 is, and its `:path` is the path and query alone. A `CONNECT` is not switched.
 - A request the server refuses before its handler (a 400, 413, 414, 417, 431 or 505) is answered with a `Date`, as every other is.
 - Over HTTP/2 a handler that fails after its whole answer went out leaves the answer as it is: the stream is not reset.
+- `server.Request.trailers` gives an HTTP/2 request's trailer once the body is read to its end, as it does an HTTP/1.1 one's, however early it came.
 
 ## [0.15.1] - 2026-12-28
 

@@ -342,11 +342,13 @@ pub fn decodingFailure(r: *const Request) ?Decoder.Error {
     return d.failure(&r.socket.context.windows);
 }
 
-/// After the body's end: the fields of a chunked body's trailer section,
-/// or null when it had none or the body is not read to its end.
+/// After the body's end: the fields of a chunked body's trailer section, or
+/// of an HTTP/2 one's, or null when it had none or the body is not read to its
+/// end, whether or not they have come.
 pub fn trailers(r: *Request) ?fields.Headers {
     if (r.trailer_fields) |t| return t;
     if (r.stream) |st| {
+        if (!st.drained()) return null;
         const t = st.trailerFields() orelse return null;
         r.trailer_fields = .init(t);
         return r.trailer_fields;
