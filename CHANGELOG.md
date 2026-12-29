@@ -98,6 +98,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Cache.Disk` tries every file of a URL it removes, and reports the first that would not go. A cancel met meanwhile is told to the task once the removal is done.
 - An unsafe method's success removes what is stored for the `Location` and `Content-Location` it names, however long they are.
 - A Digest answer, to a server or a proxy, is made over the request target that is sent, however long it is.
+- `Server.shutdown` ends a connection that has sent no byte of a request yet at once, as it does one between two requests.
 
 ## [0.15.1] - 2026-12-28
 

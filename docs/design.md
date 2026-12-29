@@ -617,8 +617,10 @@ the lock, and say so where they are declared.
   not stopped. `Request.deadline` is for the second, and nothing in this server
   could stop the first.
 - **Shutdown knows which connections are idle.** The live list marks a
-  connection idle under its lock while it waits for a request; `shutdown`
-  ends those sockets at once and gives the rest their grace.
+  connection idle under its lock while it waits for a request, from its
+  accept to the first byte of its first one too, a PROXY header and TLS's
+  handshake included; `shutdown` ends those sockets at once and gives the
+  rest their grace.
 - **Compression is negotiated, not assumed.** The client's weights decide
   between the codings offered, ties going to the server's order; a body
   shorter than `min_size`, of a type not listed, already coded, partial or

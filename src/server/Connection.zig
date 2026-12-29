@@ -33,24 +33,23 @@ pub fn serve(context: *Context, handler: *Handler, io: Io, endpoint: Endpoint) v
     context.enter(io, &c.socket.entry);
     defer context.leave(io, &c.socket.entry);
     defer c.socket.close();
+    // Idle until its first request begins, so that `shutdown` ends one that
+    // has said nothing yet at once.
+    if (!context.setIdle(io, &c.socket.entry, true)) return;
     const in_class: BufferPool.Class = if (context.options.tls != null) .record else .small;
     // A connection no buffer is left for closes, counted.
     c.socket.input.give(context.buffers.acquire(io, in_class) catch return sync.bump(&context.counters.dropped));
     if (context.options.proxy_protocol) |from| if (!c.socket.takeProxyHeader(from)) return;
     // A failed handshake ends its connection; the observer and the socket were told why.
     if (context.options.tls) |options| if (!c.socket.handshake(options)) return;
+    if (!c.awaitFirst()) return;
     if (std.mem.eql(u8, c.socket.alpn(), "h2")) return h2_serve.serve(context, handler, &c.socket);
     if (!c.socket.secure) switch (context.options.h2c) {
         .off => {},
         .only => return h2_serve.serve(context, handler, &c.socket),
         .alongside_http1 => if (c.priorKnowledge()) return h2_serve.serve(context, handler, &c.socket),
     };
-    var first = true;
-    while (true) {
-        if (!c.awaitRequest(first)) return;
-        first = false;
-        if (!c.serveOne()) return;
-    }
+    while (c.serveOne()) if (!c.awaitRequest()) return;
 }
 
 /// Answer `bytes`, one request in HTTP/1.1 that came from `other`, as a
@@ -66,9 +65,8 @@ pub fn answerOnce(context: *Context, handler: *Handler, io: Io, other: *Socket.O
 }
 
 /// Whether the connection starts with HTTP/2's preface: the client knows
-/// the server speaks it.
+/// the server speaks it. Within the head timeout `awaitFirst` started.
 fn priorKnowledge(c: *Connection) bool {
-    c.socket.startHead(c.socket.io);
     const r = c.socket.reader();
     const want = wire.h2.preface;
     while (r.bufferedLen() < want.len) {
@@ -79,15 +77,32 @@ fn priorKnowledge(c: *Connection) bool {
     return std.mem.startsWith(u8, r.buffered(), want);
 }
 
+/// Wait for the connection's first byte, within the head timeout, which
+/// starts here for the whole of the first head. The connection is idle until
+/// then. False when it ends: the client closed it, the time ran out, or the
+/// server is stopping.
+fn awaitFirst(c: *Connection) bool {
+    const io = c.socket.io;
+    c.socket.startHead(io);
+    const r = c.socket.reader();
+    const came = if (r.bufferedLen() != 0) {} else r.fillMore();
+    const stopping = !c.socket.context.setIdle(io, &c.socket.entry, false);
+    came catch |err| {
+        if (err == error.ReadFailed and c.socket.failed() == .timed_out) c.socket.noteTimeout(.head);
+        return false;
+    };
+    return !stopping;
+}
+
 /// Wait for the next request's first byte, or take one already buffered
 /// (pipelined). False when the connection ends: the client closed it, the
 /// idle wait ran out, or the server is stopping.
-fn awaitRequest(c: *Connection, first: bool) bool {
+fn awaitRequest(c: *Connection) bool {
     const s = c.socket.context;
     const io = c.socket.io;
     const r = c.socket.reader();
-    if (first or r.bufferedLen() != 0) {
-        if (!first and s.isStopping()) return false;
+    if (r.bufferedLen() != 0) {
+        if (s.isStopping()) return false;
         c.socket.startHead(io);
         return true;
     }

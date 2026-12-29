@@ -585,6 +585,36 @@ test "shutdown ends idle connections at once and lets an answer under way finish
     }.inSim, .{});
 }
 
+/// Shut a server with `options` down while a client is connected that has
+/// sent nothing, which takes no part of the time the head or an answer has.
+fn shutdownWhileSilent(options: Server.Options) !void {
+    const io = test_io.io();
+    const running = try Running.start(testing.allocator, options, .of(hello));
+    defer running.free();
+    const stream = try dialRaw(running);
+    defer stream.close(io);
+    while (running.server.stats(io).open == 0) try io.sleep(.fromMilliseconds(1), .awake);
+    try io.sleep(.fromMilliseconds(50), .awake);
+    const started = Io.Clock.awake.now(io);
+    running.halt();
+    try testing.expect(started.durationTo(Io.Clock.awake.now(io)).toMilliseconds() < 1000);
+    try expect.equal(@as(u32, 0), running.server.stats(io).open);
+}
+
+test "shutdown ends a connection that has sent nothing at once, in every protocol" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const t = try ServerTls.make(testing.allocator);
+            defer t.destroy(testing.allocator);
+            try shutdownWhileSilent(.{});
+            try shutdownWhileSilent(.{ .h2c = .alongside_http1 });
+            try shutdownWhileSilent(.{ .h2c = .only });
+            try shutdownWhileSilent(.{ .proxy_protocol = .{ .ranges = &.{.of("127.0.0.1")} } });
+            try shutdownWhileSilent(.{ .tls = .{ .credentials = .{ .fixed = &t.credentials } } });
+        }
+    }.inSim, .{});
+}
+
 fn item(io: Io, request: *Request, response: *Response) anyerror!void {
     var buf: [128]u8 = undefined;
     const text = try std.mem.print(&buf, "item {s} of {s}", .{ request.param("id").?, request.param("list").? });
