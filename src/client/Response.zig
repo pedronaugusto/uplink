@@ -132,11 +132,21 @@ pub const Tee = struct {
 
     fn keep(t: *Tee, bytes: []const u8) void {
         t.size += bytes.len;
-        if (aegis.units.Bytes(u64).fromRaw(t.size).compare(t.cache.options.max_entry) != .gt) {
-            if (t.cache.store.append(t.io, t.writing, bytes) catch false) return;
-        }
+        if (aegis.units.Bytes(u64).fromRaw(t.size).compare(t.cache.options.max_entry) == .gt) return t.drop(t.io);
+        const took = t.cache.store.append(t.io, t.writing, bytes) catch |err| {
+            t.drop(t.io);
+            // The body's next read tells it.
+            if (err == error.Canceled) t.io.recancel();
+            return;
+        };
+        if (!took) t.drop(t.io);
+    }
+
+    /// End the write with nothing kept, unless it ended so already.
+    fn drop(t: *Tee, io: Io) void {
+        if (t.dropped) return;
         t.dropped = true;
-        t.cache.store.abort(t.io, t.writing);
+        t.cache.store.abort(io, t.writing);
     }
 };
 
@@ -403,11 +413,12 @@ pub fn deinit(r: *Response, io: Io) void {
         if (t.dropped) {
             // Aborted where it was dropped.
         } else if (r.body.state.current() == .done) {
-            // A store that fails costs the cache, never the response: the observer hears of it.
+            // A store that fails costs the cache, never the response: the
+            // observer hears of it. A cancel met in it stays asked for.
             t.cache.store.commit(io, t.writing) catch |err| {
-                if (t.observer) |o| o.emit(.{ .cache_failed = .{ .error_name = @errorName(err) } });
+                if (err == error.Canceled) io.recancel() else if (t.observer) |o| o.emit(.{ .cache_failed = .{ .error_name = @errorName(err) } });
             };
-        } else t.cache.store.abort(io, t.writing);
+        } else t.drop(io);
     }
     // The drain below reads through the response's own buffer, whichever
     // the caller read through or the tee held, and what was left in that one
@@ -464,10 +475,7 @@ pub fn readForStore(r: *Response, io: Io) void {
 /// Private: keep the response out of the store, however its body ends: one
 /// the run asks again in place of. Called before `deinit`.
 pub fn leaveUnstored(r: *Response, io: Io) void {
-    const t = if (r.tee) |*tee| tee else return;
-    if (t.dropped) return;
-    t.dropped = true;
-    t.cache.store.abort(io, t.writing);
+    if (r.tee) |*t| t.drop(io);
 }
 
 /// End every read of the body from here on at `until`, where the exchange's

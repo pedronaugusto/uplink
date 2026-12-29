@@ -4,6 +4,7 @@
 const std = @import("std");
 const Io = std.Io;
 const testing = std.testing;
+const aegis = @import("aegis");
 const shakedown = @import("shakedown");
 const expect = shakedown.expect;
 const test_io = @import("../testing/io.zig");
@@ -16,6 +17,7 @@ const Request = @import("Request.zig");
 const Response = @import("Response.zig");
 const url_mod = @import("uplink.wire").url;
 const Held = @import("uplink.wire").cache.Kind;
+const Method = @import("uplink.wire").Method;
 const Server = @import("../testing/Server.zig");
 const policy = @import("policy.zig");
 const Diagnostics = @import("../transport/Diagnostics.zig");
@@ -1174,6 +1176,117 @@ test "the cache's own 504 is not tried again, whatever the retries cover" {
     });
     try expectGot(got, 504, .synthesized, "");
     try expect.equal(@as(u8, 0), diagnostics.retries);
+}
+
+/// A store over another whose call `at` waits, and ends with the cancel it
+/// meets.
+const Waiting = struct {
+    under: *Cache.Store,
+    at: Call,
+    reached: aegis.Signal(void) = .init(),
+    storing: Cache.Store = .{ .vtable = &vtable },
+
+    const Call = enum { lookup, begin, append, commit, update, remove };
+
+    const vtable: Cache.Store.VTable = .{
+        .lookup = lookup,
+        .release = release,
+        .begin = begin,
+        .append = append,
+        .commit = commit,
+        .abort = abort,
+        .update = update,
+        .remove = remove,
+    };
+
+    fn meet(w: *Waiting, io: Io, call: Call) Cache.Error!void {
+        if (w.at != call) return;
+        _ = w.reached.set(io, {});
+        const never: aegis.Signal(void) = .init();
+        _ = try never.wait(io);
+    }
+
+    fn of(s: *Cache.Store) *Waiting {
+        return @alignCast(@fieldParentPtr("storing", s));
+    }
+
+    fn lookup(s: *Cache.Store, io: Io, key: []const u8, out: []Cache.Entry) Cache.Error!usize {
+        try of(s).meet(io, .lookup);
+        return of(s).under.lookup(io, key, out);
+    }
+    fn release(s: *Cache.Store, io: Io, entry: *const Cache.Entry) void {
+        of(s).under.release(io, entry);
+    }
+    fn begin(s: *Cache.Store, io: Io, key: []const u8, meta: Cache.Meta, head: []const u8) Cache.Error!?Cache.Writing {
+        try of(s).meet(io, .begin);
+        return of(s).under.begin(io, key, meta, head);
+    }
+    fn append(s: *Cache.Store, io: Io, writing: Cache.Writing, bytes: []const u8) Cache.Error!bool {
+        try of(s).meet(io, .append);
+        return of(s).under.append(io, writing, bytes);
+    }
+    fn commit(s: *Cache.Store, io: Io, writing: Cache.Writing) Cache.Error!void {
+        of(s).meet(io, .commit) catch |err| {
+            // The write is over, kept or not.
+            of(s).under.abort(io, writing);
+            return err;
+        };
+        return of(s).under.commit(io, writing);
+    }
+    fn abort(s: *Cache.Store, io: Io, writing: Cache.Writing) void {
+        of(s).under.abort(io, writing);
+    }
+    fn update(s: *Cache.Store, io: Io, entry: *const Cache.Entry, meta: Cache.Meta, head: []const u8) Cache.Error!void {
+        try of(s).meet(io, .update);
+        return of(s).under.update(io, entry, meta, head);
+    }
+    fn remove(s: *Cache.Store, io: Io, key: []const u8) Cache.Error!void {
+        try of(s).meet(io, .remove);
+        return of(s).under.remove(io, key);
+    }
+
+    /// A whole exchange, then the task's next cancelation point.
+    fn exchange(client: *Client, io: Io, request: Request) anyerror!void {
+        {
+            var response = try client.send(io, request);
+            defer response.deinit(io);
+            const body = try response.collect(testing.allocator, io, .limited(64));
+            testing.allocator.free(body);
+        }
+        return io.checkCancel();
+    }
+};
+
+test "a cancel met in the store ends the request, or is told at the task's next cancelation point" {
+    // `send` asks no server after a cancel in the lookup.
+    try canceledAt(.lookup, .get, 0);
+    try canceledAt(.begin, .get, 1);
+    try canceledAt(.append, .get, 1);
+    try canceledAt(.commit, .get, 1);
+    try canceledAt(.update, .get, 2);
+    try canceledAt(.remove, .post, 1);
+}
+
+fn canceledAt(call: Waiting.Call, method: Method, requests: u64) !void {
+    errdefer std.debug.print("{t}\n", .{call});
+    const io = test_io.io();
+    const server = try Server.start(testing.allocator, io, .{ .answer = Validating.answer });
+    defer server.stop();
+    var f: Fixture = undefined;
+    try f.init(io, .memory);
+    defer f.deinit(io);
+    var buf: [64]u8 = undefined;
+    const url = server.url(&buf, "/");
+    // A stored response for the 304 to bring up to date.
+    if (call == .update) try expectGot(try get(&f, io, url, &.{}), 200, .miss, "one");
+    var waiting: Waiting = .{ .under = f.cache.store, .at = call };
+    f.cache.store = &waiting.storing;
+    var task = io.concurrent(Waiting.exchange, .{ &f.client, io, .{ .url = url, .method = method } }) catch return error.SkipZigTest;
+    // A second cancel gives the first's result again, freed by neither.
+    defer task.cancel(io) catch {};
+    _ = try waiting.reached.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(30), .clock = .awake } });
+    try expect.failure(error.Canceled, task.cancel(io));
+    try expect.equal(requests, server.requests.load(.monotonic).raw());
 }
 
 /// An origin that answers once, then fails.

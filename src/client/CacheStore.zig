@@ -8,7 +8,14 @@ const Io = std.Io;
 const wire = @import("uplink.wire");
 
 /// What a store refuses with.
-pub const Error = error{ OutOfMemory, StoreFailed, Canceled };
+pub const Error = error{
+    OutOfMemory,
+    StoreFailed,
+    /// The task was canceled, and met it in the call: only ever what a
+    /// cancelation point of its `Io` returned. The request ends with it, or
+    /// asks for the cancel again (`Io.recancel`) where it cannot fail.
+    Canceled,
+};
 
 /// When a stored response was asked for and arrived, on the calendar
 /// clock, how old it was then, and the request's values of the fields its

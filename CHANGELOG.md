@@ -93,6 +93,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A response the client answers with credentials, or tries again after, is not stored: the next attempt goes to the server. A redirect it follows is stored as any response is.
 - A field that a response's `Connection` names is not stored, nor taken from a 304.
 - A 304 brings a stored response up to date only where it is about it. One that names another `ETag`, or whose fields make a head past the client's limits, has the request sent once more without a condition, which is no retry. One that says `no-store`, or whose `Vary` names a field the response was not kept by, is the last answer served from what is stored for the URL.
+- A cancel that a cache's store meets is the request's: `send` returns `Canceled`, and where the store is called with nothing to fail, as in `Response.deinit`, the task's next cancelation point returns it.
 
 ## [0.15.1] - 2026-12-28
 

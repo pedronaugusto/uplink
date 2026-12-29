@@ -513,7 +513,8 @@ the lock, and say so where they are declared.
   goes into the store as the caller reads it, content-coded as it came (one
   decoder for the network and the store), and is kept only when its body ended
   whole. A store that fails costs the cache, never the request
-  (`cache_failed`). No ranges: a 206 is not stored, nor a 304, 412 or 416,
+  (`cache_failed`); a cancel met in it is the task's own, and ends the request
+  or stays asked for. No ranges: a 206 is not stored, nor a 304, 412 or 416,
   which answer the condition or range of one request, nor a 401 or 407, which
   ask for its credentials. Nor is a response the run sends another attempt in
   place of: its write into the store is given up before that attempt looks

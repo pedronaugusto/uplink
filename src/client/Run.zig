@@ -1535,6 +1535,13 @@ fn cacheFailed(run: *Run, err: anyerror) void {
     if (run.shared.context.observer) |o| o.emit(.{ .cache_failed = .{ .error_name = @errorName(err) } });
 }
 
+/// A store's call that the request goes on without failed: a cancel met in it
+/// is asked for again, for the task's next cancelation point to tell.
+fn storeFailed(run: *Run, io: Io, err: Cache.Error) void {
+    if (err == error.Canceled) return io.recancel();
+    run.cacheFailed(err);
+}
+
 fn cacheSaid(run: *Run, status: Response.CacheStatus) void {
     if (run.shared.context.observer) |o| o.emit(.{ .cache = .{ .url = run.url_text, .status = @tagName(status) } });
 }
@@ -1697,6 +1704,7 @@ fn fromCache(run: *Run, io: Io) Error!?Response {
     const key = try storeKey(scratch.allocator(), run.url);
     // Store.lookup's contract (CacheStore.zig) writes out[0..n] it counts; a store is any implementor's, behind a function pointer
     const n = cache.store.lookup(io, key, &found) catch |err| {
+        if (err == error.Canceled) return error.Canceled;
         run.cacheFailed(err);
         return null;
     };
@@ -1909,7 +1917,7 @@ fn notModified(run: *Run, io: Io, cache: *Cache, response: Response) Error!?Resp
     };
     const meta: Cache.Meta = .{ .requested = run.requested_at, .received = now, .age = rules.age(&r.headers), .vary = v.entry.meta.vary };
     switch (verdict.does) {
-        .update => cache.store.update(io, &v.entry, meta, verdict.fresh.?.text) catch |err| run.cacheFailed(err),
+        .update => cache.store.update(io, &v.entry, meta, verdict.fresh.?.text) catch |err| run.storeFailed(io, err),
         .leave => {},
         .remove, .anew => run.forget(io, cache, run.url),
     }
@@ -1998,6 +2006,10 @@ fn throughCache(run: *Run, io: Io, response: Response) Error!?Response {
         return r;
     };
     const writing = cache.store.begin(io, key, meta, head) catch |err| {
+        if (err == error.Canceled) {
+            r.deinit(io);
+            return error.Canceled;
+        }
         run.cacheFailed(err);
         return r;
     };
@@ -2096,5 +2108,5 @@ fn forget(run: *Run, io: Io, cache: *Cache, u: url_mod.Url) void {
     const gpa = run.shared.context.gpa;
     const key = storeKey(gpa, u) catch return run.cacheFailed(error.OutOfMemory);
     defer gpa.free(key);
-    cache.store.remove(io, key) catch |err| run.cacheFailed(err);
+    cache.store.remove(io, key) catch |err| run.storeFailed(io, err);
 }
