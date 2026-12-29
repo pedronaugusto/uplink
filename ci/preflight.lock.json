@@ -12,10 +12,18 @@
   },
   "measured": {
     "legs_seconds": {
-      "ReleaseSafe": 338,
+      "ReleaseSafe": 518,
       "ReleaseFast": 407,
-      "hardened": 107,
+      "hardened": 110,
       "coverage": 51
-    }
+    },
+    "steps_seconds": {
+      "documented snippets": 1,
+      "lint-types": 84,
+      "link aarch64-linux-gnu": 90,
+      "source checks": 14,
+      "link x86_64-linux-musl": 26
+    },
+    "shards_seed": 105
   }
 }

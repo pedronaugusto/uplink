@@ -1,6 +1,6 @@
 .{
     .name = .uplink,
-    .version = "0.15.1",
+    .version = "0.16.0",
     .minimum_zig_version = "0.17.1",
     .fingerprint = 0x4179bf32652e5d1,
     // What a consumer fetches: the module and its documents. The tests,
@@ -26,18 +26,18 @@
         },
 
         .reactor = .{
-            .url = "git+https://github.com/pedronaugusto/reactor?ref=v0.13.0#ef8d20669c8a5144c32672b75b7e18d76ec12a54",
-            .hash = "reactor-0.13.0-MjQ-WJeiIACU9kGnX84VCyLMLUlV8OJYTq-G_6HK9ZoU",
+            .url = "git+https://github.com/pedronaugusto/reactor?ref=v0.13.0#77687523a030a7835d3dcc2df7cfe49ec594c5aa",
+            .hash = "reactor-0.13.0-MjQ-WJ99IQBS4fphGNKjmxc92N9S9PzetHy8Obs9pFT_",
         },
 
         .cloak = .{
-            .url = "git+https://github.com/pedronaugusto/cloak?ref=v0.27.0#e17f0517cee1814d5e090cd16699451167725603",
-            .hash = "cloak-0.27.0-9onwcagZiQDn1Ps5OV10aU2_SCIkn5CsH6nsbI0LQ_5Z",
+            .url = "git+https://github.com/pedronaugusto/cloak?ref=v0.27.0#d9a948879471f74952296920cbb2379b765f06c3",
+            .hash = "cloak-0.27.0-9onwcb1fiQCDqFlq2McMkWyDt1q5Z9-yJlS7gO_jdSvm",
         },
 
         .warp = .{
-            .url = "git+https://github.com/pedronaugusto/warp#d4a0d5291d3cabf67f5ea352787c339c447ac1c4",
-            .hash = "warp-0.7.0-JASxFTnUOQBVMuqy2UlXmrhngvfjGPG0iZPq3q2HdpOd",
+            .url = "git+https://github.com/pedronaugusto/warp?ref=v0.8.0#7aaeb5c8c4f82403d979364047096488cfb7a12e",
+            .hash = "warp-0.8.0-JASxFUo7OwCUVNwBbaF5IUVum2Gi7jtHsDWCp_WlsvLs",
         },
 
         .xenoglyph = .{
@@ -45,8 +45,8 @@
             .hash = "xenoglyph-0.8.0-YKXZlXT1VwDuXe5tjtdUL3Y4Dlz1nGPAZUOIAwZXDd6K",
         },
         .airlock = .{
-            .url = "git+https://github.com/pedronaugusto/airlock?ref=v0.11.0#389c7a3d6750c7d7850d6c3706e2382d2a7143dc",
-            .hash = "airlock-0.11.0-rfvu6OL1DgAaN6nPIR9FYdUvo7nAoCsvBydbIsyPrDCm",
+            .url = "git+https://github.com/pedronaugusto/airlock?ref=v0.11.0#5d936f8b090b518b29121425685200e001e3a375",
+            .hash = "airlock-0.11.0-rfvu6O4FDwC4anKvjtU_cpP8ENCdwzObOlSGTHgitWci",
         },
     },
     .dev_dependencies = .{

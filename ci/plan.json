@@ -42,19 +42,19 @@
       "name": "release",
       "dispatch": true,
       "at_once": {
-        "jobs": 10,
+        "jobs": 11,
         "macos": 1
       },
       "jobs": [
         {
           "name": "source checks",
           "os": "ubuntu-latest",
-          "work": "536f60a4e00d06d2fa7bc07d1418ad24a80aedcc6fc99b0fa22022d6391c089c"
+          "work": "c7acd01c97aa5c152878e7ae5bc2b5f7a0988d95977b4d8efbf2ca0266a2c6a9"
         },
         {
           "name": "documented snippets",
           "os": "ubuntu-latest",
-          "work": "06c0f92b42e161450557ef04cb058438e9aa87a3b3a0176c11e893df9c88ee78"
+          "work": "e40d9a222d6b58c80a0cccc9f6e55e5871e17d27ef948438e0012e888d9da675"
         },
         {
           "name": "test (ubuntu-latest, Debug)",
@@ -77,9 +77,14 @@
           "work": "487fd4950ed3a88d3d3f276e10b99a0c33e707b144425e86e1da108dc2bb1649"
         },
         {
-          "name": "Linux release legs (ReleaseSafe, ReleaseFast, hardened)",
+          "name": "test (ubuntu-latest, ReleaseSafe)",
           "os": "ubuntu-latest",
-          "work": "056ca2993e016daf1117bd4a0a2ed229fd714ebe7a1f61e1452a6b619e1f43e1"
+          "work": "aacfad74221beb38d623539bca03a543db7354c91b16f83bdedff72068de260c"
+        },
+        {
+          "name": "Linux release legs (ReleaseFast, hardened)",
+          "os": "ubuntu-latest",
+          "work": "085fce47050755864a80c1de67ac905a92945ecb98a4e2b127236caeaf968ea5"
         },
         {
           "name": "SDK link (Windows)",
@@ -112,14 +117,14 @@
           "work": "bb956ba26ace3b10e9bd2e9c0b8a90d1b35bac2e2e673760e9a8607bfc500138"
         },
         {
-          "name": "Linux release legs (ReleaseSafe, hardened)",
+          "name": "test (ubuntu-latest, ReleaseSafe)",
           "os": "ubuntu-latest",
-          "work": "c79ddd8029dfd7e324bd6d54a41fa4fc458d407427ec6e3820150b2188a6d19f"
+          "work": "aacfad74221beb38d623539bca03a543db7354c91b16f83bdedff72068de260c"
         },
         {
-          "name": "Linux release legs (ReleaseFast, coverage)",
+          "name": "Linux release legs (ReleaseFast, hardened, coverage)",
           "os": "ubuntu-latest",
-          "work": "343ba919ff886227ea9f1be48b9137abd18f6ddf15330e8974b945c0dfd461e2"
+          "work": "df8b10c1170d53bf1625c7c375ae929a8a36ae1ae1e61fe7cca99a7cc7f1bf47"
         },
         {
           "name": "test (macos-latest, ReleaseSafe)",
@@ -174,22 +179,22 @@
         {
           "name": "test (riscv64-linux on its kernel under QEMU, ReleaseSafe) shard 1/4",
           "os": "ubuntu-latest",
-          "work": "805ad726d5418da9a82ae8de05e3b428b406c5417e7821dc6557831cb52531d9"
+          "work": "6143e6604ce573ac579d3c5386775d6281c9cccf322379cd61603d544b07fcb5"
         },
         {
           "name": "test (riscv64-linux on its kernel under QEMU, ReleaseSafe) shard 2/4",
           "os": "ubuntu-latest",
-          "work": "b4a52734ef553bdf42b6016eff8ef6d140f3a8af01055d3e826a103e256b8e7b"
+          "work": "d337009c2aef6bf0b3c656e574e3598d4cdade8936bcda46783a8ae946cbe120"
         },
         {
           "name": "test (riscv64-linux on its kernel under QEMU, ReleaseSafe) shard 3/4",
           "os": "ubuntu-latest",
-          "work": "9c3bbdb344588558ba11f74a02fc0ea99f809b60dda38256bdddbc6d50709351"
+          "work": "fc38d0e6be97218050c66166a04d9ad9f5b834b9a0e1632f03c0ee975f6d8f81"
         },
         {
           "name": "test (riscv64-linux on its kernel under QEMU, ReleaseSafe) shard 4/4",
           "os": "ubuntu-latest",
-          "work": "5f9a1345b7a657c270d53e909c92e1d2656bd3ca6f0ef7411732aa290f0b3ea1"
+          "work": "bc430deec3df18db4d9081af9ee17c89b1a37fca45908224864d0526052ecbee"
         }
       ]
     }
