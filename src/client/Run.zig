@@ -2093,11 +2093,14 @@ fn mergeHead(gpa: std.mem.Allocator, stored: *const Stored, answered: *const fie
 /// of `Location` and `Content-Location` on the same origin (§4.4).
 fn invalidate(run: *Run, io: Io, cache: *Cache, r: *const Response) void {
     run.forget(io, cache, run.url);
+    const buffers = &run.shared.context.buffers;
     for ([_][]const u8{ "location", "content-location" }) |name| {
         const reference = r.headers.get(name) orelse continue;
-        var buffer: [2048]u8 = undefined;
+        // Room for every byte of both percent-encoded.
+        const buffer = buffers.atLeast(io, 3 * (run.url_text.len + reference.len) + 16) catch return run.cacheFailed(error.OutOfMemory);
+        defer buffers.release(io, buffer);
         // A reference that does not resolve, or does not parse, names no stored response to remove.
-        const target = (url_mod.resolve(run.url_text, reference, &buffer) catch null) orelse continue;
+        const target = (url_mod.resolve(run.url_text, reference, buffer) catch null) orelse continue;
         const parsed = (url_mod.parse(target) catch null) orelse continue;
         if (url_mod.sameOrigin(run.url, parsed)) run.forget(io, cache, parsed);
     }

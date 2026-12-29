@@ -1001,6 +1001,39 @@ fn unsafeRemoves(kind: Kind) !void {
     try expect.equal(@as(u64, 3), server.requests.load(.monotonic).raw());
 }
 
+/// An origin whose answer to a `POST` names another of its URLs, of 2 KiB and
+/// more.
+const Elsewhere = struct {
+    const path = "/" ++ @as([3000]u8, @splat('p'));
+
+    fn answer(_: ?*anyopaque, request: Server.Request) Server.Answer {
+        if (std.mem.startsWith(u8, request.head, "POST ")) return .{ .bytes = "HTTP/1.1 201 Created\r\nLocation: " ++ path ++ "\r\nContent-Length: 0\r\n\r\n" };
+        return .{ .bytes = "HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\nContent-Length: 2\r\n\r\nok" };
+    }
+};
+
+test "an unsafe method's success removes what is stored for the URL its Location names, however long" {
+    for (kinds) |kind| try unsafeRemovesElsewhere(kind);
+}
+
+fn unsafeRemovesElsewhere(kind: Kind) !void {
+    const io = test_io.io();
+    const server = try Server.start(testing.allocator, io, .{ .answer = Elsewhere.answer });
+    defer server.stop();
+    var f: Fixture = undefined;
+    try f.init(io, kind);
+    defer f.deinit(io);
+    var buf: [64]u8 = undefined;
+    var long_buf: [64 + Elsewhere.path.len]u8 = undefined;
+    const long = server.url(&long_buf, Elsewhere.path);
+    try expectGot(try get(&f, io, long, &.{}), 200, .miss, "ok");
+    {
+        var response = try f.client.send(io, .{ .method = .post, .url = server.url(&buf, "/item"), .body = .{ .bytes = "x" } });
+        response.deinit(io);
+    }
+    try expectGot(try get(&f, io, long, &.{}), 200, .miss, "ok");
+}
+
 /// A page, and a protocol of its own to a request that asks to switch.
 fn switching(_: ?*anyopaque, request: Server.Request) Server.Answer {
     if (std.mem.find(u8, request.head, "Upgrade: echo") != null) return .{ .bytes = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n", .echo = true };
