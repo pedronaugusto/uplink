@@ -772,23 +772,49 @@ const Said = enum {
 };
 
 /// What the bytes that came say, looked at where they are. Interim heads
-/// before the final one are dropped.
+/// before the final one are stepped over and left for whoever reads the
+/// response, who tells the request of them; where they fill the buffer the
+/// oldest goes, as a client may drop any, to make room for what comes after.
 fn said(conn: *Connection) Said {
     const r = conn.reader();
+    var rest = r.buffered();
+    if (rest.len != 0) conn.heard = true;
+    var oldest: usize = 0;
+    while (interimEnd(rest)) |end| {
+        if (oldest == 0) oldest = end;
+        rest = rest[end..];
+    }
+    const word = finalWord(rest);
+    if (word == .little and r.bufferedLen() == r.buffer.len) r.toss(oldest);
+    return word;
+}
+
+/// The status of the head `bytes` start with: null when they are too few to
+/// tell, 0 when they start none.
+fn statusOf(bytes: []const u8) ?u10 {
     const version = "HTTP/1.";
     const line = version ++ "1 ";
-    while (true) {
-        const bytes = r.buffered();
-        if (bytes.len != 0) conn.heard = true;
-        if (!std.mem.startsWith(u8, bytes, version[0..@min(bytes.len, version.len)])) return .other;
-        if (bytes.len < line.len + 3) return .little;
-        const status = std.fmt.parseInt(u10, bytes[line.len..][0..3], 10) catch return .other;
-        if (status >= 300) return .refusal;
-        if (status >= 200) return .success;
-        if (status < 100 or status == 101) return .other;
-        const end = std.mem.find(u8, bytes, "\r\n\r\n") orelse return .little;
-        r.toss(end + 4);
-    }
+    if (!std.mem.startsWith(u8, bytes, version[0..@min(bytes.len, version.len)])) return 0;
+    if (bytes.len < line.len + 3) return null;
+    return std.fmt.parseInt(u10, bytes[line.len..][0..3], 10) catch 0;
+}
+
+/// Where the interim head that `bytes` start with ends; null when they start
+/// with another, or not with all of one. A 101 is none: what follows it is no
+/// HTTP/1.
+fn interimEnd(bytes: []const u8) ?usize {
+    const status = statusOf(bytes) orelse return null;
+    if (status < 100 or status >= 200 or status == 101) return null;
+    return (std.mem.find(u8, bytes, "\r\n\r\n") orelse return null) + 4;
+}
+
+/// What `bytes`, past every whole interim head, say of the body.
+fn finalWord(bytes: []const u8) Said {
+    const status = statusOf(bytes) orelse return .little;
+    if (status >= 300) return .refusal;
+    if (status >= 200) return .success;
+    // Any other from 100 on is an interim head still to come whole.
+    return if (status < 100 or status == 101) .other else .little;
 }
 
 /// Whether the server's answer is there in place of the rest of the body. While

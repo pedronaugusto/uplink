@@ -2385,6 +2385,85 @@ test "an HTTP/1.1 answer that comes before the request's body went is the respon
     }.inSim, .{});
 }
 
+/// A server of HTTP/1.1 that hints in the middle of a request's body, reads
+/// no more of it for half a second, then reads the rest and answers.
+const Hinting = struct {
+    hints: usize,
+
+    const hint = "HTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\n";
+
+    fn serve(s: *Hinting, listener: *Io.net.Server, length: usize) void {
+        // Ended by the client's close, or by the test's cancel.
+        s.answer(listener, length) catch return;
+    }
+
+    fn answer(s: *Hinting, listener: *Io.net.Server, length: usize) !void {
+        const io = test_io.io();
+        const stream = try listener.accept(io);
+        defer stream.close(io);
+        var read_buffer: [4096]u8 = undefined;
+        var in = stream.reader(io, &read_buffer);
+        var write_buffer: [4096]u8 = undefined;
+        var out = stream.writer(io, &write_buffer);
+        const r = &in.interface;
+        while (std.mem.find(u8, r.buffered(), "\r\n\r\n") == null) try r.fillMore();
+        r.toss(std.mem.find(u8, r.buffered(), "\r\n\r\n").? + 4);
+        const first = 100 << 10;
+        try r.discardAll(first);
+        for (0..s.hints) |_| try out.interface.writeAll(hint);
+        try out.interface.flush();
+        try io.sleep(.fromMilliseconds(500), .awake);
+        try r.discardAll(length - first);
+        try out.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        try out.interface.flush();
+    }
+};
+
+/// Counts the hints it hears, each with its `Link`.
+const Hints = struct {
+    interim: @import("Request.zig").Interim = .{ .headFn = head },
+    heard: usize = 0,
+
+    fn head(i: *@import("Request.zig").Interim, _: Io, status: std.http.Status, headers: *const @import("uplink.wire").fields.Headers) void {
+        const h: *Hints = @alignCast(@fieldParentPtr("interim", i));
+        const link = headers.get("link") orelse return;
+        if (status == .early_hints and std.mem.eql(u8, link, "</a.css>")) h.heard += 1;
+    }
+};
+
+test "a hint that comes over HTTP/1.1 while the body is written is heard, once, and the response after it" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            const body = try testing.allocator.alloc(u8, 1 << 20);
+            defer testing.allocator.free(body);
+            @memset(body, 'x');
+            // One, and more than a connection's buffer holds.
+            for ([_]usize{ 1, 4000 }) |hints| {
+                var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
+                defer listener.deinit(io);
+                var server: Hinting = .{ .hints = hints };
+                var serving = io.concurrent(Hinting.serve, .{ &server, &listener, body.len }) catch return error.SkipZigTest;
+                defer serving.cancel(io);
+                var client: Client = .init(testing.allocator, .{});
+                defer client.deinit(io);
+                var url_buf: [64]u8 = undefined;
+                const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
+                var heard: Hints = .{};
+                var response = try client.send(io, .{ .method = .post, .url = url, .body = .{ .bytes = body }, .interim = &heard.interim });
+                defer response.deinit(io);
+                try expect.equal(200, @backingInt(response.status));
+                const text = try response.collect(testing.allocator, io, .limited(16));
+                defer testing.allocator.free(text);
+                try testing.expectEqualStrings("ok", text);
+                // Of many the oldest may be left out.
+                try testing.expect(heard.heard >= 1);
+                try testing.expect(heard.heard <= hints);
+            }
+        }
+    }.inSim, .{});
+}
+
 /// A server of HTTP/1.1 that answers a `GET` whole, and any other request from
 /// its head alone, a piece at a time with a wait before each. Then it reads
 /// nothing more, and the connection stays open.
