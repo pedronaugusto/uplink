@@ -603,6 +603,9 @@ the lock, and say so where they are declared.
   `timeouts.activity` and the end of `timeouts.shutdown`, which shut the
   socket down under the task that waits on it, and a Unix socket's, whose
   protocol has no reset.
+- **What a handler took over the server still ends.** The handler's own times
+  end with it: TLS's close_notify, and what it left unflushed, go within the
+  linger's time, whatever its client takes.
 - **A connection ends with a FIN, then a short read** (RFC 9112 §9.6). The
   server shuts its sending side and reads and drops what the client still
   sends until the client ends its side or `timeouts.linger` runs out: closed

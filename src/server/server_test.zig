@@ -4734,6 +4734,52 @@ test "a body cut short to an HTTP/1.0 client over TLS ends without a close_notif
     }.inSim, .{});
 }
 
+/// Takes the connection over, fills all but the last of the 256 KiB a
+/// simulated socket holds, and leaves more than that unflushed.
+fn filling(io: Io, _: *Request, response: *Response) anyerror!void {
+    response.status = .switching_protocols;
+    try response.header("Connection", "Upgrade");
+    try response.header("Upgrade", "flood");
+    const taken = try response.hijack(io);
+    try taken.writer.splatByteAll('x', 248 << 10);
+    try taken.flush();
+    try taken.writer.splatByteAll('y', 14 << 10);
+}
+
+test "a connection taken over over TLS closes within the linger's time, whatever its client reads" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            const t = try ServerTls.make(gpa);
+            defer t.destroy(gpa);
+            for ([_]?Io.Duration{ .fromSeconds(1), null }) |linger| {
+                const running = try Running.start(gpa, .{ .http2 = false, .timeouts = .{ .linger = linger }, .tls = .{ .credentials = .{ .fixed = &t.credentials } } }, .of(filling));
+                defer running.stop();
+                const stream = try dialRaw(running);
+                defer stream.close(io);
+                var buffers: [4][tls.record_buffer_len]u8 = undefined;
+                var in = stream.reader(io, &buffers[0]);
+                var out = stream.writer(io, &buffers[1]);
+                var session: cloak.tls.Session = undefined;
+                try session.open(gpa, io, .fromStream(&in), .fromStream(&out), &buffers[2], &buffers[3], .{
+                    .identity = tls.reference("127.0.0.1"),
+                    .trust = .{ .snapshot = t.servers },
+                });
+                defer session.deinit();
+                try session.writer().writeAll("GET / HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: flood\r\n\r\n");
+                try session.writer().flush();
+                try out.interface.flush();
+                // Nothing of the answer is read.
+                try io.sleep(.fromSeconds(3), .awake);
+                const stats = running.server.stats(io);
+                try expect.equal(@as(u64, 1), stats.accepted);
+                try expect.equal(@as(u32, 0), stats.open);
+            }
+        }
+    }.inSim, .{});
+}
+
 test "a client resumes its sessions from the server's tickets, unless either end is without them" {
     try test_io.simulated(struct {
         fn inSim() !void {

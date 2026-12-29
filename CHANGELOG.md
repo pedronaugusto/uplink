@@ -122,6 +122,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - After what a WebSocket peer sent was refused (`ws.Conn.failure`), `ws.Conn.next` and `ws.Conn.readMessage` return `error.ProtocolError` every time, and read nothing that follows.
 - An error of the one connection being accepted, such as a network error Linux passes on or a firewall's refusal, no longer ends `server.Server.serve` with `AcceptFailed`: the server goes on accepting, after a wait where the error may come again at once.
 - `server.Files` and `server.Content` answer a range under an `If-Range` with a date once the second it names is over, and with the whole content before: within it the content may change under the same date.
+- A connection taken over by `server.Response.hijack` over TLS is closed within `Server.Options.Timeouts.linger` (0.1 seconds where that is null) once its handler returns, though its client reads nothing.
 
 ## [0.15.1] - 2026-12-28
 

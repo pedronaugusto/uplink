@@ -428,13 +428,22 @@ pub fn noteTimeout(c: *Socket, phase: Context.Timeout) void {
     if (c.context.options.observer) |o| o.emit(.{ .timed_out = .{ .phase = phase } });
 }
 
+/// How long the close_notify of a connection a handler took over may take
+/// where nothing is waited for at the end (`Timeouts.linger`).
+const last_word = aegis.units.Duration(.millisecond, u32).literal("100ms").toIoDuration();
+
 /// Close the connection: TLS's close_notify first unless an operation
 /// failed, then the socket, with a reset where `resetOnClose` asked for
-/// one, and every buffer back to the pool.
+/// one, and every buffer back to the pool. The close_notify goes within the
+/// time of the wait at hand, or of the linger on a connection a handler took
+/// over, which has none.
 pub fn close(c: *Socket) void {
     const io = c.io;
     const pool = &c.context.buffers;
     if (c.secure) {
+        // The handler that took the connection over has returned, and the times
+        // it gave its writes with it.
+        if (c.hijacked) c.write_patience = .{ .until = span.after(Io.Clock.awake.now(io), c.context.options.timeouts.linger orelse last_word) };
         if (c.failed() == .none and !c.timed.fired()) {
             // The close_notify is a courtesy: one that cannot be sent marks the
             // socket broken, which closes without lingering for the peer.
