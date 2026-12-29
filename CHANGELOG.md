@@ -25,6 +25,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `wire.cache.Times` has `age`, and `wire.cache.currentAge` reckons by it, not by an `Age` among the headers. Migration: write `.age = wire.cache.age(&headers)`, of the headers as they arrived.
 - `Cache.Disk` (`client.Cache.Disk`) has the private field `names`, and its `update` keeps the `Vary` values a variant was stored with, whatever `Cache.Meta.vary` says, as `Cache.Memory` does. Migration: none for a store made with `Cache.Disk.open`; to store a response under other `Vary` values, write it with `begin`.
 - `server.Response.hijack` returns `server.Response.HijackError`, which has `BodyUnread` beside what `server.Response.Error` has. The private fields `server.Response.request` and `server.Response.stood_for` are new. Migration: a `switch` that names each error of `hijack` needs a case for `BodyUnread`.
+- The private field `ws.Conn.Reading.ended` is `ws.Conn.Reading.decoded`, where a compressed message's decoder stopped. Migration: none, for no program had to read it.
 
 ### Added
 
@@ -110,6 +111,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `server.Request.trailers` gives an HTTP/2 request's trailer once the body is read to its end, as it does an HTTP/1.1 one's, however early it came.
 - A 304 of `server.Files` or `server.Content` has the `ETag` and `Vary` of the 200 it stands for where that is compressed.
 - `server.Files` and `server.Content` answer a `HEAD` with a `Range` as one without: a 200 with the whole length. Ranges are a `GET`'s alone (RFC 9110 §14.2).
+- A compressed WebSocket message whose data ends inside a DEFLATE block is refused with 1007.
 
 ## [0.15.1] - 2026-12-28
 

@@ -181,9 +181,9 @@ pub const Reading = struct {
     /// How much of the sync-flush tail a compressed message's end feeds
     /// the decoder has gone through it.
     tail_fed: u8 = 0,
-    /// A compressed message's data so far ends with a final block, so the
-    /// decoder has no block open for the tail to end.
-    ended: bool = false,
+    /// Where the decoder of a compressed message stopped last: `done` after a
+    /// final block, which leaves none open for the tail to end.
+    decoded: warp.Inflate.Status = .need_input,
     /// Payload bytes at the front of the stream's buffer already unmasked.
     clear: usize = 0,
     /// Why a read of the message failed; every later one fails with it.
@@ -274,7 +274,7 @@ pub fn next(c: *Conn, io: Io, buffer: []u8) ReadError!?*Message {
                 c.reading.total = 0;
                 c.reading.utf8 = .{};
                 c.reading.tail_fed = 0;
-                c.reading.ended = false;
+                c.reading.decoded = .need_input;
                 c.reading.clear = 0;
                 c.reading.failed = null;
                 // Set before anything here can fail: a message left open is
@@ -573,10 +573,14 @@ fn streamPayload(c: *Conn, w: *Io.Writer, limit: Io.Limit) StreamError!usize {
     while (true) {
         if (rd.remaining == 0) {
             if (rd.header.fin) {
-                if (rd.compressed and !rd.ended and rd.tail_fed < 4) {
-                    const n = try c.inflateInto(w, limit, sync_tail[rd.tail_fed..], .tail);
-                    if (n != 0) return n;
-                    continue;
+                if (rd.compressed and rd.decoded != .done) {
+                    if (rd.tail_fed < sync_tail.len or rd.decoded == .output_full) {
+                        const n = try c.inflateInto(w, limit, sync_tail[rd.tail_fed..], .tail);
+                        if (n != 0) return n;
+                        continue;
+                    }
+                    // The tail ends a whole message's last block, and nothing else.
+                    if (rd.decoded != .block_end) return c.fail(io, ws.Close.invalid_payload);
                 }
                 if (rd.kind == .text and !rd.utf8.feed(&.{}, true)) return c.fail(io, ws.Close.invalid_payload);
                 rd.open = false;
@@ -664,8 +668,12 @@ fn inflateInto(c: *Conn, w: *Io.Writer, limit: Io.Limit, input: []const u8, what
     }
     // A final block ends a DEFLATE stream, and not the message or its
     // history: what follows it is read as the next stream (RFC 7692 §7.2.1).
-    rd.ended = step.status == .done;
-    if (rd.ended) rd.inflate.?.state.reset(.history);
+    rd.decoded = step.status;
+    if (step.status == .done) {
+        // One that ends inside the tail was cut before its end.
+        if (rd.tail_fed != 0) return c.fail(io, ws.Close.invalid_payload);
+        rd.inflate.?.state.reset(.history);
+    }
     if (step.out_len != 0) {
         try c.deliver(io, dest[0..step.out_len]);
         w.advance(step.out_len);

@@ -983,6 +983,29 @@ test "after a send canceled partway nothing goes, where it would be read as the 
     }.inSim, .{});
 }
 
+test "a compressed message that ends inside a block is refused with 1007" {
+    const io = test_io.io();
+    // A stored block of 100 bytes with two of them; a final block and one
+    // that is not, both without their end; and no block at all.
+    for ([_][]const u8{ "\x00\x64\x00\x9b\xff\x68\x69", "\xf3\x48\xcd\xc9\xc9", "\xf2\x48\xcd\xc9\xc9", "" }) |payload| {
+        var buf: [16]u8 = undefined;
+        buf[0] = 0xc2;
+        buf[1] = @intCast(payload.len);
+        @memcpy(buf[2..][0..payload.len], payload);
+        for ([_]usize{ 1, 64 }) |room| {
+            errdefer std.debug.print("{x}, {d} at a time\n", .{ payload, room });
+            var frames: Frames = .{ .reader = undefined };
+            const conn = frames.open(buf[0 .. 2 + payload.len]);
+            defer conn.deinit();
+            conn.deflate = .{};
+            var message_buf: [64]u8 = undefined;
+            const m = (try conn.next(io, message_buf[0..room])).?;
+            try expect.failure(error.ReadFailed, m.reader().discardRemaining());
+            try expect.equal(@as(?u16, wire.ws.Close.invalid_payload), conn.failure);
+        }
+    }
+}
+
 /// A client's transport over frames a server already wrote.
 const Frames = struct {
     reader: Io.Reader,
