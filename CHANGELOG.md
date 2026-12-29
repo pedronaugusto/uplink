@@ -106,7 +106,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A field that a response's `Connection` names is not stored, nor taken from a 304.
 - A 304 brings a stored response up to date only where it is about it. One that names another `ETag`, or whose fields make a head past the client's limits, has the request sent once more without a condition, which is no retry. One that says `no-store`, or whose `Vary` names a field the response was not kept by, is the last answer served from what is stored for the URL.
 - A cancel that a cache's store meets is the request's: `send` returns `Canceled`, and where the store is called with nothing to fail, as in `Response.deinit`, the task's next cancelation point returns it.
-- `Cache.Disk` changes its index and its files together: a variant stored while its URL is being removed or evicted keeps its file, one that could not be put in place is not counted, and a 304's head is written only for the variant it is about.
+- `Cache.Disk` changes its index and its files together: a variant stored while its URL is being removed or evicted keeps its file, and a 304's head is written only for the variant it is about.
 - `Cache.Disk` tries every file of a URL it removes, and reports the first that would not go. A cancel met meanwhile is told to the task once the removal is done.
 - An unsafe method's success removes what is stored for the `Location` and `Content-Location` it names, however long they are.
 - A Digest answer, to a server or a proxy, is made over the request target that is sent, however long it is.

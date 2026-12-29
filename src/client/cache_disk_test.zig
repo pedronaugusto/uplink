@@ -49,6 +49,13 @@ fn files(io: Io, dir: Io.Dir) !usize {
     return n;
 }
 
+/// How many keys the store's index has.
+fn indexed(disk: *Cache.Disk, io: Io) usize {
+    var held = disk.state.acquireUncancelable(io);
+    defer held.deinit(io);
+    return held.value().keys.count();
+}
+
 /// The tests' `Io` over a file system whose directories do not say what each
 /// name is.
 const Unsaid = struct {
@@ -413,7 +420,7 @@ test "a removal is carried through a cancel, which the task is told after" {
     try expect.equal(@as(u64, 0), disk.bytes(io).raw());
 }
 
-test "a write that cannot be put in place leaves the variant before it, and is not counted" {
+test "a write that cannot be put in place leaves the variant before it, and nothing in the index" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const seam = try Seam.create(testing.allocator, testing.io, .{ .plan = &.{
@@ -430,6 +437,7 @@ test "a write that cannot be put in place leaves the variant before it, and is n
     try expect.failure(error.StoreFailed, put(store, io, "k", "", "longer"));
     try expect.failure(error.StoreFailed, put(store, io, "other", "", "new"));
     try testing.expect(taken.eql(disk.bytes(io)));
+    try expect.equal(@as(usize, 1), indexed(&disk, io));
     try expect.equal(@as(usize, 1), try files(io, tmp.dir));
     var out: [Cache.max_variants]Cache.Entry = undefined;
     try expect.equal(@as(usize, 0), try store.lookup(io, "other", &out));
