@@ -8,6 +8,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Breaking
 
+- What uplink takes and gives of its dependencies' types are those of aegis 0.7, reactor 0.13, cloak 0.27 and airlock 0.11: `Cache.Options.max_entry`, `net.dial.Options.socket`, `tls.ClientOptions.trust` and `Cache.Disk.Options.level` are one of each. Migration: a program that names one of the four in its own manifest pins that version beside this one. cloak 0.27 holds the PEM text it reads to RFC 7468's form: write a file it refuses anew with `openssl x509` or `openssl pkey`.
 - `tls.ServerOptions.credentials` is a union (`tls.ServerOptions.Credentials`), as a server's certificates may now change while it runs. Migration: write `.credentials = .{ .fixed = list }` for `.credentials = list`.
 - `Request.Body` (`client.Request.Body`) has `source`. Migration: a `switch` that names each kind of body needs a case for it.
 - `ReverseProxy.InitError` has `ClientAddsFields`: a client with `Options.headers` or `Options.auth` is refused, as one with a `User-Agent` is. Migration: a `switch` that names each error of `ReverseProxy.init` needs a case for it.
@@ -64,7 +65,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A date in a field is read as RFC 9110 has it: a year of two digits is the one at most fifty years ahead with those digits, where 70 to 99 were always the 1900s, the names and `GMT` are read in any case, and `UTC` for `GMT` is no date.
 - A server's response has no `Date` or `Last-Modified` for a time past the year 9999, which such a date cannot name. It named the last second of 9999.
 - `uplink.wire` stands on almanac beside `std` and aegis.
-- Pins reactor 0.12.0.
+- Pins aegis 0.7.0, almanac 0.3.0, reactor 0.13.0, cloak 0.27.0, xenoglyph 0.8.0 and airlock 0.11.0.
 - `Cache.Disk` writes version 2 of its file format. A variant in another version is not stored: its file goes when its URL is next asked for, or as the least recently used.
 - `wire.cache.storable` says no to a 401 and a 407, whatever lifetime they have: a cache does not store them.
 - `Cache.Disk.open` removes the least recently written variants past `max_bytes`: the store is within its bound from the start.
