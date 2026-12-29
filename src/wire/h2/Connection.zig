@@ -701,7 +701,9 @@ fn localSettings(c: *const Connection) h2.Settings {
 pub fn giveBack(c: *Connection, w: *Io.Writer, id: u31, n: usize) Error!void {
     const s = c.stream(id) orelse return;
     s.recv_unacked += n;
-    if (!receives(s.state)) return;
+    // An increment of 0 is a protocol error (RFC 9113 §6.9), and what half a
+    // window of 0 or 1 comes to.
+    if (s.recv_unacked == 0 or !receives(s.state)) return;
     if (s.recv_unacked >= c.localSettings().initial_window_size / 2) {
         windowUpdate(w, s.id, @intCast(s.recv_unacked)) catch return error.WriteFailed;
         s.recv_window += @intCast(s.recv_unacked);
@@ -1049,6 +1051,29 @@ test "data that waits to be read takes from its stream's window, and nothing fro
     try p.server.giveBack(&p.out, id, data_bytes.len);
     try expect.equal(total, p.server.recv_window + @as(i64, @intCast(p.server.recv_unacked)));
     try expect.equal(@as(u64, data_bytes.len), p.server.stream(id).?.recv_unacked);
+}
+
+test "nothing read gives nothing back, however small the window" {
+    for ([_]u31{ 0, 1 }) |window| {
+        var cm: TestMemory = .{};
+        var sm: TestMemory = .{};
+        var client: Connection = .init(.client, .{}, .{}, cm.memory());
+        var server: Connection = .init(.server, .{ .initial_window_size = window }, .{}, sm.memory());
+        var out_buf: [256]u8 = undefined;
+        var out: Io.Writer = .fixed(&out_buf);
+        var sent_buf: [256]u8 = undefined;
+        var sent: Io.Writer = .fixed(&sent_buf);
+        var scratch: [128]u8 = undefined;
+        var events: [2]?Event = undefined;
+        const id = try client.open();
+        try client.writeHeaders(&sent, id, &.{.{ .name = ":method", .value = "POST" }}, false, &scratch);
+        _ = try feed(&server, &out, sent.buffered(), &events);
+        const said = out.end;
+        try server.giveBack(&out, id, 0);
+        try expect.equal(said, out.end);
+        try server.giveBack(&out, id, 1);
+        try testing.expect(out.end > said);
+    }
 }
 
 test "resets drawn by the peer's errors count against its limit, on streams open or not" {
