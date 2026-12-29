@@ -128,6 +128,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A connection taken over by `server.Response.hijack` over TLS is closed within `Server.Options.Timeouts.linger` (0.1 seconds where that is null) once its handler returns, though its client reads nothing.
 - `client.Request.timeout` ends every write of a request over HTTP/2 that its server does not take: the head, the body, the trailer, and the preface of a connection made for it. `client.Upgraded.boundWrites` does on a stream of an HTTP/2 connection too, and one that closes takes no longer than 0.1 seconds to say so.
 - A preface that a new HTTP/2 connection cannot send fails the request with the error that ended it: `TimedOut`, `Canceled`, `TlsFailed` or `ClientCertificateRejected`, not `ConnectionFailed` for each.
+- `ReverseProxy` asks its upstream for `identity` where the fields a `ReverseProxy.Rewrite` leaves name no `Accept-Encoding`, so the answer passes through as it came. The rewrite does not see that field, and one it sets itself stands.
 - `server.Timeouts.request` ends an HTTP/2 answer that its client does not take where the `Io` has no task to spare, and the connection with it.
 
 ## [0.15.1] - 2026-12-28

@@ -1029,6 +1029,55 @@ test "a rewrite decides where a request goes and what it carries" {
     }.inSim, .{});
 }
 
+/// Sends no field of the request on, but an `Accept-Encoding` of its own.
+const Bare = struct {
+    rewrite: ReverseProxy.Rewrite = .{ .rewriteFn = rewriteFn },
+    codings: ?[]const u8,
+
+    fn rewriteFn(r: *const ReverseProxy.Rewrite, _: Io, _: *const Request, out: *ReverseProxy.Outbound) anyerror!void {
+        const b: *const Bare = @alignCast(@fieldParentPtr("rewrite", r));
+        out.headers = .empty;
+        if (b.codings) |codings| try out.headers.append(out.arena, .{ .name = "accept-encoding", .value = codings });
+    }
+};
+
+/// "hello" under gzip.
+const hello_gzip = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\xcb\x48\xcd\xc9\xc9\x07\x00\x86\xa6\x10\x36\x05\x00\x00\x00";
+
+/// Answers "hello", under gzip with its length where that is offered, and says
+/// what was.
+fn helloCoded(io: Io, request: *Request, response: *Response) anyerror!void {
+    const asked = request.headers.get("accept-encoding") orelse "";
+    try response.header("X-Asked", asked);
+    if (std.mem.find(u8, asked, "gzip") == null) return response.send(io, "hello");
+    try response.header("Content-Encoding", "gzip");
+    try response.send(io, hello_gzip);
+}
+
+test "an answer comes back as the upstream sent it though a rewrite leaves no Accept-Encoding, and a rewrite's own stands" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            for ([_]?[]const u8{ null, "gzip" }, [_][]const u8{ "identity", "gzip" }, [_][]const u8{ "hello", hello_gzip }) |codings, asked, body| {
+                var bare: Bare = .{ .codings = codings };
+                var f: Fixture = undefined;
+                try f.start(.of(helloCoded), "", .{ .upstream = undefined, .rewrite = &bare.rewrite });
+                defer f.stop();
+                var client: Client = .init(gpa, .{ .decompress = false });
+                defer client.deinit(io);
+                var url_buf: [64]u8 = undefined;
+                var response = try client.send(io, .{ .url = f.front.url(&url_buf, "/") });
+                defer response.deinit(io);
+                try testing.expectEqualStrings(asked, response.headers.get("x-asked").?);
+                const back = try response.collect(gpa, io, .limited(1 << 10));
+                defer gpa.free(back);
+                try expect.equalSlices(u8, body, back);
+            }
+        }
+    }.inSim, .{});
+}
+
 /// A proxy whose rewrite fails as it is told, and what `forward` made of it.
 const Failing = struct {
     rewrite: ReverseProxy.Rewrite = .{ .rewriteFn = rewriteFn },

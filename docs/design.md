@@ -773,8 +773,8 @@ the lock, and say so where they are declared.
   declared when the upstream gave one and announced no trailer. Neither
   side decodes: a request names its own `Accept-Encoding`, so the client
   undoes no coding it did not offer (Go's rule), and a request that came
-  without one is sent with `identity`, which is what it can read. A body
-  streams; nothing is gathered whole.
+  without one is sent with `identity`, which is what it can read, whatever a
+  rewrite did to the other fields. A body streams; nothing is gathered whole.
 - **The upstream's answer, unchanged.** No redirect is followed and no
   status tried again (`redirects = .none`, `retries = .{ .max_attempts = 1 }`):
   the client behind the proxy decides. A request a stale kept connection

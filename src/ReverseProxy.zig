@@ -88,7 +88,9 @@ pub const Outbound = struct {
     url: []const u8,
     /// What it carries: the request's fields, those of its connection left
     /// out, then who asked. The fields of a switch of protocols are added
-    /// after the rewrite, in the version the upstream speaks.
+    /// after the rewrite, in the version the upstream speaks, and with no
+    /// `Accept-Encoding` among them `identity` is: the answer passes through as
+    /// it came.
     headers: std.ArrayList(std.http.Header),
     /// Where a rewrite makes what it sets: freed when the request is done.
     arena: Allocator,
@@ -289,6 +291,11 @@ const Exchange = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.RewriteFailed,
         };
+        // The client's own codings would be decoded for a requester that
+        // asked for none: it is sent what it can read.
+        for (out.headers.items) |f| {
+            if (std.ascii.eqlIgnoreCase(f.name, "accept-encoding")) break;
+        } else try out.headers.append(x.arena, .{ .name = "Accept-Encoding", .value = "identity" });
         var upstream = x.send(io, &out) catch |err| return x.failedUpstream(io, err);
         defer upstream.deinit(io);
         if (x.trailers_lost) return error.OutOfMemory;
@@ -414,8 +421,8 @@ const Exchange = struct {
     fn outboundFields(x: *Exchange, out: *std.ArrayList(std.http.Header)) error{OutOfMemory}!void {
         const h = &x.request.headers;
         const trusted = x.proxy.options.trusted.contains(x.request.remote);
+        // Who asked, and the coding `run` may add.
         try out.ensureTotalCapacity(x.arena, h.count() + 5);
-        var offers_codings = false;
         for (h.fields) |f| {
             if (std.ascii.eqlIgnoreCase(f.name, "te")) {
                 // `trailers` is the one element that reaches past a hop: it
@@ -428,12 +435,8 @@ const Exchange = struct {
                 std.ascii.eqlIgnoreCase(f.name, "expect")) continue;
             if (!trusted and saysWhoAsked(f.name)) continue;
             if (x.asked) |asked| if ((asked.key != null or asked.form == .connect) and std.ascii.eqlIgnoreCase(f.name, "sec-websocket-key")) continue;
-            if (std.ascii.eqlIgnoreCase(f.name, "accept-encoding")) offers_codings = true;
             out.appendAssumeCapacity(.{ .name = f.name, .value = f.value });
         }
-        // The client's own codings would be decoded for a requester that
-        // asked for none: it is sent what it can read.
-        if (!offers_codings) out.appendAssumeCapacity(.{ .name = "Accept-Encoding", .value = "identity" });
         const how = x.proxy.options.forwarded;
         if (how == .both or how == .standard) out.appendAssumeCapacity(.{ .name = "Forwarded", .value = try forwardedElement(x.arena, x.request) });
         if (how == .both or how == .x_forwarded) {
