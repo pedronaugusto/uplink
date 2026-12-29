@@ -7,6 +7,7 @@ const testing = std.testing;
 const expect = @import("shakedown").expect;
 const test_io = @import("../testing/io.zig");
 const Client = @import("Client.zig");
+const Credentials = @import("Credentials.zig");
 const Response = @import("Response.zig");
 const Server = @import("../testing/Server.zig");
 const H2Server = @import("../testing/H2Server.zig");
@@ -843,6 +844,59 @@ test "a request through an HTTP proxy is sent whole, and the proxy's Digest chal
             var want_buf: [256]u8 = undefined;
             const want = try std.mem.print(&want_buf, "GET http://127.0.0.1:{d}/repo.git/info/refs HTTP/1.1 [none]\nGET http://127.0.0.1:{d}/repo.git/info/refs HTTP/1.1 [Digest]\n", .{ server.port, server.port });
             try testing.expectEqualStrings(want, log);
+        }
+    }.inSim, .{});
+}
+
+/// Asks for a Digest answer, and takes one made over the target it was sent.
+fn digestTarget(_: ?*anyopaque, request: Server.Request) Server.Answer {
+    const given = Server.headerValue(request.head, "authorization") orelse
+        return .{ .bytes = "HTTP/1.1 401 No\r\nWWW-Authenticate: Digest realm=\"r\", qop=\"auth\", nonce=\"n\"\r\nContent-Length: 0\r\n\r\n" };
+    var words = std.mem.splitScalar(u8, request.head, ' ');
+    _ = words.first();
+    const target = words.next() orelse "";
+    const name = "uri=\"";
+    const at = std.mem.find(u8, given, name) orelse return .{ .bytes = "HTTP/1.1 400 No\r\nContent-Length: 0\r\n\r\n" };
+    if (!std.mem.startsWith(u8, given[at + name.len ..], target)) return .{ .bytes = "HTTP/1.1 400 No\r\nContent-Length: 0\r\n\r\n" };
+    return .{ .bytes = ok_answer };
+}
+
+fn fillMufasa(_: Io, _: *Credentials, _: Credentials.Query) Credentials.FillError!?Credentials.Secret {
+    return .{ .password = .{ .user = "Mufasa", .password = "Circle of Life" } };
+}
+
+test "a Digest answer, a server's or a proxy's, is made over the target sent, however long it is" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            // Each byte past ASCII is three as it is sent: 3 KiB.
+            var path: [1 + 2 * 512]u8 = undefined;
+            path[0] = '/';
+            for (0..512) |i| path[1 + 2 * i ..][0..2].* = "\u{e9}".*;
+            var url_buf: [64 + path.len]u8 = undefined;
+
+            const server = try Server.start(gpa, io, .{ .answer = digestTarget });
+            defer server.stop();
+            var filling: Credentials = .{ .fillFn = fillMufasa };
+            var direct: Client = .init(gpa, .{ .credentials = &filling });
+            defer direct.deinit(io);
+            const from_server = try get(&direct, io, server.url(&url_buf, &path));
+            defer gpa.free(from_server);
+            try testing.expectEqualStrings("ok", from_server);
+
+            const plain = try Server.start(gpa, io, Server.fixed(ok_answer));
+            defer plain.stop();
+            const proxy = try TestProxy.start(gpa, io, .{ .credential = "user:secret", .scheme = .digest });
+            defer proxy.stop();
+            var arena: std.heap.ArenaAllocator = .init(gpa);
+            defer arena.deinit();
+            var proxy_url: [64]u8 = undefined;
+            var proxied: Client = .init(gpa, .{ .proxy = .{ .fixed = try Proxy.parse(arena.allocator(), try std.mem.print(&proxy_url, "http://user:secret@127.0.0.1:{d}", .{proxy.port}), .lowercase) } });
+            defer proxied.deinit(io);
+            const through = try get(&proxied, io, plain.url(&url_buf, &path));
+            defer gpa.free(through);
+            try testing.expectEqualStrings("ok", through);
         }
     }.inSim, .{});
 }

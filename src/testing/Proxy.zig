@@ -124,7 +124,7 @@ fn handleHttp(p: *Proxy, r: *Io.Reader, w: *Io.Writer, client: Io.net.Stream) !v
         const line = head[0 .. std.mem.find(u8, head, "\r\n") orelse head.len];
         const answered = Server.headerValue(head, "proxy-authorization");
         p.note("{s} [{s}]", .{ line, if (answered) |a| a[0..@min(a.len, 6)] else "none" });
-        if (!p.authorized(answered)) {
+        if (!p.authorized(line, answered)) {
             sync.bump(&p.challenges);
             r.toss(head_len);
             try p.challenge(w);
@@ -153,7 +153,17 @@ fn handleHttp(p: *Proxy, r: *Io.Reader, w: *Io.Writer, client: Io.net.Stream) !v
     }
 }
 
-fn authorized(p: *Proxy, answered: ?[]const u8) bool {
+/// The path and query a request line sends an HTTP proxy, or a `CONNECT`'s
+/// authority: what a Digest answer names as its `uri`.
+fn targetOf(line: []const u8) []const u8 {
+    var words = std.mem.splitScalar(u8, line, ' ');
+    _ = words.first();
+    const target = words.next() orelse return "";
+    const authority = (std.mem.find(u8, target, "://") orelse return target) + 3;
+    return target[std.mem.findScalarPos(u8, target, authority, '/') orelse target.len ..];
+}
+
+fn authorized(p: *Proxy, line: []const u8, answered: ?[]const u8) bool {
     const want = p.options.credential orelse return true;
     if (p.options.challenge != null) return false;
     const answer = answered orelse return false;
@@ -163,9 +173,15 @@ fn authorized(p: *Proxy, answered: ?[]const u8) bool {
             const encoded = std.base64.standard.Encoder.encode(&expect_buf, want);
             return std.mem.startsWith(u8, answer, "Basic ") and std.mem.eql(u8, answer["Basic ".len..], encoded);
         },
-        // The test checks the Digest answer's shape; RFC 7616's arithmetic
-        // is proved against its own examples in `wire.auth`.
-        .digest => return std.mem.startsWith(u8, answer, "Digest ") and std.mem.find(u8, answer, "nonce=\"proxy-nonce\"") != null,
+        // The test checks the Digest answer's shape and the target it is
+        // made over; RFC 7616's arithmetic is proved against its own
+        // examples in `wire.auth`.
+        .digest => {
+            const name = "uri=\"";
+            const at = (std.mem.find(u8, answer, name) orelse return false) + name.len;
+            const uri = answer[at .. std.mem.findScalarPos(u8, answer, at, '"') orelse return false];
+            return std.mem.startsWith(u8, answer, "Digest ") and std.mem.eql(u8, uri, targetOf(line)) and std.mem.find(u8, answer, "nonce=\"proxy-nonce\"") != null;
+        },
     }
 }
 

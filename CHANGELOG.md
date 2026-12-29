@@ -99,6 +99,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Cache.Disk` changes its index and its files together: a variant stored while its URL is being removed or evicted keeps its file, one that could not be put in place is not counted, and a 304's head is written only for the variant it is about.
 - `Cache.Disk` tries every file of a URL it removes, and reports the first that would not go. A cancel met meanwhile is told to the task once the removal is done.
 - An unsafe method's success removes what is stored for the `Location` and `Content-Location` it names, however long they are.
+- A Digest answer, to a server or a proxy, is made over the request target that is sent, however long it is.
 
 ## [0.15.1] - 2026-12-28
 

@@ -106,6 +106,11 @@ through: ?Context.Route = null,
 stays: bool = false,
 /// When the current attempt's request was written, for the observer.
 sent_at: ?Io.Timestamp = null,
+/// The current attempt's request target as it is sent, for a Digest answer,
+/// which is made over it: in `url_text`, or in `target_buffer` where it is
+/// written otherwise than the URL has it.
+target: []const u8 = "/",
+target_buffer: BufferPool.Buffer = &.{},
 /// The prepare hook's view of the current attempt; its added fields are
 /// written from here.
 prepared: Prepare.Attempt = undefined,
@@ -249,6 +254,7 @@ pub fn deinit(run: *Run, io: Io) void {
     run.releaseEntry(io);
     if (run.headers_buffer.len != 0) run.shared.context.buffers.release(io, run.headers_buffer);
     if (run.url_buffer.len != 0) run.shared.context.buffers.release(io, run.url_buffer);
+    if (run.target_buffer.len != 0) run.shared.context.buffers.release(io, run.target_buffer);
     run.shared.context.gpa.free(run.kept_headers);
     run.dropCookie();
     run.* = undefined;
@@ -951,10 +957,12 @@ fn receiveResponse(run: *const Run, io: Io, ctx: *Context, pool: *Pool, conn: *C
     }
 }
 
-/// Run the prepare hook for the attempt about to be written.
+/// Take down the target of the attempt about to be written, and run the
+/// prepare hook for it.
 pub fn prepareAttempt(run: *Run, io: Io) Error!void {
     run.attempts +|= 1;
     run.has_prepared = false;
+    try run.takeTarget(io);
     const hook = run.shared.options.prepare orelse return;
     run.prepared = .{
         .method = run.method,
@@ -971,6 +979,19 @@ pub fn prepareAttempt(run: *Run, io: Io) Error!void {
         error.Canceled => error.Canceled,
     };
     run.has_prepared = true;
+}
+
+/// The target of the current URL as the request line has it, into `target`.
+fn takeTarget(run: *Run, io: Io) std.mem.Allocator.Error!void {
+    const buffers = &run.shared.context.buffers;
+    if (run.target_buffer.len != 0) buffers.release(io, run.target_buffer);
+    run.target_buffer = &.{};
+    // Without room, only a target that is sent as the URL has it.
+    run.target = run.url.originTarget(&.{}) catch written: {
+        // Room for a `/` and every byte percent-encoded.
+        run.target_buffer = try buffers.atLeast(io, 3 * run.url.target.len + 1);
+        break :written run.url.originTarget(run.target_buffer) catch aegis.assert.never("the buffer has room for the target encoded");
+    };
 }
 
 /// A body read as it is sent: exactly as long as it says, or to its end, under
@@ -1041,10 +1062,8 @@ fn writeFields(run: *Run, io: Io, w: *Io.Writer, r: Context.Route, absolute_form
     const url = run.url;
     if (absolute_form) {
         // Answered for with the target as the request line has it.
-        var target_buf: [2048]u8 = undefined;
-        const path = url.originTarget(&target_buf) catch "/";
         const slot = r.proxy.?;
-        run.proxy_given = try slot.auth.writeField(io, w, slot.proxy.credential, run.method.name, path);
+        run.proxy_given = try slot.auth.writeField(io, w, slot.proxy.credential, run.method.name, run.target);
     }
     if (c.options.user_agent) |ua| if (!named(run.headers, "user-agent")) try h1.writeField(w, .{ .name = "User-Agent", .value = ua });
     if (run.decodes()) try w.writeAll("Accept-Encoding: " ++ accepted_codings ++ "\r\n");
@@ -1092,11 +1111,7 @@ fn writeAuthorization(run: *Run, io: Io, w: *Io.Writer) Io.Writer.Error!void {
         try w.writeAll("\r\n");
         return;
     };
-    // The target a Digest answer names: the path and query as the request
-    // line has them, `/` first.
-    var target_buf: [2048]u8 = undefined;
-    const target = run.url.originTarget(&target_buf) catch "/";
-    run.origin_entry = try run.shared.origin_auth.writeField(io, w, run.url, run.method.name, target);
+    run.origin_entry = try run.shared.origin_auth.writeField(io, w, run.url, run.method.name, run.target);
 }
 
 fn named(headers: []const std.http.Header, name: []const u8) bool {
