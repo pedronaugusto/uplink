@@ -215,13 +215,18 @@ const Known = struct {
     }
 
     /// Whether `If-Range` lets the ranges stand: the tag, which must be a
-    /// strong one, or the exact date.
+    /// strong one, or the exact date, once its second is over. Within it the
+    /// content may change again under the same date, so the date is no strong
+    /// validator yet (RFC 9110 §13.1.5, §8.8.2.2); after it, only the client
+    /// knows whether it had the content within that second, and is then not to
+    /// ask by the date.
     fn stands(k: Known, io: Io, condition: []const u8) bool {
         const v = std.mem.trim(u8, condition, " \t");
         if (std.mem.startsWith(u8, v, "\"")) return std.mem.eql(u8, v, k.etag orelse return false);
         const modified = k.modified orelse return false;
-        const date = clock.httpDate(v, clock.calendar(io)) orelse return false;
-        return date.eql(modified);
+        const now = clock.calendar(io);
+        const date = clock.httpDate(v, now) orelse return false;
+        return date.eql(modified) and modified.compare(now) == .lt;
     }
 };
 
@@ -328,7 +333,8 @@ fn partsEnd(w: *Io.Writer, boundary: []const u8) Io.Writer.Error!void {
 }
 
 const testing = std.testing;
-const expect = @import("shakedown").expect;
+const shakedown = @import("shakedown");
+const expect = shakedown.expect;
 
 fn headersOf(list: []const wire.fields.Field) wire.fields.Headers {
     return .init(list);
@@ -383,6 +389,18 @@ test "conditions are judged in RFC 9110's order, by tag before time, weak and st
         const h = headersOf(case[1]);
         try expect.equal(case[2], case[0].judge(testing.io, &h));
     }
+}
+
+test "If-Range lets a range stand by the exact date only once its second is over" {
+    const at: wire.Second = .fromRaw(784111777);
+    const known: Known = .{ .etag = null, .modified = at };
+    const start: Io.Timestamp = .fromNanoseconds(784111777 * 1_000_000_000);
+    var time: shakedown.Clock = .init(testing.io, .{ .real = start });
+    try testing.expect(!known.stands(time.io(), "Sun, 06 Nov 1994 08:49:37 GMT"));
+    time.stepReal(start.addDuration(.fromMilliseconds(999)));
+    try testing.expect(!known.stands(time.io(), "Sun, 06 Nov 1994 08:49:37 GMT"));
+    time.stepReal(start.addDuration(.fromSeconds(1)));
+    try testing.expect(known.stands(time.io(), "Sun, 06 Nov 1994 08:49:37 GMT"));
 }
 
 test "If-Range lets a range stand by a strong tag or the exact date, and by nothing else" {
