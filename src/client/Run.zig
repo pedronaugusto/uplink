@@ -120,6 +120,9 @@ jar_cookie: ?[]u8 = null,
 /// A stale stored variant the current attempt asks the origin about (its
 /// validators sent), held until the answer.
 revalidating: ?Revalidating = null,
+/// A 304 did not fit the variant asked about: the rest of the run asks no
+/// store, so that this happens once at most.
+anew: bool = false,
 
 /// Errors from a run.
 pub const Error = Shared.SendError;
@@ -276,7 +279,7 @@ pub fn complete(run: *Run, io: Io, first: ?Response) Error!Response {
                 return err;
             };
             try run.arrived(io, &r);
-            break :network try run.throughCache(io, r);
+            break :network try run.throughCache(io, r) orelse continue;
         };
         if (try run.decide(io, &response)) continue;
         return run.finish(response);
@@ -1683,6 +1686,7 @@ fn fromCache(run: *Run, io: Io) Error!?Response {
     if (!run.cacheable()) return null;
     run.endRevalidating(io);
     try run.takeCookie(io);
+    if (run.anew) return null;
     var scratch: Scratch = undefined;
     try scratch.init(io, &c.context.buffers, .record, c.context.gpa);
     defer scratch.deinit(io);
@@ -1719,7 +1723,9 @@ fn fromCache(run: *Run, io: Io) Error!?Response {
         .revalidate => {
             const etag = headers.get("etag");
             const modified = headers.get("last-modified");
-            if (asked.only_if_cached or (etag == null and modified == null)) {
+            // A question whose answer may not fit the variant has to be one
+            // that can be asked again without a condition.
+            if (asked.only_if_cached or (etag == null and modified == null) or !run.body.replayable()) {
                 stored.release(io);
                 cache.store.release(io, &entry);
                 if (asked.only_if_cached) return try run.synthesized(io, cache);
@@ -1814,14 +1820,125 @@ fn synthesized(run: *Run, io: Io, cache: *Cache) Error!Response {
     return response;
 }
 
+/// What a 304 does to the variant it was asked about (§4.3.4), whose head
+/// with the 304's fields in it is `fresh`.
+const Verdict = struct {
+    does: enum {
+        /// The variant is brought up to date.
+        update,
+        /// The variant stays as it was, to be asked about again.
+        leave,
+        /// What is stored for the URL goes; this request is still served.
+        remove,
+        /// The 304 is not about the variant, or has no head to serve it with:
+        /// what is stored for the URL goes, and the origin is asked again
+        /// without a condition.
+        anew,
+    },
+    fresh: ?Fresh = null,
+
+    /// The head as the store keeps it, and as it is served.
+    const Fresh = struct {
+        text: []u8,
+        stored: Stored,
+
+        fn release(f: *Fresh, io: Io, gpa: std.mem.Allocator) void {
+            f.stored.release(io);
+            gpa.free(f.text);
+            f.* = undefined;
+        }
+    };
+};
+
+/// What the 304 with the fields `answered`, come `now`, does to `v`.
+fn weigh(run: *const Run, io: Io, kind: rules.Kind, v: *const Revalidating, answered: *const fields.Headers, now: wire.Second) std.mem.Allocator.Error!Verdict {
+    if (v.etag) |asked_of| if (answered.get("etag")) |named_one| if (!sameTag(asked_of, named_one)) return .{ .does = .anew };
+    const gpa = run.shared.context.gpa;
+    const text = try mergeHead(gpa, &v.stored, answered, now);
+    errdefer gpa.free(text);
+    const stored = run.readStored(io, text) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // Past the client's limits with the 304's fields in it.
+        error.HttpProtocolError => {
+            gpa.free(text);
+            return .{ .does = .anew };
+        },
+    };
+    const fresh: Verdict.Fresh = .{ .text = text, .stored = stored };
+    const res = rules.readResponse(answered);
+    if (rules.neverStored(res, @backingInt(v.stored.parsed.status))) return .{ .does = .remove, .fresh = fresh };
+    // The values the variant has are not those a later request is told
+    // apart by.
+    var it = answered.iterator();
+    while (it.next()) |f| if (std.ascii.eqlIgnoreCase(f.name, "vary") and !Cache.varyCovers(v.entry.meta.vary, f.value)) return .{ .does = .remove, .fresh = fresh };
+    // What a shared cache may not store of a 200 it may not take from a 304
+    // either.
+    if (kind == .shared and res.private) return .{ .does = .leave, .fresh = fresh };
+    return .{ .does = .update, .fresh = fresh };
+}
+
+/// Whether two entity tags are the same by the weak comparison (RFC 9110
+/// §8.8.3.2).
+fn sameTag(a: []const u8, b: []const u8) bool {
+    return std.mem.eql(u8, std.mem.cutPrefix(u8, a, "W/") orelse a, std.mem.cutPrefix(u8, b, "W/") orelse b);
+}
+
+/// A 304 to an attempt that `revalidating` has a variant for. To a caller's
+/// own condition it is the caller's, and the variant's too when it names its
+/// `ETag`; else the variant is served with the 304's fields. Null when the
+/// origin is to be asked again (`anew`).
+fn notModified(run: *Run, io: Io, cache: *Cache, response: Response) Error!?Response {
+    const gpa = run.shared.context.gpa;
+    var r = response;
+    const v = &run.revalidating.?;
+    const callers = run.conditional();
+    if (callers and !answersFor(v, &r.headers)) {
+        run.endRevalidating(io);
+        run.cacheSaid(.miss);
+        return r;
+    }
+    const now = span.calendar(io);
+    var verdict = run.weigh(io, cache.options.kind, v, &r.headers, now) catch |err| {
+        // A 304 answers the client's question, not the caller's.
+        if (!callers) {
+            r.deinit(io);
+            return err;
+        }
+        run.cacheFailed(err);
+        return r;
+    };
+    const meta: Cache.Meta = .{ .requested = run.requested_at, .received = now, .age = rules.age(&r.headers), .vary = v.entry.meta.vary };
+    switch (verdict.does) {
+        .update => cache.store.update(io, &v.entry, meta, verdict.fresh.?.text) catch |err| run.cacheFailed(err),
+        .leave => {},
+        .remove, .anew => run.forget(io, cache, run.url),
+    }
+    if (callers) {
+        if (verdict.fresh) |*f| f.release(io, gpa);
+        run.endRevalidating(io);
+        run.cacheSaid(.miss);
+        return r;
+    }
+    r.deinit(io);
+    const fresh = verdict.fresh orelse {
+        run.endRevalidating(io);
+        run.anew = true;
+        return null;
+    };
+    gpa.free(fresh.text);
+    // `entry` still names the variant's old head; the fresh one is served.
+    const entry = v.entry;
+    v.stored.release(io);
+    run.revalidating = null;
+    return try run.serve(io, cache, entry, fresh.stored, ageOf(&fresh.stored.parsed.headers, meta, now), .revalidated);
+}
+
 /// A response from the network, through the cache: a 304 answering a
-/// revalidation becomes the stored variant with its head brought up to
-/// date (§4.3.4); one answering the caller's own condition is the caller's,
-/// and brings the variant up to date when it names its `ETag`; a 5xx
-/// answering one, the stale variant where `stale-if-error` allows (RFC
-/// 5861); and a response that may be stored goes into the store as it is
-/// read (§3).
-fn throughCache(run: *Run, io: Io, response: Response) Error!Response {
+/// revalidation goes to `notModified`, null when it has the origin asked
+/// again; a 5xx answering one becomes the stale variant where
+/// `stale-if-error` allows (RFC 5861); and a response that may be stored goes
+/// into the store as it is read (§3).
+fn throughCache(run: *Run, io: Io, response: Response) Error!?Response {
     const c = run.shared;
     const cache = c.options.cache orelse return response;
     var r = response;
@@ -1829,47 +1946,8 @@ fn throughCache(run: *Run, io: Io, response: Response) Error!Response {
     if (!run.cacheable()) return r;
     r.cache = .miss;
     if (run.revalidating) |*v| {
+        if (status == 304) return run.notModified(io, cache, r);
         const now = span.calendar(io);
-        if (status == 304 and run.conditional() and !answersFor(v, &r.headers)) {
-            run.endRevalidating(io);
-            run.cacheSaid(.miss);
-            return r;
-        }
-        if (status == 304) {
-            const merged = mergeHead(c.context.gpa, &v.stored, &r.headers, now) catch |err| {
-                // A 304 answers the client's question, not the caller's.
-                if (!run.conditional()) {
-                    r.deinit(io);
-                    return err;
-                }
-                run.cacheFailed(err);
-                return r;
-            };
-            defer c.context.gpa.free(merged);
-            const meta: Cache.Meta = .{ .requested = run.requested_at, .received = now, .age = rules.age(&r.headers), .vary = v.entry.meta.vary };
-            // What a shared cache may not store of a 200 it may not take
-            // from a 304 either: this request is given the fields, and the
-            // variant stays as it was, to be asked about again.
-            if (cache.options.kind == .private or !rules.readResponse(&r.headers).private)
-                cache.store.update(io, &v.entry, meta, merged) catch |err| run.cacheFailed(err);
-            if (run.conditional()) {
-                run.endRevalidating(io);
-                run.cacheSaid(.miss);
-                return r;
-            }
-            const entry = v.entry;
-            v.stored.release(io);
-            run.revalidating = null;
-            r.deinit(io);
-            // `entry` still names the variant's old head; the merged one
-            // is the head served.
-            const served = run.readStored(io, merged) catch |err| {
-                cache.store.release(io, &entry);
-                if (err == error.HttpProtocolError) run.cacheFailed(error.StoreFailed);
-                return err;
-            };
-            return try run.serve(io, cache, entry, served, ageOf(&served.parsed.headers, meta, now), .revalidated);
-        }
         if (status >= 500) {
             const headers = &v.stored.parsed.headers;
             const stored = rules.readResponse(headers);

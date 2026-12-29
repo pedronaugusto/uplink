@@ -264,11 +264,7 @@ pub fn storable(kind: Kind, method_is_get: bool, status: u16, request: *const fi
     const req = readRequest(request);
     const res = readResponse(response);
     if (req.no_store) return false;
-    // `must-understand` with a status this cache understands overrides the
-    // `no-store` that accompanies it for caches that do not (§5.2.2.3).
-    if (res.must_understand) {
-        if (!understood(status)) return false;
-    } else if (res.no_store) return false;
+    if (neverStored(res, status)) return false;
     if (!res.must_understand and !understood(status) and !res.public and res.max_age == null and res.s_maxage == null and response.get("expires") == null) return false;
     if (kind == .shared) {
         if (res.private) return false;
@@ -276,6 +272,14 @@ pub fn storable(kind: Kind, method_is_get: bool, status: u16, request: *const fi
     }
     return res.public or res.max_age != null or res.no_cache or response.get("expires") != null or
         (kind == .shared and res.s_maxage != null) or heuristicallyCacheable(status) or (kind == .private and res.private);
+}
+
+/// Whether its directives `res` keep a response of `status` out of every
+/// cache: `no-store`, which a `must-understand` with a status understood here
+/// overrides, being there for caches that do not know it (§5.2.2.3), or a
+/// `must-understand` with another.
+pub fn neverStored(res: Response, status: u16) bool {
+    return if (res.must_understand) !understood(status) else res.no_store;
 }
 
 /// How long a response stays fresh from its origin's view (§4.2.1), in
@@ -566,6 +570,14 @@ test "a stored response's use: fresh, stale under max-stale, revalidated under n
     try expect.equal(Use.revalidate, use(.shared, &proxy, 100, 150, .{ .max_stale = max_seconds }));
     const no_cache = headersOf(&.{.{ .name = "Cache-Control", .value = "no-cache, max-age=100" }});
     try expect.equal(Use.revalidate, use(.private, &no_cache, 100, 1, .{}));
+}
+
+test "no-store keeps a response out, but for must-understand with a status understood" {
+    try testing.expect(!neverStored(parse("max-age=1"), 200));
+    try testing.expect(neverStored(parse("no-store"), 200));
+    try testing.expect(!neverStored(parse("no-store, must-understand"), 200));
+    try testing.expect(neverStored(parse("no-store, must-understand"), 599));
+    try testing.expect(neverStored(parse("must-understand"), 599));
 }
 
 test "a stale response answers where neither side has the origin asked first" {

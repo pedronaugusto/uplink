@@ -514,30 +514,41 @@ the lock, and say so where they are declared.
   decoder for the network and the store), and is kept only when its body ended
   whole. A store that fails costs the cache, never the request
   (`cache_failed`). No ranges: a 206 is not stored, nor a 304, 412 or 416,
-  which answer the condition or range of one request. What `Vary` names, and
-  whether a shared cache may keep an answer to credentials, is judged by the
-  request as sent: the caller's fields, and the client's own (the origin's
+  which answer the condition or range of one request, nor a 401 or 407, which
+  ask for its credentials. Nor is a response the run sends another attempt in
+  place of: its write into the store is given up before that attempt looks
+  there. A followed redirect is stored as any response is. What `Vary` names,
+  and whether a shared cache may keep an answer to credentials, is judged by
+  the request as sent: the caller's fields, and the client's own (the origin's
   answer, the jar's cookies, a `Prepare` hook's). A store keeps a digest where
   the value is a credential.
-- **A store on disk is one file per variant** (`client/CacheDisk.zig`): named by
-  the key's hash and the `Vary` values' hash, a header with the format's
-  version, the times, the age it came with and the lengths, the key, the values, the head, the body as it came and a trailer
-  with the body's length. airlock writes it under a temp name and renames it
-  over the variant it replaces, the directory synced after (`Options.level`),
-  so a crash leaves the old variant or the whole new one. A 304 changes a
-  variant's head and times and nothing else, so they go in a small head file
-  beside it and its body is not written again. That file names its variant by a
-  digest and ends with one of its own bytes: a torn or stray one is passed over
-  and the variant's own head stands, so it is written without a sync. Evicting
-  syncs nothing either: a file that comes back is counted at the next `open`.
-  The index (sizes,
-  least recently used order) is held in memory and rebuilt from the
-  directory's names at `open`, newest first by write time; a crash's temps go
-  then. What a file says is read once, at one boundary (`Framing.parse`), and
-  a file that is not a variant of the key asked for is never served: the
-  lookup fails by name and the file goes. One in another version of the format
-  is not stored: it goes too, and the lookup goes on. A holder reads its body from the
-  file it opened, so an eviction or a replacement leaves it readable.
+- **One place says what a 304 does to a variant** (`Run.weigh`), and what
+  follows only acts on it. The variant is brought up to date; or stays as it
+  was (a shared cache, and a 304 with fields for one user); or goes, this
+  request served from it a last time (`no-store`, or a `Vary` by a field it has
+  no value for); or goes and the origin is asked again without a condition, as
+  when the 304 names another tag or makes a head past the client's limits.
+  Asking again is no retry and happens once at most: the rest of the run asks
+  no store. So a condition is sent only with a body that can go twice.
+- **A store on disk is one file per variant** (`client/CacheDisk.zig`): named
+  by the key's hash and the `Vary` values' hash, a header with the format's
+  version, the times, the age it came with and the lengths, the key, the
+  values, the head, the body as it came and a trailer with the body's length.
+  airlock writes it under a temp name and renames it over the variant it
+  replaces, the directory synced after (`Options.level`), so a crash leaves the
+  old variant or the whole new one. A 304 changes a variant's head and times
+  and nothing else, so they go in a small head file beside it and its body is
+  not written again. That file names its variant by a digest and ends with one
+  of its own bytes: a torn or stray one is passed over and the variant's own
+  head stands, so it is written without a sync. Evicting syncs nothing either:
+  a file that comes back is counted at the next `open`. The index (sizes, least
+  recently used order) is held in memory and rebuilt from the directory's names
+  at `open`, newest first by write time; a crash's temps go then. What a file
+  says is read once, at one boundary (`Framing.parse`), and a file that is not
+  a variant of the key asked for is never served: the lookup fails by name and
+  the file goes. One in another version of the format is not stored: it goes
+  too, and the lookup goes on. A holder reads its body from the file it opened,
+  so an eviction or a replacement leaves it readable.
 
 ### The server
 

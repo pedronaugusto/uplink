@@ -53,6 +53,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `server.Response.setCookie` sets a cookie on the client, and `wire.cookie.New` writes the `Set-Cookie` value: `Secure`, `HttpOnly`, `SameSite=Lax` and `Path=/` unless told otherwise. A name or value that is none, and a cookie a browser would not keep (`SameSite=None` without `Secure`, a `__Host-` name with a domain), is refused.
 - `wire.url.percentByte` is the byte that the escape a text starts with stands for: `%` and two hex digits.
 - `wire.cache.mayServeStale` says whether a stored response may answer a request though it is stale.
+- `wire.cache.neverStored` says whether a response's directives keep it out of every cache, and `Cache.varyCovers` whether a variant's `Vary` values are kept for every field a later `Vary` names.
 
 ### Changed
 
@@ -91,6 +92,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `stale-if-error` serves no stored response where the response says `no-cache` or `must-revalidate`, the request says `no-cache`, or, in a shared cache, the response says `proxy-revalidate` or `s-maxage`.
 - A response the client answers with credentials, or tries again after, is not stored: the next attempt goes to the server. A redirect it follows is stored as any response is.
 - A field that a response's `Connection` names is not stored, nor taken from a 304.
+- A 304 brings a stored response up to date only where it is about it. One that names another `ETag`, or whose fields make a head past the client's limits, has the request sent once more without a condition, which is no retry. One that says `no-store`, or whose `Vary` names a field the response was not kept by, is the last answer served from what is stored for the URL.
 
 ## [0.15.1] - 2026-12-28
 

@@ -104,6 +104,25 @@ pub fn varyMatches(stored: []const u8, context: anytype, comptime value: fn (@Ty
     return true;
 }
 
+/// Whether a variant's values, `stored`, are kept for every field that
+/// `vary_field`, a `Vary` line of a later answer about it, names: not for `*`,
+/// nor for a member that is no field's name, which `varyOf` keeps none for.
+pub fn varyCovers(stored: []const u8, vary_field: []const u8) bool {
+    var it: wire.fields.ListIterator = .{ .text = vary_field };
+    names: while (it.next()) |name| {
+        // `*` has no line: none of the names a store keeps is one.
+        var lines = std.mem.splitScalar(u8, stored, '\n');
+        while (lines.next()) |line| {
+            if (line.len == 0) continue;
+            // With no colon the line is a name and `!`.
+            const its_name = line[0 .. std.mem.findScalar(u8, line, ':') orelse (line.len - 1)];
+            if (std.ascii.eqlIgnoreCase(its_name, name)) continue :names;
+        }
+        return false;
+    }
+    return true;
+}
+
 /// A store in memory: every variant a buffer of the allocator's, bounded
 /// in all by `max_bytes`, the least recently used evicted first. A variant
 /// in use when it is evicted or replaced is freed when its last holder

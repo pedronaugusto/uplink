@@ -413,6 +413,145 @@ fn conditionAlone(kind: Kind) !void {
     try expect.equal(@as(usize, 2), std.mem.count(u8, seen, "If-None-Match: \"B\"\r\n"));
 }
 
+/// An origin whose first answer is `one`, stale at once, and whose others are
+/// `two`, good for a minute; its 304 to a condition has the fields `said`.
+fn checkedBy(comptime said: []const u8) Server.Handler {
+    return .{ .answer = struct {
+        fn answer(_: ?*anyopaque, request: Server.Request) Server.Answer {
+            if (Server.headerValue(request.head, "if-none-match") != null) return .{ .bytes = "HTTP/1.1 304 Not Modified\r\nX-Checked: yes\r\n" ++ said ++ "\r\n" };
+            if (request.number == 0) return .{ .bytes = "HTTP/1.1 200 OK\r\nETag: \"v1\"\r\nVary: Accept\r\nCache-Control: max-age=0\r\nX-A: a\r\nContent-Length: 3\r\n\r\none" };
+            return .{ .bytes = "HTTP/1.1 200 OK\r\nETag: \"v2\"\r\nVary: Accept\r\nCache-Control: max-age=60\r\nX-A: a\r\nContent-Length: 3\r\n\r\ntwo" };
+        }
+    }.answer };
+}
+
+/// What the second request and the third are given, and the requests the
+/// origin sees for all three.
+const Outcome = struct {
+    second: struct { Response.CacheStatus, []const u8 },
+    third: struct { Response.CacheStatus, []const u8 },
+    requests: u64,
+
+    const updated: Outcome = .{ .second = .{ .revalidated, "one" }, .third = .{ .hit, "one" }, .requests = 2 };
+    const removed: Outcome = .{ .second = .{ .revalidated, "one" }, .third = .{ .miss, "two" }, .requests = 3 };
+    const anew: Outcome = .{ .second = .{ .miss, "two" }, .third = .{ .hit, "two" }, .requests = 3 };
+};
+
+fn checkedAs(comptime said: []const u8, want: Outcome) !void {
+    errdefer std.debug.print("{s}\n", .{said});
+    for (kinds) |kind| {
+        const io = test_io.io();
+        const server = try Server.start(testing.allocator, io, checkedBy(said));
+        defer server.stop();
+        var f: Fixture = undefined;
+        try f.init(io, kind);
+        defer f.deinit(io);
+        // The 200s fit, and a stored head with two fields more does not.
+        f.client.shared.options.limits.max_fields = 6;
+        f.client.shared.options.retries.max_attempts = 1;
+        var buf: [64]u8 = undefined;
+        const url = server.url(&buf, "/");
+        try expectGot(try get(&f, io, url, &.{}), 200, .miss, "one");
+        try expectGot(try get(&f, io, url, &.{}), 200, want.second[0], want.second[1]);
+        try expectGot(try get(&f, io, url, &.{}), 200, want.third[0], want.third[1]);
+        try expect.equal(want.requests, server.requests.load(.monotonic).raw());
+    }
+}
+
+test "a 304 about the variant, whose tag is weak or left out, brings it up to date" {
+    try checkedAs("ETag: \"v1\"\r\nCache-Control: max-age=60\r\n", .updated);
+    try checkedAs("ETag: W/\"v1\"\r\nCache-Control: max-age=60\r\n", .updated);
+    try checkedAs("Cache-Control: max-age=60\r\n", .updated);
+    try checkedAs("Vary: accept\r\nCache-Control: max-age=60\r\n", .updated);
+    try checkedAs("Cache-Control: max-age=60, no-store, must-understand\r\n", .updated);
+}
+
+test "a 304 of another tag, or that makes a head past the limits, has the origin asked again without a condition" {
+    try checkedAs("ETag: \"v0\"\r\nCache-Control: max-age=60\r\n", .anew);
+    try checkedAs("Cache-Control: max-age=60\r\nX-B: b\r\nX-C: c\r\n", .anew);
+}
+
+test "a 304 that says no-store, or varies by a field no value is kept for, is the last answer from the variant" {
+    try checkedAs("Cache-Control: no-store\r\n", .removed);
+    try checkedAs("Cache-Control: max-age=60\r\nVary: Accept, Origin\r\n", .removed);
+    try checkedAs("Cache-Control: max-age=60\r\nVary: *\r\n", .removed);
+}
+
+test "a 304 to the caller's own condition is the caller's, and removes the variant where it says no-store" {
+    for (kinds) |kind| try callersNoStore(kind);
+}
+
+fn callersNoStore(kind: Kind) !void {
+    const io = test_io.io();
+    const server = try Server.start(testing.allocator, io, checkedBy("ETag: \"v1\"\r\nCache-Control: no-store\r\n"));
+    defer server.stop();
+    var f: Fixture = undefined;
+    try f.init(io, kind);
+    defer f.deinit(io);
+    var buf: [64]u8 = undefined;
+    const url = server.url(&buf, "/");
+    try expectGot(try get(&f, io, url, &.{}), 200, .miss, "one");
+    try expectGot(try get(&f, io, url, &.{.{ .name = "If-None-Match", .value = "\"v1\"" }}), 304, .miss, "");
+    try expectGot(try get(&f, io, url, &.{}), 200, .miss, "two");
+}
+
+test "a request asked again without a condition sends the jar's cookie, and is no retry" {
+    const io = test_io.io();
+    const server = try Server.start(testing.allocator, io, checkedBy("ETag: \"v0\"\r\n"));
+    defer server.stop();
+    var f: Fixture = undefined;
+    try f.init(io, .memory);
+    defer f.deinit(io);
+    var jar: CookieJar = .init(testing.allocator, .{});
+    defer jar.deinit(io);
+    var client: Client = .init(testing.allocator, .{ .cache = &f.cache, .cookies = &jar, .retries = .none });
+    defer client.deinit(io);
+    var buf: [64]u8 = undefined;
+    const url = server.url(&buf, "/");
+    try expectGot(try ask(&client, io, .{ .url = url }), 200, .miss, "one");
+    try jar.store(io, try url_mod.parse(url), "s=1");
+    var diagnostics: Diagnostics = .{};
+    try expectGot(try ask(&client, io, .{ .url = url, .diagnostics = &diagnostics }), 200, .miss, "two");
+    try expect.equal(@as(u8, 0), diagnostics.retries);
+    const seen = try server.received(testing.allocator);
+    defer testing.allocator.free(seen);
+    try expect.equal(@as(usize, 2), std.mem.count(u8, seen, "Cookie: s=1\r\n"));
+    try expect.equal(@as(usize, 1), std.mem.count(u8, seen, "If-None-Match: \"v1\"\r\n"));
+}
+
+test "a request whose body is sent once asks no condition of the cache's" {
+    const io = test_io.io();
+    const server = try Server.start(testing.allocator, io, checkedBy("ETag: \"v1\"\r\n"));
+    defer server.stop();
+    var f: Fixture = undefined;
+    try f.init(io, .memory);
+    defer f.deinit(io);
+    var buf: [64]u8 = undefined;
+    const url = server.url(&buf, "/");
+    try expectGot(try get(&f, io, url, &.{}), 200, .miss, "one");
+    var body: Io.Reader = .fixed("query");
+    try expectGot(try ask(&f.client, io, .{ .url = url, .body = .{ .reader = .{ .reader = &body, .length = 5 } } }), 200, .miss, "two");
+    try expect.equal(@as(u64, 2), server.requests.load(.monotonic).raw());
+}
+
+test "a variant's values cover the names they are kept for" {
+    const vary = "accept:a/b\nx!y:1\norigin!\nx!!\n";
+    for ([_]struct { []const u8, bool }{
+        .{ "", true },
+        .{ "Accept", true },
+        .{ "Origin, accept , X!y", true },
+        .{ "x!", true },
+        .{ "x", false },
+        .{ "accept, cookie", false },
+        .{ "*", false },
+        .{ "accept, *", false },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try expect.equal(case[1], Cache.varyCovers(vary, case[0]));
+    }
+    try testing.expect(!Cache.varyCovers("", "accept"));
+}
+
 /// An origin whose response names a field of it as one user's.
 fn oneUsers(_: ?*anyopaque, request: Server.Request) Server.Answer {
     return .{ .bytes = if (request.number == 0)
@@ -1034,7 +1173,7 @@ test "the cache's own 504 is not tried again, whatever the retries cover" {
         .diagnostics = &diagnostics,
     });
     try expectGot(got, 504, .synthesized, "");
-    try expect.equal(0, diagnostics.retries);
+    try expect.equal(@as(u8, 0), diagnostics.retries);
 }
 
 /// An origin that answers once, then fails.
