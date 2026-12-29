@@ -9,14 +9,17 @@
 //! `setLength` is held to: a body that passes it fails, and one that falls
 //! short closes the connection. A body with a trailer is chunked, or HTTP/2's
 //! DATA with the trailer after it, however short. A `HEAD` is answered with
-//! the head a `GET` would have, its body not sent.
+//! the head a `GET` would have, its body not sent, and a 304 with the tag and
+//! `Vary` of the 200 it stands for.
 //!
 //! With compression on, a body of a type worth compressing, long enough,
 //! to a client that accepts a coding the server offers, goes out under that
 //! coding, through warp: whole with its compressed length when that fits a
 //! buffer (and only if compressing made it smaller), chunked as it is
 //! compressed otherwise, with `Vary: Accept-Encoding` either way. A strong
-//! `ETag` names the bytes as they are, so a coded body's goes out weak.
+//! `ETag` names the bytes as they are, so a coded body's goes out weak. The
+//! head of a `HEAD` names the coding and no length, since a coded body's is
+//! known only once it is made.
 //!
 //! A response must not move once `writer` has been called.
 
@@ -62,6 +65,8 @@ body_buffer: BufferPool.Buffer = &.{},
 state: Stages.Runtime(void) = .init({}),
 /// Private: the length the handler declared, of the body as written.
 declared: ?u64 = null,
+/// Private: the length of the 200 a 304 stands for (`standFor`).
+stood_for: ?u64 = null,
 /// Private: the framing the head chose.
 framing: Framing = .none,
 /// Private: body bytes still owed under a declared length.
@@ -174,7 +179,7 @@ pub fn header(r: *Response, name: []const u8, value: []const u8) Error!void {
     if (std.ascii.eqlIgnoreCase(name, "date")) r.has_date = true;
     if (std.ascii.eqlIgnoreCase(name, "content-encoding")) r.has_content_encoding = true;
     if (std.ascii.eqlIgnoreCase(name, "vary") and fields.ListIterator.contains(value, "accept-encoding")) r.has_vary = true;
-    if (std.ascii.eqlIgnoreCase(name, "content-type")) r.compressible = if (r.socket.context.options.compression) |c| c.covers(value) else false;
+    if (std.ascii.eqlIgnoreCase(name, "content-type")) r.compressible = r.covers(value);
     if (std.ascii.eqlIgnoreCase(name, "connection") and fields.ListIterator.contains(value, "close")) r.closing = true;
     try r.appendField(&r.fields_buffer, &r.fields_len, name, value);
 }
@@ -227,6 +232,21 @@ pub fn interim(r: *Response, io: Io, status: std.http.Status, headers: []const s
     list[0] = .{ .name = ":status", .value = digits[0..std.fmt.printInt(&digits, code, 10, .lower, .{})] };
     const n = wire.h2.message.appendLines(&list, 1, lines.buffered()) catch return error.HeadTooLarge;
     st.writeHeaders(io, list[0..n], false) catch |err| return r.failStream(err);
+}
+
+/// Private: this 304 stands for a 200 of `content_type`, `length` bytes long,
+/// neither of which it says: whether that one goes under a coding decides its
+/// tag and `Vary`, which the 304 must have as they are there (RFC 9110
+/// §15.4.5).
+pub fn standFor(r: *Response, content_type: []const u8, length: u64) void {
+    r.compressible = r.covers(content_type);
+    r.stood_for = length;
+}
+
+/// Whether compression is on for a body of `content_type`.
+fn covers(r: *const Response, content_type: []const u8) bool {
+    const c = r.socket.context.options.compression orelse return false;
+    return c.covers(content_type);
 }
 
 fn appendField(r: *Response, buffer: *BufferPool.Buffer, len: *usize, name: []const u8, value: []const u8) Error!void {
@@ -752,12 +772,25 @@ fn bodiless(status: Status) bool {
 }
 
 /// The coding to send the body under, for a body `length` long when that
-/// is known: none unless compression is on, the body is one it covers and
-/// long enough, nothing else coded it, and the client accepts one offered.
+/// is known; none where there is no body to send.
 fn coding(r: *const Response, length: ?u64) ?Encoder.Coding {
+    return if (r.head_only or bodiless(r.status)) null else r.codingOf(length);
+}
+
+/// The coding of the body this head speaks of and does not send: the one a
+/// `GET` is answered with where this is a `HEAD`, or the 200's a 304 stands
+/// for. A length nobody told is taken for one worth compressing.
+fn unsentCoding(r: *const Response) ?Encoder.Coding {
+    if (r.status == .not_modified) return r.codingOf(r.stood_for orelse r.declared);
+    return if (r.head_only and !bodiless(r.status)) r.codingOf(r.declared) else null;
+}
+
+/// The coding a body `length` long goes under: none unless compression is
+/// on, the body is one it covers and long enough, nothing else coded it, and
+/// the client accepts one offered.
+fn codingOf(r: *const Response, length: ?u64) ?Encoder.Coding {
     const c = r.socket.context.options.compression orelse return null;
-    if (r.head_only or bodiless(r.status) or r.status == .partial_content) return null;
-    if (r.has_content_encoding or !r.compressible) return null;
+    if (r.has_content_encoding or !r.compressible or r.status == .partial_content) return null;
     if (length) |n| if (aegis.units.Bytes(u64).fromRaw(n).compare(c.min_size.convert(u64)) == .lt) return null;
     var offered: [std.enums.values(Encoder.Coding).len]wire.coding.ContentCoding = undefined;
     const codings = c.codecs.offered;
@@ -780,6 +813,14 @@ fn framingFor(r: *const Response, want: Framing, streamed: ?Encoder.Coding) Fram
     return if (r.http1_0) .close else .chunked;
 }
 
+/// The length the head says: the body's where it is framed by it, or what a
+/// 304 names of its 200. None for a body that is not sent and would go under a
+/// coding, `unsent`.
+fn saidLength(r: *const Response, want: Framing, unsent: ?Encoder.Coding) ?u64 {
+    const says = r.framing == .length or (r.status == .not_modified and want != .none);
+    return if (says and unsent == null) r.declared else null;
+}
+
 /// Write the head. `want` is the framing the caller has: `length` when the
 /// length is known (`declared`), `chunked` while streaming, `none` for a
 /// head alone. `coded` is the coding a whole body was put under.
@@ -793,9 +834,14 @@ fn sendHeadWith(r: *Response, want: Framing, coded: ?Encoder.Coding, whole: []co
     aegis.assert.invariant(r.state.current() == .open, "r.state.current() == .open");
     // A body streamed under a coding is chunked, whatever its length.
     const streamed = if (want == .chunked) r.coding(r.declared) else null;
-    r.framing = r.framingFor(want, streamed);
-    if (coded != null or streamed != null) try r.weakenTag();
-    if (r.stream) |st| return r.sendHeadH2(st, streamed, coded, whole);
+    const unsent = r.unsentCoding();
+    r.framing = r.framingFor(want, streamed orelse unsent);
+    const under = coded orelse streamed orelse unsent;
+    if (under != null) try r.weakenTag();
+    // A 304 has its 200's tag and `Vary`, and says no more of it.
+    const named = if (r.status == .not_modified) null else under;
+    const length = r.saidLength(want, unsent);
+    if (r.stream) |st| return r.sendHeadH2(st, streamed, named, length, whole);
     const code = @backingInt(r.status);
     if (r.framing == .close) r.closing = true;
     if (r.socket.context.isStopping()) r.closing = true;
@@ -803,17 +849,10 @@ fn sendHeadWith(r: *Response, want: Framing, coded: ?Encoder.Coding, whole: []co
     const w = r.out();
     h1.writeStatusLine(w, r.status) catch return r.fail();
     if (!r.has_date) r.socket.writeDate() catch return r.fail();
-    switch (r.framing) {
-        .length => w.print("Content-Length: {d}\r\n", .{r.declared.?}) catch return r.fail(),
-        .chunked => w.writeAll("Transfer-Encoding: chunked\r\n") catch return r.fail(),
-        // A 304 may name the length a 200 would have; nothing else here
-        // has one.
-        .none => if (code == 304 and want != .none) if (r.declared) |n| w.print("Content-Length: {d}\r\n", .{n}) catch return r.fail(),
-        .close => {},
-        .frames => unreachable, // unreachable: HTTP/1.1's head never frames its body as HTTP/2 does
-    }
+    if (length) |n| w.print("Content-Length: {d}\r\n", .{n}) catch return r.fail();
+    if (r.framing == .chunked) w.writeAll("Transfer-Encoding: chunked\r\n") catch return r.fail();
     if (r.declared) |n| r.remaining = n;
-    if (coded orelse streamed) |c| w.print("Content-Encoding: {s}\r\n", .{c.name()}) catch return r.fail();
+    if (named) |c| w.print("Content-Encoding: {s}\r\n", .{c.name()}) catch return r.fail();
     if (r.compressible and !r.has_content_encoding and !r.has_vary) w.writeAll("Vary: Accept-Encoding\r\n") catch return r.fail();
     // An HTTP/1.0 client that asked for its connection to be kept reads to
     // the end unless it is told that it was (RFC 9112 §C.2.2).
@@ -850,8 +889,10 @@ fn weakenTag(r: *Response) Error!void {
 
 /// The head as HTTP/2 HEADERS: the status and the fields with lower-case
 /// names, those of a connection's own left out; the stream ends with them
-/// when neither a body nor a trailer follows.
-fn sendHeadH2(r: *Response, st: *Session.Stream, streamed: ?Encoder.Coding, coded: ?Encoder.Coding, whole: []const u8) Error!void {
+/// when neither a body nor a trailer follows. `streamed` is the coding the
+/// body starts under here, `named` the one the head says, `length` the length
+/// it says.
+fn sendHeadH2(r: *Response, st: *Session.Stream, streamed: ?Encoder.Coding, named: ?Encoder.Coding, length: ?u64, whole: []const u8) Error!void {
     const code = @backingInt(r.status);
     if (streamed) |c| try r.startEncoder(c, .small);
     var list: [max_h2_fields]hpack.Field = undefined;
@@ -865,13 +906,12 @@ fn sendHeadH2(r: *Response, st: *Session.Stream, streamed: ?Encoder.Coding, code
         n += 1;
     };
     var length_buf: [20]u8 = undefined;
-    const say_length = r.framing == .length or (code == 304 and r.declared != null);
-    if (say_length) {
-        list[n] = .{ .name = "content-length", .value = length_buf[0..std.fmt.printInt(&length_buf, r.declared.?, 10, .lower, .{})] };
+    if (length) |l| {
+        list[n] = .{ .name = "content-length", .value = length_buf[0..std.fmt.printInt(&length_buf, l, 10, .lower, .{})] };
         n += 1;
     }
     if (r.declared) |d| r.remaining = d;
-    if (coded orelse streamed) |c| {
+    if (named) |c| {
         list[n] = .{ .name = "content-encoding", .value = c.name() };
         n += 1;
     }

@@ -24,7 +24,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Cache.Meta` (`client.Cache.Meta`) has `age`, what a response's `Age` said when it arrived, in seconds. Migration: a `Cache.Store` of yours keeps it with `requested` and `received` and gives it back in `Cache.Entry.meta`; code that makes a `Cache.Meta` writes `.age = 0` for a response without one.
 - `wire.cache.Times` has `age`, and `wire.cache.currentAge` reckons by it, not by an `Age` among the headers. Migration: write `.age = wire.cache.age(&headers)`, of the headers as they arrived.
 - `Cache.Disk` (`client.Cache.Disk`) has the private field `names`, and its `update` keeps the `Vary` values a variant was stored with, whatever `Cache.Meta.vary` says, as `Cache.Memory` does. Migration: none for a store made with `Cache.Disk.open`; to store a response under other `Vary` values, write it with `begin`.
-- `server.Response.hijack` returns `server.Response.HijackError`, which has `BodyUnread` beside what `server.Response.Error` has. The private field `server.Response.request` is new. Migration: a `switch` that names each error of `hijack` needs a case for `BodyUnread`.
+- `server.Response.hijack` returns `server.Response.HijackError`, which has `BodyUnread` beside what `server.Response.Error` has. The private fields `server.Response.request` and `server.Response.stood_for` are new. Migration: a `switch` that names each error of `hijack` needs a case for `BodyUnread`.
 
 ### Added
 
@@ -72,6 +72,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Cache.Disk.open` removes the least recently written variants past `max_bytes`: the store is within its bound from the start.
 - `Response.hijack` on HTTP/1.1 reads the request's body to its end before it hands the connection over, a client that waits for `100 Continue` told to send it, so what the handler reads is the new protocol's. A body that does not end within `Server.Options.drain` fails it with `BodyUnread`, nothing sent.
 - `ws.accept` answers a handshake over HTTP/1.1 that has a body with a 400 and returns `NotWebSocket`.
+- With `Options.compression` a `HEAD` is answered with the head of the `GET` where that is compressed: `Content-Encoding`, the weak `ETag` and `Vary`, and no `Content-Length`, which is known only once the body is made.
 
 ### Fixed
 
@@ -107,6 +108,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A request the server refuses before its handler (a 400, 413, 414, 417, 431 or 505) is answered with a `Date`, as every other is.
 - Over HTTP/2 a handler that fails after its whole answer went out leaves the answer as it is: the stream is not reset.
 - `server.Request.trailers` gives an HTTP/2 request's trailer once the body is read to its end, as it does an HTTP/1.1 one's, however early it came.
+- A 304 of `server.Files` or `server.Content` has the `ETag` and `Vary` of the 200 it stands for where that is compressed.
 
 ## [0.15.1] - 2026-12-28
 

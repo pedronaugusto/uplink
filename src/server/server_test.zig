@@ -2806,6 +2806,9 @@ test "a file sent under a coding has a weak tag, so a range asked for with it ge
             const unchanged = try running.raw(gpa, try std.mem.print(&request_buf, "GET /big.txt HTTP/1.1\r\nHost: x\r\nIf-None-Match: {s}\r\nConnection: close\r\n\r\n", .{weak}));
             defer gpa.free(unchanged);
             try testing.expect(std.mem.startsWith(u8, unchanged, "HTTP/1.1 304 "));
+            // Unless it asks for the coding again, a client is told of the file
+            // as it is.
+            try testing.expectEqualStrings(weak[2..], Tag.of(unchanged));
 
             // As it is, the file keeps its strong tag, and ranges go by it.
             const strong = Tag.of(resumed);
@@ -2813,6 +2816,59 @@ test "a file sent under a coding has a weak tag, so a range asked for with it ge
             const rest = try running.raw(gpa, try std.mem.print(&request_buf, "GET /big.txt HTTP/1.1\r\nHost: x\r\nRange: bytes=10-\r\nIf-Range: {s}\r\nConnection: close\r\n\r\n", .{strong}));
             defer gpa.free(rest);
             try testing.expect(std.mem.startsWith(u8, rest, "HTTP/1.1 206 "));
+        }
+    }.inSim, .{});
+}
+
+test "a HEAD and a 304 have the tag and Vary of the GET's answer, and a HEAD its coding and no length it cannot know" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            // On the node's disk, which goes with the simulation.
+            const dir = try Io.Dir.cwd().createDirPathOpen(io, "served", .{});
+            defer dir.close(io);
+            try dir.writeFile(io, .{ .sub_path = "big.txt", .data = repeat("a line of text\n", 7000) });
+            try dir.writeFile(io, .{ .sub_path = "small.txt", .data = "short" });
+            try dir.writeFile(io, .{ .sub_path = "big.png", .data = repeat("not text", 1000) });
+            var files: server_ns.Files = .init(dir, .{});
+            for ([_]bool{ false, true }) |http2| {
+                errdefer std.debug.print("HTTP/2: {}\n", .{http2});
+                const running = try Running.start(gpa, .{ .h2c = if (http2) .only else .off, .compression = .{ .codecs = Server.offer(&.{.gzip}) } }, files.handler());
+                defer running.stop();
+                var client: Client = .init(gpa, .{ .http2 = if (http2) .prior_knowledge else .off });
+                defer client.deinit(io);
+                for ([_]struct { []const u8, ?[]const u8 }{ .{ "/big.txt", "gzip" }, .{ "/small.txt", null }, .{ "/big.png", null } }) |case| {
+                    errdefer std.debug.print("{s}\n", .{case[0]});
+                    var url_buf: [64]u8 = undefined;
+                    const url = running.url(&url_buf, case[0]);
+                    const accepts: std.http.Header = .{ .name = "Accept-Encoding", .value = "gzip" };
+                    var got = try client.send(io, .{ .url = url, .headers = &.{accepts} });
+                    defer got.deinit(io);
+                    try expect.equal(case[1] != null, got.headers.get("content-encoding") != null);
+                    const tag = got.headers.get("etag").?;
+                    try expect.equal(case[1] != null, std.mem.startsWith(u8, tag, "W/"));
+
+                    var head = try client.send(io, .{ .method = .head, .url = url, .headers = &.{accepts} });
+                    defer head.deinit(io);
+                    try expect.equal(std.http.Status.ok, head.status);
+                    var unchanged = try client.send(io, .{ .url = url, .headers = &.{ accepts, .{ .name = "If-None-Match", .value = tag } } });
+                    defer unchanged.deinit(io);
+                    try expect.equal(std.http.Status.not_modified, unchanged.status);
+                    for ([_]*const @TypeOf(got.headers){ &head.headers, &unchanged.headers }) |alone| {
+                        try testing.expectEqualStrings(tag, alone.get("etag").?);
+                        try expect.equal(got.headers.get("vary") != null, alone.get("vary") != null);
+                    }
+                    try expect.equal(null, unchanged.headers.get("content-encoding"));
+                    if (case[1]) |coding| {
+                        try testing.expectEqualStrings(coding, head.headers.get("content-encoding").?);
+                        try expect.equal(null, head.headers.get("content-length"));
+                    } else {
+                        try expect.equal(null, head.headers.get("content-encoding"));
+                        try testing.expectEqualStrings(got.headers.get("content-length").?, head.headers.get("content-length").?);
+                    }
+                }
+            }
         }
     }.inSim, .{});
 }

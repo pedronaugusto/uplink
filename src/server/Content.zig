@@ -88,6 +88,7 @@ pub fn serve(c: Content, io: Io, request: *const Request, response: *Response) a
     }
     if (judged == .unchanged) {
         if (c.cache_control) |cc| try response.header("Cache-Control", cc);
+        if (c.coding == .identity) response.standFor(c.content_type, c.source.len());
         response.status = .not_modified;
         return response.end(io);
     }

@@ -623,13 +623,17 @@ the lock, and say so where they are declared.
   rest their grace.
 - **Compression is negotiated, not assumed.** The client's weights decide
   between the codings offered, ties going to the server's order; a body
-  shorter than `min_size`, of a type not listed, already coded, partial or
-  for a `HEAD` goes as it is; a whole body is compressed into a buffer and
+  shorter than `min_size`, of a type not listed, already coded or partial
+  goes as it is; a whole body is compressed into a buffer and
   sent with its own length when that is shorter, a streamed one is chunked. A
   whole body whose coded form outgrows the buffer goes on as a streamed one
   from there, so nothing is coded twice or thrown away; an HTTP/1.0 client,
   which knows no chunks, is sent it as it is.
   A coded body's strong `ETag` goes out weak, since it names other bytes.
+  One rule (`Response.unsentCoding`) says what the head of a body that is not
+  sent has of this: a `HEAD`'s names the coding, the weak tag and `Vary`, and
+  no length, since a coded one's is known only once it is made; a 304's has
+  its 200's tag and `Vary`, and says nothing else of it.
   Encoders live in pooled blocks of their own.
 - **No `sendfile`.** `Io.Writer.sendFile` goes through `netWriteFile`, which
   no deadline bounds; a file is read and written through the response's
