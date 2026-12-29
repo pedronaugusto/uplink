@@ -454,7 +454,10 @@ the lock, and say so where they are declared.
   as it came, with its `Content-Encoding`.
 - **Cookies follow RFC 6265bis** and the Netscape cookie file. The public
   suffix list is a seam (`Options.public_suffix`), not a table in the package;
-  without one a cookie for a domain of one label is refused.
+  without one a cookie for a domain of one label is refused. A name with the
+  root's dot is the name without it. A full jar lets go of expired cookies,
+  then of the oldest without `Secure`, then of the oldest: what a plain
+  connection sets makes no `Secure` cookie go.
 - **A cookie a server sets is the safe one unless told otherwise**
   (`wire.cookie.New`): over TLS alone, hidden from scripts, not sent with
   another site's requests. A value is refused, never escaped: no coding of it
