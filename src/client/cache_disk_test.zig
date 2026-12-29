@@ -41,6 +41,26 @@ fn files(io: Io, dir: Io.Dir) !usize {
     return n;
 }
 
+/// The tests' `Io` over a file system whose directories do not say what each
+/// name is.
+const Unsaid = struct {
+    var under: *const Io.VTable = undefined;
+    var vtable: Io.VTable = undefined;
+
+    fn over(io: Io) Io {
+        under = io.vtable;
+        vtable = io.vtable.*;
+        vtable.dirRead = read;
+        return .{ .userdata = io.userdata, .vtable = &vtable };
+    }
+
+    fn read(userdata: ?*anyopaque, reader: *Io.Dir.Reader, entries: []Io.Dir.Entry) Io.Dir.Reader.Error!usize {
+        const n = try under.dirRead(userdata, reader, entries);
+        for (entries[0..n]) |*e| e.kind = .unknown;
+        return n;
+    }
+};
+
 /// Counts the syncs a store asks for, and makes them.
 const Syncs = struct {
     blocking: airlock.Blocking = .{ .run = run },
@@ -75,6 +95,29 @@ test "a variant outlives its store: a second open finds it, its head, times and 
     defer testing.allocator.free(body);
     try testing.expectEqualStrings("bonjour", body);
     try expect.equal(@as(usize, 0), try disk.store().lookup(io, "GET https://a.test/y", &out));
+}
+
+test "open counts the variants of a directory that does not say what its names are, and passes over what is no file" {
+    const io = test_io.io();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const kept = blk: {
+        var disk: Cache.Disk = try .open(testing.allocator, io, tmp.dir, .{ .max_bytes = .literal("1MiB") });
+        defer disk.deinit(io);
+        try put(disk.store(), io, "a", "", "one");
+        try put(disk.store(), io, "b", "", "two");
+        break :blk disk.bytes(io);
+    };
+    // A directory by a variant's name.
+    try tmp.dir.createDir(io, "0123456789abcdef0123456789abcdef-0123456789abcdef0123456789abcdef", .default_dir);
+    var disk: Cache.Disk = try .open(testing.allocator, Unsaid.over(io), tmp.dir, .{ .max_bytes = .literal("1MiB") });
+    defer disk.deinit(io);
+    try expect.equal(kept.raw(), disk.bytes(io).raw());
+    var out: [Cache.max_variants]Cache.Entry = undefined;
+    for ([_][]const u8{ "a", "b" }) |key| {
+        try expect.equal(@as(usize, 1), try disk.store().lookup(io, key, &out));
+        disk.store().release(io, &out[0]);
+    }
 }
 
 test "a key's variants are told apart by their Vary values, and one with the same values replaced" {

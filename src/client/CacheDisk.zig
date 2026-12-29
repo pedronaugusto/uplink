@@ -76,16 +76,15 @@ pub fn open(gpa: Allocator, io: Io, dir: Io.Dir, options: Options) OpenError!Dis
     defer found.deinit(gpa);
     var heads: std.ArrayList(Found) = .empty;
     defer heads.deinit(gpa);
-    var it = dir.iterate();
+    // By each name's own stat: a file system may list a file without saying that it is one.
+    const listing = try gpa.alignedAlloc(u8, .of(usize), listing_len);
+    defer gpa.free(listing);
+    var it = airlock.scan(dir, listing);
     while (try it.next(io)) |entry| {
-        if (entry.kind != .file) continue;
+        if (entry.stat.kind != .file) continue;
         const is_head = std.mem.endsWith(u8, entry.name, HeadFile.suffix);
         const name = Name.parse(if (is_head) entry.name[0 .. entry.name.len - HeadFile.suffix.len] else entry.name) orelse continue;
-        const stat = dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch |err| switch (err) {
-            error.FileNotFound => continue,
-            else => |e| return e,
-        };
-        try (if (is_head) &heads else &found).append(gpa, .{ .name = name, .size = .fromRaw(stat.size), .written = stat.mtime });
+        try (if (is_head) &heads else &found).append(gpa, .{ .name = name, .size = .fromRaw(entry.stat.size), .written = entry.stat.mtime });
     }
     // Oldest first: each goes in front of its key's variants, and at the
     // used end of the order, so the newest ends first and last to go.
@@ -126,6 +125,9 @@ pub fn bytes(d: *Disk, io: Io) Size {
     defer held.deinit(io);
     return held.value().bytes;
 }
+
+/// What `open` lists the directory through: several hundred names at a time.
+const listing_len = 64 << 10;
 
 /// The temps' prefix: never a variant's name, which is hex.
 const temp_prefix = ".uplink-cache-";

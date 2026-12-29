@@ -54,6 +54,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `server.Files` says in its doc and in the README that a symbolic link in the directory is followed wherever it leads, outside the root too, as it always was: they said that nothing outside the root is reached. Serve no directory that somebody can write to who may not read every file the server can.
 - Pins reactor 0.12.0.
 
+### Fixed
+
+- `Cache.Disk.open` finds its variants in a directory on a file system that lists names without saying what each is, as some do. It passed over them, so what earlier runs had stored was not served, counted or evicted, and the directory grew past `Cache.Disk.Options.max_bytes`.
+
 ## [0.15.1] - 2026-12-28
 
 ### Fixed
