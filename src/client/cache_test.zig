@@ -1364,6 +1364,40 @@ test "an error to a revalidation, answered or met on the way, serves the stale r
     }
 }
 
+/// An origin whose first answer has no validator, as RFC 5861 §4's own example
+/// has none, and which then does as `then` has it.
+fn untagged(comptime then: Server.Answer) Server.Handler {
+    return .{ .answer = struct {
+        fn answer(_: ?*anyopaque, request: Server.Request) Server.Answer {
+            if (request.number != 0) return then;
+            return .{ .bytes = "HTTP/1.1 200 OK\r\nCache-Control: max-age=0, stale-if-error=600\r\nContent-Length: 4\r\n\r\nkept" };
+        }
+    }.answer };
+}
+
+test "a stale response with no validator stands in for an error too, and for nothing else" {
+    const Case = struct { Server.Answer, u16, Response.CacheStatus, []const u8 };
+    inline for (comptime [_]Case{
+        .{ statusAlone("500 Internal Server Error"), 200, .stale, "kept" },
+        .{ gone, 200, .stale, "kept" },
+        .{ statusAlone("404 Not Found"), 404, .miss, "" },
+        // An answer to a question nobody asked is the caller's to see.
+        .{ .{ .bytes = "HTTP/1.1 304 Not Modified\r\n\r\n" }, 304, .miss, "" },
+    }) |case| {
+        const io = test_io.io();
+        const server = try Server.start(testing.allocator, io, untagged(case[0]));
+        defer server.stop();
+        var f: Fixture = undefined;
+        try f.init(io, .memory);
+        defer f.deinit(io);
+        f.client.shared.options.retries.max_attempts = 1;
+        var buf: [64]u8 = undefined;
+        const url = server.url(&buf, "/");
+        try expectGot(try get(&f, io, url, &.{}), 200, .miss, "kept");
+        try expectGot(try get(&f, io, url, &.{}), case[1], case[2], case[3]);
+    }
+}
+
 /// What the second request for a response is given, `then` being what its
 /// origin does once it has given one that is stale at once and says `said`.
 fn keptThen(kind: Kind, comptime said: []const u8, comptime then: Server.Answer, timeout: Io.Timeout) !Got {

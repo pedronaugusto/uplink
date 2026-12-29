@@ -122,8 +122,8 @@ requested_at: wire.Second = .fromRaw(0),
 /// for none: read from the jar before the store is asked, so that what the
 /// cache judged the request by is what goes.
 jar_cookie: ?[]u8 = null,
-/// A stale stored variant the current attempt asks the origin about (its
-/// validators sent), held until the answer.
+/// A stale stored variant for the current attempt, held until the answer: its
+/// validators, where it has any, are sent, and it may stand in for an error.
 revalidating: ?Revalidating = null,
 /// A 304 did not fit the variant asked about: the rest of the run asks no
 /// store, so that this happens once at most.
@@ -1496,8 +1496,8 @@ fn random(io: Io) u64 {
 // one is revalidated, a response from the network is stored as it is read,
 // and an unsafe method's success invalidates.
 
-/// A stored variant whose origin is asked about it: its head parsed, held with
-/// the variant.
+/// A stale stored variant held while its origin is asked: its head parsed, held
+/// with the variant.
 const Revalidating = struct {
     entry: Cache.Entry,
     stored: Stored,
@@ -1505,6 +1505,11 @@ const Revalidating = struct {
     modified: ?[]const u8,
     /// What the request asks of a cache.
     asked: rules.Request,
+
+    /// Whether the origin can be asked about it, by a validator.
+    fn validates(v: *const Revalidating) bool {
+        return v.etag != null or v.modified != null;
+    }
 };
 
 /// A stored head, copied into a pooled buffer and parsed there once: the cache's
@@ -1704,8 +1709,8 @@ fn cacheable(run: *const Run) bool {
 }
 
 /// A response the cache gives for the current URL without going to the
-/// network, or null to go: then, for a stale variant with validators,
-/// `revalidating` holds it and the attempt asks the origin about it.
+/// network, or null to go: then `revalidating` holds a stale variant there is,
+/// and the attempt asks the origin about it.
 fn fromCache(run: *Run, io: Io) Error!?Response {
     const c = run.shared;
     const cache = c.options.cache orelse return null;
@@ -1750,16 +1755,12 @@ fn fromCache(run: *Run, io: Io) Error!?Response {
     switch (rules.use(cache.options.kind, headers, life, age, asked)) {
         .fresh, .stale => |use| return try run.serve(io, cache, entry, stored, age, if (use == .fresh) .hit else .stale),
         .revalidate => {
-            const etag = headers.get("etag");
-            const modified = headers.get("last-modified");
-            if (asked.only_if_cached or (etag == null and modified == null)) {
+            if (asked.only_if_cached) {
                 stored.release(io);
                 cache.store.release(io, &entry);
-                if (asked.only_if_cached) return try run.synthesized(io, cache);
-                run.cacheSaid(.miss);
-                return null;
+                return try run.synthesized(io, cache);
             }
-            run.revalidating = .{ .entry = entry, .stored = stored, .etag = etag, .modified = modified, .asked = asked };
+            run.revalidating = .{ .entry = entry, .stored = stored, .etag = headers.get("etag"), .modified = headers.get("last-modified"), .asked = asked };
             return null;
         },
     }
@@ -2010,8 +2011,8 @@ fn throughCache(run: *Run, io: Io, response: Response) Error!?Response {
     const status = @backingInt(r.status);
     if (!run.cacheable()) return r;
     r.cache = .miss;
-    if (run.revalidating != null) {
-        if (status == 304) return run.notModified(io, cache, r);
+    if (run.revalidating) |*v| {
+        if (status == 304 and v.validates()) return run.notModified(io, cache, r);
         if (isError(r.status)) {
             errdefer r.deinit(io);
             if (try run.staleIfError(io, cache)) |kept| {
