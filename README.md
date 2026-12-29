@@ -253,8 +253,11 @@ a fresh stored response is served with its `Age`, a stale one revalidated with
 its validators, a 304 bringing its head up to date; `Vary` keeps a variant per
 value, an unsafe method's success invalidates, `only-if-cached` and
 `stale-if-error` are kept, and a body is stored as it is read, only when
-read whole. `Response.cache` says where a response came from. A `Prepare` hook sees every attempt before it is written, so a
-signature is made again for each redirect and retry, and an `Observer` is
+read whole. A client that acts for several users has a shared cache
+(`Cache.Options.kind`, `.shared`), or a cache for each. `Response.cache` says
+where a response came from. A `Prepare` hook sees every attempt before it is
+written, so a signature is made again for each redirect and retry, and an
+`Observer` is
 told every step with its timing. `Response.url` is where the redirects led,
 `Response.trailers` a chunked body's trailer fields, and `Response.upgrade`
 the raw connection after a 101 or a `CONNECT`. `Request.trailers` go after a
