@@ -72,6 +72,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A request without conditions of its own is never answered with a 304: with no memory to bring the cached response up to date, it fails with `OutOfMemory`.
 - `wire.h2.Connection.giveBack` writes no WINDOW_UPDATE where nothing is owed.
 - `CookieJar` takes a host or a domain with the root's dot, `example.com.`, as the name without it, in requests, in `Domain` and in a cookie file: `Domain=com.` is a domain of one label, and `CookieJar.Options.public_suffix` is asked about the name without the dot. An address with a dot after it has no cookies.
+- A cookie in a `CookieJar` stays as it was when there is no memory for the one that would replace it, from a response or a cookie file.
 
 ## [0.15.1] - 2026-12-28
 

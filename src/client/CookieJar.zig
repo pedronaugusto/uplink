@@ -136,10 +136,10 @@ fn freeCookie(jar: *CookieJar, c: *Cookie) void {
     jar.gpa.destroy(c);
 }
 
-/// Count `c`, just put in its domain's list, among the jar's: before `next`
-/// in the order they were made in, or last.
-fn keep(jar: *CookieJar, s: *State, c: *Cookie, next: ?*std.DoublyLinkedList.Node) void {
-    if (next) |n| s.made.insertBefore(n, &c.node) else s.made.append(&c.node);
+/// Count `c`, just put in its domain's list, among the jar's: beside `aged`,
+/// whose age it has, in the order they were made in, or last.
+fn keep(jar: *CookieJar, s: *State, c: *Cookie, aged: ?*Cookie) void {
+    if (aged) |old| s.made.insertAfter(&old.node, &c.node) else s.made.append(&c.node);
     if (c.secure) s.secure += 1;
     _ = jar.total.fetchAddWrapping(.fromRaw(1), .monotonic);
 }
@@ -202,14 +202,42 @@ fn storeAt(jar: *CookieJar, io: Io, url: url_mod.Url, set_cookie: []const u8, no
     if (!prefixKept(sc, host_only, path)) return;
     var expires: ?i64 = if (sc.expires) |at| at.raw() else null;
     if (sc.max_age) |age| expires = expiry(now, age);
+    const in: Incoming = .{ .sc = sc, .domain = domain, .path = path, .expires = expires, .host_only = host_only };
 
     var held = jar.state.acquireUncancelable(io);
     defer held.deinit(io);
     const s = held.value();
     if (!sc.secure and !secure and shadowsSecure(s, host, sc.name, path)) return;
-    const gop = try s.domains.getOrPut(jar.gpa, domain);
+    if (expires) |e| if (e <= now) return jar.remove(s, in);
+    return jar.insert(s, in, .kept, now);
+}
+
+/// A cookie the rules let in.
+const Incoming = struct {
+    sc: cookie.SetCookie,
+    /// As `nameOf` gives it, or `no_domain`.
+    domain: []const u8,
+    path: []const u8,
+    expires: ?i64,
+    host_only: bool,
+
+    /// Where in `list`, its domain's, the cookie is that it replaces: the one
+    /// of the same name, host-only flag and path.
+    fn placeIn(in: Incoming, list: []const *Cookie) ?usize {
+        for (list, 0..) |old, i| {
+            if (old.host_only == in.host_only and std.mem.eql(u8, old.name, in.sc.name) and std.mem.eql(u8, old.path, in.path)) return i;
+        }
+        return null;
+    }
+};
+
+/// Keep `in`, in place of the cookie it replaces, whose age it has with
+/// `.kept`. All that can fail is done before the old cookie goes, so with no
+/// memory the jar stays as it was.
+fn insert(jar: *CookieJar, s: *State, in: Incoming, age: enum { kept, new }, now: i64) Allocator.Error!void {
+    const gop = try s.domains.getOrPut(jar.gpa, in.domain);
     if (!gop.found_existing) {
-        gop.key_ptr.* = jar.gpa.dupe(u8, domain) catch |err| {
+        gop.key_ptr.* = jar.gpa.dupe(u8, in.domain) catch |err| {
             s.domains.removeByPtr(gop.key_ptr);
             return err;
         };
@@ -218,28 +246,31 @@ fn storeAt(jar: *CookieJar, io: Io, url: url_mod.Url, set_cookie: []const u8, no
     // A domain is kept for its cookies: one left with none goes too.
     errdefer jar.dropEmpty(s, gop.key_ptr.*);
     const list = gop.value_ptr;
-    // The same name, domain, host-only flag and path: replaced, keeping
-    // when it was first made.
-    var seq = s.next_seq;
-    var next: ?*std.DoublyLinkedList.Node = null;
-    for (list.items, 0..) |old, i| {
-        if (old.host_only != host_only or !std.mem.eql(u8, old.name, sc.name) or !std.mem.eql(u8, old.path, path)) continue;
-        seq = old.seq;
-        next = old.node.next;
-        _ = list.orderedRemove(i);
-        jar.forget(s, old);
-        break;
-    }
-    if (expires) |e| if (e <= now) return jar.dropEmpty(s, gop.key_ptr.*);
+    const at = in.placeIn(list.items);
+    const old: ?*Cookie = if (at) |i| list.items[i] else null;
+    const aged: ?*Cookie = switch (age) {
+        .kept => old,
+        .new => null,
+    };
     // Room for every cookie in the list a request sends, so sending never
     // allocates or drops one.
     try s.scratch.ensureTotalCapacity(jar.gpa, (jar.total.load(.monotonic).add(.fromRaw(1)) catch return error.OutOfMemory).raw());
-    const c = try jar.make(sc, gop.key_ptr.*, path, expires, host_only, seq);
-    errdefer jar.freeCookie(c);
-    try list.append(jar.gpa, c);
-    if (seq == s.next_seq) s.next_seq += 1;
-    jar.keep(s, c, next);
+    if (at == null) try list.ensureUnusedCapacity(jar.gpa, 1);
+    const c = try jar.make(in, gop.key_ptr.*, if (aged) |o| o.seq else s.next_seq);
+    // Nothing fails from here on.
+    if (aged == null) s.next_seq += 1;
+    if (at) |i| list.items[i] = c else list.appendAssumeCapacity(c);
+    jar.keep(s, c, aged);
+    if (old) |o| jar.forget(s, o);
     jar.enforceLimits(s, gop.key_ptr.*, now);
+}
+
+/// Drop the cookie `in`, which has expired, replaces.
+fn remove(jar: *CookieJar, s: *State, in: Incoming) void {
+    const list = s.domains.getPtr(in.domain) orelse return;
+    const at = in.placeIn(list.items) orelse return;
+    jar.forget(s, list.orderedRemove(at));
+    jar.dropEmpty(s, in.domain);
 }
 
 /// A host or a domain as the jar has it, in `buf`: lower-cased, without the
@@ -260,7 +291,6 @@ fn secureContext(url: url_mod.Url, host: []const u8) bool {
     return url.secure or std.mem.eql(u8, host, "localhost") or std.mem.eql(u8, host, "127.0.0.1") or std.mem.eql(u8, host, "::1");
 }
 
-/// The rules of the `__Secure-` and `__Host-` name prefixes.
 /// When a cookie that arrives at `now` with `age` expires, in seconds since
 /// the epoch: a zero age at once, one past the clock's range never.
 fn expiry(now: i64, age: cookie.MaxAge) i64 {
@@ -269,6 +299,7 @@ fn expiry(now: i64, age: cookie.MaxAge) i64 {
     return sum.raw();
 }
 
+/// The rules of the `__Secure-` and `__Host-` name prefixes.
 fn prefixKept(sc: cookie.SetCookie, host_only: bool, path: []const u8) bool {
     const text = if (sc.name.len != 0) sc.name else sc.value;
     if (std.ascii.startsWithIgnoreCase(text, "__Secure-")) return sc.name.len != 0 and sc.secure;
@@ -295,7 +326,10 @@ fn shadowsSecure(s: *State, host: []const u8, name: []const u8, path: []const u8
     return false;
 }
 
-fn make(jar: *CookieJar, sc: cookie.SetCookie, domain: []const u8, path: []const u8, expires: ?i64, host_only: bool, seq: u64) Allocator.Error!*Cookie {
+/// `in` as a cookie of the jar's, `domain` being its domain's own name there.
+fn make(jar: *CookieJar, in: Incoming, domain: []const u8, seq: u64) Allocator.Error!*Cookie {
+    const sc = in.sc;
+    const path = in.path;
     const bytes = try jar.gpa.alloc(u8, sc.name.len + sc.value.len + path.len);
     errdefer jar.gpa.free(bytes);
     const c = try jar.gpa.create(Cookie);
@@ -307,8 +341,8 @@ fn make(jar: *CookieJar, sc: cookie.SetCookie, domain: []const u8, path: []const
         .value = bytes[sc.name.len..][0..sc.value.len],
         .domain = domain,
         .path = bytes[sc.name.len + sc.value.len ..],
-        .expires = expires,
-        .host_only = host_only,
+        .expires = in.expires,
+        .host_only = in.host_only,
         .secure = sc.secure,
         .http_only = sc.http_only,
         .same_site = sc.same_site,
@@ -546,7 +580,7 @@ fn loadLine(jar: *CookieJar, io: Io, line: []const u8, now: i64) Allocator.Error
         .secure = std.ascii.eqlIgnoreCase(parts[3], "TRUE"),
         .http_only = http_only,
     };
-    return jar.put(io, sc, domain, path, expires, !std.ascii.eqlIgnoreCase(parts[1], "TRUE"), now);
+    return jar.put(io, .{ .sc = sc, .domain = domain, .path = path, .expires = expires, .host_only = !std.ascii.eqlIgnoreCase(parts[1], "TRUE") }, now);
 }
 
 /// A `Set-Cookie:` line of a cookie file, as curl takes one with no host
@@ -566,39 +600,15 @@ fn loadHeader(jar: *CookieJar, io: Io, text: []const u8, now: i64) Allocator.Err
     var expires: ?i64 = if (sc.expires) |at| at.raw() else null;
     if (sc.max_age) |age| expires = expiry(now, age);
     if (expires) |e| if (e <= now) return;
-    return jar.put(io, sc, domain, sc.path orelse "/", expires, sc.domain == null, now);
+    return jar.put(io, .{ .sc = sc, .domain = domain, .path = sc.path orelse "/", .expires = expires, .host_only = sc.domain == null }, now);
 }
 
 /// Keep a cookie read from a file, in place of one of the same name,
-/// domain, host-only flag and path.
-fn put(jar: *CookieJar, io: Io, sc: cookie.SetCookie, domain: []const u8, path: []const u8, expires: ?i64, host_only: bool, now: i64) Allocator.Error!void {
+/// domain, host-only flag and path, as the newest of the jar's.
+fn put(jar: *CookieJar, io: Io, in: Incoming, now: i64) Allocator.Error!void {
     var held = jar.state.acquireUncancelable(io);
     defer held.deinit(io);
-    const s = held.value();
-    const gop = try s.domains.getOrPut(jar.gpa, domain);
-    if (!gop.found_existing) {
-        gop.key_ptr.* = jar.gpa.dupe(u8, domain) catch |err| {
-            s.domains.removeByPtr(gop.key_ptr);
-            return err;
-        };
-        gop.value_ptr.* = .empty;
-    }
-    // A domain is kept for its cookies: one left with none goes too.
-    errdefer jar.dropEmpty(s, gop.key_ptr.*);
-    const list = gop.value_ptr;
-    for (list.items, 0..) |old, i| {
-        if (old.host_only != host_only or !std.mem.eql(u8, old.name, sc.name) or !std.mem.eql(u8, old.path, path)) continue;
-        _ = list.orderedRemove(i);
-        jar.forget(s, old);
-        break;
-    }
-    try s.scratch.ensureTotalCapacity(jar.gpa, (jar.total.load(.monotonic).add(.fromRaw(1)) catch return error.OutOfMemory).raw());
-    const c = try jar.make(sc, gop.key_ptr.*, path, expires, host_only, s.next_seq);
-    errdefer jar.freeCookie(c);
-    try list.append(jar.gpa, c);
-    s.next_seq += 1;
-    jar.keep(s, c, null);
-    jar.enforceLimits(s, gop.key_ptr.*, now);
+    return jar.insert(held.value(), in, .new, now);
 }
 
 /// Which cookies `save` writes.
@@ -991,4 +1001,31 @@ test "a store that runs out of memory keeps the jar whole" {
     };
     var no_resize: shakedown.alloc.NoResize = .init(testing.allocator);
     try testing.checkAllAllocationFailures(no_resize.allocator(), Check.run, .{});
+}
+
+test "a cookie stays as it was when there is no memory for the one to replace it" {
+    const Check = struct {
+        fn run(gpa: Allocator, from_file: bool) !void {
+            const io = test_io.io();
+            var jar: CookieJar = .init(gpa, .{});
+            defer jar.deinit(io);
+            const url = try url_mod.parse("http://h.test/");
+            try jar.store(io, url, "a=1");
+            try jar.store(io, url, "b=2");
+            var in: Io.Reader = .fixed("h.test\tFALSE\t/\tFALSE\t0\ta\t3\n");
+            const replaced: LoadError!void = if (from_file) jar.load(io, &in) else jar.store(io, url, "a=3");
+            replaced catch |err| {
+                try testing.expectEqualStrings("Cookie: a=1; b=2\r\n", try field(&jar, io, "http://h.test/"));
+                return err;
+            };
+            // One from a file is the newest of the jar's; one from a server
+            // has the age of the cookie it replaces.
+            try testing.expectEqualStrings(if (from_file) "Cookie: b=2; a=3\r\n" else "Cookie: a=3; b=2\r\n", try field(&jar, io, "http://h.test/"));
+            try expect.equal(@as(u32, 2), jar.count());
+        }
+    };
+    for ([_]bool{ false, true }) |from_file| {
+        var no_resize: shakedown.alloc.NoResize = .init(testing.allocator);
+        try testing.checkAllAllocationFailures(no_resize.allocator(), Check.run, .{from_file});
+    }
 }
