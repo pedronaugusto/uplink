@@ -131,6 +131,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A preface that a new HTTP/2 connection cannot send fails the request with the error that ended it: `TimedOut`, `Canceled`, `TlsFailed` or `ClientCertificateRejected`, not `ConnectionFailed` for each.
 - `client.Request.interim` hears an interim answer that comes over HTTP/1.1 while the request's body is written, as one that comes after it. Of more than the connection's buffer holds, the oldest are left out.
 - `net.Dns`, `net.Resolver.Cache`, `net.Resolver.Static` and a service record's address hints give addresses of both families where a name has more than there is room for: half the room is each family's, and what one cannot fill the other takes.
+- `client.Response.peer` is the proxy's address for a response through an HTTP/2 proxy's tunnel, as through any other proxy.
 - `ReverseProxy` asks its upstream for `identity` where the fields a `ReverseProxy.Rewrite` leaves name no `Accept-Encoding`, so the answer passes through as it came. The rewrite does not see that field, and one it sets itself stands.
 - `server.Timeouts.request` ends an HTTP/2 answer that its client does not take where the `Io` has no task to spare, and the connection with it.
 

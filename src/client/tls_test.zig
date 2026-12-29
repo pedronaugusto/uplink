@@ -565,6 +565,8 @@ test "an https HTTP/2 proxy carries a body past the flow-control windows, both w
             for (0..2) |_| {
                 var response = try client.send(io, .{ .url = url, .method = .post, .body = .{ .bytes = sent } });
                 defer response.deinit(io);
+                // The other end is the proxy.
+                try expect.equal(proxying.port, response.peer.?.getPort());
                 const back = try response.collect(gpa, io, .limited(2 << 20));
                 defer gpa.free(back);
                 try expect.equalSlices(u8, sent, back);

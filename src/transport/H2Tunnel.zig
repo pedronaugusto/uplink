@@ -91,7 +91,9 @@ fn openOnce(ctx: *Context, io: Io, route: Context.Route, options: Connection.Ope
     };
     tunnel.* = .{ .gpa = ctx.gpa, .h2 = h, .stream = st };
     // From here the target's connection owns the tunnel, and closes it on failing.
-    return Connection.openOver(ctx, io, route, &tunnel.carrier, below.endpoint(), options);
+    const conn = try Connection.openOver(ctx, io, route, &tunnel.carrier, below.endpoint(), options);
+    conn.peer = below.peer;
+    return conn;
 }
 
 /// Ask the proxy for the route with `CONNECT`, and wait for its answer: the
