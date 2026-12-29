@@ -12,6 +12,10 @@
 //! stored one may answer a request are `uplink.wire.cache`'s rules; this
 //! keeps the entries and their variants (`Vary`).
 //!
+//! Only a `GET` without a body is answered from it and stored: a store knows a
+//! response by its URL and the fields `Vary` names, so an answer to a body
+//! goes to that request alone. One with a body and `only-if-cached` is a 504.
+//!
 //! A store that fails costs the cache, never the request: the request goes
 //! to the network, and the client's observer hears of it by name
 //! (`cache_failed`).

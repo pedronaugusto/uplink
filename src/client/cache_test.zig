@@ -521,19 +521,36 @@ test "a request asked again without a condition sends the jar's cookie, and is n
     try expect.equal(@as(usize, 1), std.mem.count(u8, seen, "If-None-Match: \"v1\"\r\n"));
 }
 
-test "a request whose body is sent once asks no condition of the cache's" {
+/// Answers with what came in the body, good for a minute.
+fn searched(_: ?*anyopaque, request: Server.Request) Server.Answer {
+    if (std.mem.eql(u8, request.body, "red")) return .{ .bytes = "HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\nContent-Length: 3\r\n\r\nred" };
+    if (std.mem.eql(u8, request.body, "blue")) return .{ .bytes = "HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\nContent-Length: 4\r\n\r\nblue" };
+    return .{ .bytes = "HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\nContent-Length: 3\r\n\r\nall" };
+}
+
+test "a GET with a body is answered by the server alone, and its answer is no other request's" {
+    for (kinds) |kind| try bodyUnkept(kind);
+}
+
+fn bodyUnkept(kind: Kind) !void {
     const io = test_io.io();
-    const server = try Server.start(testing.allocator, io, checkedBy("ETag: \"v1\"\r\n"));
+    const server = try Server.start(testing.allocator, io, .{ .answer = searched });
     defer server.stop();
     var f: Fixture = undefined;
-    try f.init(io, .memory);
+    try f.init(io, kind);
     defer f.deinit(io);
     var buf: [64]u8 = undefined;
-    const url = server.url(&buf, "/");
-    try expectGot(try get(&f, io, url, &.{}), 200, .miss, "one");
-    var body: Io.Reader = .fixed("query");
-    try expectGot(try ask(&f.client, io, .{ .url = url, .body = .{ .reader = .{ .reader = &body, .length = 5 } } }), 200, .miss, "two");
-    try expect.equal(@as(u64, 2), server.requests.load(.monotonic).raw());
+    const url = server.url(&buf, "/search");
+    try expectGot(try ask(&f.client, io, .{ .url = url, .body = .{ .bytes = "red" } }), 200, .none, "red");
+    var blue: Io.Reader = .fixed("blue");
+    try expectGot(try ask(&f.client, io, .{ .url = url, .body = .{ .reader = .{ .reader = &blue, .length = 4 } } }), 200, .none, "blue");
+    try expectGot(try get(&f, io, url, &.{}), 200, .miss, "all");
+    try expectGot(try ask(&f.client, io, .{ .url = url, .body = .{ .bytes = "red" } }), 200, .none, "red");
+    try expectGot(try get(&f, io, url, &.{}), 200, .hit, "all");
+    try expect.equal(@as(u64, 4), server.requests.load(.monotonic).raw());
+    const stored_only: []const std.http.Header = &.{.{ .name = "Cache-Control", .value = "only-if-cached" }};
+    try expectGot(try ask(&f.client, io, .{ .url = url, .headers = stored_only, .body = .{ .bytes = "red" } }), 504, .synthesized, "");
+    try expect.equal(@as(u64, 4), server.requests.load(.monotonic).raw());
 }
 
 test "a variant's values cover the names they are kept for" {

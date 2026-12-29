@@ -557,7 +557,9 @@ the lock, and say so where they are declared.
   no value for); or goes and the origin is asked again without a condition, as
   when the 304 names another tag or makes a head past the client's limits.
   Asking again is no retry and happens once at most: the rest of the run asks
-  no store. So a condition is sent only with a body that can go twice.
+  no store. A request can always be asked again so, since one with a body asks
+  no store at all: a store knows a response by its URL and its `Vary` fields,
+  and whoever sends a `GET` a body means something by it.
 - **An error is an error whether the origin says it or not.** `stale-if-error`
   is asked in one place (`Run.staleIfError`), for a 500, 502, 503 or 504 and
   for an attempt that failed to connect or ran out of time, which a gateway

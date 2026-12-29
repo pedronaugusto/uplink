@@ -75,6 +75,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `uplink.wire` stands on almanac beside `std` and aegis.
 - Pins aegis 0.7.0, almanac 0.3.0, reactor 0.13.0, cloak 0.27.0, xenoglyph 0.8.0 and airlock 0.11.0.
 - `Cache.Disk` writes version 2 of its file format. A variant in another version is not stored: its file goes when its URL is next asked for, or as the least recently used.
+- A `GET` with a body is neither answered from a `Cache` nor stored, and its `Response.cache` is `none`: a store knows a response by its URL and its `Vary` fields, which say nothing of the body. With `only-if-cached` it is a 504.
 - `wire.cache.storable` says no to a 401 and a 407, whatever lifetime they have: a cache does not store them.
 - `Cache.Disk.open` removes the least recently written variants past `max_bytes`: the store is within its bound from the start.
 - `Response.hijack` on HTTP/1.1 reads the request's body to its end before it hands the connection over, a client that waits for `100 Continue` told to send it, so what the handler reads is the new protocol's. A body that does not end within `Server.Options.drain` fails it with `BodyUnread`, nothing sent.

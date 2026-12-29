@@ -1691,11 +1691,16 @@ fn conditional(run: *const Run) bool {
     return false;
 }
 
-/// Whether the cache has a part in the request: a `GET` that asks for the
-/// URL's content, not for its connection to change hands, which no stored
-/// response can do.
-fn cacheable(run: *const Run) bool {
+/// Whether the request is a `GET` that asks for the URL's content, not for its
+/// connection to change hands, which no stored response can do.
+fn asksContent(run: *const Run) bool {
     return run.method.eql(.get) and !named(run.headers, "upgrade");
+}
+
+/// Whether the cache has a part in the request: it asks for the URL's content,
+/// and says no more of what it asks in a body, which no store keeps.
+fn cacheable(run: *const Run) bool {
+    return run.asksContent() and run.body == .none;
 }
 
 /// A response the cache gives for the current URL without going to the
@@ -1705,7 +1710,7 @@ fn fromCache(run: *Run, io: Io) Error!?Response {
     const c = run.shared;
     const cache = c.options.cache orelse return null;
     run.dropCookie();
-    if (!run.cacheable()) return null;
+    if (!run.asksContent()) return null;
     run.endRevalidating(io);
     try run.takeCookie(io);
     if (run.anew) return null;
@@ -1714,6 +1719,7 @@ fn fromCache(run: *Run, io: Io) Error!?Response {
     defer scratch.deinit(io);
     const request = try run.asking(io, scratch.allocator(), .asked);
     const asked = rules.readRequest(&request.headers);
+    if (!run.cacheable()) return if (asked.only_if_cached) try run.synthesized(io, cache) else null;
     if (asked.no_store and !asked.only_if_cached) return null;
     var found: [Cache.max_variants]Cache.Entry = undefined;
     const key = try storeKey(scratch.allocator(), run.url);
@@ -1746,9 +1752,7 @@ fn fromCache(run: *Run, io: Io) Error!?Response {
         .revalidate => {
             const etag = headers.get("etag");
             const modified = headers.get("last-modified");
-            // A question whose answer may not fit the variant has to be one
-            // that can be asked again without a condition.
-            if (asked.only_if_cached or (etag == null and modified == null) or !run.body.replayable()) {
+            if (asked.only_if_cached or (etag == null and modified == null)) {
                 stored.release(io);
                 cache.store.release(io, &entry);
                 if (asked.only_if_cached) return try run.synthesized(io, cache);
