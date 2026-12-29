@@ -1496,6 +1496,195 @@ test "an HTTP/2 request canceled while its body is written is Canceled alone" {
     }.inSim, .{});
 }
 
+/// Every window as wide as it goes, for a server that reads nothing more: what
+/// stops a body is the socket's buffers alone.
+fn acceptWide(server: *RawServer, listener: *Io.net.Server) !void {
+    try server.acceptWithin(listener, .{ .initial_window_size = std.math.maxInt(u31), .enable_connect_protocol = true }, .{ .connection_window = RawServer.h2.Connection.Limits.max_window });
+}
+
+/// A wait of 300 ms from when the request is sent.
+const soon: Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(300), .clock = .awake } };
+
+test "a request's timeout ends an HTTP/2 write its server does not take" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
+            defer listener.deinit(io);
+            // No timeout but the request's.
+            var client: Client = .init(testing.allocator, .{ .http2 = .prior_knowledge, .timeouts = .{} });
+            defer client.deinit(io);
+            var buf: [64]u8 = undefined;
+            const url = try std.mem.print(&buf, "http://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
+            const body = try testing.allocator.alloc(u8, 8 << 20);
+            defer testing.allocator.free(body);
+            @memset(body, 'x');
+            const started = Io.Clock.awake.now(io);
+            var diagnostics: Diagnostics = .{};
+            var sent: Sending = .{};
+            var sending = io.concurrent(Sending.run, .{ &sent, &client, .{ .url = url, .method = .post, .body = .{ .bytes = body }, .timeout = soon, .diagnostics = &diagnostics } }) catch return error.SkipZigTest;
+            defer sending.cancel(io);
+            const server = try testing.allocator.create(RawServer);
+            defer testing.allocator.destroy(server);
+            try acceptWide(server, &listener);
+            defer server.close();
+            sending.await(io);
+            const took = started.durationTo(Io.Clock.awake.now(io));
+            try expect.equal(error.TimedOut, sent.failure.?);
+            try expect.equal(@as(?Diagnostics.Timeout, .deadline), diagnostics.timeout);
+            try testing.expect(took.nanoseconds >= 300 * std.time.ns_per_ms);
+            try testing.expect(took.nanoseconds < std.time.ns_per_s);
+            try expect.equal(0, client.stats().in_use);
+        }
+    }.inSim, .{});
+}
+
+test "requests on an HTTP/2 connection that another's timeout ended in a write fail with it, or go again as they may" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
+            defer listener.deinit(io);
+            var client: Client = .init(testing.allocator, .{ .http2 = .prior_knowledge, .retries = .none });
+            defer client.deinit(io);
+            var buf: [64]u8 = undefined;
+            const url = try std.mem.print(&buf, "http://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
+
+            // The first request opens the connection, and reads it for all.
+            var first: Sending = .{};
+            var reading = io.concurrent(Sending.run, .{ &first, &client, .{ .url = url } }) catch return error.SkipZigTest;
+            defer reading.cancel(io);
+            const server = try testing.allocator.create(RawServer);
+            defer testing.allocator.destroy(server);
+            try acceptWide(server, &listener);
+            defer server.close();
+            _ = try server.request();
+
+            const body = try testing.allocator.alloc(u8, 8 << 20);
+            defer testing.allocator.free(body);
+            @memset(body, 'x');
+            var second: Sending = .{};
+            var writing = io.concurrent(Sending.run, .{ &second, &client, .{ .url = url, .method = .post, .body = .{ .bytes = body }, .timeout = soon } }) catch return error.SkipZigTest;
+            defer writing.cancel(io);
+            try io.sleep(.fromMilliseconds(100), .awake);
+            // These two wait for their answers, one that may go again among
+            // them.
+            var third: Sending = .{};
+            var waiting = io.concurrent(Sending.run, .{ &third, &client, .{ .url = url, .method = .post, .body = .{ .bytes = "small" } } }) catch return error.SkipZigTest;
+            defer waiting.cancel(io);
+            var fourth: Sending = .{};
+            var again = io.concurrent(Sending.run, .{ &fourth, &client, .{ .url = url, .retries = .{ .max_attempts = 1 } } }) catch return error.SkipZigTest;
+            defer again.cancel(io);
+
+            writing.await(io);
+            try expect.equal(error.TimedOut, second.failure.?);
+            waiting.await(io);
+            try expect.equal(error.ConnectionFailed, third.failure.?);
+            reading.await(io);
+            try expect.equal(error.ConnectionFailed, first.failure.?);
+            const other = try testing.allocator.create(RawServer);
+            defer testing.allocator.destroy(other);
+            try other.accept(&listener, .{});
+            defer other.close();
+            try other.respond(try other.request(), &.{.{ .name = ":status", .value = "204" }}, true);
+            again.await(io);
+            try expect.equal(@as(?anyerror, null), fourth.failure);
+            try expect.equal(std.http.Status.no_content, fourth.status.?);
+            try expect.equal(@as(u64, 2), client.stats().connections_opened);
+        }
+    }.inSim, .{});
+}
+
+/// Takes no write: each waits an hour, or for its cancel.
+const Stalling = struct {
+    const L = shakedown.Layer(u8, .{ .operate = operate });
+
+    fn operate(userdata: ?*anyopaque, op: Io.Operation) Io.Cancelable!Io.Operation.Result {
+        const l = L.of(userdata);
+        if (op == .net_write) try l.base.sleep(.fromSeconds(3600), .awake);
+        return l.base.vtable.operate(l.base.userdata, op);
+    }
+};
+
+test "a request's timeout ends the write of its new connection's HTTP/2 preface, and names itself" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const base = test_io.io();
+            var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(base, .{ .reuse_address = true });
+            defer listener.deinit(base);
+            var buf: [64]u8 = undefined;
+            const url = try std.mem.print(&buf, "http://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
+            var stalling: Stalling.L = .init(base, 0);
+            var seamed: test_io.Seamed = .{};
+            const io = seamed.over(stalling.io());
+            var client: Client = .init(testing.allocator, .{ .http2 = .prior_knowledge, .timeouts = .{} });
+            defer client.deinit(io);
+            const started = Io.Clock.awake.now(base);
+            var diagnostics: Diagnostics = .{};
+            try expect.failure(error.TimedOut, client.send(io, .{ .url = url, .timeout = soon, .diagnostics = &diagnostics }));
+            const took = started.durationTo(Io.Clock.awake.now(base));
+            try expect.equal(@as(?Diagnostics.Timeout, .deadline), diagnostics.timeout);
+            try testing.expect(took.nanoseconds < std.time.ns_per_s);
+        }
+    }.inSim, .{});
+}
+
+/// Takes over an extended `CONNECT`'s stream and writes `bytes` on it, no
+/// write of it to wait longer than 300 ms.
+const Writing = struct {
+    bytes: []const u8,
+    failure: ?anyerror = null,
+    took: Io.Duration = .zero,
+
+    fn run(w: *Writing, client: *Client, url: []const u8) void {
+        w.write(client, url) catch |err| {
+            w.failure = err;
+        };
+    }
+
+    fn write(w: *Writing, client: *Client, url: []const u8) !void {
+        const io = test_io.io();
+        var response = try client.send(io, .{ .url = url, .method = .connect, .protocol = "websocket" });
+        defer response.deinit(io);
+        var up = try response.upgrade(io);
+        defer up.close(io);
+        up.unbind();
+        up.boundWrites(.fromMilliseconds(300), null);
+        const started = Io.Clock.awake.now(io);
+        defer w.took = started.durationTo(Io.Clock.awake.now(io));
+        up.writer(io).writeAll(w.bytes) catch return up.flush(io);
+        return up.flush(io);
+    }
+};
+
+test "a write on a stream taken over ends as its protocol bounds it, though the server takes nothing" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
+            defer listener.deinit(io);
+            var client: Client = .init(testing.allocator, .{ .http2 = .prior_knowledge, .timeouts = .{} });
+            defer client.deinit(io);
+            var buf: [64]u8 = undefined;
+            const url = try std.mem.print(&buf, "http://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
+            const bytes = try testing.allocator.alloc(u8, 8 << 20);
+            defer testing.allocator.free(bytes);
+            @memset(bytes, 'x');
+            var taken: Writing = .{ .bytes = bytes };
+            var writing = io.concurrent(Writing.run, .{ &taken, &client, url }) catch return error.SkipZigTest;
+            defer writing.cancel(io);
+            const server = try testing.allocator.create(RawServer);
+            defer testing.allocator.destroy(server);
+            try acceptWide(server, &listener);
+            defer server.close();
+            try server.respond(try server.request(), &.{.{ .name = ":status", .value = "200" }}, false);
+            writing.await(io);
+            try expect.equal(error.TimedOut, taken.failure.?);
+            try testing.expect(taken.took.nanoseconds < std.time.ns_per_s);
+        }
+    }.inSim, .{});
+}
+
 /// Send a body of one byte repeated `count` times.
 fn sendPadding(client: *Client, url: []const u8, count: usize) !std.http.Status {
     const io = test_io.io();

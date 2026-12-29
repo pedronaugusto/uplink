@@ -296,7 +296,10 @@ read so its connection can be kept.
 `activity` any read or write that moves nothing, and `low_speed` a connection
 that moves too little over a window while a request waits on it. A request's
 own `timeout` covers everything from waiting for a connection to the last
-read of its body, retries and redirects included. The deadlines are
+read of its body, retries and redirects included. One that comes in the
+middle of a write ends the connection, as part of a message may have gone:
+over HTTP/2 the other requests on it fail with `ConnectionFailed`, or go
+again where they may. The deadlines are
 reactor's. On its runtime each socket operation carries its deadline into the
 kernel and no task watches. On any other `Io` an operation with a deadline
 runs in a task of its own, which the deadline cancels, so an idle client

@@ -82,14 +82,15 @@ handshake_bound: Diagnostics.Timeout = .handshake,
 deadline: ?Io.Timestamp = null,
 /// Private: the low-speed window.
 speed: Speed = .{},
-/// Private: which limit the deadline last armed is.
-armed: aegis.Atomic(Diagnostics.Timeout) = .init(.activity),
+/// Private: which limit the deadline last armed is, a read's and a write's.
+armed: Armed = .{},
 /// Why the first operation that failed did; `failed` reads it.
 failure: aegis.Atomic(Failure) = .init(.none),
 /// Private: HTTP/2: exchanges read and write it at once, one reading
-/// while others write. No exchange's deadline ends it, a write keeps
-/// the activity timeout alone, and the low-speed window counts what is
-/// read.
+/// while others write. A read's deadline is the reading exchange's to give
+/// up at (`patience`), and ends nothing; a write has the activity timeout and
+/// the time of the task that writes (`write_patience`), and one that runs out
+/// ends the connection. The low-speed window counts what is read.
 shared: bool = false,
 /// How long the exchange reading a shared connection waits for its reads.
 patience: span.Patience = .{},
@@ -102,8 +103,9 @@ last_byte: ?Io.Timestamp = null,
 /// Private: a read was given up before now, which a session keeps as its
 /// first failure.
 given_up: bool = false,
-/// Private: whether a cancel ended a write of a shared connection. The one
-/// task that writes at a time has it.
+/// Private: whether the task that wrote ended a write of a shared
+/// connection, by a cancel or out of time. The one task that writes at a time
+/// has it.
 cut: Cut = .none,
 /// Private: how the request's body stands (`heedAnswer`).
 upload: Upload = .none,
@@ -119,23 +121,39 @@ unbound: bool = false,
 /// When an unbound connection's reads end, on the awake clock; null for
 /// none. The reading task's own.
 read_until: ?Io.Timestamp = null,
-
-/// What bounds each write of an unbound connection; one that runs out ends
-/// the connection. The writing task's own.
+/// What bounds each write of an unbound connection, and on a shared one those
+/// of the task that writes now; one that runs out ends the connection. The
+/// writing task's own.
 write_patience: span.Patience = .{},
 
-/// Why a read of a shared connection was given up: its exchange's time ran
-/// out, or its task was canceled.
+/// Why a read of a shared connection was given up, or a write of it ended:
+/// its exchange's time ran out, or its task was canceled.
 pub const GaveUp = error{ TimedOut, Canceled };
 
-/// What a cancel did to a shared connection's writes.
+/// What the task that wrote did to a shared connection's writes.
 const Cut = enum {
     none,
-    /// It ended one, which may have sent part of a frame: nothing more is
-    /// written. The task it was meant for has yet to hear of it.
+    /// A cancel of its own ended one, which may have sent part of a frame:
+    /// nothing more is written. The task has yet to hear of it.
     canceled,
-    /// That task has heard (`writeCanceled`).
+    /// Its time ended one, as a cancel does.
+    timed_out,
+    /// The task has heard (`writeCut`).
     told,
+};
+
+/// The limits last armed. A read and a write may be under way at once.
+const Armed = struct {
+    read: aegis.Atomic(Diagnostics.Timeout) = .init(.activity),
+    write: aegis.Atomic(Diagnostics.Timeout) = .init(.activity),
+
+    fn set(a: *Armed, kind: Diagnostics.Timeout, reading: bool) void {
+        (if (reading) &a.read else &a.write).store(kind, .monotonic);
+    }
+
+    fn get(a: *const Armed, reading: bool) Diagnostics.Timeout {
+        return (if (reading) &a.read else &a.write).load(.monotonic);
+    }
 };
 
 /// How the request's body stands, over HTTP/1.1.
@@ -231,7 +249,8 @@ pub const Carrier = struct {
         write: *const fn (c: *Carrier, io: Io, header: []const u8, data: []const []const u8, splat: usize, deadline: ?Io.Timestamp) Error!usize,
         awaitReadable: *const fn (c: *Carrier, io: Io, timeout: Io.Timeout) Io.Cancelable!Timed.Readiness,
         /// As `Connection.look`: what came for the stream while nobody read it.
-        look: *const fn (c: *Carrier, io: Io) Io.Cancelable!Look,
+        /// What the look itself has to write or wait for ends at `deadline`.
+        look: *const fn (c: *Carrier, io: Io, deadline: ?Io.Timestamp) Io.Cancelable!Look,
         close: *const fn (c: *Carrier, io: Io) void,
     };
 
@@ -648,7 +667,7 @@ pub fn look(conn: *Connection, io: Io) Io.Cancelable!Look {
     if (r.seek != r.end) return .waiting;
     const stream_end = switch (conn.bottom) {
         .endpoint => |*owned| owned,
-        .carrier => |carrier| return carrier.vtable.look(carrier, io),
+        .carrier => |carrier| return carrier.vtable.look(carrier, io, if (conn.shared) conn.patience.until else conn.deadline),
     };
     if (stream_end.borrow().socketStream()) |stream| if (reactor.net.peek(io, stream.socket.handle)) |seen| return switch (seen) {
         .idle => .idle,
@@ -1001,8 +1020,17 @@ fn recorded(conn: *Connection) ?IoError {
         .out_of_memory => return error.OutOfMemory,
         .none, .broken => {},
     }
-    if (conn.timed.fired()) return conn.timedOut(conn.armed.load(.monotonic));
-    return null;
+    const limit = conn.firedLimit() orelse return null;
+    // The time of the task that wrote, which hears of it from its own write
+    // (`writeCut`): for every other exchange the connection broke.
+    if (conn.shared and limit == .deadline) return error.ConnectionFailed;
+    return conn.timedOut(limit);
+}
+
+/// Which limit's deadline fired on the socket; null when none did.
+fn firedLimit(conn: *const Connection) ?Diagnostics.Timeout {
+    if (conn.timed.firedOn(.writes)) return conn.armed.get(false);
+    return if (conn.timed.firedOn(.reads)) conn.armed.get(true) else null;
 }
 
 fn timedOut(conn: *Connection, kind: Diagnostics.Timeout) IoError {
@@ -1062,7 +1090,8 @@ fn paced(conn: *const Connection, reading: bool) bool {
 }
 
 /// The deadline of an operation starting now, or null when none applies,
-/// found without reading the clock.
+/// found without reading the clock. A write of a shared connection has the
+/// time of the task that writes for the exchange's own deadline.
 fn operationLimit(conn: *Connection, io: Io, reading: bool) ?Limit {
     if (conn.unbound) {
         // A write, which another task may be making, has its own.
@@ -1071,12 +1100,13 @@ fn operationLimit(conn: *Connection, io: Io, reading: bool) ?Limit {
     }
     var t = conn.ctx.timeouts;
     if (!conn.paced(reading)) t.low_speed = null;
-    if (conn.handshake_until == null and t.activity == null and conn.deadline == null and t.low_speed == null) return null;
+    const own = if (conn.shared and !reading) conn.write_patience.end(io) else conn.deadline;
+    if (conn.handshake_until == null and t.activity == null and own == null and t.low_speed == null) return null;
     const now = Io.Clock.awake.now(io);
     var best: ?Limit = null;
     if (conn.handshake_until) |h| nearer(&best, .{ .at = h, .kind = conn.handshake_bound });
     if (t.activity) |a| nearer(&best, .{ .at = span.after(now, a), .kind = if (conn.handshake_until != null) .handshake else .activity });
-    if (conn.deadline) |d| nearer(&best, .{ .at = d, .kind = .deadline });
+    if (own) |d| nearer(&best, .{ .at = d, .kind = .deadline });
     if (t.low_speed) |l| nearer(&best, .{ .at = conn.speed.deadline(now, l), .kind = .low_speed });
     return best;
 }
@@ -1094,7 +1124,7 @@ fn perform(conn: *Connection, op: Io.Operation) error{Failed}!Io.Operation.Resul
     const io = conn.io;
     const reading = stream_owner.Endpoint.isRead(op);
     const limit = conn.operationLimit(io, reading);
-    if (limit) |l| conn.armed.store(l.kind, .monotonic);
+    if (limit) |l| conn.armed.set(l.kind, reading);
     return conn.timed.perform(io, op, if (limit) |l| l.at else null) catch |err| conn.settled(err, limit, reading);
 }
 
@@ -1115,7 +1145,7 @@ fn performWatched(conn: *Connection, op: Io.Operation) error{Failed}!?Io.Operati
     if (conn.failed() == .canceled) return error.Failed;
     const io = conn.io;
     const limit = conn.operationLimit(io, false);
-    if (limit) |l| conn.armed.store(l.kind, .monotonic);
+    if (limit) |l| conn.armed.set(l.kind, false);
     const at: ?Io.Timestamp = if (limit) |l| l.at else null;
     var result: Timed.Error!Io.Operation.Result = undefined;
     if (conn.answeredBefore(Timed.perform, .{ &conn.timed, io, op, at }, &result) catch return conn.fail(.canceled)) return null;
@@ -1160,13 +1190,20 @@ fn answeredBefore(conn: *Connection, comptime write: anytype, args: anytype, res
 /// Why an operation did not complete, recorded as `perform` says.
 fn settled(conn: *Connection, why: Timed.Error, limit: ?Limit, reading: bool) error{Failed} {
     return switch (why) {
-        error.TimedOut => {
-            conn.noteTimedOut(limit.?.kind);
-            return error.Failed;
-        },
+        error.TimedOut => conn.ranOut(limit.?.kind, reading),
         error.Canceled => conn.canceled(reading),
         error.ConcurrencyUnavailable => conn.fail(.unbounded),
     };
+}
+
+/// A read or a write ran out of `kind`, which is the connection's end. On a
+/// shared one the deadline a write has is that of the task that writes: the
+/// others hear of a broken connection, as after that task's cancel. A read's
+/// limit that ended the socket under the write is the connection's own.
+fn ranOut(conn: *Connection, kind: Diagnostics.Timeout, reading: bool) error{Failed} {
+    if (conn.shared and !reading and kind == .deadline and !conn.timed.firedOn(.reads)) return conn.cutOff(.timed_out);
+    conn.noteTimedOut(kind);
+    return error.Failed;
 }
 
 /// A cancel ended a read or a write. It is the connection's end when one
@@ -1176,17 +1213,27 @@ fn settled(conn: *Connection, why: Timed.Error, limit: ?Limit, reading: bool) er
 fn canceled(conn: *Connection, reading: bool) error{Failed} {
     if (!conn.shared) return conn.fail(.canceled);
     if (reading) return conn.giveUp(error.Canceled);
-    conn.cut = .canceled;
+    return conn.cutOff(.canceled);
+}
+
+/// The task that writes a shared connection ended its own write, part of a
+/// frame perhaps sent: nothing more is written, and the connection broke.
+fn cutOff(conn: *Connection, how: Cut) error{Failed} {
+    conn.cut = how;
     return conn.fail(.broken);
 }
 
-/// Whether a cancel of the task that calls ended the shared connection's
-/// write that just failed: said once, to the task that wrote, which owes the
-/// cancel an answer.
-pub fn writeCanceled(conn: *Connection) bool {
-    if (conn.cut != .canceled) return false;
+/// Why the task that calls ended the shared connection's write that just
+/// failed, by its own cancel or out of its own time; null for any other
+/// failure. Said once, to the task that wrote.
+pub fn writeCut(conn: *Connection) ?GaveUp {
+    const why: GaveUp = switch (conn.cut) {
+        .none, .told => return null,
+        .canceled => error.Canceled,
+        .timed_out => error.TimedOut,
+    };
     conn.cut = .told;
-    return true;
+    return why;
 }
 
 /// A read of a shared connection, by the one task whose turn it is: how
@@ -1253,7 +1300,7 @@ fn readOnce(conn: *Connection, data: [][]u8) error{ EndOfStream, Failed }!usize 
         .endpoint => |*owned| {
             if (conn.failed() == .canceled) return error.Failed;
             const limit = conn.operationLimit(conn.io, true);
-            if (limit) |l| conn.armed.store(l.kind, .monotonic);
+            if (limit) |l| conn.armed.set(l.kind, true);
             return conn.timed.read(conn.io, owned.borrow().*, data, if (limit) |l| l.at else null) catch |err| switch (err) {
                 error.Failed => conn.fail(.broken),
                 else => |e| conn.settled(e, limit, true),
@@ -1267,7 +1314,7 @@ fn readOnce(conn: *Connection, data: [][]u8) error{ EndOfStream, Failed }!usize 
 /// socket operation's is.
 fn limitAt(conn: *Connection, reading: bool) ?Io.Timestamp {
     const limit = conn.operationLimit(conn.io, reading) orelse return null;
-    conn.armed.store(limit.kind, .monotonic);
+    conn.armed.set(limit.kind, reading);
     return limit.at;
 }
 
@@ -1275,10 +1322,7 @@ fn limitAt(conn: *Connection, reading: bool) ?Io.Timestamp {
 fn carried(conn: *Connection, result: Carrier.Error!usize, reading: bool) error{ EndOfStream, Failed }!usize {
     return result catch |err| switch (err) {
         error.EndOfStream => error.EndOfStream,
-        error.TimedOut => {
-            conn.noteTimedOut(conn.armed.load(.monotonic));
-            return error.Failed;
-        },
+        error.TimedOut => conn.ranOut(conn.armed.get(reading), reading),
         error.Canceled => conn.canceled(reading),
         error.OutOfMemory => conn.fail(.out_of_memory),
         error.Broken => conn.fail(.broken),
@@ -1552,8 +1596,9 @@ fn systemTrust(conn: *Connection) OpenError!cloak.Trust.Snapshot {
 }
 
 fn handshakeFailed(conn: *Connection, err: cloak.tls.Session.OpenError, report: cloak.tls.Session.Diagnostics) (OpenError || error{EchRejected}) {
-    if (conn.failed() == .timed_out or conn.timed.fired()) {
-        if (conn.failed() != .timed_out) conn.noteTimedOut(conn.armed.load(.monotonic));
+    if (conn.failed() == .timed_out) return error.TimedOut;
+    if (conn.firedLimit()) |limit| {
+        conn.noteTimedOut(limit);
         return error.TimedOut;
     }
     // A cancel on a socket operation, or on one the session made itself (an

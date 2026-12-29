@@ -57,12 +57,13 @@ phase: Phases.Runtime(void) = .init({}),
 /// clock; or of a hijacked connection's reads, when its handler set one.
 until: ?Io.Timestamp = null,
 /// What bounds each write of a hijacked connection, when its handler says
-/// so; one that runs out ends the connection. The writing task's own.
+/// so, and of an HTTP/2 one written by the task that answers its stream; one
+/// that runs out ends the connection. The writing task's own.
 write_patience: span.Patience = .{},
 /// Why the first operation that failed did; `failed` reads it.
 failure: aegis.Atomic(Failure) = .init(.none),
-/// HTTP/2: one task reads while the streams' tasks write, each write
-/// within the activity timeout whatever the reading task waits for.
+/// HTTP/2: one task reads while another writes, each write within the
+/// activity timeout and `write_patience`, whatever the reading task waits for.
 multiplexed: bool = false,
 /// HTTP/2: since when no stream has been open, for the reading task's wait.
 quiet: aegis.Atomic(Quiet) = .init(.busy),
@@ -430,7 +431,7 @@ pub fn noteTimeout(c: *Socket, phase: Context.Timeout) void {
 
 /// How long the close_notify of a connection a handler took over may take
 /// where nothing is waited for at the end (`Timeouts.linger`).
-const last_word = aegis.units.Duration(.millisecond, u32).literal("100ms").toIoDuration();
+pub const last_word = aegis.units.Duration(.millisecond, u32).literal("100ms").toIoDuration();
 
 /// Close the connection: TLS's close_notify first unless an operation
 /// failed, then the socket, with a reset where `resetOnClose` asked for
@@ -712,10 +713,10 @@ pub fn failed(c: *const Socket) Failure {
 }
 
 /// The deadline of an operation starting now. The phase belongs to the
-/// reading task: a multiplexed connection's writes, from any task, keep
-/// the activity timeout alone.
+/// reading task: a multiplexed connection's writes keep the activity timeout,
+/// and what bounds the task that writes.
 fn deadline(c: *Socket, op: Io.Operation) ?Io.Timestamp {
-    if (c.multiplexed and !stream_owner.Endpoint.isRead(op)) return c.activityDeadline();
+    if (c.multiplexed and !stream_owner.Endpoint.isRead(op)) return span.nearer(c.activityDeadline(), c.write_patience.end(c.io));
     return switch (c.phase.current()) {
         .handshake, .idle, .head, .drain => c.until,
         // The handler's own times: its writes, which another task may be

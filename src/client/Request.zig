@@ -26,7 +26,10 @@ body: Body = .none,
 trailers: Trailers = .none,
 /// The whole request — waiting for a connection, connecting, every
 /// redirect and retry, the response's head — must be done by then, and
-/// each read of its body too.
+/// each read of its body too. It ends a read or a wait and nothing else, but
+/// a write it comes in the middle of may have sent part of a message: that
+/// ends the connection, over HTTP/2 for the requests that share it too,
+/// which hear `ConnectionFailed`. Those that may be sent again are.
 timeout: Io.Timeout = .none,
 /// The client's redirect policy, for this request.
 redirects: ?policy.Redirects = null,

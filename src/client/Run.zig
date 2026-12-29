@@ -622,10 +622,10 @@ pub fn switchToH2(run: *Run, io: Io, switched: *Response, lease: *Lease) H2Error
     const c = run.shared;
     const conn = (switched.upgrade(io) catch aegis.assert.never("`switches` took a 101 whose body nobody read")).carrier.conn;
     switched.deinit(io);
-    const up = H2.upgraded(&c.context, io, conn, run.method.eql(.head)) catch |err| return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.ConnectionFailed => conn.writeError(),
-    };
+    // The upgrade took the exchange's own off it: it goes on.
+    conn.deadline = run.deadline;
+    conn.diagnostics = run.diagnostics();
+    const up = try H2.upgraded(&c.context, io, conn, run.method.eql(.head));
     // Nobody else reads the connection before it is shared.
     up.stream.hears = run.request.interim != null;
     up.h2.users.store(.fromRaw(1), .monotonic);
@@ -712,7 +712,7 @@ pub fn openStream(run: *Run, io: Io, h: *H2, length: ?u64, end_stream: bool, exp
     run.writeFields(io, &w, r, false, framing, expect) catch return error.InvalidHeader;
     const n = h2_message.appendLines(&list, pseudo, buffer[lines_start..w.end]) catch return error.InvalidHeader;
     for (list[pseudo..n]) |*f| f.never_index = isCredential(f.name);
-    return h.open(io, list[0..n], .{ .end_stream = end_stream, .head = run.method.eql(.head), .hears = run.request.interim != null }) catch |err| switch (err) {
+    return h.open(io, list[0..n], .{ .end_stream = end_stream, .head = run.method.eql(.head), .hears = run.request.interim != null, .deadline = run.deadline }) catch |err| switch (err) {
         error.HeadTooLarge => error.InvalidHeader,
         else => |e| run.h2Failure(io, e),
     };

@@ -81,6 +81,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A chunked body whose framing takes more than 16 KiB beyond 16 bytes a chunk and twice its data, as one of long chunk extensions does, is malformed: a 400 from the server, `HttpProtocolError` from the client (`wire.h1.ChunkedDecoder.max_excess`).
 - `server.Response.trailer` refuses with `InvalidHeader`, and `client.Request.Trailers` too, a field that is needed before the body: what frames the message, routes it, carries credentials or a cookie, conditions it, controls its caching or names its content's type or coding (`wire.fields.mayTrail`). `ReverseProxy` leaves such a field out of the trailer it passes on.
 - An HTTP/2 request whose head has more fields or bytes than the server keeps is answered with a 431, as over HTTP/1.1, which `server.Server.Observer` hears of as `refused`, and its connection goes on.
+- A `client.Request.timeout` that comes in the middle of a write on an HTTP/2 connection ends that connection, as part of a frame may have gone: the request fails with `TimedOut` and `Diagnostics.timeout` says `deadline`, the others on the connection fail with `ConnectionFailed`, and those that may be sent again are. One that comes while the request waits or reads, or between two writes, leaves the connection as it was.
 
 ### Fixed
 
@@ -125,6 +126,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - An error of the one connection being accepted, such as a network error Linux passes on or a firewall's refusal, no longer ends `server.Server.serve` with `AcceptFailed`: the server goes on accepting, after a wait where the error may come again at once.
 - `server.Files` and `server.Content` answer a range under an `If-Range` with a date once the second it names is over, and with the whole content before: within it the content may change under the same date.
 - A connection taken over by `server.Response.hijack` over TLS is closed within `Server.Options.Timeouts.linger` (0.1 seconds where that is null) once its handler returns, though its client reads nothing.
+- `client.Request.timeout` ends every write of a request over HTTP/2 that its server does not take: the head, the body, the trailer, and the preface of a connection made for it. `client.Upgraded.boundWrites` does on a stream of an HTTP/2 connection too, and one that closes takes no longer than 0.1 seconds to say so.
+- A preface that a new HTTP/2 connection cannot send fails the request with the error that ended it: `TimedOut`, `Canceled`, `TlsFailed` or `ClientCertificateRejected`, not `ConnectionFailed` for each.
+- `server.Timeouts.request` ends an HTTP/2 answer that its client does not take where the `Io` has no task to spare, and the connection with it.
 
 ## [0.15.1] - 2026-12-28
 

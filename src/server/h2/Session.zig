@@ -221,7 +221,22 @@ pub fn post(s: *Session, shared: *Shared) void {
         if (shared.outbox.ready()) s.to_send.signal(s.socket.io);
         return;
     }
+    s.socket.write_patience = s.answersBy(shared);
+    defer s.socket.write_patience = .{};
     if (!shared.outbox.sendAlone(SocketSink{ .socket = s.socket })) s.hangUp(shared);
+}
+
+/// What bounds the writes of a session with one task, which answers one stream
+/// at a time: the time that stream has, under the lock. What goes once that is
+/// over, its reset for one, has the socket's last word.
+fn answersBy(s: *const Session, shared: *const Shared) span.Patience {
+    if (!s.alone or shared.streams.items.len == 0) return .{};
+    const st = shared.streams.items[0];
+    var time: span.Patience = if (st.unbound) st.write_patience else .{ .until = st.answer_by };
+    const until = time.until orelse return time;
+    const now = Io.Clock.awake.now(s.socket.io);
+    if (!span.before(now, until)) time.until = span.after(now, Socket.last_word);
+    return time;
 }
 
 /// The connection ends, under the lock: every task that waits on it is told.
@@ -858,7 +873,10 @@ pub const Stream = struct {
         while (true) {
             try s.awaitRoom(st, io, held);
             const shared = held.value();
-            if (st.reset_code != null or shared.closed) return error.StreamClosed;
+            if (st.reset_code != null) return error.StreamClosed;
+            // With one task the time that ran out may have ended the socket's
+            // write, and the connection.
+            if (shared.closed) return if (s.alone and st.overdue(io)) error.TimedOut else error.StreamClosed;
             // A client that takes all it is sent makes no wait to end.
             if (st.overdue(io)) return st.expire(shared);
             // A frame no larger than the room a stream waits for, whatever

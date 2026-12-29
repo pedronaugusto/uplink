@@ -73,10 +73,7 @@ fn openOnce(ctx: *Context, io: Io, route: Context.Route, options: Connection.Ope
     }
     const h = H2.create(ctx, io, below) catch |err| {
         below.close(io);
-        return switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            error.ConnectionFailed => error.ConnectionFailed,
-        };
+        return err;
     };
 
     if (options.diagnostics) |d| d.stage = .tunnel;
@@ -134,24 +131,23 @@ fn connect(ctx: *Context, io: Io, h: *H2, route: Context.Route, slot: *Context.P
             bound = .handshake;
         }
     }
-    const st = h.open(io, list[0..n], .{}) catch |err| return switch (err) {
-        error.HeadTooLarge => error.ProxyProtocolError,
-        else => |e| streamError(e),
+    const st = h.open(io, list[0..n], .{ .deadline = until }) catch |err| switch (err) {
+        error.HeadTooLarge => return error.ProxyProtocolError,
+        else => |e| {
+            if (e == error.TimedOut) nameLimit(io, options.diagnostics, until, bound);
+            return streamError(e);
+        },
     };
     errdefer h.finish(io, st);
     h.awaitHead(io, st, until) catch |err| {
-        // The connection beneath is shared, and tells no one request: the
-        // limit that ran out is named here.
-        if (err == error.TimedOut) if (options.diagnostics) |d| {
-            const spent = until != null and !span.before(Io.Clock.awake.now(io), until.?);
-            d.timeout = if (spent) bound else .activity;
-        };
+        if (err == error.TimedOut) nameLimit(io, options.diagnostics, until, bound);
         return streamError(err);
     };
     const status = st.status.?;
     if (status / 100 == 2) {
         // What the stream carries keeps its own time, as the connection over it says.
         st.unbound = true;
+        st.write_patience = .{};
         return st;
     }
     if (options.diagnostics) |d| d.proxy_status = status;
@@ -168,6 +164,14 @@ fn connect(ctx: *Context, io: Io, h: *H2, route: Context.Route, slot: *Context.P
     };
     if (answered and given != null) again.* = true;
     return error.ProxyAuthenticationRequired;
+}
+
+/// Say which limit ran out on a `CONNECT` that has until `until`, `bound`'s:
+/// the connection it goes on is shared, and tells no one request.
+fn nameLimit(io: Io, diagnostics: ?*Diagnostics, until: ?Io.Timestamp, bound: Diagnostics.Timeout) void {
+    const d = diagnostics orelse return;
+    const spent = until != null and !span.before(Io.Clock.awake.now(io), until.?);
+    d.timeout = if (spent) bound else .activity;
 }
 
 fn streamError(err: H2.Error) Connection.OpenError {
@@ -218,14 +222,17 @@ fn write(carrier: *Connection.Carrier, io: Io, header: []const u8, data: []const
 }
 
 fn awaitReadable(carrier: *Connection.Carrier, io: Io, timeout: Io.Timeout) Io.Cancelable!Timed.Readiness {
-    return of(carrier).stream.awaitReadable(io, timeout);
+    const st = of(carrier).stream;
+    // The last read's is over with it, and the wait ends nothing.
+    st.read_deadline = null;
+    return st.awaitReadable(io, timeout);
 }
 
-fn look(carrier: *Connection.Carrier, io: Io) Io.Cancelable!Connection.Look {
+fn look(carrier: *Connection.Carrier, io: Io, deadline: ?Io.Timestamp) Io.Cancelable!Connection.Look {
     const t = of(carrier);
     // The look at the proxy's connection takes the stream's frames too. A
     // proxy that is leaving takes the tunnel with it.
-    _ = try t.h2.alive(io, null);
+    _ = try t.h2.alive(io, deadline);
     // What came before the proxy's connection ended is there to read still.
     if (t.stream.waits(io)) return .waiting;
     if (!t.h2.usable(io)) return .ended;
@@ -235,6 +242,8 @@ fn look(carrier: *Connection.Carrier, io: Io) Io.Cancelable!Connection.Look {
 fn close(carrier: *Connection.Carrier, io: Io) void {
     const t = of(carrier);
     const gpa = t.gpa;
+    // The reset is a courtesy: the proxy's connection closes next.
+    t.stream.write_patience = .{ .until = span.after(Io.Clock.awake.now(io), Connection.last_word) };
     t.h2.finish(io, t.stream);
     t.h2.close(io);
     gpa.destroy(t);

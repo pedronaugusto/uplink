@@ -65,7 +65,16 @@ pub fn init(endpoint: Endpoint) Timed {
 /// Whether a deadline fired on the socket, which is then never to be used
 /// again.
 pub fn fired(t: *const Timed) bool {
-    return t.reads.watch.fired.raised(.acquire) or t.writes.watch.fired.raised(.acquire);
+    return t.firedOn(.reads) or t.firedOn(.writes);
+}
+
+/// Whether the deadline that fired was a read's, or a write's.
+pub fn firedOn(t: *const Timed, side: enum { reads, writes }) bool {
+    const watched = switch (side) {
+        .reads => &t.reads,
+        .writes => &t.writes,
+    };
+    return watched.watch.fired.raised(.acquire);
 }
 
 /// Perform `op`, ended at `deadline` on the awake clock when there is one.

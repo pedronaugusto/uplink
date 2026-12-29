@@ -11,7 +11,8 @@
 //! fill Windows' loopback buffers.
 //!
 //! Frames a task adds while another holds the role go out with that
-//! task's next round. Streams wait for room past `high_water`; the
+//! task's next round, or with whoever takes the role after it. Streams wait
+//! for room past `high_water`; the
 //! reading task never waits, and a peer that keeps asking for answers it
 //! does not take is ended once what waits for it is past `most`.
 
@@ -93,32 +94,27 @@ fn take(o: *Outbox, sending: *std.ArrayList(u8)) void {
     sending.* = full;
 }
 
-/// Write what is pending to `sink` until nothing is, as the task holding
-/// the send role, which the caller must be able to take (`ready`). Called
-/// with `held`, the guard of `lock`, whose value has the outbox as
-/// `outbox`; the guard is released while each write is under way and held
+/// Write what is pending to `sink`, one round of it, as the task holding
+/// the send role, which the caller must be able to take (`ready`), and which
+/// is free again after it: frames added meanwhile leave the outbox `ready`.
+/// Called with `held`, the guard of `lock`, whose value has the outbox as
+/// `outbox`; the guard is released while the write is under way and held
 /// again before this returns. `sending` is the sender's buffer, kept
 /// between rounds outside the lock; `sink.transmit(bytes)` writes and
-/// flushes, false when that failed. False when a write failed: what was
+/// flushes, false when that failed. False when the write failed: what was
 /// pending is dropped, and the connection is to end.
 pub fn send(io: Io, lock: anytype, held: anytype, sending: *std.ArrayList(u8), sink: anytype) bool {
     var o = &held.value().outbox;
     aegis.assert.invariant(!o.busy, "!o.busy");
     o.busy = true;
-    while (o.backlog() != 0) {
-        o.take(sending);
-        held.deinit(io);
-        const sent = sink.transmit(sending.items);
-        held.* = lock.acquireUncancelable(io);
-        o = &held.value().outbox;
-        if (!sent) {
-            o.pending.writer.end = 0;
-            o.busy = false;
-            return false;
-        }
-    }
+    o.take(sending);
+    held.deinit(io);
+    const sent = sink.transmit(sending.items);
+    held.* = lock.acquireUncancelable(io);
+    o = &held.value().outbox;
+    if (!sent) o.pending.writer.end = 0;
     o.busy = false;
-    return true;
+    return sent;
 }
 
 /// Write what is pending to `sink` with nothing else under way on the
@@ -223,7 +219,7 @@ test "a sender writes what was encoded in order, the lock released while it writ
     try held.value().outbox.writer().writeAll("first ");
     try held.value().outbox.writer().writeAll("second ");
     try testing.expect(held.value().outbox.ready());
-    try testing.expect(Outbox.send(io, &lock, &held, &sending, &sink));
+    while (held.value().outbox.ready()) try testing.expect(Outbox.send(io, &lock, &held, &sending, &sink));
     try testing.expect(!held.value().outbox.busy);
     try expect.equal(@as(usize, 0), held.value().outbox.backlog());
     try testing.expectEqualStrings("first second third", sink.recorder.got.items);

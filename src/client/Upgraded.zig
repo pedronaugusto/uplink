@@ -146,7 +146,9 @@ pub fn readBy(u: *Upgraded, until: ?Io.Timestamp) void {
 /// End every write of an unbound stream from here on that waits `silence`
 /// with the peer taking nothing, or past `until` on the awake clock; with
 /// neither, as at first, none. A write that runs out fails with `TimedOut`,
-/// and nothing more goes. For the writing task.
+/// and nothing more goes: on a stream of an HTTP/2 connection one that runs
+/// out in the middle of a frame ends that connection, for the others on it
+/// too. For the writing task.
 pub fn boundWrites(u: *Upgraded, silence: ?Io.Duration, until: ?Io.Timestamp) void {
     const patience: span.Patience = .{ .silence = silence, .until = until };
     switch (u.carrier) {

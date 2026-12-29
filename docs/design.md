@@ -296,6 +296,21 @@ the lock, and say so where they are declared.
   against its deadline and canceled by it, so an idle client costs no task and
   no wakeups. Either way an operation with no deadline
   reads no clock.
+- **A deadline in the middle of a write ends the connection**, for part of a
+  message may have gone. On an HTTP/2 connection that is the end for every
+  request on it, so a write there has the time of the task that makes it, and
+  the harm is kept small: the task's own request fails with `TimedOut`, the
+  others with `ConnectionFailed`, and those that may be sent again are. A write
+  the socket took whole ends nothing, whatever the clock says after. A task
+  whose time is over begins none: the frames it leaves go with the next task
+  that waits or writes, one that waits is woken for them, and only on a
+  connection with no other request does it write them itself, its stream's
+  reset for one, within 100 ms (`Connection.last_word`). The frames a reader
+  answers with have the reader's time, but a wait that only asks whether
+  something came (`awaitReadable`) gives them none of its own, as it is to
+  leave the connection as it was. HTTP/2's preface goes before the connection
+  is shared, within the time of the request that opened it, and the GOAWAY and
+  the close_notify of one that closes within 100 ms.
 - **Why a task on other `Io`s.** Zig 0.17's `Io.Threaded` cannot bound a socket
   operation everywhere: on Windows a timed read or write is refused, on POSIX
   a timed write waits only for the socket to take bytes and then blocks in
@@ -860,7 +875,8 @@ the lock, and say so where they are declared.
   frame costs a wake or two however many requests share the connection.
   Its reads end at the request's deadline without ending the socket, and what
   came of a frame, or of a TLS record, stays for the next reader, so a request
-  that gives up gives up its turn and nothing else. A connection costs no task while it sits idle.
+  that gives up gives up its turn and nothing else. Its writes are another
+  matter (Time, above). A connection costs no task while it sits idle.
 - **Whoever reads asks after a silent end.** With `http2_settings.ping` a read
   that brings nothing for that long sends a PING and goes on; any byte is an
   answer, and none within the ping's own time ends the connection and the

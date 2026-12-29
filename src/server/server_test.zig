@@ -6141,6 +6141,34 @@ fn inFull(io: Io, request: *Request, response: *Response) anyerror!void {
     try response.send(io, mebibyte[0..n]);
 }
 
+test "with no task to spare a request's time ends the write of an HTTP/2 answer its client does not take" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const base = test_io.io();
+            var serial: Serial = .init(base, 0);
+            var seamed: test_io.Seamed = .{};
+            var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(base, .{ .reuse_address = true });
+            defer listener.deinit(base);
+            var client: RawClient = undefined;
+            try client.over(try listener.socket.address.connect(base, .{ .mode = .stream }), .{ .initial_window_size = std.math.maxInt(u31) });
+            defer client.close();
+            // Windows that hold the whole answer, which is more than the
+            // socket's buffers do.
+            try client.frame(.window_update, 0, 0, &.{ 0x7f, 0, 0, 0 });
+            const accepted = try listener.accept(base);
+            var server: Server = .init(testing.allocator, .of(inFull), .{ .h2c = .only, .timeouts = .{ .activity = null, .request = .fromMilliseconds(300) } });
+            defer server.deinit(base);
+            _ = try client.request("GET", "/", &.{}, true);
+            const started = Io.Clock.awake.now(base);
+            var serving = base.concurrent(Server.serveConnection, .{ &server, seamed.over(serial.io()), accepted }) catch return error.SkipZigTest;
+            serving.await(base);
+            const took = started.durationTo(Io.Clock.awake.now(base));
+            try testing.expect(took.nanoseconds >= 300 * std.time.ns_per_ms);
+            try testing.expect(took.nanoseconds < 5 * std.time.ns_per_s);
+        }
+    }.inSim, .{});
+}
+
 test "an HTTP/2 answer known whole goes in one write, its head and its body" {
     // On the system's sockets, as the test above.
     const base = test_io.io();

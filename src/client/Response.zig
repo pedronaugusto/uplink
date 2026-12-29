@@ -328,6 +328,7 @@ pub fn upgrade(r: *Response, io: Io) UpgradeError!Upgraded {
         // through a buffer of its own.
         const in = try r.ctx.buffers.acquire(io, .record);
         st.read_deadline = null;
+        st.write_patience = .{};
         st.interface.buffer = in;
         r.stream = null;
         var u: Upgraded = .{ .ctx = r.ctx, .pool = r.pool, .carrier = .{ .stream = .{ .h2 = r.h2.?, .stream = st } }, .tunnel_buffer = out, .tunnel_in = in };

@@ -167,7 +167,9 @@ pub const Timeouts = struct {
     /// A whole request, from its head's arrival to its answer's end, however
     /// steadily it moves: past it a read of the request or a write of the
     /// answer fails with `error.TimedOut`, and the client loses the
-    /// connection or, on HTTP/2, the stream. A handler that waits for
+    /// connection or, on HTTP/2, the stream: the connection there too where
+    /// the `Io` has no task to spare and the time ends the socket's own
+    /// write. A handler that waits for
     /// something else passes `Request.deadline` on to it, and one that fails
     /// then with nothing sent is answered for with a 503. `Request.limit`
     /// says otherwise for one request; one taken over (`Response.hijack`)
