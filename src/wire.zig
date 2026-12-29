@@ -23,8 +23,6 @@ pub const proxy = @import("wire/proxy.zig");
 pub const url = @import("wire/url.zig");
 /// URIs and IRIs, strictly: RFC 3986 and RFC 3987, and RFC 3986 §5's resolution.
 pub const uri = @import("wire/uri.zig");
-/// HTTP dates: read in their three forms, written in one.
-pub const date = @import("wire/date.zig");
 /// `Strict-Transport-Security` read: a host that asks for TLS alone.
 pub const hsts = @import("wire/hsts.zig");
 /// `Cache-Control` read, and how long a response stays fresh.
@@ -53,6 +51,9 @@ pub const ws = @import("wire/ws.zig");
 pub const Method = @import("wire/Method.zig");
 /// The HTTP version a message was exchanged in.
 pub const Version = @import("wire/version.zig").Version;
+/// An instant on the calendar clock, in whole seconds: what an HTTP date names. almanac's `text.http` reads
+/// and writes the dates.
+pub const Second = @import("wire/time.zig").Second;
 
 test {
     _ = h1;
@@ -65,7 +66,6 @@ test {
     _ = proxy;
     _ = Method;
     _ = url;
-    _ = date;
     _ = cache;
     _ = cookie;
     _ = sse;

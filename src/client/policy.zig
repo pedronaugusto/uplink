@@ -7,7 +7,6 @@ const wire = @import("uplink.wire");
 const aegis = @import("aegis");
 const Io = std.Io;
 const span = @import("../span.zig");
-const date = wire.date;
 const url_mod = wire.url;
 
 /// Which redirects are followed.
@@ -125,11 +124,11 @@ pub const Retries = struct {
 
 /// How long a `Retry-After` value asks to wait: seconds, or an HTTP date
 /// against `now` on the calendar clock. Null when the value is neither.
-pub fn retryAfter(value: []const u8, now: date.Second) ?Io.Duration {
+pub fn retryAfter(value: []const u8, now: wire.Second) ?Io.Duration {
     const text = std.mem.trim(u8, value, " \t");
     // A value that is no count of seconds is read as an HTTP date below.
     if (std.fmt.parseUnsigned(u32, text, 10) catch null) |n| return aegis.units.Duration(.second, u32).fromRaw(n).toIoDuration();
-    const at = date.parse(text) orelse return null;
+    const at = span.httpDate(text, now) orelse return null;
     // A date already past asks for no wait.
     return now.saturatingDurationTo(at).convertClamped(.nanosecond, u64, .exact).toIoDuration();
 }

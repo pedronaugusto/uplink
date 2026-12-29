@@ -30,9 +30,9 @@ to use it.
             challenges, SigV4, netrc, DNS, SOCKS, SSE, form, multipart, URLs
 ```
 
-Each layer imports only the ones below it. `wire` imports `std` and aegis;
-`tls` imports `std` and cloak, the TLS engine; `net` and `transport` import
-reactor, the evented `std.Io`, for the sockets' deadlines, name lookup and
+Each layer imports only the ones below it. `wire` imports `std`, aegis and
+almanac, which has the calendar; `tls` imports `std` and cloak, the TLS engine;
+`net` and `transport` import reactor, the evented `std.Io`, for the sockets' deadlines, name lookup and
 connecting. `net` and `tls` are siblings: neither knows the other. The rule is not a
 convention: `ci/layers.zig` gives every production source one place in an
 ordered list of finer layers, and gantry's lint fails a source that imports
@@ -47,10 +47,10 @@ allocator in the call.
 ## Modules
 
 Two modules are published. `uplink.wire` is `src/wire.zig` and what it
-reaches, on `std` and aegis. `uplink` is everything else on top of it, and
+reaches, on `std`, aegis and almanac. `uplink` is everything else on top of it, and
 re-exports it as `wire`. The client imports the codecs through the module, never
 by path, so a type is one declaration whichever name a program reaches it by,
-and the compiler holds `wire` to its two imports.
+and the compiler holds `wire` to its three imports.
 
 Why a module and not only the layer: Zig analyses what is used, so a program that
 imports `uplink` and calls the codecs compiles none of the client. What neither avoids
@@ -65,7 +65,7 @@ without the rest.
 The build has no option. Both modules are always declared, and reactor, cloak, warp,
 xenoglyph and airlock are plain dependencies, for `uplink` needs them all: Zig downloads
 them with uplink before its `build` runs, and compiles them only in a program that imports
-`uplink`. A wire-only user imports `uplink.wire` and compiles `std` and aegis; the common
+`uplink`. A wire-only user imports `uplink.wire` and compiles `std`, aegis and almanac; the common
 user, who builds the client, imports `uplink` and gets the whole package. A choice of what
 to build is the program's imports, never an argument to the dependency: two dependents
 asking with different arguments would get two copies of the package.
@@ -337,7 +337,7 @@ the lock, and say so where they are declared.
   (`span.after`) and by `clampTimeout` for an `Io.Timeout`, so no deadline
   overflows. Sizes are aegis's `Bytes` (`max_head`, `drain.bytes`, the zstd
   and Brotli windows). A value of the wire (`wire.sse.Retry`, `wire.cookie.MaxAge`,
-  `wire.date.Second`) keeps the unit its field is counted in.
+  `wire.Second`) keeps the unit its field is counted in.
 - **Instants on the awake clock are a type of their own** (`transport.awake`),
   stored as `i64` nanoseconds in the pool's idle list. A time
   from another clock cannot meet one, spans are checked, and a deadline too far

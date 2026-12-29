@@ -11,12 +11,34 @@ const std = @import("std");
 const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
 const Io = std.Io;
-const date = @import("uplink.wire").date;
+const almanac = @import("almanac");
+const Second = @import("uplink.wire").Second;
 
 /// The calendar clock now, in the whole seconds an HTTP date names: what a
 /// cache stamps a response with and a cookie's expiry is measured against.
-pub fn calendar(io: Io) date.Second {
+pub fn calendar(io: Io) Second {
     return .fromTimestampClamped(Io.Clock.real.now(io), .down);
+}
+
+/// The instant an HTTP date names, whatever weekday it says; null for what is
+/// none. `now` tells the century of a year of two digits.
+pub fn httpDate(text: []const u8, now: Second) ?Second {
+    const present = almanac.instant.timestamp(now) catch return null;
+    const at = almanac.text.http.read(text, present, .{ .weekday = .ignore }) catch return null;
+    return almanac.instant.convert(Second, at, .floor) catch null;
+}
+
+/// The longest text `httpDateOf` gives.
+pub const http_date_len = almanac.text.http.text_len;
+
+/// `at` as an HTTP date, in `out`; null in a year four digits do not name.
+pub fn httpDateOf(at: Second, out: *[http_date_len]u8) ?[]const u8 {
+    var w: Io.Writer = .fixed(out);
+    almanac.text.http.write(&w, at) catch |err| switch (err) {
+        error.WriteFailed => aegis.assert.never("an HTTP date has one length"),
+        error.OutOfRange => return null,
+    };
+    return w.buffered();
 }
 
 /// The moment `d` after `from`: `from` itself for a span below zero, and
@@ -98,6 +120,18 @@ pub fn order(a: Io.Timestamp, b: Io.Timestamp) std.math.Order {
 /// Whether `a` comes before `b`, two timestamps of one clock.
 pub fn before(a: Io.Timestamp, b: Io.Timestamp) bool {
     return order(a, b) == .lt;
+}
+
+test "an HTTP date is read against now, whatever its weekday, and a year past four digits has none" {
+    const at: Second = .fromRaw(784111777);
+    try expect.equal(@as(?Second, at), httpDate("Mon, 06 Nov 1994 08:49:37 GMT", at));
+    try expect.equal(@as(?Second, at), httpDate("Sunday, 06-Nov-94 08:49:37 GMT", at));
+    try expect.equal(null, httpDate("yesterday", at));
+    var buf: [http_date_len]u8 = undefined;
+    try std.testing.expectEqualStrings("Sun, 06 Nov 1994 08:49:37 GMT", httpDateOf(at, &buf).?);
+    try std.testing.expectEqualStrings("Fri, 31 Dec 9999 23:59:59 GMT", httpDateOf(.fromRaw(253402300799), &buf).?);
+    try expect.equal(null, httpDateOf(.fromRaw(253402300800), &buf));
+    try expect.equal(null, httpDateOf(.fromRaw(std.math.minInt(i64)), &buf));
 }
 
 test "a moment after any span is no earlier than its start, and never overflows" {

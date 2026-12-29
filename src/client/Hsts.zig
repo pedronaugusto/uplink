@@ -14,7 +14,8 @@ const span = @import("../span.zig");
 const sync = @import("../sync.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const date = wire.date;
+const almanac = @import("almanac");
+const Second = wire.Second;
 
 const Hsts = @This();
 
@@ -36,7 +37,7 @@ pub const Options = struct {
 
 const Rule = struct {
     /// Exclusive.
-    expires: date.Second,
+    expires: Second,
     subdomains: bool,
 };
 
@@ -99,7 +100,7 @@ fn nameOf(buf: *[Io.net.HostName.max_len]u8, host: []const u8) ?[]const u8 {
     return if (Io.net.IpAddress.parse(bare, 0)) |_| null else |_| std.ascii.lowerString(buf, bare);
 }
 
-fn put(h: *Hsts, io: Io, name: []const u8, rule: ?Rule, now: date.Second) Allocator.Error!void {
+fn put(h: *Hsts, io: Io, name: []const u8, rule: ?Rule, now: Second) Allocator.Error!void {
     var held = h.rules.acquireUncancelable(io);
     defer held.deinit(io);
     const rules = held.value();
@@ -118,7 +119,7 @@ fn put(h: *Hsts, io: Io, name: []const u8, rule: ?Rule, now: date.Second) Alloca
 }
 
 /// Let go of the hosts whose time is over: whether there is room now.
-fn sweep(h: *Hsts, rules: *std.StringHashMapUnmanaged(Rule), now: date.Second) bool {
+fn sweep(h: *Hsts, rules: *std.StringHashMapUnmanaged(Rule), now: Second) bool {
     var it = rules.iterator();
     while (it.next()) |entry| if (entry.value_ptr.expires.compare(now) != .gt) {
         const key = entry.key_ptr.*;
@@ -160,24 +161,21 @@ pub fn load(h: *Hsts, io: Io, r: *Io.Reader) LoadError!void {
 }
 
 const unlimited = "unlimited";
-const forever: date.Second = .fromRaw(std.math.maxInt(i64));
+const forever: Second = .fromRaw(std.math.maxInt(i64));
 
-fn timeIn(text: []const u8) ?date.Second {
+/// How the file writes a time, in UTC.
+const time_form: almanac.Pattern(almanac.DateTime, .both) = .literal("%Y%m%d %H:%M:%S");
+
+fn timeIn(text: []const u8) ?Second {
     if (std.mem.eql(u8, text, unlimited)) return forever;
-    if (text.len != 17 or text[8] != ' ' or text[11] != ':' or text[14] != ':') return null;
-    var parts: [6]u32 = undefined;
-    for (&parts, [_][2]usize{ .{ 0, 4 }, .{ 4, 6 }, .{ 6, 8 }, .{ 9, 11 }, .{ 12, 14 }, .{ 15, 17 } }) |*part, at| {
-        const digits = text[at[0]..at[1]];
-        for (digits) |c| if (!std.ascii.isDigit(c)) return null;
-        part.* = std.fmt.parseUnsigned(u32, digits, 10) catch return null;
-    }
-    return date.civil(parts[0], parts[1], parts[2], parts[3], parts[4], parts[5]);
+    const civil = time_form.read(text, .{}) catch return null;
+    const at = almanac.instant.fromDateTime(civil, .utc) catch return null;
+    return almanac.instant.convert(Second, at, .floor) catch null;
 }
 
 /// Write the hosts whose time is not over, in the form `load` and curl read.
 pub fn save(h: *Hsts, io: Io, w: *Io.Writer) Io.Writer.Error!void {
     const now = span.calendar(io);
-    const last = comptime date.civil(9999, 12, 31, 23, 59, 59).?;
     var held = h.rules.acquireUncancelable(io);
     defer held.deinit(io);
     try w.writeAll("# Hosts reached over TLS alone: a host, and until when.\n");
@@ -186,11 +184,11 @@ pub fn save(h: *Hsts, io: Io, w: *Io.Writer) Io.Writer.Error!void {
         const rule = entry.value_ptr;
         if (rule.expires.compare(now) != .gt) continue;
         try w.print("{s}{s} \"", .{ if (rule.subdomains) "." else "", entry.key_ptr.* });
-        if (rule.expires.compare(last) == .gt) {
-            try w.writeAll(unlimited);
-        } else {
-            const c: date.Civil = .of(rule.expires);
-            try w.print("{d:0>4}{d:0>2}{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}", .{ c.year, c.month, c.day, c.hour, c.minute, c.second });
+        if (almanac.instant.toDateTime(rule.expires, .utc)) |civil| {
+            try w.print("{f}", .{time_form.of(civil, .{})});
+        } else |err| switch (err) {
+            // Past the year 9999.
+            error.OutOfRange => try w.writeAll(unlimited),
         }
         try w.writeAll("\"\n");
     }

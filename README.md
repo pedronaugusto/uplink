@@ -41,7 +41,7 @@ const uplink = b.dependency("uplink", .{ .target = target, .optimize = optimize 
 const wire = uplink.module("uplink.wire");
 ```
 
-and compiles `std` and aegis alone. The client's packages, reactor, cloak, warp, xenoglyph
+and compiles `std`, aegis and almanac alone. The client's packages, reactor, cloak, warp, xenoglyph
 and airlock, are downloaded with uplink either way; nothing of them is compiled there.
 `uplink` exposes the codecs too, as `uplink.wire`; the two are the same declarations, not
 copies.

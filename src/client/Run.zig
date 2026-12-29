@@ -112,7 +112,7 @@ prepared: Prepare.Attempt = undefined,
 has_prepared: bool = false,
 /// When the current attempt was asked for, by the real clock, in seconds:
 /// a stored response's age counts from it.
-requested_at: wire.date.Second = .fromRaw(0),
+requested_at: wire.Second = .fromRaw(0),
 /// With a cache and a jar, the `Cookie` line the current attempt sends, empty
 /// for none: read from the jar before the store is asked, so that what the
 /// cache judged the request by is what goes.
@@ -1703,7 +1703,7 @@ fn fromCache(run: *Run, io: Io) Error!?Response {
     const headers = &stored.parsed.headers;
     const now = span.calendar(io);
     const age = rules.currentAge(headers, .{ .requested = entry.meta.requested, .received = entry.meta.received }, now);
-    const life = rules.lifetime(cache.options.kind, @backingInt(stored.parsed.status), headers, cache.heuristicCap()) orelse 0;
+    const life = rules.lifetime(cache.options.kind, @backingInt(stored.parsed.status), headers, cache.heuristicCap(), now) orelse 0;
     switch (rules.use(cache.options.kind, headers, life, age, asked)) {
         .fresh, .stale => |use| return try run.serve(io, cache, entry, stored, age, if (use == .fresh) .hit else .stale),
         .revalidate => {
@@ -1854,7 +1854,7 @@ fn throughCache(run: *Run, io: Io, response: Response) Error!Response {
             const headers = &v.stored.parsed.headers;
             const stored = rules.readResponse(headers);
             const age = rules.currentAge(headers, .{ .requested = v.entry.meta.requested, .received = v.entry.meta.received }, now);
-            const life = rules.lifetime(cache.options.kind, @backingInt(v.stored.parsed.status), headers, cache.heuristicCap()) orelse 0;
+            const life = rules.lifetime(cache.options.kind, @backingInt(v.stored.parsed.status), headers, cache.heuristicCap(), now) orelse 0;
             if (stored.stale_if_error) |allowed| if (age -| life <= allowed and !stored.must_revalidate) {
                 const kept = v.*;
                 run.revalidating = null;

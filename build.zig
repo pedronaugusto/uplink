@@ -9,7 +9,8 @@ pub fn build(b: *std.Build) void {
 
     //=====================================================================
     // The modules, pure Zig. Two are published. `uplink.wire` is the codecs,
-    // sans I/O, and imports `std` and aegis alone. `uplink` is everything:
+    // sans I/O, and imports `std`, aegis and almanac, the family's calendar,
+    // alone. `uplink` is everything:
     // the client on top of the codecs, with reactor, the family's evented
     // `std.Io`, which owns the sockets' deadlines, name lookup and connecting
     // (uplink runs on any `Io`, and on reactor's it needs no task of its own
@@ -20,17 +21,21 @@ pub fn build(b: *std.Build) void {
     // cache's durable files and which paths a file server refuses. All five
     // are plain dependencies, for `uplink` needs them all: Zig downloads them
     // with uplink, and compiles them only in a program that imports `uplink`.
-    // A program that imports `uplink.wire` alone compiles std and aegis.
+    // A program that imports `uplink.wire` alone compiles std, aegis and almanac.
     //=====================================================================
 
     const aegis = b.dependency("aegis", .{ .target = target, .optimize = optimize }).module("aegis");
+    const almanac = b.dependency("almanac", .{ .target = target, .optimize = optimize }).module("almanac");
     // Each module named and rooted by literals: preflight's release check reads what the
     // package exports from this text.
     const wire = b.addModule("uplink.wire", .{
         .root_source_file = b.path("src/wire.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "aegis", .module = aegis }},
+        .imports = &.{
+            .{ .name = "aegis", .module = aegis },
+            .{ .name = "almanac", .module = almanac },
+        },
     });
     // One set of source files per module: `uplink` imports `uplink.wire` rather than its
     // files, so a type is one declaration whichever a user names.
@@ -40,6 +45,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "aegis", .module = aegis },
+            .{ .name = "almanac", .module = almanac },
             .{ .name = "reactor", .module = b.dependency("reactor", .{ .target = target, .optimize = optimize }).module("reactor") },
             .{ .name = "cloak", .module = b.dependency("cloak", .{ .target = target, .optimize = optimize }).module("cloak") },
             .{ .name = "warp", .module = b.dependency("warp", .{ .target = target, .optimize = optimize }).module("warp") },
@@ -60,6 +66,8 @@ pub fn dev(b: *std.Build, tools: type) void {
     const p = package.builder;
     const aegis_package = p.dependency("aegis", .{ .target = target, .optimize = optimize });
     const aegis = aegis_package.module("aegis");
+    const almanac_package = p.dependency("almanac", .{ .target = target, .optimize = optimize });
+    const almanac = almanac_package.module("almanac");
     const reactor_package = p.dependency("reactor", .{ .target = target, .optimize = optimize });
     const cloak_package = p.dependency("cloak", .{ .target = target, .optimize = optimize });
     const warp_package = p.dependency("warp", .{ .target = target, .optimize = optimize });
@@ -79,6 +87,7 @@ pub fn dev(b: *std.Build, tools: type) void {
     const wire = package.module("uplink.wire");
     const imports: []const std.Build.Module.Import = &.{
         .{ .name = "aegis", .module = aegis },
+        .{ .name = "almanac", .module = almanac },
         .{ .name = "reactor", .module = reactor },
         .{ .name = "cloak", .module = cloak },
         .{ .name = "warp", .module = warp },
@@ -108,8 +117,8 @@ pub fn dev(b: *std.Build, tools: type) void {
     // other, so no run loads the machine another's timers run on.
     const tests = addTests(b, "uplink-tests", null, test_inputs);
     // `uplink.wire`'s own tests, built as its root: a module's tests run only
-    // from the build that has it as the root, and this build has aegis and
-    // shakedown to import and nothing of the client.
+    // from the build that has it as the root, and this build has aegis,
+    // almanac and shakedown to import and nothing of the client.
     const wire_tests = b.addTest(.{
         .name = "uplink-wire-tests",
         .filters = if (test_filter) |filter| &.{filter} else &.{},
@@ -117,7 +126,10 @@ pub fn dev(b: *std.Build, tools: type) void {
             .root_source_file = p.path("src/wire_test.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "aegis", .module = aegis }},
+            .imports = &.{
+                .{ .name = "aegis", .module = aegis },
+                .{ .name = "almanac", .module = almanac },
+            },
         }),
     });
     wire_tests.root_module.addImport("shakedown", shakedown.module("shakedown"));
@@ -228,7 +240,7 @@ pub fn dev(b: *std.Build, tools: type) void {
     // A project that depends on uplink by path, with only its dependencies
     // (and what they depend on) there and nothing to fetch from: the build a
     // client's user gets.
-    const packages: []const *std.Build.Dependency = &.{ aegis_package, reactor_package, cloak_package, warp_package, xenoglyph_package, airlock_package };
+    const packages: []const *std.Build.Dependency = &.{ aegis_package, almanac_package, reactor_package, cloak_package, warp_package, xenoglyph_package, airlock_package };
     preflight.addConsumerCheck(b, p, .{ .package = "uplink", .program = p.path("ci/consumer.zig"), .modules = &.{ "uplink", "uplink.wire" } });
     // The host's, but x86_64 Linux where the lint reads the types: the check's programs are
     // then linted on every machine as on a hosted one.

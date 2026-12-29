@@ -5,7 +5,7 @@ pub const layers: []const gantry.rules.Layer = &.{
     .{ .name = "wire grammar", .patterns = &.{
         "src/wire/fields.zig",
         "src/wire/version.zig",
-        "src/wire/date.zig",
+        "src/wire/time.zig",
         "src/wire/cache.zig",
         "src/wire/sse.zig",
         "src/wire/range.zig",

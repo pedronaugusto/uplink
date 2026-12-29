@@ -17,12 +17,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Server.Observer.Event` (`server.Server.Observer.Event`) has `proxy_refused`. Migration: a `switch` that names each event needs a case for it.
 - `Proxy.Choice` has `chosen`. Migration: a `switch` that names each choice needs a case for it.
 - `Retries.connection` (`client.policy.Retries.connection`) decides over the one resend of an idempotent request that a kept connection fails under, too: with `Retries.none` (`client.policy.Retries.none`) such a request fails with `ConnectionFailed` and is sent once. Migration: write `.retries = .{ .max_attempts = 1 }` for `.retries = .none` to keep the resend and try nothing else again.
+- `wire.date` is gone: HTTP's dates are almanac's `text.http`. Migration: `almanac.text.http.read(text, now, .{ .weekday = .ignore })` for `wire.date.parse(text)`, with no blanks around the text; `almanac.text.http.write(w, at)` for `wire.date.format`, `almanac.text.http.text_len` for `wire.date.formatted_len`, `almanac.instant.fromDateTime` for `wire.date.civil`, `wire.Second` for `wire.date.Second` and `aegis.units.Duration(.second, i64)` for `wire.date.Seconds`.
+- `wire.cache.freshFor` and `wire.cache.lifetime` take the time now as their last argument, which tells the century of a date whose year has two digits. Migration: pass the instant the cache reckons the response's age at.
+- `wire.Second` is the name of the instants in `Cache.Meta.requested`, `Cache.Meta.received`, `client.policy.retryAfter`, `wire.cache.Times.requested`, `wire.cache.Times.received`, `wire.cache.currentAge`, `wire.cookie.SetCookie.expires` and `wire.cookie.parseDate`. It is the type they had: no program needs a change.
 
 ### Added
 
 - `ReverseProxy` sends a request's trailer and a WebSocket's extended `CONNECT` on, the WebSocket as an `Upgrade` to an upstream that speaks HTTP/1.1 and the other way round, and passes 1xx answers back. `ReverseProxy.Options.answered` (`Answered`, `Answer`) changes an answer's status and fields before they go back; `ReverseProxy.Options.failed` (`Failed`, `Failure`) answers for an upstream that could not.
 - `ReverseProxy.Options.forwarded` (`Forwarded`) says which fields tell the upstream who asked: `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host` and `X-Forwarded-Proto`, both kinds by default.
-- `Hsts` (`client.Hsts`), the hosts that asked to be reached over TLS alone (RFC 6797), which a client given one in `Client.Options.hsts` keeps to and adds to; it reads and writes curl's file. `wire.hsts` reads the field, `wire.url.withTls` writes an `http` URL by `https`, and `wire.date.Civil` takes an instant apart.
+- `Hsts` (`client.Hsts`), the hosts that asked to be reached over TLS alone (RFC 6797), which a client given one in `Client.Options.hsts` keeps to and adds to; it reads and writes curl's file. `wire.hsts` reads the field, and `wire.url.withTls` writes an `http` URL by `https`.
 - `Proxy.Choice.chosen`: a hook of yours names the proxy for each request's URL (`Proxy.Chooser`).
 - `Client.Options.http2_settings` and `Server.Options.http2_settings`: the windows and the requests at once of an HTTP/2 connection, and `ping`, which asks a silent other end whether it is there and ends the connection with one that does not say so. `wire.h2.Connection.ping` writes the question.
 - `client.Response.peer` is the address a response came from, and `client.Response.tls` and `server.Request.tls` what TLS agreed (`tls.Info`): its version, suite, group, protocol and name.
@@ -53,6 +56,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `server.Files` reads `If-Match` and `If-None-Match` sent in several lines as one list; it read the first. Its 412 and 416, which have no body, have no `Content-Type`.
 - A server that compresses adds no second `Vary: Accept-Encoding` to a response whose handler has said it.
 - `server.Files` says in its doc and in the README that a symbolic link in the directory is followed wherever it leads, outside the root too, as it always was: they said that nothing outside the root is reached. Serve no directory that somebody can write to who may not read every file the server can.
+- A date in a field is read as RFC 9110 has it: a year of two digits is the one at most fifty years ahead with those digits, where 70 to 99 were always the 1900s, the names and `GMT` are read in any case, and `UTC` for `GMT` is no date.
+- A server's response has no `Date` or `Last-Modified` for a time past the year 9999, which such a date cannot name. It named the last second of 9999.
+- `uplink.wire` stands on almanac beside `std` and aegis.
 - Pins reactor 0.12.0.
 
 ### Fixed

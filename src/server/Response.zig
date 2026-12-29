@@ -773,9 +773,8 @@ fn sendHeadWith(r: *Response, want: Framing, coded: ?Encoder.Coding, whole: []co
     const w = r.out();
     h1.writeStatusLine(w, r.status) catch return r.fail();
     if (!r.has_date) {
-        var date_buf: [wire.date.formatted_len]u8 = undefined;
-        const now = span.calendar(r.socket.io);
-        w.print("Date: {s}\r\n", .{wire.date.format(now, &date_buf)}) catch return r.fail();
+        var date_buf: [span.http_date_len]u8 = undefined;
+        if (span.httpDateOf(span.calendar(r.socket.io), &date_buf)) |date| w.print("Date: {s}\r\n", .{date}) catch return r.fail();
     }
     switch (r.framing) {
         .length => w.print("Content-Length: {d}\r\n", .{r.declared.?}) catch return r.fail(),
@@ -833,11 +832,11 @@ fn sendHeadH2(r: *Response, st: *Session.Stream, streamed: ?Encoder.Coding, code
     var status_buf: [4]u8 = undefined;
     list[n] = .{ .name = ":status", .value = status_buf[0..std.fmt.printInt(&status_buf, code, 10, .lower, .{})] };
     n += 1;
-    var date_buf: [wire.date.formatted_len]u8 = undefined;
-    if (!r.has_date) {
-        list[n] = .{ .name = "date", .value = wire.date.format(span.calendar(r.socket.io), &date_buf) };
+    var date_buf: [span.http_date_len]u8 = undefined;
+    if (!r.has_date) if (span.httpDateOf(span.calendar(r.socket.io), &date_buf)) |date| {
+        list[n] = .{ .name = "date", .value = date };
         n += 1;
-    }
+    };
     var length_buf: [20]u8 = undefined;
     const say_length = r.framing == .length or (code == 304 and r.declared != null);
     if (say_length) {

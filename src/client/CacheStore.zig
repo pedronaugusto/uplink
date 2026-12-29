@@ -14,8 +14,8 @@ pub const Error = error{ OutOfMemory, StoreFailed, Canceled };
 /// clock, and the request's values of the fields its `Vary` names
 /// (`varyOf`).
 pub const Meta = struct {
-    requested: wire.date.Second,
-    received: wire.date.Second,
+    requested: wire.Second,
+    received: wire.Second,
     vary: []const u8,
 };
 

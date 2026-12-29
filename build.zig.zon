@@ -16,8 +16,13 @@
     },
     .dependencies = .{
         .aegis = .{
-            .url = "git+https://github.com/pedronaugusto/aegis?ref=v0.6.0#4316d55f13214f2c2ede08677e947c0dd57b1993",
-            .hash = "aegis-0.6.0-rsxouhplDwC0BU9owGD90dg7gLVM0sOEkevGPTkI4kAM",
+            .url = "git+https://github.com/pedronaugusto/aegis?ref=v0.7.0#fb7df57451b6b8e753ede69f61a803c04eea054e",
+            .hash = "aegis-0.7.0-rsxoui1IEgApoDllnN_VPRdbMe7LYm2hLSEkaT7HtLno",
+        },
+
+        .almanac = .{
+            .url = "git+https://github.com/pedronaugusto/almanac?ref=v0.3.0#44fc6705ffa231f9c34e620ff33d97ce3de4406f",
+            .hash = "almanac-0.3.0-sQeSOQQSDgDo1Sytcorq5W5BgOzXflphQotTlVasPEXB",
         },
 
         .reactor = .{
@@ -54,6 +59,18 @@
         .preflight = .{
             .url = "git+https://github.com/pedronaugusto/preflight?ref=v0.27.1#f137bc487c92033e92ae3cfcbc48b33df5b81e86",
             .hash = "preflight-0.27.1-LX1ZwhTbSgA7XURqZEEbqXlBcubjLkqYPHHtNZ3mFO3d",
+        },
+    },
+    // The packages above that still stand on aegis 0.6 and almanac 0.2 take these.
+    // It goes when each is pinned at its version on aegis 0.7.
+    .overrides = .{
+        .aegis = .{
+            .url = "git+https://github.com/pedronaugusto/aegis?ref=v0.7.0#fb7df57451b6b8e753ede69f61a803c04eea054e",
+            .hash = "aegis-0.7.0-rsxoui1IEgApoDllnN_VPRdbMe7LYm2hLSEkaT7HtLno",
+        },
+        .almanac = .{
+            .url = "git+https://github.com/pedronaugusto/almanac?ref=v0.3.0#44fc6705ffa231f9c34e620ff33d97ce3de4406f",
+            .hash = "almanac-0.3.0-sQeSOQQSDgDo1Sytcorq5W5BgOzXflphQotTlVasPEXB",
         },
     },
 }

@@ -13,6 +13,7 @@ const aegis = @import("aegis");
 const Io = std.Io;
 const Status = std.http.Status;
 const wire = @import("uplink.wire");
+const clock = @import("../span.zig");
 const range = wire.range;
 const Request = @import("Request.zig");
 const Response = @import("Response.zig");
@@ -32,7 +33,7 @@ coding: wire.coding.ContentCoding = .identity,
 etag: ?[]const u8 = null,
 /// Sent as `Last-Modified`; null is a file's own time, and none for any
 /// other source: conditions on a time are then passed over.
-modified: ?wire.date.Second = null,
+modified: ?wire.Second = null,
 /// Sent as `Cache-Control` with a 200, its ranges and its 304, and with
 /// nothing else: how long a refusal is kept is not said by this.
 cache_control: ?[]const u8 = null,
@@ -77,13 +78,13 @@ pub fn serve(c: Content, io: Io, request: *const Request, response: *Response) a
     const known: Known = try .of(c, &etag_buf);
     if (!wire.fields.isFieldValue(c.content_type)) return error.InvalidHeader;
     const asked = c.status == .ok and (request.method.eql(.get) or request.method.eql(.head));
-    const judged: Judged = if (asked) known.judge(&request.headers) else .holds;
+    const judged: Judged = if (asked) known.judge(io, &request.headers) else .holds;
     if (judged == .fails) return refuse(io, response, .precondition_failed);
 
     if (known.etag) |etag| try response.header("ETag", etag);
     if (known.modified) |at| {
-        var date_buf: [wire.date.formatted_len]u8 = undefined;
-        try response.header("Last-Modified", wire.date.format(at, &date_buf));
+        var date_buf: [clock.http_date_len]u8 = undefined;
+        if (clock.httpDateOf(at, &date_buf)) |date| try response.header("Last-Modified", date);
     }
     if (judged == .unchanged) {
         if (c.cache_control) |cc| try response.header("Cache-Control", cc);
@@ -92,7 +93,7 @@ pub fn serve(c: Content, io: Io, request: *const Request, response: *Response) a
     }
     const size = c.source.len();
     var spans: [range.max_ranges]range.Span = undefined;
-    const ranges: range.Ranges = if (asked) known.ranges(&request.headers, size, &spans) else .whole;
+    const ranges: range.Ranges = if (asked) known.ranges(io, &request.headers, size, &spans) else .whole;
     if (asked) try response.header("Accept-Ranges", "bytes");
     if (ranges == .unsatisfiable) {
         var buf: [32]u8 = undefined;
@@ -134,7 +135,7 @@ const Judged = enum {
 /// The tag and time the content goes by.
 const Known = struct {
     etag: ?[]const u8,
-    modified: ?wire.date.Second,
+    modified: ?wire.Second,
 
     /// A file's modification time to the nanosecond, for its tag.
     const Mtime = aegis.units.Instant(.real, .nanosecond, i96);
@@ -166,24 +167,24 @@ const Known = struct {
     }
 
     /// RFC 9110 §13.2.2, in its order, for a `GET` or `HEAD`.
-    fn judge(k: Known, h: *const wire.fields.Headers) Judged {
+    fn judge(k: Known, io: Io, h: *const wire.fields.Headers) Judged {
         if (h.get("if-match") != null) {
             if (!k.named(h, "if-match", .strong)) return .fails;
         } else if (h.get("if-unmodified-since")) |v| {
-            if (k.after(v)) |later| if (later) return .fails;
+            if (k.after(io, v)) |later| if (later) return .fails;
         }
         if (h.get("if-none-match") != null) {
             if (k.named(h, "if-none-match", .weak)) return .unchanged;
         } else if (h.get("if-modified-since")) |v| {
-            if (k.after(v)) |later| if (!later) return .unchanged;
+            if (k.after(io, v)) |later| if (!later) return .unchanged;
         }
         return .holds;
     }
 
     /// The ranges asked for that are to be answered.
-    fn ranges(k: Known, h: *const wire.fields.Headers, size: u64, spans: *[range.max_ranges]range.Span) range.Ranges {
+    fn ranges(k: Known, io: Io, h: *const wire.fields.Headers, size: u64, spans: *[range.max_ranges]range.Span) range.Ranges {
         const wanted = h.get("range") orelse return .whole;
-        if (h.get("if-range")) |condition| if (!k.stands(condition)) return .whole;
+        if (h.get("if-range")) |condition| if (!k.stands(io, condition)) return .whole;
         return range.parse(wanted, size, spans);
     }
 
@@ -205,19 +206,19 @@ const Known = struct {
 
     /// Whether the content changed after the date `text`; null when either
     /// time is not known.
-    fn after(k: Known, text: []const u8) ?bool {
+    fn after(k: Known, io: Io, text: []const u8) ?bool {
         const modified = k.modified orelse return null;
-        const since = wire.date.parse(text) orelse return null;
+        const since = clock.httpDate(std.mem.trim(u8, text, " \t"), clock.calendar(io)) orelse return null;
         return modified.compare(since) == .gt;
     }
 
     /// Whether `If-Range` lets the ranges stand: the tag, which must be a
     /// strong one, or the exact date.
-    fn stands(k: Known, condition: []const u8) bool {
+    fn stands(k: Known, io: Io, condition: []const u8) bool {
         const v = std.mem.trim(u8, condition, " \t");
         if (std.mem.startsWith(u8, v, "\"")) return std.mem.eql(u8, v, k.etag orelse return false);
         const modified = k.modified orelse return false;
-        const date = wire.date.parse(v) orelse return false;
+        const date = clock.httpDate(v, clock.calendar(io)) orelse return false;
         return date.eql(modified);
     }
 };
@@ -340,7 +341,7 @@ test "entity tags are told from what is none" {
 }
 
 test "conditions are judged in RFC 9110's order, by tag before time, weak and strong told apart" {
-    const at: wire.date.Second = .fromRaw(784111777);
+    const at: wire.Second = .fromRaw(784111777);
     const same = "Sun, 06 Nov 1994 08:49:37 GMT";
     const before = "Sun, 06 Nov 1994 08:49:36 GMT";
     const later = "Sun, 06 Nov 1994 08:49:38 GMT";
@@ -379,21 +380,21 @@ test "conditions are judged in RFC 9110's order, by tag before time, weak and st
     for (cases, 0..) |case, i| {
         errdefer std.debug.print("case {d}\n", .{i});
         const h = headersOf(case[1]);
-        try expect.equal(case[2], case[0].judge(&h));
+        try expect.equal(case[2], case[0].judge(testing.io, &h));
     }
 }
 
 test "If-Range lets a range stand by a strong tag or the exact date, and by nothing else" {
-    const at: wire.date.Second = .fromRaw(784111777);
+    const at: wire.Second = .fromRaw(784111777);
     const strong: Known = .{ .etag = "\"a\"", .modified = at };
-    try testing.expect(strong.stands("\"a\""));
-    try testing.expect(strong.stands("Sun, 06 Nov 1994 08:49:37 GMT"));
-    try testing.expect(!strong.stands("\"b\""));
-    try testing.expect(!strong.stands("W/\"a\""));
-    try testing.expect(!strong.stands("Sun, 06 Nov 1994 08:49:38 GMT"));
-    try testing.expect(!strong.stands(""));
+    try testing.expect(strong.stands(testing.io, "\"a\""));
+    try testing.expect(strong.stands(testing.io, "Sun, 06 Nov 1994 08:49:37 GMT"));
+    try testing.expect(!strong.stands(testing.io, "\"b\""));
+    try testing.expect(!strong.stands(testing.io, "W/\"a\""));
+    try testing.expect(!strong.stands(testing.io, "Sun, 06 Nov 1994 08:49:38 GMT"));
+    try testing.expect(!strong.stands(testing.io, ""));
     const weak: Known = .{ .etag = "W/\"a\"", .modified = null };
-    try testing.expect(!weak.stands("W/\"a\""));
-    try testing.expect(!weak.stands("\"a\""));
-    try testing.expect(!weak.stands("Sun, 06 Nov 1994 08:49:37 GMT"));
+    try testing.expect(!weak.stands(testing.io, "W/\"a\""));
+    try testing.expect(!weak.stands(testing.io, "\"a\""));
+    try testing.expect(!weak.stands(testing.io, "Sun, 06 Nov 1994 08:49:37 GMT"));
 }

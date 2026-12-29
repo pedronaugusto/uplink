@@ -13,8 +13,9 @@
 const std = @import("std");
 const aegis = @import("aegis");
 const Io = std.Io;
-const date = @import("date.zig");
+const almanac = @import("almanac");
 const fields = @import("fields.zig");
+const Second = @import("time.zig").Second;
 
 /// The pairs of a `Cookie` field, as a server reads them (RFC 6265bis
 /// §5.7.4 written, read leniently): split at `;`, each trimmed, its name
@@ -50,7 +51,7 @@ pub const SetCookie = struct {
     name: []const u8,
     value: []const u8,
     /// `Expires`, in seconds since the epoch.
-    expires: ?date.Second = null,
+    expires: ?Second = null,
     /// `Max-Age`, from when the cookie arrived: zero (written as zero or
     /// less) expires it at once. Held to 2^31-1 seconds. It wins over
     /// `Expires`.
@@ -153,7 +154,8 @@ pub const New = struct {
     /// How long the browser keeps it; with this and `expires` null, until it
     /// closes. It wins over `expires`.
     max_age: ?MaxAge = null,
-    expires: ?date.Second = null,
+    /// In a year from 1601 to 9999, as a cookie's date is.
+    expires: ?Second = null,
     /// The domain it is sent to with all under it; null is the host that set
     /// it alone.
     domain: ?[]const u8 = null,
@@ -179,6 +181,10 @@ pub const New = struct {
         if (!fields.isToken(c.name) or !isValue(c.value)) return error.InvalidCookie;
         if (c.name.len + c.value.len > max_name_value) return error.InvalidCookie;
         if (c.max_age) |age| if (age.compare(.fromRaw(std.math.maxInt(i32))) == .gt) return error.InvalidCookie;
+        if (c.expires) |at| {
+            const civil = almanac.instant.toDateTime(at, .utc) catch return error.InvalidCookie;
+            if (civil.date.year.compare(.literal(first_year)) == .lt) return error.InvalidCookie;
+        }
         if (c.domain) |d| if (d.len > max_attribute or !isDomain(d)) return error.InvalidCookie;
         if (c.path) |p| if (p.len > max_attribute or !isPath(p)) return error.InvalidCookie;
         if (!c.secure and (c.same_site == .none or c.partitioned)) return error.InvalidCookie;
@@ -195,8 +201,11 @@ pub const New = struct {
         try w.print("{s}={s}", .{ c.name, c.value });
         if (c.max_age) |age| try w.print("; Max-Age={d}", .{age.raw()});
         if (c.expires) |at| {
-            var buf: [date.formatted_len]u8 = undefined;
-            try w.print("; Expires={s}", .{date.format(at, &buf)});
+            try w.writeAll("; Expires=");
+            almanac.text.http.write(w, at) catch |err| switch (err) {
+                error.WriteFailed => return error.WriteFailed,
+                error.OutOfRange => aegis.assert.never("`check` refused a year a date has no digits for"),
+            };
         }
         if (c.domain) |d| try w.print("; Domain={s}", .{d});
         if (c.path) |p| try w.print("; Path={s}", .{p});
@@ -256,7 +265,7 @@ fn parseMaxAge(text: []const u8) ?MaxAge {
 /// A cookie date (RFC 6265bis §5.1.1): the time, day, month and year found
 /// among the tokens in whatever order, as browsers read `Expires`. Seconds
 /// since the epoch, or null.
-pub fn parseDate(text: []const u8) ?date.Second {
+pub fn parseDate(text: []const u8) ?Second {
     var time: ?[3]u32 = null;
     var day: ?u32 = null;
     var month: ?u32 = null;
@@ -289,9 +298,18 @@ pub fn parseDate(text: []const u8) ?date.Second {
     var y = year orelse return null;
     if (y >= 70 and y <= 99) y += 1900;
     if (y <= 69) y += 2000;
-    if (y < 1601) return null;
-    return date.civil(y, month orelse return null, day orelse return null, t[0], t[1], t[2]);
+    if (y < first_year) return null;
+    // Each has four digits at most.
+    const civil: almanac.DateTime = .{
+        .date = almanac.Date.init(@intCast(y), @intCast(month orelse return null), @intCast(day orelse return null)) catch return null,
+        .time = almanac.Time.init(@intCast(t[0]), @intCast(t[1]), @intCast(t[2]), 0) catch return null,
+    };
+    const at = almanac.instant.fromDateTime(civil, .utc) catch return null;
+    return almanac.instant.convert(Second, at, .floor) catch null;
 }
+
+/// The first year a cookie's date may be in (RFC 6265bis §5.1.1).
+const first_year = 1601;
 
 fn isDelimiter(c: u8) bool {
     return c == 0x09 or (c >= 0x20 and c <= 0x2f) or (c >= 0x3b and c <= 0x40) or (c >= 0x5b and c <= 0x60) or (c >= 0x7b and c <= 0x7e);
@@ -413,7 +431,7 @@ test "a Set-Cookie value is read as a browser reads it" {
 }
 
 test "cookie dates are found among their tokens in any order" {
-    const want: ?date.Second = .fromRaw(784111777);
+    const want: ?Second = .fromRaw(784111777);
     for ([_][]const u8{
         "Sun, 06 Nov 1994 08:49:37 GMT",
         "Sunday, 06-Nov-94 08:49:37 GMT",
@@ -427,9 +445,9 @@ test "cookie dates are found among their tokens in any order" {
         };
     }
     for ([_][]const u8{ "", "Sun, 06 Nov 1600 08:49:37 GMT", "31 Feb 2020 00:00:00", "06 Nov 1994", "06 Nov 1994 25:00:00", "06 Xyz 1994 08:49:37" }) |bad| {
-        try expect.equal(@as(?date.Second, null), parseDate(bad));
+        try expect.equal(@as(?Second, null), parseDate(bad));
     }
-    try expect.equal(@as(?date.Second, .fromRaw(1767225600)), parseDate("Thu, 01 Jan 26 00:00:00 GMT"));
+    try expect.equal(@as(?Second, .fromRaw(1767225600)), parseDate("Thu, 01 Jan 26 00:00:00 GMT"));
 }
 
 test "domains match without case and only above a label, never for an address" {
@@ -530,6 +548,10 @@ test "a cookie that is none, or that a browser would refuse or take for another,
         .{ .name = "a", .value = "1", .path = "/a " },
         .{ .name = "a", .value = "1", .path = &deep },
         .{ .name = "a", .value = "1", .max_age = .fromRaw(1 << 31) },
+        // A second before 1601, and one past 9999.
+        .{ .name = "a", .value = "1", .expires = .fromRaw(-11644473601) },
+        .{ .name = "a", .value = "1", .expires = .fromRaw(253402300800) },
+        .{ .name = "a", .value = "1", .expires = .fromRaw(std.math.maxInt(i64)) },
         .{ .name = "a", .value = "1", .secure = false, .same_site = .none },
         .{ .name = "a", .value = "1", .secure = false, .partitioned = true },
         .{ .name = "__secure-a", .value = "1", .secure = false },

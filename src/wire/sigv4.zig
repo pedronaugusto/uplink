@@ -20,11 +20,13 @@
 const std = @import("std");
 const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
+const almanac = @import("almanac");
 const Writer = std.Io.Writer;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
 const url_mod = @import("url.zig");
 const fields = @import("fields.zig");
+const Second = @import("time.zig").Second;
 
 /// The algorithm a signature names.
 pub const algorithm = "AWS4-HMAC-SHA256";
@@ -470,14 +472,14 @@ pub const max_time: i64 = 253402300799;
 /// `YYYYMMDDTHHMMSSZ`. Null past `max_time`.
 pub fn formatDate(time: i64, out: *[16]u8) ?[]const u8 {
     if (time > max_time) return null;
-    const secs: u64 = @intCast(@max(time, 0)); // safe: a time before 1970 is written as 1970's start
-    const epoch: std.time.epoch.EpochSeconds = .{ .secs = secs };
-    const day = epoch.getEpochDay().calculateYearDay();
-    const month_day = day.calculateMonthDay();
-    const clock = epoch.getDaySeconds();
-    const parts = .{ day.year, month_day.month.numeric(), month_day.day_index + 1, clock.getHoursIntoDay(), clock.getMinutesIntoHour(), clock.getSecondsIntoMinute() };
-    return std.mem.print(out, "{d:0>4}{d:0>2}{d:0>2}T{d:0>2}{d:0>2}{d:0>2}Z", parts) catch aegis.assert.never("sixteen bytes hold the date while the year has four digits, as it has up to `max_time`");
+    // A time before 1970 is written as 1970's start.
+    const at: Second = .fromRaw(@max(time, 0));
+    const civil = almanac.instant.toDateTime(at, .utc) catch aegis.assert.never("almanac's calendar goes to `max_time`");
+    return std.mem.print(out, "{f}", .{basic_form.of(civil, .{})}) catch aegis.assert.never("sixteen bytes hold the date while the year has four digits, as it has up to `max_time`");
 }
+
+/// ISO 8601's basic form, in UTC.
+const basic_form: almanac.Pattern(almanac.DateTime, .write) = .literal("%Y%m%dT%H%M%SZ");
 
 // AWS's own examples (the S3 API reference, "Signature Calculations for
 // the Authorization Header" and "Authenticating Requests: Using Query

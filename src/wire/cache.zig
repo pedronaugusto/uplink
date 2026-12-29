@@ -12,8 +12,10 @@
 //! value says.
 
 const std = @import("std");
+const aegis = @import("aegis");
+const almanac = @import("almanac");
 const fields = @import("fields.zig");
-const date = @import("date.zig");
+const Second = @import("time.zig").Second;
 
 /// The largest delta-seconds kept (RFC 9111 §1.2.2): longer is taken as this.
 pub const max_seconds: u32 = 1 << 31;
@@ -155,15 +157,16 @@ pub fn age(headers: *const fields.Headers) u32 {
 /// `no-store`, `no-cache` or conflicting directives; `max-age` when given;
 /// else `Expires` less `Date` (an `Expires` that is no date is in the past).
 /// Null when the response says nothing, which leaves the lifetime to the
-/// cache's own rule.
-pub fn freshFor(headers: *const fields.Headers) ?u32 {
+/// cache's own rule. `now` tells the century of a date whose year has two
+/// digits.
+pub fn freshFor(headers: *const fields.Headers, now: Second) ?u32 {
     const r = readResponse(headers);
     if (r.no_store or r.no_cache or r.conflicting) return 0;
     const life: u32 = r.max_age orelse blk: {
         const expires = headers.get("expires") orelse return null;
-        const at = date.parse(expires) orelse break :blk 0;
-        const now = date.parse(headers.get("date") orelse break :blk 0) orelse break :blk 0;
-        break :blk secondsOf(now.saturatingDurationTo(at));
+        const at = dateIn(expires, now) orelse break :blk 0;
+        const dated = dateIn(headers.get("date") orelse break :blk 0, now) orelse break :blk 0;
+        break :blk secondsOf(dated.saturatingDurationTo(at));
     };
     return life -| age(headers);
 }
@@ -278,39 +281,47 @@ pub fn storable(kind: Kind, method_is_get: bool, status: u16, request: *const fi
 /// seconds: `s-maxage` for a shared cache, `max-age`, else `Expires` less
 /// `Date`, else the heuristic of §4.2.2: a tenth of the time since
 /// `Last-Modified`, up to `heuristic_cap`, for a status that may have one.
-/// Zero under conflicting directives. Null when nothing gives one.
-pub fn lifetime(kind: Kind, status: u16, headers: *const fields.Headers, heuristic_cap: u32) ?u32 {
+/// Zero under conflicting directives. Null when nothing gives one. `now` tells
+/// the century of a date whose year has two digits.
+pub fn lifetime(kind: Kind, status: u16, headers: *const fields.Headers, heuristic_cap: u32, now: Second) ?u32 {
     const r = readResponse(headers);
     if (r.conflicting) return 0;
     if (kind == .shared) if (r.s_maxage) |s| return s;
     if (r.max_age) |m| return m;
     if (headers.get("expires")) |expires| {
-        const at = date.parse(expires) orelse return 0;
-        const now = date.parse(headers.get("date") orelse return 0) orelse return 0;
-        return secondsOf(now.saturatingDurationTo(at));
+        const at = dateIn(expires, now) orelse return 0;
+        const dated = dateIn(headers.get("date") orelse return 0, now) orelse return 0;
+        return secondsOf(dated.saturatingDurationTo(at));
     }
     if (!(heuristicallyCacheable(status) or r.public)) return null;
-    const modified = date.parse(headers.get("last-modified") orelse return null) orelse return null;
-    const dated = date.parse(headers.get("date") orelse return null) orelse return null;
+    const modified = dateIn(headers.get("last-modified") orelse return null, now) orelse return null;
+    const dated = dateIn(headers.get("date") orelse return null, now) orelse return null;
     if (dated.compare(modified) != .gt) return 0;
     return @min(secondsOf(modified.saturatingDurationTo(dated)) / 10, heuristic_cap);
 }
 
+/// The date a field's value is, whatever weekday it names; null when it is none.
+fn dateIn(value: []const u8, now: Second) ?Second {
+    const present = almanac.instant.timestamp(now) catch return null;
+    const at = almanac.text.http.read(std.mem.trim(u8, value, " \t"), present, .{ .weekday = .ignore }) catch return null;
+    return almanac.instant.convert(Second, at, .floor) catch null;
+}
+
 /// A span as the seconds a directive counts: none below zero, and no more
 /// than `max_seconds`.
-fn secondsOf(span: date.Seconds) u32 {
+fn secondsOf(span: aegis.units.Duration(.second, i64)) u32 {
     return @intCast(std.math.clamp(span.raw(), 0, max_seconds)); // safe: clamped into u32 above
 }
 
 /// When a response was asked for and arrived, by the cache's own clock.
 pub const Times = struct {
-    requested: date.Second,
-    received: date.Second,
+    requested: Second,
+    received: Second,
 };
 
 /// A stored response's current age at `now` (§4.2.3), in seconds.
-pub fn currentAge(headers: *const fields.Headers, times: Times, now: date.Second) u32 {
-    const dated = if (headers.get("date")) |d| date.parse(d) orelse times.received else times.received;
+pub fn currentAge(headers: *const fields.Headers, times: Times, now: Second) u32 {
+    const dated = if (headers.get("date")) |d| dateIn(d, now) orelse times.received else times.received;
     const apparent: u64 = secondsOf(dated.saturatingDurationTo(times.received));
     const delay: u64 = secondsOf(times.requested.saturatingDurationTo(times.received));
     const corrected: u64 = @as(u64, age(headers)) + delay;
@@ -352,6 +363,9 @@ fn headersOf(list: []const fields.Field) fields.Headers {
     return .init(list);
 }
 
+/// When the tests' responses came: 1994-11-06T08:49:38Z.
+const arrival: Second = .fromRaw(784111778);
+
 test "directives are read with their values, quoted or not, names without case" {
     const r = parse("Max-Age=\"600\", no-cache=\"Set-Cookie, X\", public, stale-if-error=86400, unknown=1, immutable");
     try expect.equal(@as(?u32, 600), r.max_age);
@@ -382,20 +396,20 @@ test "a private cache's freshness: max-age less Age, else Expires less Date, non
         .{ .name = "cache-control", .value = "max-age=3600" },
         .{ .name = "Age", .value = "100" },
     });
-    try expect.equal(@as(?u32, 3500), freshFor(&h));
+    try expect.equal(@as(?u32, 3500), freshFor(&h, arrival));
     const expires = headersOf(&.{
         .{ .name = "Date", .value = "Sun, 06 Nov 1994 08:49:37 GMT" },
         .{ .name = "Expires", .value = "Sun, 06 Nov 1994 09:49:37 GMT" },
     });
-    try expect.equal(@as(?u32, 3600), freshFor(&expires));
+    try expect.equal(@as(?u32, 3600), freshFor(&expires, arrival));
     const past = headersOf(&.{.{ .name = "Expires", .value = "0" }});
-    try expect.equal(@as(?u32, 0), freshFor(&past));
+    try expect.equal(@as(?u32, 0), freshFor(&past, arrival));
     const none = headersOf(&.{.{ .name = "Content-Type", .value = "application/json" }});
-    try expect.equal(@as(?u32, null), freshFor(&none));
+    try expect.equal(@as(?u32, null), freshFor(&none, arrival));
     const store = headersOf(&.{.{ .name = "Cache-Control", .value = "no-store, max-age=60" }});
-    try expect.equal(@as(?u32, 0), freshFor(&store));
+    try expect.equal(@as(?u32, 0), freshFor(&store, arrival));
     const old = headersOf(&.{ .{ .name = "Cache-Control", .value = "max-age=60" }, .{ .name = "Age", .value = "90" } });
-    try expect.equal(@as(?u32, 0), freshFor(&old));
+    try expect.equal(@as(?u32, 0), freshFor(&old, arrival));
 }
 
 test "fuzz: any Cache-Control value reads without fault, and its lifetime never exceeds max-age" {
@@ -408,7 +422,7 @@ test "fuzz: any Cache-Control value reads without fault, and its lifetime never 
             const text = inputs.draw(case, &buf, &seeds, 64);
             const r = parse(text);
             const h = headersOf(&.{.{ .name = "Cache-Control", .value = text }});
-            const fresh = freshFor(&h);
+            const fresh = freshFor(&h, arrival);
             if (r.max_age) |max| try testing.expect(fresh.? <= max);
             if (r.no_store or r.conflicting) try expect.equal(@as(?u32, 0), fresh);
         }
@@ -471,17 +485,34 @@ test "what may be stored: GET, a final understood status, no no-store, a shared 
 
 test "a lifetime from s-maxage for a shared cache, max-age, Expires less Date, and the heuristic" {
     const both = headersOf(&.{.{ .name = "Cache-Control", .value = "max-age=60, s-maxage=600" }});
-    try expect.equal(@as(?u32, 600), lifetime(.shared, 200, &both, 86400));
-    try expect.equal(@as(?u32, 60), lifetime(.private, 200, &both, 86400));
+    try expect.equal(@as(?u32, 600), lifetime(.shared, 200, &both, 86400, arrival));
+    try expect.equal(@as(?u32, 60), lifetime(.private, 200, &both, 86400, arrival));
     const modified = headersOf(&.{
         .{ .name = "Date", .value = "Sun, 06 Nov 1994 08:49:37 GMT" },
         .{ .name = "Last-Modified", .value = "Fri, 04 Nov 1994 08:49:37 GMT" },
     });
     // Two days since modified: a tenth is 17280 s, under the cap.
-    try expect.equal(@as(?u32, 17280), lifetime(.private, 200, &modified, 86400));
-    try expect.equal(@as(?u32, 3600), lifetime(.private, 200, &modified, 3600));
-    try expect.equal(@as(?u32, null), lifetime(.private, 302, &modified, 86400));
-    try expect.equal(@as(?u32, null), lifetime(.private, 200, &headersOf(&.{}), 86400));
+    try expect.equal(@as(?u32, 17280), lifetime(.private, 200, &modified, 86400, arrival));
+    try expect.equal(@as(?u32, 3600), lifetime(.private, 200, &modified, 3600, arrival));
+    try expect.equal(@as(?u32, null), lifetime(.private, 302, &modified, 86400, arrival));
+    try expect.equal(@as(?u32, null), lifetime(.private, 200, &headersOf(&.{}), 86400, arrival));
+}
+
+test "a date is one of HTTP's three forms, blanks around it and any weekday, its two-digit year near now" {
+    const new_year: Second = .fromRaw(1767225600);
+    for ([_][]const u8{
+        "Thu, 01 Jan 2026 00:00:00 GMT",
+        " Mon, 01 Jan 2026 00:00:00 GMT\t",
+        "Thursday, 01-Jan-26 00:00:00 GMT",
+        "Thu Jan  1 00:00:00 2026",
+    }) |text| {
+        errdefer std.debug.print("{s}\n", .{text});
+        try expect.equal(@as(?Second, new_year), dateIn(text, new_year));
+    }
+    // Fifty years ahead at most, or the last year with those digits.
+    try expect.equal(@as(?Second, .fromRaw(3155760000)), dateIn("Wednesday, 01-Jan-70 00:00:00 GMT", new_year));
+    try expect.equal(@as(?Second, .fromRaw(0)), dateIn("Thursday, 01-Jan-70 00:00:00 GMT", arrival));
+    for ([_][]const u8{ "", "0", "Thu, 01 Jan 2026 00:00:00 UTC", "Thu, 31 Feb 2026 00:00:00 GMT" }) |none| try expect.equal(null, dateIn(none, new_year));
 }
 
 test "the current age: the larger of the apparent and the corrected age, plus the time resident" {
@@ -489,7 +520,7 @@ test "the current age: the larger of the apparent and the corrected age, plus th
         .{ .name = "Date", .value = "Sun, 06 Nov 1994 08:49:37 GMT" },
         .{ .name = "Age", .value = "10" },
     });
-    const dated = date.parse("Sun, 06 Nov 1994 08:49:37 GMT").?;
+    const dated: Second = .fromRaw(784111777);
     // Arrived 30 s after its Date, asked for 2 s before: apparent 30, corrected 12.
     const times: Times = .{ .requested = dated.saturatingAdd(.fromRaw(28)), .received = dated.saturatingAdd(.fromRaw(30)) };
     try expect.equal(@as(u32, 30), currentAge(&h, times, dated.saturatingAdd(.fromRaw(30))));

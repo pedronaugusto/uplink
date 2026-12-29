@@ -135,8 +135,8 @@ pub const Memory = struct {
         retired: std.ArrayList([]u8) = .empty,
         /// The bytes of `retired`, counted with the variant.
         retired_bytes: u64 = 0,
-        requested: wire.date.Second,
-        received: wire.date.Second,
+        requested: wire.Second,
+        received: wire.Second,
         /// The next older variant of the same key.
         next: ?*Item = null,
         node: std.DoublyLinkedList.Node = .{},
