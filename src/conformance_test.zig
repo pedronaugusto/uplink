@@ -317,6 +317,44 @@ test "a server on a Unix listener hears its client's close, and no read of it wa
     try expect.equal(@as(u64, 0), layer.state.load(.acquire).raw());
 }
 
+test "a server that closes a connection over a Unix socket hears its client's close, and no read of it waits in the system" {
+    if (test_io.evented or !misses_close) return error.SkipZigTest;
+    const base = test_io.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const address = try Io.net.UnixAddress.init(try socketPath(base, &tmp, "l", &path_buf));
+    var listener = try listenUnix(base, &address);
+    defer listener.deinit(base);
+    var layer: WaitingReads = .init(base, .init(.fromRaw(0)));
+    const io = layer.io();
+    // Only the client's close ends the wait for it.
+    var server: Server = .init(testing.allocator, .of(noContent), .{ .timeouts = .{ .linger = .fromSeconds(600) } });
+    defer server.deinit(io);
+    var serving = base.concurrent(Server.serve, .{ &server, io, &listener }) catch return error.SkipZigTest;
+    // The shutdown ends it; its result is not what the test checks.
+    defer serving.await(base) catch {};
+    defer server.shutdown(io);
+    {
+        var stream = try reactor.net.connectUnix(base, &address);
+        defer stream.deinit(base);
+        var out = stream.borrow().writer(base, &.{});
+        try out.interface.writeAll("GET / HTTP/1.1\r\nHost: unix.local\r\nConnection: close\r\n\r\n");
+        var buffer: [512]u8 = undefined;
+        var in = reactor.net.unixReader(stream.borrow().*, base, &buffer);
+        // The server has ended its side, and waits for this one's end.
+        _ = try in.interface.discardRemaining();
+        try base.sleep(.fromMilliseconds(100), .awake);
+        try expect.equal(@as(u64, 1), server.stats(io).open);
+    }
+    const until = Io.Clock.awake.now(base).addDuration(.fromSeconds(60));
+    while (server.stats(io).open != 0) {
+        if (Io.Clock.awake.now(base).nanoseconds > until.nanoseconds) return error.ServerKeptConnection;
+        try base.sleep(.fromMilliseconds(5), .awake);
+    }
+    try expect.equal(@as(u64, 0), layer.state.load(.acquire).raw());
+}
+
 /// uplink's server on a Unix listener, and a client that is a socket alone. A
 /// shutdown gives what is under way a minute, far past the time each test has:
 /// after it a cancel would end a read that an abort had not.

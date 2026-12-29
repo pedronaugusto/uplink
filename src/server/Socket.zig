@@ -485,7 +485,8 @@ fn linger(c: *Socket) void {
     if (c.failed() != .none or c.timed.fired()) return;
     // A pipe has no half close; what was written stays for the client to
     // read after the close.
-    const stream = c.stream.borrow().socketStream() orelse return;
+    const endpoint = c.stream.borrow().*;
+    const stream = endpoint.socketStream() orelse return;
     // A socket that cannot half close has nothing left to linger for.
     stream.shutdown(io, .send) catch return c.noteBroken();
     const until = span.after(Io.Clock.awake.now(io), time);
@@ -494,13 +495,13 @@ fn linger(c: *Socket) void {
     var data: [1][]u8 = .{&buf};
     while (true) {
         // A deadline that ends the wait aborts the socket, which is closing anyway.
-        const result = c.timed.perform(io, .{ .net_read = .{ .socket_handle = stream.socket.handle, .data = &data } }, until) catch |err| return c.note(switch (err) {
+        const n = c.timed.read(io, endpoint, &data, until) catch |err| return c.note(switch (err) {
             error.TimedOut => .timed_out,
             error.Canceled => .canceled,
             error.ConcurrencyUnavailable => .unbounded,
+            // A read that fails ends the linger: the client is gone.
+            error.Failed => .broken,
         });
-        // A read that fails ends the linger: the client is gone.
-        const n = (result.net_read catch return c.noteBroken()).data_len;
         if (n == 0) return;
     }
 }
