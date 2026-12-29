@@ -101,9 +101,8 @@ pub const ParseError = error{
 /// `writeTarget` percent-encodes them in the path and query),
 /// `"` `<` `>` `[` `]` `^` `` ` `` `{` `|` `}` anywhere;
 /// `\` and a `%` not followed by two hex digits in the path and query;
-/// anything between an IPv6 literal's brackets, and anything after them
-/// before the port, which is dropped; and a port written with a `+` sign
-/// or `_` between digits.
+/// anything between an IPv6 literal's brackets; and anything after them
+/// before the port, which is dropped.
 pub fn parse(text: []const u8) ParseError!Url {
     if (fields.hasControl(text) or std.mem.findAny(u8, text, " \t") != null) return error.InvalidUrl;
     const p = try parts(text);
@@ -155,8 +154,8 @@ pub const Parts = struct {
 /// `text` read as HTTP clients read a URL, on Appendix B's split: a scheme
 /// of a letter and then letters, digits, `+`, `-` and `.`; the userinfo to
 /// the authority's last `@`, the user to its first `:`; a host bracketed
-/// to the last `]` or else to the last `:`, after which a decimal `u16`
-/// port; no more than a host name's 254 bytes. An empty authority is taken
+/// to the last `]` or else to the last `:`, after which a `u16` port in
+/// digits; no more than a host name's 254 bytes. An empty authority is taken
 /// only before a path. Nothing else is checked: that is for the caller.
 pub fn parts(text: []const u8) error{InvalidUrl}!Parts {
     const s = uri.split(text);
@@ -185,16 +184,24 @@ pub fn parts(text: []const u8) error{InvalidUrl}!Parts {
     if (authority[start] == '[') {
         end = (std.mem.findScalarLast(u8, authority, ']') orelse return error.InvalidUrl) + 1;
         if (std.mem.findScalarLast(u8, authority, ':')) |colon| if (colon >= end) {
-            p.port = std.fmt.parseInt(u16, authority[colon + 1 ..], 10) catch return error.InvalidUrl;
+            p.port = try portNumber(authority[colon + 1 ..]);
         };
     } else if (std.mem.findScalarLast(u8, authority, ':')) |colon| if (colon >= start) {
         end = colon;
-        p.port = std.fmt.parseInt(u16, authority[colon + 1 ..], 10) catch return error.InvalidUrl;
+        p.port = try portNumber(authority[colon + 1 ..]);
     };
     if (start >= end) return error.InvalidUrl;
     if (end - start > std.Io.net.HostName.max_len) return error.InvalidUrl;
     p.host = authority[start..end];
     return p;
+}
+
+/// A port as RFC 3986 §3.2.3 writes it, in digits alone; an empty one is
+/// refused.
+fn portNumber(text: []const u8) error{InvalidUrl}!u16 {
+    // std's reader takes a sign, and `_` between digits.
+    for (text) |c| if (!std.ascii.isDigit(c)) return error.InvalidUrl;
+    return std.fmt.parseInt(u16, text, 10) catch return error.InvalidUrl;
 }
 
 /// The byte that the escape `text` starts with stands for: `%` and two hex
@@ -646,6 +653,10 @@ test "differential: parse and parts read every text as the standard library's UR
         fn one(_: void, case: *shakedown.Case) anyerror!void {
             var raw: [96]u8 = undefined;
             const text = if (gen.boolean(case.source)) inputs.draw(case, &raw, &seeds, 24) else urlish(case, &raw);
+            if (undigitedPort(text)) {
+                try expect.failure(error.InvalidUrl, parts(text));
+                return expect.failure(error.InvalidUrl, parse(text));
+            }
             if (before(text)) |want| {
                 const got = try parse(text);
                 try expect.equal(want.secure, got.secure);
@@ -666,6 +677,16 @@ test "differential: parse and parts read every text as the standard library's UR
             try same(std_uri.user, got.user);
             try same(std_uri.password, got.password);
             try same(std_uri.host, got.host);
+        }
+
+        /// Whether std reads a port in `text` that is not in digits alone:
+        /// it takes a sign, and `_` between digits, and RFC 3986 neither.
+        fn undigitedPort(text: []const u8) bool {
+            const read = std.Uri.parse(text) catch return false;
+            if (read.port == null) return false;
+            const authority = uri.split(text).authority.?;
+            const colon = std.mem.findScalarLast(u8, authority, ':').?;
+            return std.mem.findAny(u8, authority[colon + 1 ..], "+-_") != null;
         }
 
         /// Text from the bytes a URL is cut at, and a few it is not.
@@ -718,6 +739,18 @@ test "differential: parse and parts read every text as the standard library's UR
             return .{ .secure = secure, .host = host, .port = u.port orelse @as(u16, if (secure) 443 else 80), .target = text[path_start..end] };
         }
     }.one, .{ .cases = 50000, .seed = 0x3986 });
+}
+
+test "a port is digits, with no sign and nothing between them" {
+    for ([_][]const u8{ "h:+80", "h:-0", "h:8_0", "h:", "[::1]:+80", "[::1]:8_0" }) |authority| {
+        errdefer std.debug.print("{s}\n", .{authority});
+        var buf: [32]u8 = undefined;
+        const text = try std.mem.print(&buf, "http://{s}/", .{authority});
+        try expect.failure(error.InvalidUrl, parts(text));
+        try expect.failure(error.InvalidUrl, parse(text));
+    }
+    try expect.equal(@as(u16, 80), (try parse("https://h:0080/")).port);
+    try expect.equal(@as(u16, 8080), (try parse("http://[::1]:8080/")).port);
 }
 
 test "parts reads a URL's userinfo, bracketed host and port as written" {
