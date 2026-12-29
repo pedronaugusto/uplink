@@ -24,6 +24,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Cache.Meta` (`client.Cache.Meta`) has `age`, what a response's `Age` said when it arrived, in seconds. Migration: a `Cache.Store` of yours keeps it with `requested` and `received` and gives it back in `Cache.Entry.meta`; code that makes a `Cache.Meta` writes `.age = 0` for a response without one.
 - `wire.cache.Times` has `age`, and `wire.cache.currentAge` reckons by it, not by an `Age` among the headers. Migration: write `.age = wire.cache.age(&headers)`, of the headers as they arrived.
 - `Cache.Disk` (`client.Cache.Disk`) has the private field `names`, and its `update` keeps the `Vary` values a variant was stored with, whatever `Cache.Meta.vary` says, as `Cache.Memory` does. Migration: none for a store made with `Cache.Disk.open`; to store a response under other `Vary` values, write it with `begin`.
+- `server.Response.hijack` returns `server.Response.HijackError`, which has `BodyUnread` beside what `server.Response.Error` has. The private field `server.Response.request` is new. Migration: a `switch` that names each error of `hijack` needs a case for `BodyUnread`.
 
 ### Added
 
@@ -69,6 +70,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Cache.Disk` writes version 2 of its file format. A variant in another version is not stored: its file goes when its URL is next asked for, or as the least recently used.
 - `wire.cache.storable` says no to a 401 and a 407, whatever lifetime they have: a cache does not store them.
 - `Cache.Disk.open` removes the least recently written variants past `max_bytes`: the store is within its bound from the start.
+- `Response.hijack` on HTTP/1.1 reads the request's body to its end before it hands the connection over, a client that waits for `100 Continue` told to send it, so what the handler reads is the new protocol's. A body that does not end within `Server.Options.drain` fails it with `BodyUnread`, nothing sent.
+- `ws.accept` answers a handshake over HTTP/1.1 that has a body with a 400 and returns `NotWebSocket`.
 
 ### Fixed
 

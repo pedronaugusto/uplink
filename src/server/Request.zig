@@ -397,6 +397,20 @@ pub fn bodyComplete(r: *const Request) bool {
     return r.body.complete();
 }
 
+/// Private: read what is left of an HTTP/1.1 request's body, so that what the
+/// client sends after it can be read: whether it ended within the server's
+/// `drain`.
+pub fn finishBody(r: *Request) Io.Cancelable!bool {
+    if (r.body.complete()) return true;
+    const socket = r.socket;
+    const budget = socket.context.options.drain;
+    socket.startDrain(socket.io, budget.time);
+    const before = socket.failed();
+    const ended = r.body.drain(budget.bytes);
+    if (before != .canceled and socket.failed() == .canceled) return error.Canceled;
+    return ended;
+}
+
 /// Where a request target's path and query are, and its host for the
 /// absolute form.
 pub const Target = struct {

@@ -60,7 +60,7 @@ pub const Accepted = struct {
 /// 400, or 426 with the version the server speaks.
 pub const AcceptError = error{
     /// Not a WebSocket handshake: its method, version, `Upgrade`,
-    /// `Connection` or key.
+    /// `Connection` or key; or, over HTTP/1.1, one with a body.
     NotWebSocket,
     /// A version other than 13.
     UnsupportedVersion,
@@ -95,7 +95,9 @@ pub fn accept(out: *Accepted, gpa: Allocator, io: Io, request: *ServerRequest, r
         request.method.eql(.get) and request.version == .http1_1 and
             h.hasToken("upgrade", "websocket") and h.hasToken("connection", "upgrade");
     const key = h.get("sec-websocket-key") orelse "";
-    if (!handshake or (!over_h2 and !ws.validKey(key))) return refuse(io, response, .bad_request, error.NotWebSocket);
+    // Frames follow the request at once, so a handshake has no body.
+    const alone = over_h2 or request.length() == 0;
+    if (!handshake or !alone or (!over_h2 and !ws.validKey(key))) return refuse(io, response, .bad_request, error.NotWebSocket);
     const version = std.mem.trim(u8, h.get("sec-websocket-version") orelse "", " \t");
     if (!std.mem.eql(u8, version, "13")) {
         response.header("Sec-WebSocket-Version", "13") catch return error.WriteFailed;
@@ -182,7 +184,7 @@ fn refuse(io: Io, response: *ServerResponse, status: std.http.Status, err: Accep
 }
 
 /// The handshake's answer failed to go.
-fn answerFailed(err: ServerResponse.Error) AcceptError {
+fn answerFailed(err: ServerResponse.HijackError) AcceptError {
     return switch (err) {
         error.Canceled => error.Canceled,
         error.OutOfMemory => error.OutOfMemory,

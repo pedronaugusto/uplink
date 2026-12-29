@@ -33,6 +33,7 @@ const Encoder = @import("../coding/Encoder.zig");
 const Timed = @import("../net/Timed.zig");
 const Outbox = @import("../transport/Outbox.zig");
 const Socket = @import("Socket.zig");
+const Request = @import("Request.zig");
 const Session = @import("h2/Session.zig");
 const hpack = wire.hpack;
 
@@ -43,6 +44,9 @@ status: Status = .ok,
 
 /// Private: the connection the response goes out on.
 socket: *Socket,
+/// Private: the request answered, on HTTP/1.1, whose body `hijack` reads to
+/// its end.
+request: ?*Request = null,
 /// Private: the request is a `HEAD`: the body is counted, not sent.
 head_only: bool,
 /// Private: the client speaks HTTP/1.0, which knows no chunks.
@@ -547,11 +551,22 @@ pub const Hijacked = struct {
     }
 };
 
+/// Why a connection was not handed over.
+pub const HijackError = Error || error{
+    /// The request's body did not end within `Server.Options.drain`: nothing
+    /// was sent, and the connection closes after this request.
+    BodyUnread,
+};
+
 /// Send the head as it stands, with no body framing, and hand the
-/// connection to the caller. On HTTP/2, after a 2xx to an extended
-/// `CONNECT` (RFC 8441), the stream is what is taken over: its data both
-/// ways, until either end ends it.
-pub fn hijack(r: *Response, io: Io) Error!Hijacked {
+/// connection to the caller. On HTTP/1.1 the client speaks the new protocol
+/// once it has sent its whole request, so what the handler left of the
+/// request's body is read first and dropped, a client that waits for
+/// `100 Continue` told to send it: a body that does not end within
+/// `Server.Options.drain` fails this with `BodyUnread`, nothing sent. On
+/// HTTP/2, after a 2xx to an extended `CONNECT` (RFC 8441), the stream is
+/// what is taken over: its data both ways, until either end ends it.
+pub fn hijack(r: *Response, io: Io) HijackError!Hijacked {
     r.socket.adopt(io);
     if (r.state.current() != .open) return error.HeadSent;
     if (r.stream) |st| {
@@ -579,6 +594,7 @@ pub fn hijack(r: *Response, io: Io) Error!Hijacked {
         r.advance(.hijack);
         return .{ .reader = in, .writer = &r.tunnel, .socket = r.socket, .stream = st, .response = r };
     }
+    if (r.request) |request| if (!try passBody(request)) return error.BodyUnread;
     try r.sendHead(.none, null);
     r.flushOut() catch return r.fail();
     r.advance(.hijack);
@@ -586,6 +602,19 @@ pub fn hijack(r: *Response, io: Io) Error!Hijacked {
     r.socket.answer_by = null;
     r.socket.enter(.hijack);
     return .{ .reader = r.socket.reader(), .writer = r.socket.writer(), .socket = r.socket, .response = r };
+}
+
+/// Read an HTTP/1.1 request's body to its end, asking for one its client
+/// holds back (RFC 9110 §7.8: a 100 comes before the 101); whether it ended.
+/// The connection is back at its answer after.
+fn passBody(request: *Request) Io.Cancelable!bool {
+    if (request.body.complete()) return true;
+    if (request.expects_continue and !request.continued) {
+        request.continued = true;
+        request.socket.sendContinue();
+    }
+    defer request.socket.startAnswer();
+    return request.finishBody();
 }
 
 /// Whether the head has gone out.
@@ -662,6 +691,7 @@ pub fn resetTo(r: *Response, io: Io, to: Mark) void {
         .has_vary = to.has_vary,
         .compressible = to.compressible,
         .socket = kept.socket,
+        .request = kept.request,
         .head_only = kept.head_only,
         .http1_0 = kept.http1_0,
         .accept_encoding = kept.accept_encoding,

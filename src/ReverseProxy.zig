@@ -678,7 +678,7 @@ fn answer(io: Io, response: *Response, status: std.http.Status) Error!void {
     response.send(io, "") catch |err| return sendFailed(err);
 }
 
-fn sendFailed(err: Response.Error) Error {
+fn sendFailed(err: Response.HijackError) Error {
     return switch (err) {
         error.Canceled => error.Canceled,
         error.OutOfMemory => error.OutOfMemory,

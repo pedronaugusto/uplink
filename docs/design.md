@@ -682,6 +682,9 @@ the lock, and say so where they are declared.
 - **Above both, known to neither.** `ws` imports the client and the server;
   they hand over an upgraded stream (`Response.upgrade`, `Response.hijack`)
   and know nothing of WebSocket. The codec (`wire.ws`) is sans-I/O. On
+  HTTP/1.1 the new protocol starts where the request ends, so `hijack` reads
+  a body to its end first, within the server's `drain`, and a WebSocket's
+  handshake has none. On
   HTTP/2, `hijack` after a 2xx to an extended `CONNECT` hands over the
   stream instead of the connection, and a WebSocket over it is the same
   `Conn`. The client's side is the same: a request with `protocol` is an

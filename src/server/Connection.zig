@@ -224,6 +224,7 @@ fn serveOne(c: *Connection) bool {
 
     var response: Response = .{
         .socket = &c.socket,
+        .request = &request,
         .head_only = rh.method.eql(.head),
         .http1_0 = rh.version == .http1_0,
         .accept_encoding = rh.headers.getKnown(.@"accept-encoding"),
@@ -286,19 +287,15 @@ fn handlerFailed(c: *Connection, request: *Request, response: *Response, err: an
 /// client still waiting for `100 Continue` will not send it at all, so its
 /// connection is closed instead.
 fn finishBody(c: *Connection, request: *Request) bool {
-    if (request.body.complete()) return true;
-    if (request.expects_continue and !request.continued) return false;
-    const budget = c.socket.context.options.drain;
-    c.socket.startDrain(c.socket.io, budget.time);
-    const before = c.socket.failed();
-    const ended = request.body.drain(budget.bytes);
-    // A cancel the drain met stays asked for at the task's next cancelation
-    // point; the connection is not kept.
-    if (before != .canceled and c.socket.failed() == .canceled) {
-        c.socket.io.recancel();
-        return false;
-    }
-    return ended;
+    if (!request.body.complete() and request.expects_continue and !request.continued) return false;
+    return request.finishBody() catch |err| switch (err) {
+        // It stays asked for at the task's next cancelation point; the
+        // connection is not kept.
+        error.Canceled => {
+            c.socket.io.recancel();
+            return false;
+        },
+    };
 }
 
 /// The most bytes of settings an upgrade's `HTTP2-Settings` may carry:

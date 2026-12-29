@@ -417,28 +417,38 @@ test "messages of every kind and size come back whole, compressed or not" {
     }.inSim, .{});
 }
 
+/// The fields of a WebSocket handshake over HTTP/1.1, after `Host`.
+const handshake_fields = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+
 /// Send raw frames from the client side of a WebSocket; what the server
 /// sends back, until it closes.
 fn rawExchange(running: *Running, gpa: std.mem.Allocator, frames: []const u8) ![]u8 {
+    const all = try rawAnswer(running, gpa, "GET / HTTP/1.1\r\nHost: x\r\n" ++ handshake_fields ++ "\r\n", frames);
+    defer gpa.free(all);
+    if (all.len == 0) return gpa.dupe(u8, "");
+    const head_end = std.mem.find(u8, all, "\r\n\r\n").? + 4;
+    try testing.expect(std.mem.find(u8, all[0..head_end], "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n") != null);
+    return gpa.dupe(u8, all[head_end..]);
+}
+
+/// Send `head`, then `rest`, on a connection of their own; all the server
+/// sends back, until it closes, and nothing where it resets.
+fn rawAnswer(running: *Running, gpa: std.mem.Allocator, head: []const u8, rest: []const u8) ![]u8 {
     const io = test_io.io();
     const address = try Io.net.IpAddress.parse("127.0.0.1", running.port);
     const stream = try address.connect(io, .{ .mode = .stream });
     defer stream.close(io);
     var wbuf: [4096]u8 = undefined;
     var w = stream.writer(io, &wbuf);
-    try w.interface.writeAll("GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n");
-    try w.interface.writeAll(frames);
+    try w.interface.writeAll(head);
+    try w.interface.writeAll(rest);
     try w.interface.flush();
     var rbuf: [4096]u8 = undefined;
     var r = stream.reader(io, &rbuf);
-    const all = r.interface.allocRemaining(gpa, .limited(1 << 20)) catch |err| switch (err) {
-        error.ReadFailed => return gpa.dupe(u8, ""),
-        else => |e| return e,
+    return r.interface.allocRemaining(gpa, .limited(1 << 20)) catch |err| switch (err) {
+        error.ReadFailed => gpa.dupe(u8, ""),
+        else => |e| e,
     };
-    defer gpa.free(all);
-    const head_end = std.mem.find(u8, all, "\r\n\r\n").? + 4;
-    try testing.expect(std.mem.find(u8, all[0..head_end], "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n") != null);
-    return gpa.dupe(u8, all[head_end..]);
 }
 
 /// A client's frame: masked with a zero key, which leaves the payload as
@@ -463,6 +473,29 @@ fn closeCode(bytes: []const u8) ?u16 {
         at += size + payload.len;
     }
     return code;
+}
+
+test "a WebSocket handshake with a body is a 400" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const running = try Running.start(gpa, .of(echo));
+            defer running.stop();
+            var buf: [256]u8 = undefined;
+            const frame = clientFrame(&buf, 0x81, "hi");
+            for ([_][]const u8{ "Content-Length: 4\r\n\r\nabcd", "Transfer-Encoding: chunked\r\n\r\n4\r\nabcd\r\n0\r\n\r\n" }) |body| {
+                const head = try std.mem.concat(gpa, u8, &.{ "GET / HTTP/1.1\r\nHost: x\r\n", handshake_fields, body });
+                defer gpa.free(head);
+                const got = try rawAnswer(running, gpa, head, frame);
+                defer gpa.free(got);
+                try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 400 "));
+            }
+            // One that says it has none is a handshake.
+            const empty = try rawAnswer(running, gpa, "GET / HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n" ++ handshake_fields ++ "\r\n", clientFrame(&buf, 0x88, "\x03\xe8"));
+            defer gpa.free(empty);
+            try testing.expect(std.mem.startsWith(u8, empty, "HTTP/1.1 101 "));
+        }
+    }.inSim, .{});
 }
 
 test "frames RFC 6455 forbids are refused with the close code it names" {

@@ -2949,6 +2949,34 @@ test "a handler takes the connection over after a 101, and speaks its own protoc
     }.inSim, .{});
 }
 
+test "a connection is handed over once its request's body is read, or not at all" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const running = try Running.start(gpa, .{ .drain = .{ .bytes = .literal("1KiB") } }, .of(upgrading));
+            defer running.stop();
+            const head = "GET / HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: echo\r\n";
+            for ([_][]const u8{ "\r\nping\n", "Content-Length: 4\r\n\r\nabcdping\n", "Transfer-Encoding: chunked\r\n\r\n4\r\nab\nd\r\n0\r\n\r\nping\n" }) |rest| {
+                const sent = try std.mem.concat(gpa, u8, &.{ head, rest });
+                defer gpa.free(sent);
+                const got = try running.raw(gpa, sent);
+                defer gpa.free(got);
+                try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 101 "));
+                try testing.expect(std.mem.endsWith(u8, got, "\r\n\r\nping\n"));
+            }
+            // A client that waits to be asked for its body is, before the 101.
+            const waited = try running.raw(gpa, head ++ "Expect: 100-continue\r\nContent-Length: 4\r\n\r\nabcdping\n");
+            defer gpa.free(waited);
+            try testing.expect(std.mem.startsWith(u8, waited, "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 101 "));
+            try testing.expect(std.mem.endsWith(u8, waited, "\r\n\r\nping\n"));
+            // More than the server drains: the handler's failure, and no 101.
+            const long = try running.raw(gpa, head ++ "Content-Length: 1025\r\n\r\nping\n");
+            defer gpa.free(long);
+            try testing.expect(std.mem.startsWith(u8, long, "HTTP/1.1 500 "));
+        }
+    }.inSim, .{});
+}
+
 /// Answers on an `Io` of its own, which ends as the handler returns; what is
 /// asked of it after that is counted.
 const OwnIo = struct {
