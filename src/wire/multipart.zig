@@ -7,7 +7,8 @@
 //!
 //! Names and file names are escaped as the WHATWG HTML standard escapes
 //! them — `"` as `%22`, CR as `%0D`, LF as `%0A` — so no name can end its
-//! line or its quoted string.
+//! line or its quoted string. They are read by the same rule: a quoted name
+//! ends at the first `"`, and a backslash in it is the name's own.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -181,8 +182,10 @@ pub const PartHead = struct {
 /// Why a body cannot be read.
 pub const ReadError = error{
     /// Not a multipart body: no boundary where one must be, a part head
-    /// that is not lines of fields, or a body that ends before its last
-    /// boundary.
+    /// that is not lines of fields, a `Content-Disposition` that says `name`
+    /// or `filename` twice, has text between a closing quote and the next
+    /// `;` or a `"` in a value that is not quoted, or a body that ends before
+    /// its last boundary.
     Malformed,
     /// A part's head longer than the head buffer.
     HeadTooLarge,
@@ -419,8 +422,13 @@ const testing_only = if (builtin.is_test) struct {
 } else struct {};
 
 /// `form-data; name="…"; filename="…"`, its quoted values unquoted and
-/// their WHATWG escapes undone in place.
+/// their WHATWG escapes undone in place. One that says `name` or `filename`
+/// twice, has more than blanks between a closing quote and the next `;`, or
+/// has a `"` in a value that is not quoted, is malformed: whoever wrote it
+/// meant another end for a quoted string.
 fn disposition(value: []u8, head: *PartHead) ReadError!void {
+    var has_name = false;
+    var has_filename = false;
     var rest: []u8 = value;
     const semi = std.mem.findScalar(u8, rest, ';') orelse return;
     rest = rest[semi + 1 ..];
@@ -433,16 +441,26 @@ fn disposition(value: []u8, head: *PartHead) ReadError!void {
         if (rest.len != 0 and rest[0] == '"') {
             const close = std.mem.findScalarPos(u8, rest, 1, '"') orelse return error.Malformed;
             v = unescapeName(rest[1..close]);
-            rest = rest[close + 1 ..];
-            const next = std.mem.findScalar(u8, rest, ';') orelse rest.len;
-            rest = rest[@min(next + 1, rest.len)..];
+            rest = trimmed(rest[close + 1 ..]);
+            if (rest.len != 0) {
+                if (rest[0] != ';') return error.Malformed;
+                rest = rest[1..];
+            }
         } else {
             const next = std.mem.findScalar(u8, rest, ';') orelse rest.len;
             v = trimmed(rest[0..next]);
+            if (std.mem.findScalar(u8, v, '"') != null) return error.Malformed;
             rest = rest[@min(next + 1, rest.len)..];
         }
-        if (std.ascii.eqlIgnoreCase(key, "name")) head.name = v;
-        if (std.ascii.eqlIgnoreCase(key, "filename")) head.filename = v;
+        if (std.ascii.eqlIgnoreCase(key, "name")) {
+            if (has_name) return error.Malformed;
+            has_name = true;
+            head.name = v;
+        } else if (std.ascii.eqlIgnoreCase(key, "filename")) {
+            if (has_filename) return error.Malformed;
+            has_filename = true;
+            head.filename = v;
+        }
     }
 }
 
@@ -569,6 +587,59 @@ test "a body is read part by part as it arrives, whatever the pieces it comes in
     try expect.equal(null, boundaryFrom("text/plain"));
     try expect.equal(null, boundaryFrom("application/json; boundary=x"));
     try testing.expectEqualStrings("x", boundaryFrom("Multipart/Mixed ; boundary=x").?);
+}
+
+test "a name is read as it was written, backslashes and all" {
+    for ([_][]const u8{ "a\\", "\\\\server\\share", "\\\\server\\share\\", "C:\\dir\\a.txt", "\\", "\\\"", "a\"; name=\"b", "a\"b\r\nc\\" }) |name| {
+        errdefer std.debug.print("{s}\n", .{name});
+        var buf: [256]u8 = undefined;
+        var out: Io.Writer = .fixed(&buf);
+        var w: Writer = .init(&out, "b");
+        try w.part(.{ .name = name, .filename = name });
+        try w.end();
+        var source: Io.Reader = .fixed(out.buffered());
+        var head_buf: [128]u8 = undefined;
+        var r: Reader = .init(&source, "b", &head_buf, &.{});
+        const part = (try r.next()).?;
+        try testing.expectEqualStrings(name, part.name);
+        try testing.expectEqualStrings(name, part.filename.?);
+        try expect.equal(null, try r.next());
+    }
+}
+
+test "a disposition says name and filename once each, in any order, and nothing after a closing quote" {
+    const Case = struct { params: []const u8, name: []const u8 = "", filename: ?[]const u8 = null, refused: bool = false };
+    for ([_]Case{
+        .{ .params = "filename=\"a\\\"; name=\"b\"", .name = "b", .filename = "a\\" },
+        .{ .params = "name=\"a\" \t; filename=\"x\" ;", .name = "a", .filename = "x" },
+        .{ .params = "name=a; filename=x", .name = "a", .filename = "x" },
+        .{ .params = "name=\"a\"; filename=\"x\"; filename*=UTF-8''y", .name = "a", .filename = "x" },
+        .{ .params = "name=\"a\"; filename=\"x\\\"; name=\"b\"", .refused = true },
+        .{ .params = "name=\"a\"; filename=\"x\\\"; name=\\\"b\"", .refused = true },
+        .{ .params = "name=\"a\"; NAME=b", .refused = true },
+        .{ .params = "name=\"\"; name=\"b\"", .refused = true },
+        .{ .params = "name=\"a\"; filename=\"x\"; FileName=\"y\"", .refused = true },
+        .{ .params = "name=\"a\"; filename=\"x\\\"y\"", .refused = true },
+        .{ .params = "name=\"a\"b; filename=\"x\"", .refused = true },
+        .{ .params = "name=\"a\" filename=\"x\"", .refused = true },
+        .{ .params = "name=\"a\\\"; filename=\\\"x\"", .refused = true },
+        .{ .params = "name=a\"b", .refused = true },
+    }) |case| {
+        errdefer std.debug.print("{s}\n", .{case.params});
+        var body_buf: [256]u8 = undefined;
+        const body = try std.mem.print(&body_buf, "--b\r\nContent-Disposition: form-data; {s}\r\n\r\n\r\n--b--\r\n", .{case.params});
+        var source: Io.Reader = .fixed(body);
+        var head_buf: [128]u8 = undefined;
+        var r: Reader = .init(&source, "b", &head_buf, &.{});
+        if (case.refused) {
+            try expect.failure(error.Malformed, r.next());
+            continue;
+        }
+        const part = (try r.next()).?;
+        try testing.expectEqualStrings(case.name, part.name);
+        try testing.expectEqualStrings(case.filename.?, part.filename.?);
+        try expect.equal(null, try r.next());
+    }
 }
 
 test "a part's head line may be longer than the buffer it is read through" {
