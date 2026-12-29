@@ -492,7 +492,7 @@ fn handle(s: *Session, shared: *Shared, event: h2.Connection.Event) error{OutOfM
         .headers => |hd| {
             if (find(shared, hd.stream)) |st| {
                 // Trailers: kept for the request, which ends with them.
-                st.trailer_buffer = s.context.buffers.acquire(s.socket.io, BufferPool.Class.fitting(h2.message.copySize(hd.fields)) orelse .large) catch return null;
+                st.trailer_buffer = try s.context.buffers.acquire(s.socket.io, BufferPool.Class.fitting(h2.message.copySize(hd.fields)) orelse .large);
                 const kept = place.fields(st.trailer_buffer, hd.fields);
                 if (kept == null or !h2.message.checkTrailers(kept.?)) {
                     // A malformed trailer section is the stream's error (RFC 9113 §8.1.1):

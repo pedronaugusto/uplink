@@ -66,6 +66,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `Cache.Disk.open` finds its variants in a directory on a file system that lists names without saying what each is, as some do. It passed over them, so what earlier runs had stored was not served, counted or evicted, and the directory grew past `Cache.Disk.Options.max_bytes`.
 - A `%` that a sign and a digit follow, `%+1` or `%-0`, is no escape and stays as it is in `wire.url.percentDecode` and in the path and query that `wire.sigv4.Signer` signs. It was read as a byte: a proxy's password with one in its URL was sent as another, and a request signed for another path or query than the one sent.
 - A URL's port is digits alone, as RFC 3986 has it: `wire.url.parse` and `wire.url.parts` refuse `http://h:+80/` and `http://h:8_0/`.
+- A server without the memory for the trailers of an HTTP/2 request ends its connection, and the read of the request's body fails at once.
 
 ## [0.15.1] - 2026-12-28
 

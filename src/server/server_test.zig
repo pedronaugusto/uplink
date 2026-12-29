@@ -4973,6 +4973,56 @@ const RawClient = struct {
     }
 };
 
+/// Reads its request's body to the end, and keeps why it could not and how
+/// long that took.
+const ReadsAll = struct {
+    handler: Server.Handler = .{ .handleFn = handle },
+    failure: ?anyerror = null,
+    took: Io.Duration = .zero,
+
+    fn handle(h: *Server.Handler, io: Io, request: *Request, response: *Response) anyerror!void {
+        const r: *ReadsAll = @alignCast(@fieldParentPtr("handler", h));
+        const began = Io.Clock.awake.now(io);
+        defer r.took = began.durationTo(Io.Clock.awake.now(io));
+        _ = request.reader(io).discardRemaining() catch |err| {
+            r.failure = err;
+            return err;
+        };
+        try response.send(io, "read");
+    }
+};
+
+test "with no memory for a request's HTTP/2 trailers, the read of its body fails at once" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            var starved: testing.FailingAllocator = .init(testing.allocator, .{});
+            var reads: ReadsAll = .{};
+            const running = try Running.start(starved.allocator(), .{ .h2c = .only }, &reads.handler);
+            defer running.stop();
+            var raw: RawClient = undefined;
+            try raw.connect(running, .{});
+            defer raw.close();
+            const id = try raw.request("POST", "/", &.{}, false);
+            try io.sleep(.fromMilliseconds(100), .awake);
+            starved.fail_index = starved.alloc_index;
+            starved.resize_fail_index = starved.resize_index;
+            // Longer than any buffer the server has spare.
+            const value: [20 << 10]u8 = @splat('v');
+            var scratch: [32 << 10]u8 = undefined;
+            try raw.proto.writeHeaders(&raw.writer.interface, id, &.{.{ .name = "x-sum", .value = &value }}, true, &scratch);
+            try raw.writer.interface.flush();
+            _ = try raw.ended();
+            starved.fail_index = std.math.maxInt(usize);
+            starved.resize_fail_index = std.math.maxInt(usize);
+            running.halt();
+            try testing.expect(starved.has_induced_failure);
+            try expect.equal(error.ReadFailed, reads.failure.?);
+            try testing.expect(reads.took.nanoseconds < Io.Duration.fromSeconds(1).nanoseconds);
+        }
+    }.inSim, .{});
+}
+
 /// Counts the connections that ran past the activity timeout, or whose client
 /// did not say it was there.
 const Unheard = struct {
