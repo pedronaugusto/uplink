@@ -4,12 +4,17 @@
 //! ranges (`Content`), a directory's index file, and a directory named
 //! without its `/` redirected to it.
 //!
-//! Nothing outside the root is reached: a path with a `..` segment, a
-//! backslash or a NUL is refused before the directory is asked, and every
-//! open is relative to the root. So is, on Windows, a path with a colon, a
-//! device's name (`NUL`, `com1.txt`) or a segment that ends in a dot or a
-//! space, which the system reads as another name. A path is matched with
-//! its escapes undone.
+//! No path leaves the root: one with a `..` segment, a backslash or a NUL is
+//! refused before the directory is asked, and every open is relative to the
+//! root. So is, on Windows, a path with a colon, a device's name (`NUL`,
+//! `com1.txt`) or a segment that ends in a dot or a space, which the system
+//! reads as another name. A path is matched with its escapes undone.
+//!
+//! A symbolic link in the directory is followed wherever it leads, outside
+//! the root too, as Go's `http.Dir`, nginx and Caddy follow one. Whoever can
+//! make a link there can have any file sent that the server's process may
+//! read: nobody should be able to write there, or have an archive unpacked
+//! there, who may not read all of those.
 
 const std = @import("std");
 const aegis = @import("aegis");

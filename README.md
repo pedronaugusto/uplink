@@ -511,7 +511,9 @@ otherwise, and `request.basic` reads a name and password.
 `Last-Modified` and a strong `ETag`, the conditional requests of RFC 9110 in
 their order, one byte range or several as `multipart/byteranges` (a request
 for overlapping ranges past the whole is answered whole), the directory's
-index, and nothing outside the root. Its options answer with the file beside
+index. No path leaves the root; a symbolic link in it is followed wherever it
+leads, as Go's `http.Dir`, nginx and Caddy do, so nobody should be able to write
+there who may not read every file the server can. Its options answer with the file beside
 the one asked for that is coded already (`app.js.br`), with a page of yours for
 a name that is not there, and with a listing of a directory without an index.
 `server.Content` does the same for one

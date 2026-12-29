@@ -51,6 +51,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `server.Files` reads `If-Match` and `If-None-Match` sent in several lines as one list; it read the first. Its 412 and 416, which have no body, have no `Content-Type`.
 - A server that compresses adds no second `Vary: Accept-Encoding` to a response whose handler has said it.
+- `server.Files` says in its doc and in the README that a symbolic link in the directory is followed wherever it leads, outside the root too, as it always was: they said that nothing outside the root is reached. Serve no directory that somebody can write to who may not read every file the server can.
 - Pins reactor 0.12.0.
 
 ## [0.15.1] - 2026-12-28
