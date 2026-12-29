@@ -558,6 +558,11 @@ the lock, and say so where they are declared.
   when the 304 names another tag or makes a head past the client's limits.
   Asking again is no retry and happens once at most: the rest of the run asks
   no store. So a condition is sent only with a body that can go twice.
+- **An error is an error whether the origin says it or not.** `stale-if-error`
+  is asked in one place (`Run.staleIfError`), for a 500, 502, 503 or 504 and
+  for an attempt that failed to connect or ran out of time, which a gateway
+  would have told as one of these. A failure's retries come first: the stale
+  response stands in for the last one.
 - **A store on disk is one file per variant** (`client/CacheDisk.zig`): named
   by the key's hash and the `Vary` values' hash, a header with the format's
   version, the times, the age it came with and the lengths, the key, the

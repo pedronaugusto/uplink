@@ -276,7 +276,7 @@ pub fn complete(run: *Run, io: Io, first: ?Response) Error!Response {
             run.requested_at = span.calendar(io);
             var r = run.attempt(io) catch |err| {
                 if (try run.retryFailure(io, err)) continue;
-                return err;
+                break :network try run.insteadOf(io, err) orelse return err;
             };
             try run.arrived(io, &r);
             break :network try run.throughCache(io, r) orelse continue;
@@ -1956,11 +1956,49 @@ fn notModified(run: *Run, io: Io, cache: *Cache, response: Response) Error!?Resp
     return try run.serve(io, cache, entry, fresh.stored, ageOf(&fresh.stored.parsed.headers, meta, now), .revalidated);
 }
 
+/// What answers in place of an attempt that failed with `err` and is not made
+/// again; null for the failure itself. An origin that is not reached, or does
+/// not answer in time, is what a gateway says 502 and 504 for.
+fn insteadOf(run: *Run, io: Io, err: Error) Error!?Response {
+    if (err != error.ConnectionFailed and err != error.TimedOut) return null;
+    const cache = run.shared.options.cache orelse return null;
+    const kept = try run.staleIfError(io, cache) orelse return null;
+    // No response came to judge the credentials sent by.
+    run.releaseEntry(io);
+    return kept;
+}
+
+/// The stale variant the origin was asked about, served where its
+/// `stale-if-error` lets it stand in for an error now (RFC 5861 §4); null with
+/// none, or with one that may not, which stays the run's.
+fn staleIfError(run: *Run, io: Io, cache: *Cache) Error!?Response {
+    const v = run.revalidating orelse return null;
+    const headers = &v.stored.parsed.headers;
+    const said = rules.readResponse(headers);
+    const allowed = said.stale_if_error orelse return null;
+    if (!rules.mayServeStale(cache.options.kind, said, v.asked)) return null;
+    const now = span.calendar(io);
+    const age = ageOf(headers, v.entry.meta, now);
+    const life = rules.lifetime(cache.options.kind, @backingInt(v.stored.parsed.status), headers, cache.heuristicCap(), now) orelse 0;
+    if (age -| life > allowed) return null;
+    run.revalidating = null;
+    return try run.serve(io, cache, v.entry, v.stored, age, .stale);
+}
+
+/// Whether `status` is one of those `stale-if-error` counts as an error (RFC
+/// 5861 §4): 500, 502, 503 and 504.
+fn isError(status: std.http.Status) bool {
+    return switch (status) {
+        .internal_server_error, .bad_gateway, .service_unavailable, .gateway_timeout => true,
+        else => false,
+    };
+}
+
 /// A response from the network, through the cache: a 304 answering a
 /// revalidation goes to `notModified`, null when it has the origin asked
-/// again; a 5xx answering one becomes the stale variant where
-/// `stale-if-error` allows (RFC 5861); and a response that may be stored goes
-/// into the store as it is read (§3).
+/// again; an error answering one becomes the stale variant where
+/// `staleIfError` allows; and a response that may be stored goes into the
+/// store as it is read (§3).
 fn throughCache(run: *Run, io: Io, response: Response) Error!?Response {
     const c = run.shared;
     const cache = c.options.cache orelse return response;
@@ -1968,20 +2006,14 @@ fn throughCache(run: *Run, io: Io, response: Response) Error!?Response {
     const status = @backingInt(r.status);
     if (!run.cacheable()) return r;
     r.cache = .miss;
-    if (run.revalidating) |*v| {
+    if (run.revalidating != null) {
         if (status == 304) return run.notModified(io, cache, r);
-        const now = span.calendar(io);
-        if (status >= 500) {
-            const headers = &v.stored.parsed.headers;
-            const stored = rules.readResponse(headers);
-            const age = ageOf(headers, v.entry.meta, now);
-            const life = rules.lifetime(cache.options.kind, @backingInt(v.stored.parsed.status), headers, cache.heuristicCap(), now) orelse 0;
-            if (stored.stale_if_error) |allowed| if (age -| life <= allowed and rules.mayServeStale(cache.options.kind, stored, v.asked)) {
-                const kept = v.*;
-                run.revalidating = null;
+        if (isError(r.status)) {
+            errdefer r.deinit(io);
+            if (try run.staleIfError(io, cache)) |kept| {
                 r.deinit(io);
-                return try run.serve(io, cache, kept.entry, kept.stored, age, .stale);
-            };
+                return kept;
+            }
         }
         run.endRevalidating(io);
     }

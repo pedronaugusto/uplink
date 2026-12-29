@@ -1322,21 +1322,36 @@ fn canceledAt(call: Waiting.Call, method: Method, requests: u64) !void {
     try expect.equal(requests, server.requests.load(.monotonic).raw());
 }
 
-/// An origin that answers once, then fails.
-const Failing = struct {
-    fn answer(_: ?*anyopaque, request: Server.Request) Server.Answer {
-        if (request.number == 0) return .{ .bytes = "HTTP/1.1 200 OK\r\nETag: \"a\"\r\nCache-Control: max-age=0, stale-if-error=600\r\nContent-Length: 4\r\n\r\nkept" };
-        return .{ .bytes = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n" };
-    }
-};
+/// Closes the connection of a request without an answer.
+const gone: Server.Answer = .{ .close = true };
 
-test "a 5xx to a revalidation serves the stale response where stale-if-error allows" {
-    for (kinds) |kind| try staleIfError(kind);
+fn statusAlone(comptime status: []const u8) Server.Answer {
+    return .{ .bytes = "HTTP/1.1 " ++ status ++ "\r\nContent-Length: 0\r\n\r\n" };
 }
 
-fn staleIfError(kind: Kind) !void {
+test "an error to a revalidation, answered or met on the way, serves the stale response where stale-if-error allows" {
+    const allowed = "max-age=0, stale-if-error=600";
+    for (kinds) |kind| {
+        inline for (comptime [_]Server.Answer{
+            statusAlone("500 Internal Server Error"),
+            statusAlone("502 Bad Gateway"),
+            statusAlone("503 Service Unavailable"),
+            statusAlone("504 Gateway Timeout"),
+            gone,
+        }) |then| try expectGot(try keptThen(kind, allowed, then, .none), 200, .stale, "kept");
+        try expectGot(try keptThen(kind, allowed, .{ .silent = true }, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }), 200, .stale, "kept");
+        // No error by RFC 5861 §4.
+        try expectGot(try keptThen(kind, allowed, statusAlone("501 Not Implemented"), .none), 501, .miss, "");
+        // With no word on errors, the failure is the caller's.
+        try expect.failure(error.ConnectionFailed, keptThen(kind, "max-age=0", gone, .none));
+    }
+}
+
+/// What the second request for a response is given, `then` being what its
+/// origin does once it has given one that is stale at once and says `said`.
+fn keptThen(kind: Kind, comptime said: []const u8, comptime then: Server.Answer, timeout: Io.Timeout) !Got {
     const io = test_io.io();
-    const server = try Server.start(testing.allocator, io, .{ .answer = Failing.answer });
+    const server = try Server.start(testing.allocator, io, failingAfter(said, then));
     defer server.stop();
     var f: Fixture = undefined;
     try f.init(io, kind);
@@ -1345,15 +1360,53 @@ fn staleIfError(kind: Kind) !void {
     var buf: [64]u8 = undefined;
     const url = server.url(&buf, "/flaky");
     try expectGot(try get(&f, io, url, &.{}), 200, .miss, "kept");
-    try expectGot(try get(&f, io, url, &.{}), 200, .stale, "kept");
+    return ask(&f.client, io, .{ .url = url, .timeout = timeout });
+}
+
+/// Counts what a store of credentials is told of the secret it gave.
+const Told = struct {
+    times: u32 = 0,
+    filling: Credentials = .{ .fillFn = fillPassword, .doneFn = done },
+
+    fn done(_: Io, c: *Credentials, _: Credentials.Query, _: Credentials.Secret, _: bool) void {
+        const t: *Told = @alignCast(@fieldParentPtr("filling", c));
+        t.times += 1;
+    }
+};
+
+/// An origin that answers once, asks the next request for credentials, and is
+/// gone when they come.
+fn goneOnceAsked(_: ?*anyopaque, request: Server.Request) Server.Answer {
+    if (Server.headerValue(request.head, "authorization") != null) return gone;
+    if (request.number != 0) return .{ .bytes = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"r\"\r\nContent-Length: 0\r\n\r\n" };
+    return .{ .bytes = "HTTP/1.1 200 OK\r\nETag: \"a\"\r\nCache-Control: max-age=0, stale-if-error=600\r\nContent-Length: 4\r\n\r\nkept" };
+}
+
+test "the stale response is served once the retries are used up, and says nothing of the credentials sent" {
+    const io = test_io.io();
+    const server = try Server.start(testing.allocator, io, .{ .answer = goneOnceAsked });
+    defer server.stop();
+    var f: Fixture = undefined;
+    try f.init(io, .memory);
+    defer f.deinit(io);
+    var told: Told = .{};
+    var client: Client = .init(testing.allocator, .{ .cache = &f.cache, .credentials = &told.filling, .retries = .{ .max_attempts = 3, .base = .fromMilliseconds(1) } });
+    defer client.deinit(io);
+    var buf: [64]u8 = undefined;
+    const url = server.url(&buf, "/");
+    try expectGot(try ask(&client, io, .{ .url = url }), 200, .miss, "kept");
+    var diagnostics: Diagnostics = .{};
+    try expectGot(try ask(&client, io, .{ .url = url, .diagnostics = &diagnostics }), 200, .stale, "kept");
+    try expect.equal(@as(u8, 2), diagnostics.retries);
+    try expect.equal(@as(u32, 0), told.times);
 }
 
 /// An origin that gives a tagged answer once, with `said` as its
-/// `Cache-Control`, then fails.
-fn failingAfter(comptime said: []const u8) Server.Handler {
+/// `Cache-Control`, then fails as `then` has it.
+fn failingAfter(comptime said: []const u8, comptime then: Server.Answer) Server.Handler {
     return .{ .answer = struct {
         fn answer(_: ?*anyopaque, request: Server.Request) Server.Answer {
-            if (request.number != 0) return .{ .bytes = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n" };
+            if (request.number != 0) return then;
             return .{ .bytes = "HTTP/1.1 200 OK\r\nETag: \"a\"\r\nCache-Control: " ++ said ++ "\r\nContent-Length: 4\r\n\r\nkept" };
         }
     }.answer };
@@ -1370,17 +1423,21 @@ test "stale-if-error serves no response that is to be asked about first" {
 fn askedFirst(held: Held, comptime said: []const u8, headers: []const std.http.Header) !void {
     errdefer std.debug.print("{t}: {s}\n", .{ held, said });
     const io = test_io.io();
-    const server = try Server.start(testing.allocator, io, failingAfter(said));
-    defer server.stop();
-    var f: Fixture = undefined;
-    try f.init(io, .memory);
-    defer f.deinit(io);
-    f.cache.options.kind = held;
-    f.client.shared.options.retries.max_attempts = 1;
-    var buf: [64]u8 = undefined;
-    const url = server.url(&buf, "/");
-    try expectGot(try get(&f, io, url, &.{}), 200, .miss, "kept");
-    try expectGot(try get(&f, io, url, headers), 503, .miss, "");
+    inline for (comptime [_]Server.Answer{ statusAlone("503 Service Unavailable"), gone }) |then| {
+        const server = try Server.start(testing.allocator, io, failingAfter(said, then));
+        defer server.stop();
+        var f: Fixture = undefined;
+        try f.init(io, .memory);
+        defer f.deinit(io);
+        f.cache.options.kind = held;
+        f.client.shared.options.retries.max_attempts = 1;
+        var buf: [64]u8 = undefined;
+        const url = server.url(&buf, "/");
+        try expectGot(try get(&f, io, url, &.{}), 200, .miss, "kept");
+        if (then.close) {
+            try expect.failure(error.ConnectionFailed, get(&f, io, url, headers));
+        } else try expectGot(try get(&f, io, url, headers), 503, .miss, "");
+    }
 }
 
 test "a store keeps no more than its bound, the least recently used evicted" {

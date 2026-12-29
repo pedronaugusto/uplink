@@ -252,9 +252,10 @@ same in a directory, each variant written durably through airlock; or the
 caller's):
 a fresh stored response is served with its `Age`, a stale one revalidated with
 its validators, a 304 bringing its head up to date; `Vary` keeps a variant per
-value, an unsafe method's success invalidates, `only-if-cached` and
-`stale-if-error` are kept, and a body is stored as it is read, only when
-read whole. A client that acts for several users has a shared cache
+value, an unsafe method's success invalidates, `only-if-cached` is kept, and
+`stale-if-error` too, for a server that answers with an error and for one that
+cannot be reached or does not answer in time; a body is stored as it is read,
+only when read whole. A client that acts for several users has a shared cache
 (`Cache.Options.kind`, `.shared`), or a cache for each. `Response.cache` says
 where a response came from. A `Prepare` hook sees every attempt before it is
 written, so a signature is made again for each redirect and retry, and an
