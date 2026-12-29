@@ -708,7 +708,9 @@ the lock, and say so where they are declared.
 - **A message is a stream.** The reader yields a message's payload as it
   arrives across its frames, answering control frames between them, so a
   message of any size costs its reader's buffer, and the limits are checked
-  as bytes come, never after.
+  as bytes come, never after. One written in pieces is flushed as any stream
+  is: the piece goes as a frame, a compressed one with its sync flush, and is
+  sent on within the turn that wrote it.
 - **No task watches.** A keepalive is the reader's: a wait for a frame with
   `ping_interval` asks the stream whether anything came, without a deadline
   that would end it, pings, and closes after a second silence. Within a

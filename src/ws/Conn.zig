@@ -692,7 +692,7 @@ pub fn send(c: *Conn, io: Io, kind: Kind, payload: []const u8) WriteError!void {
     errdefer c.unsent(io, w);
     const opcode: ws.Opcode = if (kind == .text) .text else .binary;
     if (c.deflate != null) {
-        const coded = try c.compress(io, w, &.{payload}, true);
+        const coded = try c.compress(io, w, &.{payload}, .last);
         try c.frame(io, w, .{ .opcode = opcode, .rsv1 = true, .len = coded.len }, coded);
     } else {
         try c.frame(io, w, .{ .opcode = opcode, .len = payload.len }, payload);
@@ -766,9 +766,21 @@ fn dropCompressor(c: *Conn, io: Io, w: *Writing) void {
     if (c.compressors) |p| p.give(io, d) else d.destroy();
 }
 
-/// `parts` compressed onto the message's stream into `w.compressed`; at the
-/// message's end, flushed and its sync tail stripped.
-fn compress(c: *Conn, io: Io, w: *Writing, parts: []const []const u8, end: bool) WriteError![]const u8 {
+/// What goes with a piece of a message.
+const Piece = enum {
+    /// More of the message, whenever the stream and the compressor have
+    /// enough to be worth sending.
+    more,
+    /// Every byte of the message so far, to the peer now.
+    flushed,
+    /// The message's end, to the peer now.
+    last,
+};
+
+/// `parts` compressed onto the message's stream into `w.compressed`; every
+/// byte taken so far with it for a `piece` that goes now, the sync tail
+/// stripped at the message's end alone (RFC 7692 §7.2.1).
+fn compress(c: *Conn, io: Io, w: *Writing, parts: []const []const u8, piece: Piece) WriteError![]const u8 {
     const d = try c.takeCompressor(io, w);
     w.compressed.clearRetainingCapacity();
     for (parts) |input| {
@@ -781,7 +793,7 @@ fn compress(c: *Conn, io: Io, w: *Writing, parts: []const []const u8, end: bool)
             at += step.in_len;
         }
     }
-    if (end) {
+    if (piece != .more) {
         while (true) {
             try w.compressed.ensureUnusedCapacity(c.gpa, 4096);
             const drained = d.flush(.sync, w.compressed.unusedCapacitySlice());
@@ -789,7 +801,9 @@ fn compress(c: *Conn, io: Io, w: *Writing, parts: []const []const u8, end: bool)
             if (drained.done) break;
         }
         aegis.assert.invariant(std.mem.endsWith(u8, w.compressed.items, &sync_tail), "std.mem.endsWith(u8, w.compressed.items, &sync_tail)");
-        w.compressed.items.len -= 4;
+    }
+    if (piece == .last) {
+        w.compressed.items.len -= sync_tail.len;
         // An empty message compresses to one empty stored block's byte.
         if (w.compressed.items.len == 0) try w.compressed.append(c.gpa, 0x00);
         if (c.startsFresh()) c.dropCompressor(io, w);
@@ -798,7 +812,10 @@ fn compress(c: *Conn, io: Io, w: *Writing, parts: []const []const u8, end: bool)
 }
 
 /// A message written in pieces: each drain of its buffer is a frame, and
-/// `end` sends the last. Control frames may go between its frames. A
+/// `end` sends the last. A flush of `interface` has the peer read all that was
+/// written so far, compressed or not, before the message ends; with nothing
+/// written since the last one it adds no frame. Control frames may go between
+/// a message's frames. A
 /// message that fails after its first frame went ends the sending: the
 /// connection is only to be closed.
 pub const MessageWriter = struct {
@@ -809,13 +826,25 @@ pub const MessageWriter = struct {
     /// Private: why a frame the writer drained failed; its writes say
     /// `error.WriteFailed` alone.
     failed: ?WriteError = null,
+    /// Private: the compressor may keep bytes of the message that no frame has
+    /// yet.
+    kept: bool = false,
 
     /// Send what is buffered as the message's last frame. After a write
     /// failed, why it did.
     pub fn end(mw: *MessageWriter) WriteError!void {
         if (mw.failed) |err| return err;
-        try mw.conn.fragment(mw.io, mw, &.{mw.interface.buffered()}, 1, true);
+        try mw.conn.fragment(mw.io, mw, &.{mw.interface.buffered()}, 1, .last);
         mw.interface.end = 0;
+    }
+
+    fn flush(io_w: *Io.Writer) Io.Writer.Error!void {
+        const mw: *MessageWriter = @alignCast(@fieldParentPtr("interface", io_w)); // safe: this vtable is installed only on a MessageWriter's interface
+        mw.conn.fragment(mw.io, mw, &.{io_w.buffered()}, 1, .flushed) catch |err| {
+            mw.failed = err;
+            return error.WriteFailed;
+        };
+        io_w.end = 0;
     }
 
     fn drain(io_w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
@@ -826,7 +855,7 @@ pub const MessageWriter = struct {
         const n = @min(data.len, parts.len - 1);
         @memcpy(parts[1..][0..n], data[0..n]);
         const last_splat = if (n == data.len) splat else 1;
-        mw.conn.fragment(mw.io, mw, parts[0 .. n + 1], last_splat, false) catch |err| {
+        mw.conn.fragment(mw.io, mw, parts[0 .. n + 1], last_splat, .more) catch |err| {
             mw.failed = err;
             return error.WriteFailed;
         };
@@ -839,13 +868,15 @@ pub const MessageWriter = struct {
 
 /// A writer for one message of `kind`, buffered through `buffer`.
 pub fn writer(c: *Conn, io: Io, kind: Kind, buffer: []u8) MessageWriter {
-    return .{ .conn = c, .io = io, .opcode = if (kind == .text) .text else .binary, .interface = .{ .vtable = &.{ .drain = MessageWriter.drain }, .buffer = buffer } };
+    return .{ .conn = c, .io = io, .opcode = if (kind == .text) .text else .binary, .interface = .{ .vtable = &.{ .drain = MessageWriter.drain, .flush = MessageWriter.flush }, .buffer = buffer } };
 }
 
 /// One frame of a message written in pieces: `parts`, the last repeated
-/// `splat` times.
-fn fragment(c: *Conn, io: Io, mw: *MessageWriter, parts: []const []const u8, splat: usize, last: bool) WriteError!void {
+/// `splat` times. A flush sends none where all that was written has gone in
+/// one, and has the stream send what it holds in the same turn.
+fn fragment(c: *Conn, io: Io, mw: *MessageWriter, parts: []const []const u8, splat: usize, piece: Piece) WriteError!void {
     const first = mw.opcode != .continuation;
+    const last = piece == .last;
     errdefer if (!first) c.cut.store(.set, .release);
     const w = try c.takeTurn(io, c.patience());
     defer c.turn.post(io);
@@ -854,10 +885,15 @@ fn fragment(c: *Conn, io: Io, mw: *MessageWriter, parts: []const []const u8, spl
     if (c.cut.load(.acquire) == .set) return error.ConnectionFailed;
     defer w.settle(c.gpa);
     errdefer c.unsent(io, w);
+    if (piece == .flushed and !mw.kept and lengthOf(parts, splat) == 0) {
+        c.transport.flushFn(&c.transport, io) catch return c.cutOff(w);
+        return;
+    }
     if (c.deflate != null) {
         // A repeated piece is mostly a byte or two, too little for a call.
-        const coded = if (splat == 1) try c.compress(io, w, parts, last) else try c.compress(io, w, &.{try c.gather(w, parts, splat)}, last);
+        const coded = if (splat == 1) try c.compress(io, w, parts, piece) else try c.compress(io, w, &.{try c.gather(w, parts, splat)}, piece);
         try c.frame(io, w, .{ .fin = last, .rsv1 = first, .opcode = mw.opcode, .len = coded.len }, coded);
+        mw.kept = piece == .more;
     } else if (single(parts, splat)) |payload| {
         try c.frame(io, w, .{ .fin = last, .opcode = mw.opcode, .len = payload.len }, payload);
     } else {
@@ -876,7 +912,7 @@ fn fragment(c: *Conn, io: Io, mw: *MessageWriter, parts: []const []const u8, spl
         }
     }
     mw.opcode = .continuation;
-    if (last) c.transport.flushFn(&c.transport, io) catch return c.cutOff(w);
+    if (piece != .more) c.transport.flushFn(&c.transport, io) catch return c.cutOff(w);
 }
 
 /// The bytes of `parts`, the last repeated `splat` times.

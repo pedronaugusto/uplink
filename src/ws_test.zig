@@ -417,6 +417,81 @@ test "messages of every kind and size come back whole, compressed or not" {
     }.inSim, .{});
 }
 
+/// Send the first half of a message, and the rest once the client has
+/// answered it.
+fn halves(io: Io, request: *Request, response: *Response) anyerror!void {
+    var accepted: ws.Accepted = undefined;
+    ws.accept(&accepted, testing.allocator, io, request, response, .{}) catch return;
+    defer accepted.deinit();
+    var piece: [64]u8 = undefined;
+    var mw = accepted.conn.writer(io, .text, &piece);
+    try mw.interface.writeAll("the first half, ");
+    try mw.interface.flush();
+    const answer = (try accepted.conn.readMessage(testing.allocator, io, .limited(16))).?;
+    defer testing.allocator.free(answer.bytes);
+    try mw.interface.writeAll(answer.bytes);
+    try mw.end();
+}
+
+test "a flushed piece of a message is read before the message ends, compressed or not" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            const running = try Running.start(gpa, .of(halves));
+            defer running.stop();
+            for ([_]?ws.Compression{ null, .{} }) |compression| {
+                errdefer std.debug.print("compressed: {}\n", .{compression != null});
+                var client: Client = .init(gpa, .{});
+                defer client.deinit(io);
+                var opened: ws.Opened = undefined;
+                try open(running, &client, &opened, .{ .compression = compression });
+                defer opened.deinit(io);
+                try expect.equal(compression != null, opened.conn.deflate != null);
+                var buf: [64]u8 = undefined;
+                const m = (try opened.conn.next(io, &buf)).?;
+                try testing.expectEqualStrings("the first half, ", try m.reader().take("the first half, ".len));
+                try opened.conn.send(io, .text, "and the rest");
+                try testing.expectEqualStrings("and the rest", try m.reader().take("and the rest".len));
+                try expect.failure(error.EndOfStream, m.reader().takeByte());
+            }
+        }
+    }.inSim, .{});
+}
+
+test "a flush with nothing written since the last adds no frame" {
+    const io = test_io.io();
+    const gpa = testing.allocator;
+    for ([_]?wire.ws.Deflate{ null, .{} }) |deflate| {
+        errdefer std.debug.print("compressed: {}\n", .{deflate != null});
+        var sending: Frames = .{ .reader = undefined };
+        const from = sending.open("");
+        defer from.deinit();
+        from.role = .server;
+        from.deflate = deflate;
+        var piece: [8]u8 = undefined;
+        var mw = from.writer(io, .text, &piece);
+        try mw.interface.flush();
+        try expect.equal(@as(usize, 0), sending.writer.end);
+        // More than the buffer holds: a frame has gone, which may lack bytes
+        // the compressor keeps.
+        try mw.interface.writeAll("longer than it");
+        try mw.interface.flush();
+        const sent = sending.writer.end;
+        try mw.interface.flush();
+        try expect.equal(sent, sending.writer.end);
+        try mw.end();
+
+        var receiving: Frames = .{ .reader = undefined };
+        const to = receiving.open(sending.writer.buffered());
+        defer to.deinit();
+        to.deflate = deflate;
+        const got = (try to.readMessage(gpa, io, .limited(64))).?;
+        defer gpa.free(got.bytes);
+        try testing.expectEqualStrings("longer than it", got.bytes);
+    }
+}
+
 /// The fields of a WebSocket handshake over HTTP/1.1, after `Host`.
 const handshake_fields = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
 

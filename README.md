@@ -437,7 +437,8 @@ A `ws.Conn` reads messages as streams of their own across fragments,
 answering pings and closes between them, checks text as UTF-8 as it
 arrives and fails at the frame that breaks it (1007), refuses what RFC
 6455 forbids (1002) and what passes its limits (1009), and writes messages
-whole or in pieces. One task reads and one writes. A keepalive ping needs
+whole or in pieces, a flushed piece read by the peer before the message
+ends. One task reads and one writes. A keepalive ping needs
 no task: a reader that waits `ping_interval` sends one, and closes after
 twice that, as a write does that the peer takes nothing of. Compression is warp's; a server keeps no compressor between
 messages by default. Over HTTP/2 both ends speak a WebSocket as an
