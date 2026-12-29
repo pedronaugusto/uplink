@@ -537,8 +537,9 @@ fn lockOf(d: *Disk, name: Name) *aegis.BlockingGuarded(void) {
 
 /// Why a variant goes.
 const Reason = union(enum) {
-    /// Its key's are removed.
-    removed,
+    /// Its key's are removed, those up to this serial: one stored since the
+    /// removal began is not among them.
+    removed: u64,
     /// A read found that the file of this serial is not a variant of its key.
     misread: u64,
     /// It is the least recently used and the store past its bound.
@@ -558,7 +559,7 @@ fn discard(d: *Disk, io: Io, name: Name, why: Reason) Error!void {
         const s = held.value();
         const r = find(s, name) orelse return;
         const goes = switch (why) {
-            .removed => true,
+            .removed => |last| r.serial <= last,
             .misread => |serial| r.serial == serial,
             .past_bound => s.order.first == &r.node and s.bytes.compare(d.options.max_bytes) == .gt,
         };
@@ -924,17 +925,24 @@ fn remove(iface: *Store, io: Io, key: []const u8) Error!void {
     defer _ = io.swapCancelProtection(protection);
     var result: Error!void = {};
     var any = false;
-    while (d.newestOf(io, Name.hash(key))) |name| {
-        result = both(result, d.discard(io, name, .removed));
+    const last = last: {
+        var held = d.state.acquireUncancelable(io);
+        defer held.deinit(io);
+        break :last held.value().serial;
+    };
+    while (d.newestOf(io, Name.hash(key), last)) |name| {
+        result = both(result, d.discard(io, name, .{ .removed = last }));
         any = true;
     }
     return both(result, if (any) d.syncRemoved(io) else {});
 }
 
-/// The newest variant of the key with this hash.
-fn newestOf(d: *Disk, io: Io, key: Name.Hash) ?Name {
+/// The newest variant of the key with this hash whose serial is no later than
+/// `last`.
+fn newestOf(d: *Disk, io: Io, key: Name.Hash, last: u64) ?Name {
     var held = d.state.acquireUncancelable(io);
     defer held.deinit(io);
-    const r = held.value().keys.get(key) orelse return null;
-    return r.name;
+    var r = held.value().keys.get(key);
+    while (r) |at| : (r = at.next) if (at.serial <= last) return at.name;
+    return null;
 }
