@@ -1144,11 +1144,20 @@ fn decide(run: *Run, io: Io, response: *Response) Error!bool {
     };
     switch (next) {
         .done => return false,
+        // Its place in the store is a response's like any other.
+        .followed => {
+            response.readForStore(io);
+            response.deinit(io);
+            return true;
+        },
+        // What the next attempt is there to replace.
         .again => {
+            response.leaveUnstored(io);
             response.deinit(io);
             return true;
         },
         .wait => |w| {
+            response.leaveUnstored(io);
             response.deinit(io);
             try run.pause(io, w.duration, w.status, null);
             return true;
@@ -1160,6 +1169,8 @@ fn decide(run: *Run, io: Io, response: *Response) Error!bool {
 const Next = union(enum) {
     /// It is the run's answer.
     done,
+    /// A redirect: an attempt at the URL it leads to.
+    followed,
     /// Another attempt, at once.
     again,
     /// Another attempt, after a wait, for a status the retries cover.
@@ -1177,10 +1188,7 @@ fn judge(run: *Run, io: Io, response: *Response) Error!Next {
         run.origin_entry = null;
         c.origin_auth.settle(io, e, c.options.credentials, true);
     }
-    if (try run.followRedirect(io, response)) {
-        response.readForStore(io);
-        return .again;
-    }
+    if (try run.followRedirect(io, response)) return .followed;
     return switch (response.cache) {
         .none, .miss => run.retryStatus(io, response),
         // The cache would say the same again, and no server was at fault.

@@ -64,6 +64,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `uplink.wire` stands on almanac beside `std` and aegis.
 - Pins reactor 0.12.0.
 - `Cache.Disk` writes version 2 of its file format. A variant in another version is not stored: its file goes when its URL is next asked for, or as the least recently used.
+- `wire.cache.storable` says no to a 401 and a 407, whatever lifetime they have: a cache does not store them.
 
 ### Fixed
 
@@ -88,6 +89,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A cookie in a `CookieJar` stays as it was when there is no memory for the one that would replace it, from a response or a cookie file.
 - A stored response is as old as its `Age` said when it arrived, and the time since: its lifetime ends and the `Age` it is served with counts by that. After a 304 it is as old as the 304 said.
 - `stale-if-error` serves no stored response where the response says `no-cache` or `must-revalidate`, the request says `no-cache`, or, in a shared cache, the response says `proxy-revalidate` or `s-maxage`.
+- A response the client answers with credentials, or tries again after, is not stored: the next attempt goes to the server. A redirect it follows is stored as any response is.
 
 ## [0.15.1] - 2026-12-28
 

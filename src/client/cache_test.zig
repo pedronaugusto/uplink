@@ -536,6 +536,62 @@ fn authorizedNeverShared(kind: Kind) !void {
     }
 }
 
+/// An origin whose 401, which has no body, may be kept for a minute as its
+/// 200 may.
+fn guardedForAMinute(_: ?*anyopaque, request: Server.Request) Server.Answer {
+    if (Server.headerValue(request.head, "authorization") == null)
+        return .{ .bytes = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"r\"\r\nCache-Control: max-age=60\r\nContent-Length: 0\r\n\r\n" };
+    return .{ .bytes = "HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\nContent-Length: 3\r\n\r\none" };
+}
+
+test "a 401 is answered with the client's credentials, whatever lifetime it has" {
+    for (kinds) |kind| try challengeAnswered(kind);
+}
+
+fn challengeAnswered(kind: Kind) !void {
+    const io = test_io.io();
+    const server = try Server.start(testing.allocator, io, .{ .answer = guardedForAMinute });
+    defer server.stop();
+    var f: Fixture = undefined;
+    try f.init(io, kind);
+    defer f.deinit(io);
+    var filling: Credentials = .{ .fillFn = fillPassword };
+    var client: Client = .init(testing.allocator, .{ .cache = &f.cache, .credentials = &filling });
+    defer client.deinit(io);
+    var buf: [64]u8 = undefined;
+    const url = server.url(&buf, "/guarded");
+    try expectGot(try ask(&client, io, .{ .url = url }), 200, .miss, "one");
+    try expectGot(try ask(&client, io, .{ .url = url }), 200, .hit, "one");
+    try expect.equal(@as(u64, 2), server.requests.load(.monotonic).raw());
+}
+
+/// An origin unavailable to its first request, in an answer that may be kept
+/// for a minute.
+fn availableLater(_: ?*anyopaque, request: Server.Request) Server.Answer {
+    if (request.number == 0) return .{ .bytes = "HTTP/1.1 503 Service Unavailable\r\nCache-Control: max-age=60\r\nContent-Length: 0\r\n\r\n" };
+    return .{ .bytes = "HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\nContent-Length: 3\r\n\r\none" };
+}
+
+test "a response that is tried again is not stored, and the server is asked" {
+    for (kinds) |kind| try retriedUnstored(kind);
+}
+
+fn retriedUnstored(kind: Kind) !void {
+    const io = test_io.io();
+    const server = try Server.start(testing.allocator, io, .{ .answer = availableLater });
+    defer server.stop();
+    var f: Fixture = undefined;
+    try f.init(io, kind);
+    defer f.deinit(io);
+    f.client.shared.options.retries = .{ .statuses = policy.Retries.transient, .base = .fromMilliseconds(1) };
+    var buf: [64]u8 = undefined;
+    const url = server.url(&buf, "/");
+    try expectGot(try get(&f, io, url, &.{}), 200, .miss, "one");
+    try expect.equal(@as(u64, 2), server.requests.load(.monotonic).raw());
+    // The last try's answer is the request's, and is stored as any is.
+    try expectGot(try get(&f, io, url, &.{}), 200, .hit, "one");
+}
+
 /// An origin whose answer varies by language.
 const Varying = struct {
     fn answer(_: ?*anyopaque, request: Server.Request) Server.Answer {

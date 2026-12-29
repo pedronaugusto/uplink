@@ -247,7 +247,8 @@ pub fn heuristicallyCacheable(status: u16) bool {
 /// Whether a response to a request may be stored (§3): a method this cache
 /// keeps (GET), a final status it understands and that answers for the
 /// resource, not for a condition or a range of the request (304, 412, 206
-/// and 416), no `no-store` either way, a shared cache not storing `private`,
+/// and 416) nor to ask for its credentials (401 and 407), no `no-store`
+/// either way, a shared cache not storing `private`,
 /// with fields named or without, or an authorized request without a
 /// directive allowing it (§3.5), and
 /// something to go on: an explicit lifetime, a validator-free heuristic
@@ -257,7 +258,7 @@ pub fn storable(kind: Kind, method_is_get: bool, status: u16, request: *const fi
     if (!method_is_get) return false;
     if (status < 200) return false;
     switch (status) {
-        206, 304, 412, 416 => return false,
+        206, 304, 401, 407, 412, 416 => return false,
         else => {},
     }
     const req = readRequest(request);
@@ -467,9 +468,10 @@ test "what may be stored: GET, a final understood status, no no-store, a shared 
     const plain = headersOf(&.{.{ .name = "Cache-Control", .value = "max-age=60" }});
     try testing.expect(storable(.private, true, 200, &none, &plain));
     try testing.expect(!storable(.private, false, 200, &none, &plain));
-    // The answer to one request's range or condition is no other's.
+    // The answer to one request's range, condition or missing credentials is
+    // no other's.
     const validated = headersOf(&.{ .{ .name = "ETag", .value = "\"v1\"" }, .{ .name = "Cache-Control", .value = "public, must-understand, max-age=60" } });
-    for ([_]Kind{ .private, .shared }) |kind| for ([_]u16{ 206, 304, 412, 416 }) |status| {
+    for ([_]Kind{ .private, .shared }) |kind| for ([_]u16{ 206, 304, 401, 407, 412, 416 }) |status| {
         try testing.expect(!storable(kind, true, status, &none, &plain));
         try testing.expect(!storable(kind, true, status, &none, &validated));
     };

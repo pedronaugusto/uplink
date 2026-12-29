@@ -461,6 +461,15 @@ pub fn readForStore(r: *Response, io: Io) void {
     if (!before and r.canceled()) io.recancel();
 }
 
+/// Private: keep the response out of the store, however its body ends: one
+/// the run asks again in place of. Called before `deinit`.
+pub fn leaveUnstored(r: *Response, io: Io) void {
+    const t = if (r.tee) |*tee| tee else return;
+    if (t.dropped) return;
+    t.dropped = true;
+    t.cache.store.abort(io, t.writing);
+}
+
 /// End every read of the body from here on at `until`, where the exchange's
 /// own deadline does not come first.
 fn readUntil(r: *Response, until: Io.Timestamp) void {
