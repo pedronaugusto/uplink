@@ -875,6 +875,12 @@ the lock, and say so where they are declared.
   buffer and grows, up to the window, only when it is full: a small body
   allocates nothing on a warm connection, and the window a peer is given is
   no memory until the peer uses it. Finished streams are kept for the next.
+- **A head too large is answered on its stream.** The protocol state still
+  decodes the block, as the connection's table must see it, opens the stream
+  and says that the fields were not kept; the server answers 431 and resets a
+  request whose body is to come with NO_ERROR (RFC 9113 §8.1). REFUSED_STREAM
+  would invite the same request again. A block past 64 KiB before it is decoded
+  ends the connection, since it is gathered no further.
 - **One way to say what HTTP/2 refuses.** `wire.h2.message` checks request,
   response and trailer blocks and turns HTTP/1.1 field lines into fields,
   dropping those of a connection's own; the server and the client both use

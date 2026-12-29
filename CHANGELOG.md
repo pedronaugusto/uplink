@@ -28,6 +28,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The private field `ws.Conn.Reading.ended` is `ws.Conn.Reading.decoded`, where a compressed message's decoder stopped, and `ws.Conn.Reading.refused` is new. Migration: none, for no program had to read them.
 - `ws.Conn.MessageWriter` (`Conn.MessageWriter`) has the private field `kept`. Migration: none for a writer made with `ws.Conn.writer`.
 - `wire.h1.ChunkedDecoder` (`h1.ChunkedDecoder` in the module `uplink.wire`) has the private field `excess`. Migration: none for a decoder made with its defaults.
+- `wire.h2.Connection.Event` (`h2.Connection.Event` in the module `uplink.wire`) has `headers_too_large`, for a request whose header list is past `wire.h2.Connection.Limits.max_header_list` or the memory given for fields: its stream is open, where it was reset with REFUSED_STREAM. Migration: a `switch` that names each event needs a case for it; a server answers it on the stream or resets it.
 
 ### Added
 
@@ -79,6 +80,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - With `Options.compression` a `HEAD` is answered with the head of the `GET` where that is compressed: `Content-Encoding`, the weak `ETag` and `Vary`, and no `Content-Length`, which is known only once the body is made.
 - A chunked body whose framing takes more than 16 KiB beyond 16 bytes a chunk and twice its data, as one of long chunk extensions does, is malformed: a 400 from the server, `HttpProtocolError` from the client (`wire.h1.ChunkedDecoder.max_excess`).
 - `server.Response.trailer` refuses with `InvalidHeader`, and `client.Request.Trailers` too, a field that is needed before the body: what frames the message, routes it, carries credentials or a cookie, conditions it, controls its caching or names its content's type or coding (`wire.fields.mayTrail`). `ReverseProxy` leaves such a field out of the trailer it passes on.
+- An HTTP/2 request whose head has more fields or bytes than the server keeps is answered with a 431, as over HTTP/1.1, which `server.Server.Observer` hears of as `refused`, and its connection goes on.
 
 ### Fixed
 

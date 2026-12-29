@@ -5230,6 +5230,42 @@ const RawClient = struct {
     }
 };
 
+test "an HTTP/2 request whose fields are too many or too large is answered 431, and the connection goes on" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const hpack = RawClient.hpack;
+            var seen: Seen = .{};
+            const running = try Running.start(testing.allocator, .{ .h2c = .only, .observer = &seen.observing }, .of(hello));
+            defer running.stop();
+            var client: RawClient = undefined;
+            try client.connect(running, .{});
+            defer client.close();
+            const start = [_]hpack.Field{ .{ .name = ":method", .value = "GET" }, .{ .name = ":scheme", .value = "http" }, .{ .name = ":authority", .value = "127.0.0.1" }, .{ .name = ":path", .value = "/" } };
+            // More fields than a head may have.
+            const many = start ++ @as([300]hpack.Field, @splat(.{ .name = "x-a", .value = "1" }));
+            // Seventy KiB once decoded: a KiB in the table, named seventy times.
+            const large = start ++ @as([70]hpack.Field, @splat(.{ .name = "x-b", .value = repeat("b", 1024) }));
+            // The encoder asks for room as if none were in its table.
+            const scratch = try testing.allocator.alloc(u8, 80 << 10);
+            defer testing.allocator.free(scratch);
+            for ([_][]const hpack.Field{ &many, &large }) |head| for ([_]bool{ true, false }) |whole| {
+                const id = try client.proto.open();
+                try client.proto.writeHeaders(&client.writer.interface, id, head, whole, scratch);
+                try client.writer.interface.flush();
+                try expect.equal(@as(u10, 431), (try client.answer(id)).status);
+                // One whose body is still to come is told to keep it.
+                if (whole) try expect.equal(@as(u32, 0), client.resets) else while (client.resets == 0) {
+                    _ = try client.next();
+                }
+                client.resets = 0;
+            };
+            const after = try client.request("GET", "/", &.{}, true);
+            try expect.equal(@as(u10, 200), (try client.answer(after)).status);
+            try expect.equal(@as(u32, 4), seen.refused.load(.monotonic));
+        }
+    }.inSim, .{});
+}
+
 /// Reads its request's body to the end, and keeps why it could not and how
 /// long that took.
 const ReadsAll = struct {

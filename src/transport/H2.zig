@@ -1206,6 +1206,13 @@ fn dispatch(h: *H2, io: Io, shared: *Shared, event: h2.Connection.Event) Allocat
             }
             if (hd.end_stream) st.recv_end = true;
         },
+        // A server opens no stream here: this one is of no request's.
+        .headers_too_large => |hd| {
+            shared.proto.reset(shared.outbox.writer(), hd.stream, .refused_stream) catch {
+                shared.failure = .out_of_memory;
+            };
+            shared.proto.release(hd.stream);
+        },
         .data => |d| {
             const st = find(shared, d.stream) orelse {
                 // No one is left to read it: given back.

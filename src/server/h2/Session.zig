@@ -59,6 +59,9 @@ memory: []align(64) u8,
 sender: bool = false,
 /// Private: a header block has begun and not ended, for the reading task.
 in_block: bool = false,
+/// Private: a request was answered with a 431 (`refuseHead`), which the
+/// observer has yet to hear of from the reading task.
+refused_head: bool = false,
 /// Private: what asks a silent client whether it is there, for the reading
 /// task's waits.
 pulse: Socket.Pulse = .{ .askFn = askClient },
@@ -463,6 +466,11 @@ pub fn readFrame(s: *Session) Read {
         s.post(shared);
         break :blk !shared.closed;
     };
+    // Told outside the lock, as the observer is of every other thing.
+    if (s.refused_head) {
+        s.refused_head = false;
+        if (s.context.options.observer) |o| o.emit(.{ .refused = .{ .status = @backingInt(std.http.Status.request_header_fields_too_large), .reason = "head too large" } });
+    }
     const consumed = handled and if (whole <= in.buffer.len) consumed: {
         in.toss(whole);
         break :consumed true;
@@ -508,6 +516,7 @@ fn handle(s: *Session, shared: *Shared, event: h2.Connection.Event) error{OutOfM
             }
             return s.startStream(shared, hd.stream, hd.fields, hd.end_stream);
         },
+        .headers_too_large => |hd| s.refuseHead(shared, hd.stream, hd.end_stream),
         .data => |d| {
             const st = find(shared, d.stream) orelse {
                 // A stream already answered: its data is given back.
@@ -532,11 +541,16 @@ pub fn startStream(s: *Session, shared: *Shared, id: u31, fields: []const hpack.
     const gpa = s.context.gpa;
     const pool = &s.context.buffers;
     const io = s.socket.io;
-    // A stream past those answered at once is refused, and so is a head too
-    // large to keep; the connection goes on.
-    const class = (if (s.hasRoom(shared)) BufferPool.Class.fitting(h2.message.copySize(fields) + Head.min_body_buffer) else null) orelse {
+    // A stream past those answered at once is refused, which its client may
+    // ask again, and a head too large to keep is answered; the connection goes
+    // on.
+    if (!s.hasRoom(shared)) {
         // A refusal the outbox cannot take ends the connection.
         shared.conn.reset(out(shared), id, .refused_stream) catch s.hangUp(shared);
+        return null;
+    }
+    const class = BufferPool.Class.fitting(h2.message.copySize(fields) + Head.min_body_buffer) orelse {
+        s.refuseHead(shared, id, end_stream);
         return null;
     };
     const buffer = try pool.acquire(io, class);
@@ -565,6 +579,28 @@ pub fn startStream(s: *Session, shared: *Shared, id: u31, fields: []const hpack.
     try shared.streams.append(gpa, st);
     s.stir(shared);
     return st;
+}
+
+/// Answer the request on stream `id`, whose head is too large to keep, with a
+/// 431, as HTTP/1.1's is, under the lock, and forget the stream: a client told
+/// to stop sending what `end_stream` says is still to come.
+fn refuseHead(s: *Session, shared: *Shared, id: u31, end_stream: bool) void {
+    var fields: [3]hpack.Field = undefined;
+    fields[0..2].* = .{ .{ .name = ":status", .value = "431" }, .{ .name = "content-length", .value = "0" } };
+    var n: usize = 2;
+    var date_buf: [span.http_date_len]u8 = undefined;
+    if (span.httpDateOf(span.calendar(s.socket.io), &date_buf)) |date| {
+        fields[n] = .{ .name = "date", .value = date };
+        n += 1;
+    }
+    s.refused_head = true;
+    // What is cut short in the outbox leaves nothing after it to be read.
+    shared.conn.writeHeaders(out(shared), id, fields[0..n], true, shared.scratch) catch {
+        s.hangUp(shared);
+        return s.socket.cut();
+    };
+    if (!end_stream) shared.conn.reset(out(shared), id, .no_error) catch s.hangUp(shared);
+    shared.conn.release(id);
 }
 
 /// A stream that is off the list and done with, under the lock: its buffers go

@@ -212,6 +212,11 @@ pub const Event = union(enum) {
     /// A header block: a request or response head, an interim one, or
     /// trailers. The fields are valid until the next `receive`.
     headers: struct { stream: u31, fields: []const hpack.Field, end_stream: bool },
+    /// A request's header block past what this end keeps
+    /// (`Limits.max_header_list`, `Memory.fields`): nothing of its fields is
+    /// there. The stream is open as with `headers`, for a server to answer
+    /// (431, RFC 9113 §10.5.1) or reset.
+    headers_too_large: struct { stream: u31, end_stream: bool },
     /// Data for a stream; the bytes are the frame's, valid while it is.
     data: struct { stream: u31, bytes: []const u8, end_stream: bool },
     /// The peer reset a stream.
@@ -646,8 +651,8 @@ fn headerBlock(c: *Connection, w: *Io.Writer, id: u31, block: []const u8) Error!
     const decoded = c.decoder.decode(block, c.field_bytes[0..list_limit], c.fields);
     const fields = decoded catch |err| switch (err) {
         error.Compression => return c.connectionError(w, .compression_error),
-        // Too large to keep: the stream goes no further, the connection is
-        // kept.
+        // Too large to keep: a new stream's request is there to be answered
+        // without them, one under way ends, and the connection is kept.
         error.HeaderListTooLarge, error.TooManyFields => null,
     };
     if (c.passedOver(id)) {
@@ -676,7 +681,6 @@ fn headerBlock(c: *Connection, w: *Io.Writer, id: u31, block: []const u8) Error!
     if (id <= c.last_peer_stream) return c.connectionError(w, .stream_closed);
     c.last_peer_stream = id;
     if (c.open_peers >= c.limits.max_concurrent_streams) return c.streamError(w, id, .refused_stream);
-    const f = fields orelse return c.streamError(w, id, .refused_stream);
     const s = c.freeSlot() orelse return c.streamError(w, id, .refused_stream);
     s.* = .{
         .id = id,
@@ -686,6 +690,7 @@ fn headerBlock(c: *Connection, w: *Io.Writer, id: u31, block: []const u8) Error!
     };
     c.move(s, .opened);
     if (end_stream) c.endRemote(s);
+    const f = fields orelse return .{ .headers_too_large = .{ .stream = id, .end_stream = end_stream } };
     return .{ .headers = .{ .stream = id, .fields = f, .end_stream = end_stream } };
 }
 
@@ -1179,7 +1184,7 @@ test "a stream's data is as long as its head declared when a trailer section end
     }
 }
 
-test "a header list past the limit refuses its stream, and the next one's fields are as they were sent" {
+test "a header list past the limit opens its stream to be answered, and the next one's fields are as they were sent" {
     var cm: TestMemory = .{};
     var sm: TestMemory = .{};
     var client: Connection = .init(.client, .{}, .{}, cm.memory());
@@ -1193,10 +1198,14 @@ test "a header list past the limit refuses its stream, and the next one's fields
     // One field more than the server has room for, the last one indexed.
     var many: [33]hpack.Field = @splat(.{ .name = "x-a", .value = "1" });
     many[32] = .{ .name = "x-last", .value = "v" };
-    try client.writeHeaders(&sent, try client.open(), &many, true, &scratch);
+    const large = try client.open();
+    try client.writeHeaders(&sent, large, &many, true, &scratch);
     try client.writeHeaders(&sent, try client.open(), many[32..], true, &scratch);
     try expect.equal(@as(usize, 2), try feed(&server, &out, sent.buffered(), &events));
-    try expect.equal(ErrorCode.refused_stream, events[0].?.reset_sent.code);
+    try expect.equal(large, events[0].?.headers_too_large.stream);
+    try testing.expect(events[0].?.headers_too_large.end_stream);
+    try server.writeHeaders(&out, large, &.{.{ .name = ":status", .value = "431" }}, true, &scratch);
+    try expect.equal(StreamState.closed, server.stream(large).?.state);
     const got = events[1].?.headers.fields;
     try expect.equal(@as(usize, 1), got.len);
     try testing.expectEqualStrings("x-last", got[0].name);
