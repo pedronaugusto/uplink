@@ -109,6 +109,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Over HTTP/2 a handler that fails after its whole answer went out leaves the answer as it is: the stream is not reset.
 - `server.Request.trailers` gives an HTTP/2 request's trailer once the body is read to its end, as it does an HTTP/1.1 one's, however early it came.
 - A 304 of `server.Files` or `server.Content` has the `ETag` and `Vary` of the 200 it stands for where that is compressed.
+- `server.Files` and `server.Content` answer a `HEAD` with a `Range` as one without: a 200 with the whole length. Ranges are a `GET`'s alone (RFC 9110 §14.2).
 
 ## [0.15.1] - 2026-12-28
 

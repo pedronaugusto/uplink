@@ -502,9 +502,10 @@ the lock, and say so where they are declared.
 - **Conditions and ranges are written once** (`server/Content.zig`): a source of
   bytes that can be read from any place, its type, tag and time. A file, bytes
   in memory and a caller's own source differ in one function, the read.
-  `Files` finds the file and leaves the rest to it. What is not a 200, or does
-  not answer a `GET` or `HEAD`, goes whole: RFC 9110 has conditions and ranges
-  only there.
+  `Files` finds the file and leaves the rest to it. A 200 for a `GET` or a
+  `HEAD` is held to the request's conditions, and one for a `GET` alone to its
+  ranges, as RFC 9110 defines them (§13.1, §14.2); any other answer goes
+  whole.
 
 ### The cache
 

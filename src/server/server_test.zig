@@ -2756,13 +2756,15 @@ test "a HEAD for a file is answered with its length, the file not read" {
             try testing.expect(std.mem.startsWith(u8, whole, "HTTP/1.1 200 "));
             try testing.expect(std.mem.find(u8, whole, "Content-Length: 100000\r\n") != null);
             try testing.expect(std.mem.endsWith(u8, whole, "\r\n\r\n"));
-            const part = try r.raw(gpa, "HEAD /big.txt HTTP/1.1\r\nHost: x\r\nRange: bytes=10-90009\r\nConnection: close\r\n\r\n");
-            defer gpa.free(part);
-            try testing.expect(std.mem.find(u8, part, "Content-Length: 90000\r\n") != null);
-            const parts = try r.raw(gpa, "HEAD /big.txt HTTP/1.1\r\nHost: x\r\nRange: bytes=0-50000, 60000-\r\nConnection: close\r\n\r\n");
-            defer gpa.free(parts);
-            try testing.expect(std.mem.find(u8, parts, "multipart/byteranges; boundary=") != null);
-            try testing.expect(std.mem.endsWith(u8, parts, "\r\n\r\n"));
+            // Ranges are a GET's alone: one range, several, and one past the end.
+            for ([_][]const u8{ "10-90009", "0-50000, 60000-", "500000-" }) |ranges| {
+                var request_buf: [128]u8 = undefined;
+                const ranged = try r.raw(gpa, try std.mem.print(&request_buf, "HEAD /big.txt HTTP/1.1\r\nHost: x\r\nRange: bytes={s}\r\nConnection: close\r\n\r\n", .{ranges}));
+                defer gpa.free(ranged);
+                try testing.expect(std.mem.startsWith(u8, ranged, "HTTP/1.1 200 "));
+                try testing.expect(std.mem.find(u8, ranged, "Content-Length: 100000\r\n") != null);
+                try testing.expect(std.mem.endsWith(u8, ranged, "\r\n\r\n"));
+            }
             try expect.equal(@as(u32, 0), reads.state.load(.monotonic));
             // A GET reads it.
             const got = try r.raw(gpa, "GET /big.txt HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");

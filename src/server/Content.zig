@@ -2,8 +2,9 @@
 //! page in memory, a file, or a source of the caller's own. A `GET` or
 //! `HEAD` for it is answered with the conditions of RFC 9110 §13 in their
 //! order (`If-Match`, `If-Unmodified-Since`, `If-None-Match`,
-//! `If-Modified-Since`, `If-Range`) and its byte ranges (one, or several as
-//! `multipart/byteranges`), as Go's `ServeContent` answers it.
+//! `If-Modified-Since`), and a `GET` with its byte ranges (`If-Range`; one,
+//! or several as `multipart/byteranges`), as Go's `ServeContent` answers it.
+//! No other method has ranges (§14.2): a `HEAD` is told of the whole.
 //!
 //! A `HEAD` reads nothing of the source. What the caller set on the response
 //! before goes out with whichever answer it is.
@@ -94,7 +95,7 @@ pub fn serve(c: Content, io: Io, request: *const Request, response: *Response) a
     }
     const size = c.source.len();
     var spans: [range.max_ranges]range.Span = undefined;
-    const ranges: range.Ranges = if (asked) known.ranges(io, &request.headers, size, &spans) else .whole;
+    const ranges: range.Ranges = if (asked and request.method.eql(.get)) known.ranges(io, &request.headers, size, &spans) else .whole;
     if (asked) try response.header("Accept-Ranges", "bytes");
     if (ranges == .unsatisfiable) {
         var buf: [32]u8 = undefined;
@@ -306,7 +307,6 @@ fn multipart(c: Content, io: Io, response: *Response, list: []const range.Span, 
     }
     try partsEnd(&counted.writer, &boundary);
     try response.setLength(total + counted.fullCount());
-    if (response.head_only) return response.end(io);
     const w = try response.writer(io);
     for (list) |span| {
         try c.partHead(w, &boundary, span, size);
