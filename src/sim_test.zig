@@ -849,6 +849,52 @@ test "every cancel on the client's side of one request over TLS, the handshake's
     try finished(sim.run(ClientSweep.sweepTls, .{ nodes.client, nodes.server, nodes.address, &pki, cancel_sweep }));
 }
 
+/// Asks once, and closes the client in a task that is canceled before it does.
+fn closeCanceled(node: *Sim.Node, server_node: *Sim.Node, address: Io.net.IpAddress, pki: *const Pki, h2: bool) !void {
+    const Closing = struct {
+        fn run(client: *Client, io: Io) !void {
+            {
+                // The cancel comes meanwhile, and is there when the close begins.
+                const protection = io.swapCancelProtection(.blocked);
+                defer _ = io.swapCancelProtection(protection);
+                try io.sleep(.fromMilliseconds(50), .awake);
+            }
+            client.deinit(io);
+            return io.checkCancel();
+        }
+    };
+    var server: SteadyServer = .{};
+    try server.start(server_node, address, pki);
+    defer server.stop();
+    var seam: reactor_testing.Seam = undefined;
+    seam.init(node.io());
+    const io = seam.io();
+    var client: Client = .init(testing.allocator, .{ .http2 = if (h2) .negotiate else .off, .tls = .{ .trust = pki.trust } });
+    askWhole(&client, io, pki) catch |err| {
+        client.deinit(io);
+        return err;
+    };
+    var closing = io.concurrent(Closing.run, .{ &client, io }) catch |err| {
+        client.deinit(io);
+        return err;
+    };
+    try io.sleep(.fromMilliseconds(10), .awake);
+    try testing.expectError(error.Canceled, closing.cancel(io));
+}
+
+test "a cancel that comes before a client is closed is still there after, over HTTP/1.1 and over HTTP/2" {
+    if (test_io.evented) return error.SkipZigTest;
+    var pki: Pki = undefined;
+    try pki.init();
+    defer pki.deinit();
+    for ([_]bool{ false, true }) |h2| {
+        const sim = try sweepSimOver(&pki);
+        defer sim.deinit();
+        const nodes = try twoNodes(sim, .{});
+        try finished(sim.run(closeCanceled, .{ nodes.client, nodes.server, nodes.address, &pki, h2 }));
+    }
+}
+
 /// The tunnel was the way: the proxy was asked for the server by name, by
 /// `CONNECT` or by SOCKS5h.
 fn tunneled(proxy: *TestProxy, kind: TestProxy.Kind) !void {

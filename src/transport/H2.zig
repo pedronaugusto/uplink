@@ -311,11 +311,11 @@ fn freeStreams(h: *H2, shared: *Shared) void {
 
 /// Close the connection, telling the peer when it can still hear, within
 /// `Connection.last_word`, and free what it held. No exchange may be using it.
+/// A cancel waits until all is closed, as in `Connection.close`.
 pub fn close(h: *H2, io: Io) void {
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
     const shared = h.shared.teardown();
-    // A cancel that ended the GOAWAY stays asked for once all is closed.
-    var canceled = false;
-    defer if (canceled) io.recancel();
     // For the GOAWAY, and TLS's close_notify after it.
     h.conn.write_patience = .{ .until = span.after(Io.Clock.awake.now(io), Connection.last_word) };
     if (shared.failure == null) {
@@ -326,9 +326,7 @@ pub fn close(h: *H2, io: Io) void {
         shared.proto.goaway(shared.outbox.writer(), .no_error) catch {
             shared.failure = .out_of_memory;
         };
-        if (shared.failure == null and !shared.outbox.sendAlone(ConnSink{ .conn = h.conn })) {
-            if (h.conn.writeCut()) |why| canceled = why == error.Canceled;
-        }
+        if (shared.failure == null) _ = shared.outbox.sendAlone(ConnSink{ .conn = h.conn });
     }
     h.freeStreams(shared);
     shared.outbox.deinit();

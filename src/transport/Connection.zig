@@ -509,9 +509,15 @@ fn observeTunnel(conn: *Connection, at: ?Io.Timestamp) void {
     o.emit(.{ .tunnel = .{ .took = span.since(conn.io, at.?) } });
 }
 
-/// Close politely: TLS close_notify, within the activity timeout, unless an
-/// operation already failed; then the socket. Everything is released.
+/// Close politely: TLS close_notify, within `last_word`, unless an operation
+/// already failed; then the socket. Everything is released. A cancel waits
+/// until it is, and is the task's next cancelation point's to give: this has
+/// no error to give it by.
 pub fn close(conn: *Connection, io: Io) void {
+    const protection = io.swapCancelProtection(.blocked);
+    defer _ = io.swapCancelProtection(protection);
+    // A shared connection's writes have the time `H2.close` gave them.
+    if (!conn.shared) conn.deadline = span.after(Io.Clock.awake.now(io), last_word);
     conn.teardown(io, conn.failed() == .none);
 }
 
