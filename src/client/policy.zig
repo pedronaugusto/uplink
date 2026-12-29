@@ -123,14 +123,26 @@ pub const Retries = struct {
 };
 
 /// How long a `Retry-After` value asks to wait: seconds, or an HTTP date
-/// against `now` on the calendar clock. Null when the value is neither.
+/// against `now` on the calendar clock. Null when the value is neither. A
+/// count past 4,294,967,295 seconds, 136 years, is held to that.
 pub fn retryAfter(value: []const u8, now: wire.Second) ?Io.Duration {
     const text = std.mem.trim(u8, value, " \t");
-    // A value that is no count of seconds is read as an HTTP date below.
-    if (std.fmt.parseUnsigned(u32, text, 10) catch null) |n| return aegis.units.Duration(.second, u32).fromRaw(n).toIoDuration();
+    if (delaySeconds(text)) |n| return aegis.units.Duration(.second, u32).fromRaw(n).toIoDuration();
     const at = span.httpDate(text, now) orelse return null;
     // A date already past asks for no wait.
     return now.saturatingDurationTo(at).convertClamped(.nanosecond, u64, .exact).toIoDuration();
+}
+
+/// `delay-seconds` (RFC 9110 §10.2.3): digits alone, a sum past the largest
+/// value held to it. Null for anything else.
+fn delaySeconds(text: []const u8) ?u32 {
+    if (text.len == 0) return null;
+    var n: u32 = 0;
+    for (text) |c| {
+        if (!std.ascii.isDigit(c)) return null;
+        n = n *| 10 +| (c - '0');
+    }
+    return n;
 }
 
 /// Whether a status says the server did not act on the request, so even a
@@ -191,4 +203,16 @@ test "Retry-After is read as seconds or as a date" {
     try expect.equal(Io.Duration.zero, retryAfter("Sun, 06 Nov 1994 08:49:37 GMT", .fromRaw(784111800)).?);
     try expect.equal(null, retryAfter("soon", .fromRaw(0)));
     try expect.equal(null, retryAfter("-1", .fromRaw(0)));
+    // Digits alone, and no count too long to be one.
+    for ([_][]const u8{ "", "+5", "1_0", "0x5", "5 5", "1.5" }) |none| {
+        errdefer std.debug.print("{s}\n", .{none});
+        try expect.equal(null, retryAfter(none, .fromRaw(0)));
+    }
+    try expect.equal(Io.Duration.fromSeconds(5), retryAfter("0000000000005", .fromRaw(0)).?);
+    const most: Io.Duration = .fromSeconds(std.math.maxInt(u32));
+    for ([_][]const u8{ "4294967295", "4294967296", "42949672950", "99999999999", "99999999999999999999999999" }) |long| {
+        errdefer std.debug.print("{s}\n", .{long});
+        try expect.equal(most, retryAfter(long, .fromRaw(0)).?);
+    }
+    try testing.expect(span.shorter((Retries{}).max_wait, retryAfter("99999999999", .fromRaw(0)).?));
 }

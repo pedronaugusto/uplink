@@ -71,6 +71,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A server that closes a connection over a Unix socket hears its client's close on macOS and Windows as soon as it comes.
 - A request without conditions of its own is never answered with a 304: with no memory to bring the cached response up to date, it fails with `OutOfMemory`.
 - `wire.h2.Connection.giveBack` writes no WINDOW_UPDATE where nothing is owed.
+- `client.policy.retryAfter` reads a count of seconds as digits alone, and holds one past 4,294,967,295 to that: a server that asks for a longer wait than `client.policy.Retries.max_wait`, however long, gets its response handed back.
 - A cookie set over a plain connection for a domain (`Domain`) is not taken by a `CookieJar` that has a `Secure` one of the same name for any host under that domain, at the same path or above it.
 - An expired `Secure` cookie in a `CookieJar` keeps no name from a plain one.
 - A full `CookieJar` lets go of expired cookies first, then of the oldest without `Secure`, then of the oldest, for `CookieJar.Options.max_per_domain` and `CookieJar.Options.max_total` alike.
