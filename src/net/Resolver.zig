@@ -187,6 +187,43 @@ fn ask(r: Resolver, io: Io, host: []const u8, port: u16, family: ?IpAddress.Fami
     return i.lookupFn(io, i, host, port, family, out);
 }
 
+/// How many addresses of each family a room for `room` of them takes.
+pub const Room = struct {
+    /// Of the family that comes first.
+    first: usize,
+    /// Of the other.
+    other: usize,
+
+    /// All of both where they fit. Where they do not, neither family crowds
+    /// the other out: half the room is each one's, and what one cannot fill
+    /// the other takes.
+    pub fn of(first: usize, other: usize, room: usize) Room {
+        const leading = @min(first, room - @min(other, room / 2));
+        return .{ .first = leading, .other = @min(other, room - leading) };
+    }
+};
+
+/// The addresses of `from`, those of `family` alone when one is given, on
+/// `port` in `out`: in their order, and as many of each family as `Room` gives
+/// it. For a resolver that has its answer at hand.
+pub fn fit(from: []const IpAddress, port: u16, family: ?IpAddress.Family, out: []IpAddress) []IpAddress {
+    if (from.len == 0) return out[0..0];
+    const leading: IpAddress.Family = family orelse from[0];
+    var leads: usize = 0;
+    for (from) |a| leads += @intFromBool(a == leading);
+    var left: Room = .of(leads, if (family == null) from.len - leads else 0, out.len);
+    var n: usize = 0;
+    for (from) |a| {
+        const room = if (a == leading) &left.first else &left.other;
+        if (room.* == 0) continue;
+        room.* -= 1;
+        out[n] = a;
+        out[n].setPort(port);
+        n += 1;
+    }
+    return out[0..n];
+}
+
 /// The system's lookup, by reactor's `net.resolve`: bounded, and waiting on
 /// no work started with `io.async`.
 pub const system: Resolver = .{};
@@ -242,16 +279,8 @@ pub const Static = struct {
         for (s.entries) |e| {
             if (!std.ascii.eqlIgnoreCase(e.host, host)) continue;
             if (e.port) |p| if (p != port) continue;
-            var n: usize = 0;
-            for (e.addresses) |a| {
-                if (n == out.len) break;
-                if (family) |f| if (a != f) continue;
-                out[n] = a;
-                out[n].setPort(port);
-                n += 1;
-            }
-            if (n == 0) return error.NoAddressReturned;
-            return out[0..n];
+            const found = fit(e.addresses, port, family, out);
+            return if (found.len == 0) error.NoAddressReturned else found;
         }
         return s.fallback.lookup(io, host, port, family, out, .none);
     }
@@ -482,11 +511,14 @@ pub const Cache = struct {
         const now = Io.Clock.awake.now(io);
         if (c.cached(io, key, now, port, family, out)) |found| return found;
         // Every family is asked for, so a later lookup of either finds it.
-        var fresh: [max_kept]IpAddress = undefined;
+        var fresh: [reactor.net.max_addresses]IpAddress = undefined;
         // Resolver.lookup's contract returns the part of `out` it wrote; the inner resolver is any implementor's, behind a function pointer
         const got = try c.inner.lookup(io, host, port, null, &fresh, .none);
-        c.keep(io, key, now, got);
-        return pick(got, port, family, out) orelse error.NoAddressReturned;
+        var room: [max_kept]IpAddress = undefined;
+        const keeping = fit(got, port, null, &room);
+        c.keep(io, key, now, keeping);
+        const found = fit(keeping, port, family, out);
+        return if (found.len == 0) error.NoAddressReturned else found;
     }
 
     fn cached(c: *Cache, io: Io, key: []const u8, now: Io.Timestamp, port: u16, family: ?IpAddress.Family, out: []IpAddress) ?[]IpAddress {
@@ -494,25 +526,14 @@ pub const Cache = struct {
         defer held.deinit(io);
         const e = held.value().getPtr(key) orelse return null;
         if (!span.before(now, e.expires)) return null;
-        return pick(e.addresses[0..e.len], port, family, out);
+        const found = fit(e.addresses[0..e.len], port, family, out);
+        return if (found.len == 0) null else found;
     }
 
-    fn pick(from: []const IpAddress, port: u16, family: ?IpAddress.Family, out: []IpAddress) ?[]IpAddress {
-        var n: usize = 0;
-        for (from) |a| {
-            if (n == out.len) break;
-            if (family) |f| if (a != f) continue;
-            out[n] = a;
-            out[n].setPort(port);
-            n += 1;
-        }
-        return if (n == 0) null else out[0..n];
-    }
-
-    /// Keep `addresses` for `key`. An answer that cannot be kept for want
-    /// of memory is simply not kept.
+    /// Keep `addresses`, at most `max_kept`, for `key`. An answer that cannot
+    /// be kept for want of memory is simply not kept.
     fn keep(c: *Cache, io: Io, key: []const u8, now: Io.Timestamp, addresses: []const IpAddress) void {
-        var entry: Entry = .{ .addresses = undefined, .len = @intCast(@min(addresses.len, max_kept)), .expires = span.after(now, c.options.ttl) };
+        var entry: Entry = .{ .addresses = undefined, .len = @intCast(addresses.len), .expires = span.after(now, c.options.ttl) };
         @memcpy(entry.addresses[0..entry.len], addresses[0..entry.len]);
         var held = c.entries.acquireUncancelable(io);
         defer held.deinit(io);
@@ -673,6 +694,31 @@ test "static entries answer their names on their ports, and pass the rest on" {
     try expect.equal(@as(usize, 1), four.len);
     try expect.equal(@as(u16, 1), four[0].getPort());
     try expect.equal(@as(u16, 9), (try r.lookup(io, "[::1]", 9, null, &out, .none))[0].getPort());
+}
+
+test "an answer cut to its room keeps both families, in their order" {
+    const io = test_io.io();
+    var addresses: [21]IpAddress = undefined;
+    for (addresses[0..20], 0..) |*a, i| a.* = .{ .ip6 = .{ .bytes = @splat(@intCast(i)), .port = 0 } }; // safe: under 20
+    addresses[20] = .{ .ip4 = .loopback(0) };
+    const entries = [_]Static.Entry{.{ .host = "both.example", .addresses = &addresses }};
+    var s: Static = .init(&entries, system);
+    var cache: Cache = .init(testing.allocator, s.resolver(), .{});
+    defer cache.deinit(io);
+    var out: [16]IpAddress = undefined;
+    for ([_]Resolver{ s.resolver(), cache.resolver(), cache.resolver() }) |r| {
+        const got = try r.lookup(io, "both.example", 80, null, &out, .none);
+        try expect.equal(@as(usize, 16), got.len);
+        for (got[0..15], addresses[0..15]) |a, given| try expect.equalSlices(u8, &given.ip6.bytes, &a.ip6.bytes);
+        try testing.expect(got[15] == .ip4);
+        try expect.equal(@as(usize, 1), (try r.lookup(io, "both.example", 80, .ip4, &out, .none)).len);
+    }
+    // Room for one is the first family's, and what one family leaves the
+    // other fills.
+    try testing.expect((try s.resolver().lookup(io, "both.example", 80, null, out[0..1], .none))[0] == .ip6);
+    try expect.equal(Room{ .first = 8, .other = 8 }, Room.of(20, 20, 16));
+    try expect.equal(Room{ .first = 3, .other = 13 }, Room.of(3, 20, 16));
+    try expect.equal(Room{ .first = 0, .other = 16 }, Room.of(0, 20, 16));
 }
 
 test "entries in host:port:address form are read, with bracketed IPv6 and any port" {

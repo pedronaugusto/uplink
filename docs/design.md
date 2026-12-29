@@ -393,6 +393,11 @@ the lock, and say so where they are declared.
   second attempt starts exactly one delay after the first, one millisecond
   short of it starts nothing, and a refusal starts the next attempt with the
   clock not having moved.
+- **Neither family crowds the other out.** A name may have more addresses than
+  there is room for, 16 in a cache and 32 in a dial. Half the room is each
+  family's, and what one cannot fill the other takes (`Resolver.Room`), so a
+  name with 16 IPv6 addresses is still tried over IPv4. The order stays the
+  resolver's.
 - **Resolvers stack.** A `Resolver` is a context and a function; `Static`
   answers chosen names, as a pinned address does, and passes the rest on;
   `Cache` keeps answers for a minute and wraps another. A client keeps a cache by

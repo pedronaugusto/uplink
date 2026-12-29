@@ -62,6 +62,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `wire.cache.mayServeStale` says whether a stored response may answer a request though it is stale.
 - `wire.cache.neverStored` says whether a response's directives keep it out of every cache, and `Cache.varyCovers` whether a variant's `Vary` values are kept for every field a later `Vary` names.
 - `wire.fields.mayTrail` (`fields.mayTrail` in the module `uplink.wire`) says whether a field may follow a body in its trailer.
+- `net.Resolver.fit` puts the addresses a resolver of one's own has at hand in the room it was given, and `net.Resolver.Room` says how many of each family that is.
 
 ### Changed
 
@@ -129,6 +130,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `client.Request.timeout` ends every write of a request over HTTP/2 that its server does not take: the head, the body, the trailer, and the preface of a connection made for it. `client.Upgraded.boundWrites` does on a stream of an HTTP/2 connection too, and one that closes takes no longer than 0.1 seconds to say so.
 - A preface that a new HTTP/2 connection cannot send fails the request with the error that ended it: `TimedOut`, `Canceled`, `TlsFailed` or `ClientCertificateRejected`, not `ConnectionFailed` for each.
 - `client.Request.interim` hears an interim answer that comes over HTTP/1.1 while the request's body is written, as one that comes after it. Of more than the connection's buffer holds, the oldest are left out.
+- `net.Dns`, `net.Resolver.Cache`, `net.Resolver.Static` and a service record's address hints give addresses of both families where a name has more than there is room for: half the room is each family's, and what one cannot fill the other takes.
 - `ReverseProxy` asks its upstream for `identity` where the fields a `ReverseProxy.Rewrite` leaves name no `Accept-Encoding`, so the answer passes through as it came. The rewrite does not see that field, and one it sets itself stands.
 - `server.Timeouts.request` ends an HTTP/2 answer that its client does not take where the `Io` has no task to spare, and the connection with it.
 

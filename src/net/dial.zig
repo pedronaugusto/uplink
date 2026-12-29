@@ -205,22 +205,15 @@ fn speaksAny(s: @import("uplink.wire").dns.Service, protocols: []const []const u
     return false;
 }
 
-/// A record's address hints on `port`, IPv6 first, as many as fit.
+/// A record's address hints on `port`, IPv6 first, as many of each family as
+/// `Resolver.Room` gives it.
 fn hintsOf(s: @import("uplink.wire").dns.Service, port: u16, out: *[max_addresses]IpAddress) []const IpAddress {
-    var n: usize = 0;
     const six = s.ipv6Hints();
-    var at: usize = 0;
-    while (at + 16 <= six.len and n < out.len) : (at += 16) {
-        out[n] = .{ .ip6 = .{ .bytes = six[at..][0..16].*, .port = port } };
-        n += 1;
-    }
     const four = s.ipv4Hints();
-    at = 0;
-    while (at + 4 <= four.len and n < out.len) : (at += 4) {
-        out[n] = .{ .ip4 = .{ .bytes = four[at..][0..4].*, .port = port } };
-        n += 1;
-    }
-    return out[0..n];
+    const kept: Resolver.Room = .of(six.len / 16, four.len / 4, out.len);
+    for (out[0..kept.first], 0..) |*a, i| a.* = .{ .ip6 = .{ .bytes = six[16 * i ..][0..16].*, .port = port } };
+    for (out[kept.first..][0..kept.other], 0..) |*a, i| a.* = .{ .ip4 = .{ .bytes = four[4 * i ..][0..4].*, .port = port } };
+    return out[0 .. kept.first + kept.other];
 }
 
 /// The service binding's lookup, given up at `deadline` as

@@ -141,7 +141,8 @@ fn lookupFn(io: Io, interface: *Resolver.Interface, host: []const u8, port: u16,
 /// `ExchangeError` when no answer came, by why.
 const NameError = ExchangeError || error{ InvalidName, NoName, NoAnswer };
 
-/// `name`'s addresses, IPv6 first, into `out`; how many.
+/// `name`'s addresses, IPv6 first, into `out`, as many of each family as
+/// `Resolver.Room` gives it; how many.
 fn lookupName(d: *const Dns, io: Io, name: []const u8, port: u16, family: ?IpAddress.Family, out: []IpAddress) NameError!usize {
     if (family) |f| return switch (try d.ask(io, name, if (f == .ip6) .aaaa else .a, port, out)) {
         .addresses => |n| n,
@@ -149,8 +150,8 @@ fn lookupName(d: *const Dns, io: Io, name: []const u8, port: u16, family: ?IpAdd
     };
     // AAAA beside A when a task can be had; one after the other otherwise.
     var v6: [reactor.net.max_addresses]IpAddress = undefined;
-    const half = @min(out.len, v6.len);
-    var aaaa_task = io.concurrent(ask, .{ d, io, name, dns.Type.aaaa, port, v6[0..half] }) catch null;
+    const most = @min(out.len, v6.len);
+    var aaaa_task = io.concurrent(ask, .{ d, io, name, dns.Type.aaaa, port, v6[0..most] }) catch null;
     // One family failing leaves the other's answer; it is the lookup's
     // failure when the other has no address.
     var a_failure: ?NameError = null;
@@ -165,7 +166,7 @@ fn lookupName(d: *const Dns, io: Io, name: []const u8, port: u16, family: ?IpAdd
         break :a .{ .addresses = 0 };
     };
     var aaaa_failure: ?NameError = null;
-    const aaaa_asked: NameError!Found = if (aaaa_task) |*t| t.await(io) else d.ask(io, name, .aaaa, port, v6[0..half]);
+    const aaaa_asked: NameError!Found = if (aaaa_task) |*t| t.await(io) else d.ask(io, name, .aaaa, port, v6[0..most]);
     const aaaa_found: Found = aaaa_asked catch |err| aaaa: {
         if (!familysOwn(err)) return err;
         aaaa_failure = err;
@@ -186,12 +187,11 @@ fn lookupName(d: *const Dns, io: Io, name: []const u8, port: u16, family: ?IpAdd
         if (a_failure) |failure| return failure;
         if (aaaa_failure) |failure| return failure;
     }
-    // IPv6 first, the IPv4 after them, as many as fit.
-    const keep_four = @min(four, out.len -| six);
-    @memmove(out[@min(six, out.len)..][0..keep_four], out[0..keep_four]);
-    const keep_six = @min(six, out.len);
-    @memcpy(out[0..keep_six], v6[0..keep_six]);
-    return keep_six + keep_four;
+    // IPv6 first, the IPv4 after them.
+    const kept: Resolver.Room = .of(six, four, out.len);
+    @memmove(out[kept.first..][0..kept.other], out[0..kept.other]);
+    @memcpy(out[0..kept.first], v6[0..kept.first]);
+    return kept.first + kept.other;
 }
 
 /// Whether a question's failure is its own family's: the server's, or the
@@ -747,6 +747,26 @@ test "one family's failure leaves the other's addresses, and is the answer when 
     try expect.failure(error.NameServerFailure, r.lookup(io, "halffail.test", 80, null, &out, .none));
 }
 
+test "a name with more IPv6 addresses than there is room for keeps its IPv4 one" {
+    const io = @import("../testing/io.zig").io();
+    var fake: FakeServer = undefined;
+    try fake.start(io);
+    defer fake.stop(io);
+    const servers = [_]IpAddress{fake.address};
+    var stub: Stub = .init(&servers, .{ .timeout = .fromSeconds(2), .attempts = 1 });
+    var d: Dns = .{ .transport = stub.transport() };
+    var cache: Resolver.Cache = .init(std.testing.allocator, d.resolver(), .{});
+    defer cache.deinit(io);
+    var out: [Resolver.Cache.max_kept]IpAddress = undefined;
+    for ([_]Resolver{ d.resolver(), cache.resolver() }) |r| {
+        const got = try r.lookup(io, "crowded.test", 80, null, &out, .none);
+        try expect.equal(@as(usize, 16), got.len);
+        // The order is the answer's.
+        for (got[0..15], 1..) |a, i| try expect.equal(@as(u8, @intCast(i)), a.ip6.bytes[15]); // safe: at most 15
+        try std.testing.expect(got[15] == .ip4);
+    }
+}
+
 test "a server that never answers fails the lookup at the stub's timeout" {
     const io = @import("../testing/io.zig").io();
     var fake: FakeServer = undefined;
@@ -1015,7 +1035,8 @@ const FakeServer = struct {
         // `silent.test` is never answered.
         if (std.mem.eql(u8, name, "silent.test")) return null;
         var flags: u16 = 0x8180;
-        var records: [4][]const u8 = undefined;
+        var records: [16][]const u8 = undefined;
+        var sixteen: [16][28]u8 = undefined;
         var n: usize = 0;
         // Each record's owner is the question's name, by a pointer to it.
         if (std.mem.eql(u8, name, "small.test") or std.mem.eql(u8, name, "small.nowhere.test")) {
@@ -1041,6 +1062,19 @@ const FakeServer = struct {
             if (kind == 1) {
                 records[0] = "\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\xc0\x00\x02\x04";
                 n = 1;
+            }
+        } else if (std.mem.eql(u8, name, "crowded.test")) {
+            // Sixteen AAAA records, 2001:db8::1 to ::10, and one A record.
+            if (kind == 1) {
+                records[0] = "\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\xc0\x00\x02\x05";
+                n = 1;
+            } else if (kind == 28) {
+                for (&sixteen, records[0..], 1..) |*text, *record, last| {
+                    text.* = "\xc0\x0c\x00\x1c\x00\x01\x00\x00\x00\x3c\x00\x10\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".*;
+                    text[27] = @intCast(last); // safe: at most 16
+                    record.* = text;
+                }
+                n = sixteen.len;
             }
         } else if (std.mem.eql(u8, name, "six.test")) {
             // An AAAA record, and a failure for any other kind.
@@ -1081,7 +1115,7 @@ const FakeServer = struct {
             }
         } else flags |= 3;
         std.mem.writeInt(u16, out[2..4], flags, .big);
-        std.mem.writeInt(u16, out[6..8], @intCast(n), .big); // safe: at most four records
+        std.mem.writeInt(u16, out[6..8], @intCast(n), .big); // safe: at most sixteen records
         std.mem.writeInt(u16, out[8..10], 0, .big);
         std.mem.writeInt(u16, out[10..12], 0, .big);
         var at = q.answers_at;
