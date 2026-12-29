@@ -4900,6 +4900,8 @@ const RawClient = struct {
     taken: usize = 0,
     /// What the server's GOAWAY said, once it came.
     told: ?h2.ErrorCode = null,
+    /// The RST_STREAM frames that came, those of a stream that had ended too.
+    resets: u32 = 0,
     streams: [128]h2.Connection.Stream = @splat(.{}),
     block: [4096]u8 = undefined,
     field_bytes: [4096]u8 = undefined,
@@ -4986,6 +4988,7 @@ const RawClient = struct {
         c.taken = 0;
         const head = h2.Head.parse((try r.peek(h2.head_len))[0..h2.head_len]);
         const whole = h2.head_len + @as(usize, head.len);
+        if (head.type == .rst_stream) c.resets += 1;
         const event = try c.proto.receive(w, head, (try r.peek(whole))[h2.head_len..]);
         c.taken = whole;
         if (event) |e| switch (e) {
@@ -5255,6 +5258,41 @@ test "with no task to spare an HTTP/2 connection ends when its handler ends with
                 try expect.equal(.cancel, (try client.answer(id)).reset.?);
                 try expect.equal(null, try client.ended());
             }
+        }
+    }.inSim, .{});
+}
+
+/// Send a whole answer, or one whose length is not kept to, then fail.
+fn failsAfter(io: Io, request: *Request, response: *Response) anyerror!void {
+    if (std.mem.eql(u8, request.path, "/short")) {
+        try response.setLength(5);
+        try (try response.writer(io)).writeAll("cut");
+        try response.flush(io);
+    } else try response.send(io, "whole");
+    return error.CleanupFailed;
+}
+
+test "a handler that fails after its whole HTTP/2 answer takes nothing back" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const running = try Running.start(testing.allocator, .{ .h2c = .only }, .of(failsAfter));
+            defer running.stop();
+            var client: RawClient = undefined;
+            try client.connect(running, .{});
+            defer client.close();
+            const whole = try client.request("GET", "/", &.{}, true);
+            const answer = try client.answer(whole);
+            try expect.equal(@as(u10, 200), answer.status);
+            try expect.equal(@as(usize, 5), answer.len);
+            // An answer that is not whole is reset, and that is the first
+            // reset to come.
+            const short = try client.request("GET", "/short", &.{}, true);
+            try expect.equal(.internal_error, (try client.answer(short)).reset.?);
+            try expect.equal(@as(u32, 1), client.resets);
+            // A client still sending its body is told to stop, no more.
+            const sending = try client.request("POST", "/", &.{}, false);
+            try expect.equal(@as(usize, 5), (try client.answer(sending)).len);
+            try expect.equal(.no_error, (try client.answer(sending)).reset.?);
         }
     }.inSim, .{});
 }

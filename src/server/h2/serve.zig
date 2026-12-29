@@ -187,14 +187,19 @@ fn dispatch(session: *Session, handler: *Handler, tasks: *Io.Group, st: *Stream)
 }
 
 /// The answer to `st` ended with `err`: the stream is reset (RFC 9113 §8.1),
-/// with CANCEL for a cancel and INTERNAL_ERROR for any other failure. The
-/// cancel may have been another task's, one the handler waited for, so
-/// nothing is asked of this one again. A stream's own task ends here anyway;
-/// the reading task, where it answers the streams itself, ends the
-/// connection, as HTTP/1.1's does: the cancel may have been its own.
+/// with CANCEL for a cancel and INTERNAL_ERROR for any other failure.
 fn ended(st: *Stream, io: Io, err: anyerror) void {
     if (err != error.Canceled) return st.reset(io, .internal_error);
     st.reset(io, .cancel);
+    canceled(st, io);
+}
+
+/// The handler of `st` ended with a cancel. It may have been another task's,
+/// one the handler waited for, so nothing is asked of this one again. A
+/// stream's own task ends here anyway; the reading task, where it answers the
+/// streams itself, ends the connection, as HTTP/1.1's does: the cancel may
+/// have been its own.
+fn canceled(st: *Stream, io: Io) void {
     const session = st.session;
     if (!session.alone) return;
     session.socket.noteCanceled();
@@ -267,6 +272,12 @@ fn answer(session: *Session, handler: *Handler, st: *Stream) void {
         // The end of a stream taken over is its own protocol's.
         const failed = if (handled) |_| response.state.current() != .hijacked else |_| true;
         if (failed) if (context.options.observer) |o| o.emit(.{ .failed = .{ .method = head.method.name, .path = target.path, .error_name = @errorName(err), .head_sent = response.headSent() } });
+        if (response.keepsConnection()) {
+            // The client has its answer whole, whatever failed after it.
+            st.refuseRest(io);
+            if (err == error.Canceled) canceled(st, io);
+            return;
+        }
         if (response.headSent()) return ended(st, io, err);
         // A canceled task answers nothing more: the stream is reset.
         if (err == error.Canceled) return ended(st, io, err);
