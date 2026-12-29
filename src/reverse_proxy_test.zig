@@ -17,6 +17,7 @@ const Server = @import("server/Server.zig");
 const Request = @import("server/Request.zig");
 const Response = @import("server/Response.zig");
 const Cors = @import("server/Cors.zig");
+const Scripted = @import("testing/Server.zig");
 
 const Running = struct {
     server: Server,
@@ -872,6 +873,43 @@ test "an upstream that cannot be reached is a 502, and one out of time a 504" {
             var gone = try client.send(io, .{ .url = front.url(&buf, "/") });
             defer gone.deinit(io);
             try expect.equal(std.http.Status.bad_gateway, gone.status);
+        }
+    }.inSim, .{});
+}
+
+/// Answers the first request of each connection, reads the second and closes.
+fn onceEach(_: ?*anyopaque, request: Scripted.Request) Scripted.Answer {
+    if (request.index == 0) return .{ .bytes = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok" };
+    return .{ .close = true };
+}
+
+test "a GET whose kept connection to the upstream just closed is answered over a new one, a POST with a 502" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            const upstream = try Scripted.start(gpa, io, .{ .answer = onceEach });
+            defer upstream.stop();
+            var through: Client = .init(gpa, .{});
+            defer through.deinit(io);
+            var upstream_buf: [64]u8 = undefined;
+            var proxy: ReverseProxy = try .init(gpa, &through, .{ .upstream = upstream.url(&upstream_buf, "") });
+            const front = try Running.start(gpa, .{}, &proxy.handler);
+            defer front.stop();
+            var client: Client = .init(gpa, .{});
+            defer client.deinit(io);
+            var buf: [64]u8 = undefined;
+            for ([_]struct { @FieldType(@import("client/Request.zig"), "method"), std.http.Status, u64 }{
+                .{ .get, .ok, 1 },
+                .{ .get, .ok, 3 },
+                .{ .post, .bad_gateway, 4 },
+            }) |case| {
+                const method, const status, const asked = case;
+                var response = try client.send(io, .{ .method = method, .url = front.url(&buf, "/") });
+                defer response.deinit(io);
+                try expect.equal(status, response.status);
+                try expect.equal(asked, upstream.requests.load(.monotonic).raw());
+            }
         }
     }.inSim, .{});
 }

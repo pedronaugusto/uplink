@@ -482,9 +482,9 @@ fn multiplex(run: *Run, io: Io, conn: *Connection) Error!Lease {
 
 /// One attempt: a connection, the request on it, the response's head. A
 /// kept connection that fails before a byte of the response comes back is
-/// replaced once, when the request can go again; a request an HTTP/2
-/// server refused unprocessed goes again on another connection, while its
-/// body is whole.
+/// replaced once, when the request can go again and its retries cover a
+/// failed connection; a request an HTTP/2 server refused unprocessed goes
+/// again on another connection, while its body is whole.
 fn attempt(run: *Run, io: Io) Error!Response {
     const c = run.shared;
     const r = if (run.stays) run.through.? else try run.route(io);
@@ -515,11 +515,8 @@ fn attempt(run: *Run, io: Io) Error!Response {
                 else => |e| e,
             };
             // The server may have acted on what it did not answer.
-            const replayable = switch (run.body) {
-                .none, .bytes, .source => run.method.idempotent(),
-                .reader, .streamed => false,
-            };
-            if (err == error.ConnectionFailed and lease.reused and !resent and !run.progress and replayable) {
+            const replayable = run.method.idempotent() and run.body.replayable();
+            if (err == error.ConnectionFailed and run.retries.connection and lease.reused and !resent and !run.progress and replayable) {
                 resent = true;
                 continue;
             }

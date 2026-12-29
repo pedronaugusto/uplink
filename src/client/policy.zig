@@ -63,13 +63,18 @@ pub fn hop(status: u10, method: wire.Method) ?Hop {
 
 /// Which failures and statuses are tried again, and how long apart.
 pub const Retries = struct {
-    /// Attempts in all, the first included: 1 tries nothing again. A request
-    /// a kept connection fails under goes once more on another besides, not
-    /// counted, when its method is idempotent and its body can be sent twice.
+    /// Attempts in all, the first included. With 1 and `connection` a request
+    /// still goes once more when a kept connection fails under it.
     max_attempts: u8 = 3,
     /// Try again when the connection failed before any byte of a response
     /// arrived, and the request can be sent again: nothing of it went out,
-    /// or its method is idempotent and its body can be sent twice.
+    /// or its method is idempotent and its body can be sent twice. One that
+    /// a kept connection fails under goes once more on another at once, not
+    /// counted among the attempts.
+    ///
+    /// A request an HTTP/2 server says it did not process, by a reset with
+    /// REFUSED_STREAM or by a GOAWAY, goes again whatever this says: the
+    /// server acted on nothing in it, so what may be used once was not used.
     connection: bool = true,
     /// Try again on these statuses, waiting what `Retry-After` asks when it
     /// asks no more than `max_wait`. Only for a request whose body can be
@@ -85,7 +90,9 @@ pub const Retries = struct {
     /// its response handed back instead.
     max_wait: Io.Duration = .fromSeconds(60),
 
-    /// Nothing tried again.
+    /// Nothing the server may have seen is sent again: for a caller who signs
+    /// each request for one use, and sends the next itself. `.{ .max_attempts
+    /// = 1 }` keeps the one resend of a kept connection that failed.
     pub const none: Retries = .{ .max_attempts = 1, .connection = false };
     /// 429, 502, 503 and 504.
     pub const transient: []const std.http.Status = &.{ .too_many_requests, .bad_gateway, .service_unavailable, .gateway_timeout };

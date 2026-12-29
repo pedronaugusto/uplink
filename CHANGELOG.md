@@ -16,6 +16,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A `ReverseProxy.Rewrite` does not see the `Connection`, `Upgrade` and `Sec-WebSocket-Key` of a request that switches protocols, which are written after it, and `ReverseProxy.Error` has `AnsweredHookFailed` and `FailedHookFailed`. Migration: a `switch` that names each error of `ReverseProxy.forward` needs a case for both.
 - `Server.Observer.Event` (`server.Server.Observer.Event`) has `proxy_refused`. Migration: a `switch` that names each event needs a case for it.
 - `Proxy.Choice` has `chosen`. Migration: a `switch` that names each choice needs a case for it.
+- `Retries.connection` (`client.policy.Retries.connection`) decides over the one resend of an idempotent request that a kept connection fails under, too: with `Retries.none` (`client.policy.Retries.none`) such a request fails with `ConnectionFailed` and is sent once. Migration: write `.retries = .{ .max_attempts = 1 }` for `.retries = .none` to keep the resend and try nothing else again.
 
 ### Added
 

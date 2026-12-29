@@ -343,7 +343,8 @@ const Exchange = struct {
             .interim = &x.interim,
             .timeout = x.timeout(io),
             .redirects = .none,
-            .retries = .none,
+            // A kept connection the upstream just closed is the proxy's to replace.
+            .retries = .{ .max_attempts = 1 },
             .expect_continue = request.headers.hasToken("expect", "100-continue") and body != .none,
         });
     }

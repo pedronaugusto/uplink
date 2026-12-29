@@ -21,6 +21,7 @@ const policy = @import("policy.zig");
 const wire = @import("uplink.wire");
 const Method = wire.Method;
 const Server = @import("../testing/Server.zig");
+const H2Server = @import("../testing/H2Server.zig");
 const TestProxy = @import("../testing/Proxy.zig");
 const Diagnostics = @import("../transport/Diagnostics.zig");
 const Body = @import("../transport/Body.zig");
@@ -997,6 +998,94 @@ const Numbering = struct {
         attempt.add(.{ .name = "Content-Type", .value = text }) catch return error.PrepareFailed;
     }
 };
+
+/// Which retries send a request once more that a kept connection fails under.
+const Resend = struct {
+    retries: policy.Retries,
+    goes: bool,
+
+    const cases = [_]Resend{
+        .{ .retries = .none, .goes = false },
+        .{ .retries = .{ .connection = false }, .goes = false },
+        .{ .retries = .{ .max_attempts = 1 }, .goes = true },
+        .{ .retries = .{}, .goes = true },
+    };
+};
+
+/// Answers the first request of each connection, reads the second and closes.
+fn onceEach(_: ?*anyopaque, request: Server.Request) Server.Answer {
+    if (request.index == 0) return echoOf(request);
+    return .{ .close = true };
+}
+
+test "a request a kept connection fails under goes once more, prepared again, only when its retries cover connections" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            for (Resend.cases, 0..) |case, number| {
+                errdefer std.debug.print("case {d}\n", .{number});
+                const server = try Server.start(gpa, io, .{ .answer = onceEach });
+                defer server.stop();
+                var numbering: Numbering = .{};
+                var client: Client = .init(gpa, .{ .retries = case.retries, .prepare = numbering.hook() });
+                defer client.deinit(io);
+                var buf: [64]u8 = undefined;
+                gpa.free(try get(&client, io, .{ .url = server.url(&buf, "/") }));
+                var d: Diagnostics = .{};
+                const second = get(&client, io, .{ .url = server.url(&buf, "/"), .diagnostics = &d });
+                if (case.goes) {
+                    const body = try second;
+                    defer gpa.free(body);
+                    try testing.expectEqualStrings("GET||2|-|-", body);
+                } else try expect.failure(error.ConnectionFailed, second);
+                try expect.equal(@as(u8, 0), d.retries);
+                try expect.equal(@as(u64, if (case.goes) 3 else 2), server.requests.load(.monotonic).raw());
+            }
+        }
+    }.inSim, .{});
+}
+
+/// Over HTTP/2, what `onceEach` does; notes the number each request was
+/// prepared under.
+const OnceEach = struct {
+    var numbers: [8]u8 = undefined;
+    var asked: usize = 0;
+
+    fn on(c: *H2Server.Conn, event: wire.h2.Connection.Event) anyerror!bool {
+        if (event != .headers) return true;
+        for (event.headers.fields) |f| if (std.mem.eql(u8, f.name, "content-type")) {
+            numbers[asked] = f.value[0];
+        };
+        asked += 1;
+        if (event.headers.stream != 1) return false;
+        try c.answer(event.headers.stream, "200", true);
+        return true;
+    }
+};
+
+test "a request a kept HTTP/2 connection fails under goes once more, prepared again, only when its retries cover connections" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            for (Resend.cases, 0..) |case, number| {
+                errdefer std.debug.print("case {d}\n", .{number});
+                const server = try H2Server.start(gpa, io, .{ .on = OnceEach.on });
+                defer server.stop();
+                OnceEach.asked = 0;
+                var numbering: Numbering = .{};
+                var client: Client = .init(gpa, .{ .http2 = .prior_knowledge, .retries = case.retries, .prepare = numbering.hook() });
+                defer client.deinit(io);
+                var buf: [64]u8 = undefined;
+                gpa.free(try get(&client, io, .{ .url = server.url(&buf, "/") }));
+                const second = get(&client, io, .{ .url = server.url(&buf, "/") });
+                if (case.goes) gpa.free(try second) else try expect.failure(error.ConnectionFailed, second);
+                try testing.expectEqualStrings(if (case.goes) "112" else "11", OnceEach.numbers[0..OnceEach.asked]);
+            }
+        }
+    }.inSim, .{});
+}
 
 test "the observer sees each step, and the prepare hook every attempt" {
     try test_io.simulated(struct {

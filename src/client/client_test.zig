@@ -2288,7 +2288,7 @@ test "a request whose HTTP/1.1 answer began is not sent again when the connectio
                 var breaking: Breaking.L = .init(base, .{});
                 var seamed: test_io.Seamed = .{};
                 const io = seamed.over(breaking.io());
-                var client: Client = .init(gpa, .{ .timeouts = .{ .activity = .fromSeconds(2) }, .retries = .none });
+                var client: Client = .init(gpa, .{ .timeouts = .{ .activity = .fromSeconds(2) }, .retries = .{ .max_attempts = 1 } });
                 defer client.deinit(io);
                 gpa.free(try get(&client, io, url));
                 breaking.state = .{ .writes = 0 };

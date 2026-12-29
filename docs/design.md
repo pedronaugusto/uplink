@@ -421,7 +421,10 @@ the lock, and say so where they are declared.
   and its body replayable. A status is retried only when `Retries.statuses`
   names it, after `Retry-After` when there is one; a wait that does not fit
   the request's deadline returns the response instead. The resend on a stale
-  kept connection is outside the attempt count.
+  kept connection is outside the attempt count, and falls under
+  `Retries.connection` too: a request signed for one use may have used its
+  signature up, so who says `none` hears of the failure and signs the next.
+  What an HTTP/2 server says it did not process goes again regardless.
 - **A 401 is answered once per origin and the answer kept.** `Credentials`
   fills it; Basic, Digest or Bearer goes with every later request to that
   origin and no other. The store is told once whether the answer was taken (the
@@ -709,10 +712,10 @@ the lock, and say so where they are declared.
   without one is sent with `identity`, which is what it can read. A body
   streams; nothing is gathered whole.
 - **The upstream's answer, unchanged.** No redirect is followed and no
-  status tried again (`redirects = .none`, `retries = .none`): the client
-  behind the proxy decides. A kept connection found stale is still sent
-  once more, as the client always does, for a request that can be. The
-  response's trailer goes back as its trailer.
+  status tried again (`redirects = .none`, `retries = .{ .max_attempts = 1 }`):
+  the client behind the proxy decides. A request a stale kept connection
+  fails under still goes once more, when it can: that connection is the
+  proxy's own affair. The response's trailer goes back as its trailer.
 - **A failure has its status.** An upstream that cannot be reached or
   breaks before its head is a 502, one that runs out of time a 504, a
   request whose own body was at fault its 400 or 413. A cancel is the

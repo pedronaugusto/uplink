@@ -284,8 +284,9 @@ on its way when the request goes out cannot be seen, as in every HTTP client:
 a `POST` that crosses it fails, since the server may have acted on it. An
 idempotent request, with no body or one held in memory, that still fails on a
 kept connection before a byte of the response arrives is sent again on a new
-one, once. A response released with a little of its body unread, 64 KiB by
-default, has it read so its connection can be kept.
+one, once, unless its retries leave out a failed connection, as `.none` does.
+A response released with a little of its body unread, 64 KiB by default, has it
+read so its connection can be kept.
 
 **Timeouts.** `connect` covers the name's lookup and the connection,
 `handshake` each TLS handshake, `CONNECT` exchange and SOCKS negotiation,
