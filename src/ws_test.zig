@@ -1108,6 +1108,28 @@ test "a compressed message that ends inside a block is refused with 1007" {
     }
 }
 
+test "after a frame that is refused nothing more is read, and every read fails alike" {
+    const io = test_io.io();
+    const gpa = testing.allocator;
+    // A lone continuation, text that is no UTF-8 and a frame past the limit,
+    // each with a whole message after it.
+    for ([_]struct { []const u8, u16 }{
+        .{ "\x80\x02no", wire.ws.Close.protocol_error },
+        .{ "\x81\x02\xc3\x28", wire.ws.Close.invalid_payload },
+        .{ "\x82\x0512345", wire.ws.Close.too_big },
+    }) |case| {
+        errdefer std.debug.print("{d}\n", .{case[1]});
+        const bytes = try std.mem.concat(gpa, u8, &.{ case[0], "\x81\x02ok" });
+        defer gpa.free(bytes);
+        var frames: Frames = .{ .reader = undefined };
+        const conn = frames.open(bytes);
+        defer conn.deinit();
+        conn.options.max_frame = .fromRaw(4);
+        for (0..3) |_| try expect.failure(error.ProtocolError, conn.readMessage(gpa, io, .limited(16)));
+        try expect.equal(@as(?u16, case[1]), conn.failure);
+    }
+}
+
 /// A client's transport over frames a server already wrote.
 const Frames = struct {
     reader: Io.Reader,

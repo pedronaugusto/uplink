@@ -188,6 +188,8 @@ pub const Reading = struct {
     clear: usize = 0,
     /// Why a read of the message failed; every later one fails with it.
     failed: ?ReadError = null,
+    /// What the peer sent was refused (`fail`): nothing after it is read.
+    refused: bool = false,
     inflate: ?*Inflater = null,
 };
 
@@ -240,9 +242,12 @@ pub const Message = struct {
 
 /// The next message, answering the control frames before it; null once
 /// the peer closed, its close answered. The previous message's unread
-/// payload is skipped. `buffer` is the message reader's own.
+/// payload is skipped. `buffer` is the message reader's own. After what the
+/// peer sent was refused, `error.ProtocolError` every time: what follows is
+/// not read.
 pub fn next(c: *Conn, io: Io, buffer: []u8) ReadError!?*Message {
     c.read_io = io;
+    if (c.reading.refused) return error.ProtocolError;
     if (c.reading.open) {
         // What the previous message's reader holds is dropped unread: its buffer was its
         // caller's, which may be gone. The rest is drained through the connection's own.
@@ -519,6 +524,7 @@ fn readPayload(c: *Conn, io: Io, out: []u8) ReadError!void {
 fn fail(c: *Conn, io: Io, code: u16) ReadError {
     if (c.failure == null) c.failure = code;
     c.reading.open = false;
+    c.reading.refused = true;
     // The connection has failed; the close tells the peer why if it can
     // still hear. A cancel that stops it is the read's answer, `failure`
     // keeping the code.

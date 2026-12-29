@@ -25,7 +25,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `wire.cache.Times` has `age`, and `wire.cache.currentAge` reckons by it, not by an `Age` among the headers. Migration: write `.age = wire.cache.age(&headers)`, of the headers as they arrived.
 - `Cache.Disk` (`client.Cache.Disk`) has the private field `names`, and its `update` keeps the `Vary` values a variant was stored with, whatever `Cache.Meta.vary` says, as `Cache.Memory` does. Migration: none for a store made with `Cache.Disk.open`; to store a response under other `Vary` values, write it with `begin`.
 - `server.Response.hijack` returns `server.Response.HijackError`, which has `BodyUnread` beside what `server.Response.Error` has. The private fields `server.Response.request` and `server.Response.stood_for` are new. Migration: a `switch` that names each error of `hijack` needs a case for `BodyUnread`.
-- The private field `ws.Conn.Reading.ended` is `ws.Conn.Reading.decoded`, where a compressed message's decoder stopped. Migration: none, for no program had to read it.
+- The private field `ws.Conn.Reading.ended` is `ws.Conn.Reading.decoded`, where a compressed message's decoder stopped, and `ws.Conn.Reading.refused` is new. Migration: none, for no program had to read them.
 - `ws.Conn.MessageWriter` (`Conn.MessageWriter`) has the private field `kept`. Migration: none for a writer made with `ws.Conn.writer`.
 
 ### Added
@@ -115,6 +115,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A compressed WebSocket message whose data ends inside a DEFLATE block is refused with 1007.
 - A WebSocket subprotocol is agreed only by the exact name the client offered: `Chat` is not `chat`.
 - A flush of `ws.Conn.MessageWriter.interface` sends all of the message written so far for the peer to read before the message ends, compressed or not.
+- After what a WebSocket peer sent was refused (`ws.Conn.failure`), `ws.Conn.next` and `ws.Conn.readMessage` return `error.ProtocolError` every time, and read nothing that follows.
 
 ## [0.15.1] - 2026-12-28
 
