@@ -94,6 +94,10 @@ fn send(io: Io, client: *Client, request: core.client.Request) anyerror!Got {
     };
 }
 
+fn sendInto(got: *anyerror!Got, io: Io, client: *Client, request: core.client.Request) void {
+    got.* = send(io, client, request);
+}
+
 /// Be at the server with the word, and come back when it takes early requests and
 /// the connection is gone.
 fn visit(io: Io, client: *Client) anyerror!void {
@@ -171,9 +175,10 @@ test "a request of a client that never proves to be there reaches no handler but
                 errdefer std.debug.print("{s}\n", .{case.path});
                 told.calls = 0;
                 told.unproven = 0;
-                var asking = try io.concurrent(send, .{ io, client, core.client.Request{ .url = case.path, .early = true, .timeout = .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } } } });
-                // what the request came to is no matter here
-                defer if (asking.cancel(io)) |_| {} else |_| {};
+                var got: anyerror!Got = error.NotAsked;
+                var asking: Io.Group = .init;
+                defer asking.cancel(io);
+                try asking.concurrent(io, sendInto, .{ &got, io, client, core.client.Request{ .url = case.path, .early = true, .timeout = .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } } } });
                 try io.sleep(.fromMilliseconds(75), .awake);
                 world.mute();
                 try io.sleep(.fromSeconds(15), .awake);
@@ -343,16 +348,12 @@ test "requests that find HTTP/3 beside TCP go ahead too, several on one connecti
             try expect.equal(wire.Version.h3, (try send(io, client, early)).version);
             try io.sleep(.fromSeconds(25), .awake);
             const accepted = world.server.stats(io).accepted;
-            var askings: [3]Io.Future(anyerror!Got) = undefined;
-            for (&askings, 0..) |*asking, i| {
-                errdefer for (askings[0..i]) |*before| if (before.cancel(io)) |_| {} else |_| {};
-                asking.* = try io.concurrent(send, .{ io, client, early });
-            }
-            var failure: ?anyerror = null;
-            for (&askings) |*asking| check(asking.await(io)) catch |err| {
-                failure = err;
-            };
-            if (failure) |err| return err;
+            var results: [3]anyerror!Got = @splat(error.NotAsked);
+            var asking: Io.Group = .init;
+            defer asking.cancel(io);
+            for (&results) |*result| try asking.concurrent(io, sendInto, .{ result, io, client, early });
+            try asking.await(io);
+            for (results) |result| try check(result);
             try expect.equal(accepted + 1, world.server.stats(io).accepted);
             try io.sleep(.fromSeconds(25), .awake);
             world.part();

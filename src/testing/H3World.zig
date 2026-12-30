@@ -67,23 +67,23 @@ server: *Server = undefined,
 web: *Server = undefined,
 
 /// A server's key and its certificate.
-const Held = struct {
+pub const Held = struct {
     key: cloak.PrivateKey,
     leaf: []u8,
     identity: cloak.Identity,
     credentials: [1]cloak.tls.Credential,
 
-    fn init(held: *Held) !void {
+    pub fn init(held: *Held, name: []const u8) !void {
         const gpa = testing.allocator;
         held.key = try cloak.PrivateKey.generate(gpa, testing.io, .p256);
         errdefer held.key.deinit();
-        held.leaf = try issue(held.key);
+        held.leaf = try issue(held.key, name);
         errdefer gpa.free(held.leaf);
         held.identity = try cloak.Identity.init(gpa, &.{held.leaf}, held.key, .{});
         held.credentials = .{.{ .identity = held.identity }};
     }
 
-    fn deinit(held: *Held) void {
+    pub fn deinit(held: *Held) void {
         held.identity.deinit();
         testing.allocator.free(held.leaf);
         held.key.deinit();
@@ -102,14 +102,19 @@ pub fn play(setup: Setup, comptime body: Body) !void {
             return w.run(body);
         }
     };
-    switch (world.sim.run(Whole.run, .{&world})) {
+    return over(world.sim.run(Whole.run, .{&world}));
+}
+
+/// What a simulation came to, as a test's result.
+pub fn over(outcome: Sim.Outcome) !void {
+    switch (outcome) {
         .finished => {},
         .failed => |err| return err,
         .deadlock => |reports| {
             for (reports) |report| std.debug.print("waits for ever: {f}", .{report});
             return error.Deadlock;
         },
-        else => |outcome| {
+        else => {
             std.debug.print("{t}\n", .{outcome});
             return error.SimulationStopped;
         },
@@ -132,11 +137,11 @@ fn init(world: *World, setup: Setup) !void {
         .stranger = undefined,
         .trust = undefined,
     };
-    try world.own.init();
+    try world.own.init("server.test");
     errdefer world.own.deinit();
-    try world.stranger.init();
+    try world.stranger.init("server.test");
     errdefer world.stranger.deinit();
-    world.trust = try trusting(world.own.leaf);
+    world.trust = try trusting(&.{world.own.leaf});
     errdefer world.trust.deinit();
     // A handshake's key share needs more than a task's stack has.
     world.sim = try Sim.init(gpa, .{ .watchdog = null, .seed = setup.seed, .stack_size = .fromRaw(1024 * 1024) });
@@ -240,21 +245,22 @@ pub fn heal(world: *World) void {
     world.sim.net().heal();
 }
 
-fn issue(key: cloak.PrivateKey) ![]u8 {
+fn issue(key: cloak.PrivateKey, name: []const u8) ![]u8 {
     var spki: [cloak.PrivateKey.max_public_key_info]u8 = undefined;
     return cloak.certificates.issue(testing.allocator, testing.io, &.{
-        .subject = .{ .attributes = &.{.{ .common_name = "server.test" }} },
+        .subject = .{ .attributes = &.{.{ .common_name = name }} },
         .not_before = .fromNanoseconds(@as(i96, 1_735_689_600) * std.time.ns_per_s),
         .not_after = .fromNanoseconds(@as(i96, 2_082_758_400) * std.time.ns_per_s),
-        .names = &.{.{ .dns = "server.test" }},
+        .names = &.{.{ .dns = name }},
         .key_usage = .{ .digital_signature = true },
         .purposes = &.{.server_auth},
     }, key.publicKeyInfo(&spki), .{ .key = key });
 }
 
-fn trusting(leaf: []const u8) !cloak.Trust.Snapshot {
+/// Trust in the certificates `leaves`, and no others.
+pub fn trusting(leaves: []const []const u8) !cloak.Trust.Snapshot {
     var builder: cloak.Trust = .init(testing.allocator);
     defer builder.deinit();
-    try builder.addDer(leaf, .{});
+    for (leaves) |leaf| try builder.addDer(leaf, .{});
     return builder.freeze();
 }
