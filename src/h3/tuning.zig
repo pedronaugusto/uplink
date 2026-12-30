@@ -18,24 +18,28 @@ const Tuning = jumpgate.endpoint.Tuning;
 const keep_alive = aegis.units.Duration(.second, u32).literal("15s").toIoDuration();
 const idle = aegis.units.Duration(.second, u32).literal("30s").toIoDuration();
 
-/// How much of one stream may come at first, before its reader has kept up. A
-/// client may have it kept for each of its requests with one small packet.
-const client_window = 256 << 10;
-const server_window = 64 << 10;
+/// How much of one request may come at first, before its reader has kept up. A
+/// stream's memory reaches to the last byte that came, so a client may have it
+/// kept for each of its requests with one small packet.
+const first_window = 64 << 10;
 
 /// A client's connections: a server opens no request, and pushes nothing.
 pub fn client(from: *const settings.Client) Tuning {
-    return of(from.window, from.connection_window, client_window, 0, from.ping);
+    return of(from.window.raw(), from.connection_window.raw(), from.window.raw(), from.connection_window.raw(), 0, from.ping);
 }
 
-/// A server's.
+/// A server's. Both windows grow to what the settings say as the handlers read;
+/// the connection's has room for all its requests from the start, so those
+/// nobody reads yet take none of what the others need.
 pub fn server(from: *const settings.Server) Tuning {
-    return of(from.window, from.connection_window, server_window, from.streams, from.ping);
+    const window = from.window.raw();
+    const connection_window = from.connection_window.raw();
+    const first = @min(first_window, window);
+    // 250 requests of 64 KiB at most.
+    return of(window, connection_window, first, @min(first * from.streams, connection_window), from.streams, from.ping);
 }
 
-/// The connection's window is whole from the start: requests nobody reads yet
-/// take none of what the others need.
-fn of(window: settings.Bytes, connection_window: settings.Bytes, first: u32, requests: u32, ping: ?settings.Ping) Tuning {
+fn of(window: u32, connection_window: u32, first: u32, connection_first: u32, requests: u32, ping: ?settings.Ping) Tuning {
     const question: settings.Ping = ping orelse .{ .after = keep_alive, .timeout = .fromNanoseconds(idle.toNanoseconds() - keep_alive.toNanoseconds()) };
     return .{
         .idle = spanOf(span.sum(question.after, question.timeout)),
@@ -43,10 +47,10 @@ fn of(window: settings.Bytes, connection_window: settings.Bytes, first: u32, req
         .streams = .{
             .bidirectional = requests,
             .unidirectional = Session.max_theirs,
-            .window = @min(first, window.raw()),
-            .max_window = window.raw(),
-            .connection_window = connection_window.raw(),
-            .max_connection_window = connection_window.raw(),
+            .window = first,
+            .max_window = window,
+            .connection_window = connection_first,
+            .max_connection_window = connection_window,
         },
         .max_datagram_frame_size = 0,
     };

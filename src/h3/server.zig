@@ -45,8 +45,9 @@ pub const ServeError = error{
 /// Serve HTTP/3 on `socket`, a bound UDP one, until `server.shutdown`, with the
 /// server's handler and options, whose `tls` is set: QUIC has no connection
 /// without. It returns once its connections are over, and the socket is closed
-/// then, whatever it returns. Beside it `server.serve` serves the other
-/// versions over TCP, most often on the same port.
+/// then, whatever it returns; `server.deinit` waits for that. Beside it
+/// `server.serve` serves the other versions over TCP, most often on the same
+/// port.
 ///
 /// Of `Options.http2_settings` HTTP/3 has the windows, the requests at once and
 /// `ping`. `Options.socket` and `Options.proxy_protocol` are TCP's alone.
@@ -329,10 +330,11 @@ const Conn = struct {
     /// Every request has its answer: the client is given a moment to have all
     /// of it.
     fn finish(conn: *Conn) void {
+        const io = conn.io;
         const linger = conn.context.options.timeouts.linger orelse return;
-        conn.session.quic.finish(conn.io, @backingInt(ErrorCode.no_error), "", tuning.spanOf(linger)) catch |err| switch (err) {
+        conn.session.quic.finish(io, @backingInt(ErrorCode.no_error), "", tuning.spanOf(linger)) catch |err| switch (err) {
             // The connection's end is next, and nothing waits after it.
-            error.Canceled => {},
+            error.Canceled => io.recancel(),
         };
     }
 
@@ -626,8 +628,9 @@ const Stream = struct {
         if (st.ex.out == .ended and !base.ended) return true;
         var bound: Exchange.Bound = .{ .patience = .{ .until = span.ending(io, timeout) } };
         // An answer that is whole holds from its end on, and says nothing.
-        const wanted: []const jumpgate.endpoint.Connection.Wanted = if (base.ended) &.{} else &.{.{ .delivered = st.ex.quic.id }};
-        while (!st.isGone()) session.wait(io, wanted, &st.ex.heard_in, .{ .tends = false }, bound.at(io)) catch |err| return switch (err) {
+        const wanted = [_]jumpgate.endpoint.Connection.Wanted{.{ .delivered = st.ex.quic.id }};
+        const count: usize = if (base.ended) 0 else wanted.len;
+        while (!st.isGone()) session.wait(io, wanted[0..count], &st.ex.heard_in, .{ .tends = false }, bound.at(io)) catch |err| return switch (err) {
             error.Canceled => error.Canceled,
             error.Timeout => false,
             error.ConnectionClosed => true,
