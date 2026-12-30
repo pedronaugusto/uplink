@@ -1,0 +1,82 @@
+//! A connection that carries several requests at once: what the pool shares it
+//! by, and the calls it is used through. The version's own struct holds this
+//! one beside its protocol state, and gives the calls; it is made, begun and
+//! handed over by that struct, and closed here.
+
+const Io = @import("std").Io;
+const sync = @import("../sync.zig");
+const awake = @import("awake.zig");
+const Context = @import("Context.zig");
+const Stream = @import("Stream.zig");
+const TlsInfo = @import("../tls.zig").Info;
+const wire = @import("uplink.wire");
+
+const Multiplexed = @This();
+
+vtable: *const VTable,
+version: wire.Version,
+/// Where it goes: the connection's own.
+route: *const Context.Route,
+/// When it was opened, for the pool (`Pool.Options.max_lifetime`).
+opened: awake.Instant,
+/// The address it reached, for its responses.
+peer: ?Io.net.IpAddress,
+/// What TLS agreed on it, for its responses; null without it.
+tls: ?TlsInfo,
+/// The exchanges using the connection now.
+users: sync.Gauge = .init(.fromRaw(0)),
+
+/// What a version gives, each the function of its name below.
+pub const VTable = struct {
+    canOpen: *const fn (m: *Multiplexed, io: Io) bool,
+    usable: *const fn (m: *Multiplexed, io: Io) bool,
+    alive: *const fn (m: *Multiplexed, io: Io, deadline: ?Io.Timestamp) Io.Cancelable!bool,
+    open: *const fn (m: *Multiplexed, io: Io, fields: []const wire.hpack.Field, opens: Stream.Opens) (Stream.Error || error{HeadTooLarge})!*Stream,
+    takesConnect: *const fn (m: *Multiplexed, io: Io, deadline: ?Io.Timestamp) Stream.Error!bool,
+    close: *const fn (m: *Multiplexed, io: Io) void,
+};
+
+/// Whether a new exchange can go on the connection now: every one using it
+/// has a stream or is about to open one, so its users are what is counted
+/// against the streams the server allows.
+pub fn canOpen(m: *Multiplexed, io: Io) bool {
+    return m.vtable.canOpen(m, io);
+}
+
+/// Whether the connection can carry exchanges still.
+pub fn usable(m: *Multiplexed, io: Io) bool {
+    return m.vtable.usable(m, io);
+}
+
+/// Whether the exchange just given the connection, one of its users already,
+/// can go on it, after a look at what came while no task read it: what the
+/// server said is taken, that it goes away among it, and the connection's end
+/// is found. It leaves the look to a task that is reading, and waits for
+/// nothing more, but where a silent server is asked after: one silent for that
+/// long answers first, no longer than `deadline`.
+pub fn alive(m: *Multiplexed, io: Io, deadline: ?Io.Timestamp) Io.Cancelable!bool {
+    return m.vtable.alive(m, io, deadline);
+}
+
+/// Open a stream with the request's head `fields`. One that
+/// cannot open leaves nothing on the connection, and the other streams as
+/// they were unless the connection failed, as it does when `opens.deadline`
+/// comes in the middle of the write; `HeadTooLarge` is a head past
+/// what one block may take.
+pub fn open(m: *Multiplexed, io: Io, fields: []const wire.hpack.Field, opens: Stream.Opens) (Stream.Error || error{HeadTooLarge})!*Stream {
+    return m.vtable.open(m, io, fields, opens);
+}
+
+/// Whether the server's settings take an extended `CONNECT` (RFC 8441 §3),
+/// once they came, waiting for them no longer than `deadline` or the activity
+/// timeout.
+pub fn takesConnect(m: *Multiplexed, io: Io, deadline: ?Io.Timestamp) Stream.Error!bool {
+    return m.vtable.takesConnect(m, io, deadline);
+}
+
+/// Close the connection, telling the peer when it can still hear, within
+/// `Connection.last_word`, and free what it held. No exchange may be using it.
+/// A cancel waits until all is closed, as in `Connection.close`.
+pub fn close(m: *Multiplexed, io: Io) void {
+    m.vtable.close(m, io);
+}

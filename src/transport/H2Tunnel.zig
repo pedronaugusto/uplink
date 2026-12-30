@@ -21,6 +21,7 @@ const Connection = @import("Connection.zig");
 const Context = @import("Context.zig");
 const Diagnostics = @import("Diagnostics.zig");
 const H2 = @import("H2.zig");
+const Multiplexed = @import("Multiplexed.zig");
 const Outbox = @import("Outbox.zig");
 const ProxyAuth = @import("ProxyAuth.zig");
 const Stream = @import("Stream.zig");
@@ -29,7 +30,7 @@ const Timed = @import("../net/Timed.zig");
 const H2Tunnel = @This();
 
 gpa: Allocator,
-h2: *H2,
+shared: *Multiplexed,
 stream: *Stream,
 carrier: Connection.Carrier = .{ .vtable = &.{
     .read = read,
@@ -90,7 +91,7 @@ fn openOnce(ctx: *Context, io: Io, route: Context.Route, options: Connection.Ope
         h.close(io);
         return error.OutOfMemory;
     };
-    tunnel.* = .{ .gpa = ctx.gpa, .h2 = h, .stream = st };
+    tunnel.* = .{ .gpa = ctx.gpa, .shared = h, .stream = st };
     // From here the target's connection owns the tunnel, and closes it on failing.
     const conn = try Connection.openOver(ctx, io, route, &tunnel.carrier, below.endpoint(), options);
     conn.peer = below.peer;
@@ -99,7 +100,7 @@ fn openOnce(ctx: *Context, io: Io, route: Context.Route, options: Connection.Ope
 
 /// Ask the proxy for the route with `CONNECT`, and wait for its answer: the
 /// stream, once a 2xx opened it.
-fn connect(ctx: *Context, io: Io, h: *H2, route: Context.Route, slot: *Context.Proxies.Slot, options: Connection.OpenOptions, again: *bool) Connection.OpenError!*Stream {
+fn connect(ctx: *Context, io: Io, h: *Multiplexed, route: Context.Route, slot: *Context.Proxies.Slot, options: Connection.OpenOptions, again: *bool) Connection.OpenError!*Stream {
     const proxy = slot.proxy;
     var authority_buf: [Io.net.HostName.max_len + 8]u8 = undefined;
     var aw: Io.Writer = .fixed(&authority_buf);
@@ -235,10 +236,10 @@ fn look(carrier: *Connection.Carrier, io: Io, deadline: ?Io.Timestamp) Io.Cancel
     const t = of(carrier);
     // The look at the proxy's connection takes the stream's frames too. A
     // proxy that is leaving takes the tunnel with it.
-    _ = try t.h2.alive(io, deadline);
+    _ = try t.shared.alive(io, deadline);
     // What came before the proxy's connection ended is there to read still.
     if (t.stream.waits(io)) return .waiting;
-    if (!t.h2.usable(io)) return .ended;
+    if (!t.shared.usable(io)) return .ended;
     return if (try t.stream.arrived(io)) .waiting else .idle;
 }
 
@@ -248,7 +249,7 @@ fn close(carrier: *Connection.Carrier, io: Io) void {
     // The reset is a courtesy: the proxy's connection closes next.
     t.stream.write_patience = .{ .until = span.after(Io.Clock.awake.now(io), Connection.last_word) };
     t.stream.finish(io);
-    t.h2.close(io);
+    t.shared.close(io);
     gpa.destroy(t);
 }
 

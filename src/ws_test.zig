@@ -827,7 +827,7 @@ test "the client opens a WebSocket over HTTP/2 when the server takes an extended
             defer second.deinit(io);
             try testing.expect(first.stream.carrier == .stream);
             try testing.expect(second.stream.carrier == .stream);
-            try expect.equal(first.stream.carrier.stream.h2, second.stream.carrier.stream.h2);
+            try expect.equal(first.stream.carrier.stream.shared, second.stream.carrier.stream.shared);
             try testing.expectEqualStrings("echo", first.protocol.?);
             const big = try gpa.alloc(u8, 300_000);
             defer gpa.free(big);

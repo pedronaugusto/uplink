@@ -20,7 +20,7 @@ const BufferPool = @import("../transport/BufferPool.zig");
 const Connection = @import("../transport/Connection.zig");
 const Outbox = @import("../transport/Outbox.zig");
 const Resolver = @import("../net/Resolver.zig");
-const H2 = @import("../transport/H2.zig");
+const Multiplexed = @import("../transport/Multiplexed.zig");
 const Stream = @import("../transport/Stream.zig");
 const Response = @import("Response.zig");
 const Run = @import("Run.zig");
@@ -32,7 +32,7 @@ const Outgoing = @This();
 /// of its own, or a stream of a shared HTTP/2 one.
 run: Run,
 conn: ?*Connection,
-h2: ?*H2 = null,
+shared: ?*Multiplexed = null,
 stream: ?*Stream = null,
 /// Private: the body writer's buffer, from the pool.
 buffer: BufferPool.Buffer,
@@ -215,7 +215,7 @@ pub fn finish(o: *Outgoing, io: Io) FinishError!Response {
 /// `finish` over HTTP/2: the data ended, or the server answered without the
 /// rest of it, and the response's head read.
 fn finishStream(o: *Outgoing, io: Io) FinishError!Response {
-    const h = o.h2.?;
+    const h = o.shared.?;
     const st = o.stream.?;
     const dw = &o.body.data;
     dw.io = io;
@@ -230,7 +230,7 @@ fn finishStream(o: *Outgoing, io: Io) FinishError!Response {
     const first = o.run.receiveH2(io, h, st) catch |err| return Run.noRefusal(err);
     // The response holds the stream now, and the run the response.
     o.stream = null;
-    o.h2 = null;
+    o.shared = null;
     return o.run.complete(io, first);
 }
 
@@ -245,7 +245,7 @@ pub fn deinit(o: *Outgoing, io: Io) void {
     const c = o.run.shared;
     if (o.conn) |conn| receiving.release(io, &c.context, &c.pool, conn, false);
     if (o.stream) |st| {
-        const h = o.h2.?;
+        const h = o.shared.?;
         st.finish(io);
         receiving.releaseShared(io, &c.context, &c.pool, h);
     }

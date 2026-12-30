@@ -135,14 +135,14 @@ pub fn begin(c: *Client, io: Io, request: Request) SendError!Outgoing {
                 .body = if (length) |n| .{ .length = .init(out, n, buffer) } else .{ .chunked = .init(out, buffer) },
             };
         },
-        .h2 => |h| {
+        .shared => |h| {
             const st = run.openStream(io, h, length, length == 0, expect) catch |err| return Run.noRefusal(err);
             errdefer st.finish(io);
             if (expect) if (run.awaitContinueH2(io, h, st) catch |err| return Run.noRefusal(err)) |refused| return refusedEarly(run, refused, buffer);
             var out: Outgoing = .{
                 .run = run,
                 .conn = null,
-                .h2 = h,
+                .shared = h,
                 .stream = st,
                 .buffer = buffer,
                 .body = .{ .data = .{ .stream = st, .io = io, .deadline = run.deadline, .remaining = length } },

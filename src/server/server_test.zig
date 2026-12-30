@@ -4055,7 +4055,7 @@ test "an HTTP/2 connection no one asks for again is closed once it is past its t
             var held = client.shared.pool.state.acquireUncancelable(io);
             defer held.deinit(io);
             try expect.equal(@as(usize, 1), held.value().multiplexed.items.len);
-            try expect.equal(often.port, held.value().multiplexed.items[0].h.conn.route.port);
+            try expect.equal(often.port, held.value().multiplexed.items[0].h.route.port);
         }
     }.inSim, .{});
 }
@@ -4086,7 +4086,7 @@ test "a client keeps no more unused HTTP/2 connections than its pool may, the lo
                 defer held.deinit(io);
                 const kept = held.value().multiplexed.items;
                 try expect.equal(@as(usize, most), kept.len);
-                for (kept) |m| try testing.expect(m.h.conn.route.port != servers[1].port);
+                for (kept) |m| try testing.expect(m.h.route.port != servers[1].port);
             }
         }
     }.inSim, .{});

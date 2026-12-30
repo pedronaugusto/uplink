@@ -19,7 +19,7 @@ const Diagnostics = @import("../transport/Diagnostics.zig");
 const Head = @import("../transport/Head.zig");
 const Decoder = @import("../coding/Decoder.zig");
 const Pool = @import("../pool/Pool.zig");
-const H2 = @import("../transport/H2.zig");
+const Multiplexed = @import("../transport/Multiplexed.zig");
 
 /// Errors from reading a response.
 pub const ReceiveError = error{
@@ -92,9 +92,9 @@ pub fn release(io: Io, ctx: *Context, pool: *Pool, conn: *Connection, reusable: 
     for ([_]?Pool.Kind{ kept.evicted, kept.expired }) |out| if (out) |k| pool.close(io, k);
 }
 
-/// Give back an exchange's share of an HTTP/2 connection, its stream
+/// Give back an exchange's share of a shared connection, its stream
 /// finished.
-pub fn releaseShared(io: Io, ctx: *Context, pool: *Pool, h: *H2) void {
+pub fn releaseShared(io: Io, ctx: *Context, pool: *Pool, h: *Multiplexed) void {
     _ = ctx.counters.in_use.fetchSubWrapping(.fromRaw(1), .monotonic);
     pool.unshare(io, h);
 }

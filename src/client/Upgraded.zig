@@ -15,7 +15,7 @@ const Io = std.Io;
 const BufferPool = @import("../transport/BufferPool.zig");
 const Connection = @import("../transport/Connection.zig");
 const Context = @import("../transport/Context.zig");
-const H2 = @import("../transport/H2.zig");
+const Multiplexed = @import("../transport/Multiplexed.zig");
 const Stream = @import("../transport/Stream.zig");
 const Outbox = @import("../transport/Outbox.zig");
 const Pool = @import("../pool/Pool.zig");
@@ -46,7 +46,7 @@ pub const Carrier = union(enum) {
     /// A connection of its own.
     conn: *Connection,
     /// One stream of a shared HTTP/2 connection.
-    stream: struct { h2: *H2, stream: *Stream },
+    stream: struct { shared: *Multiplexed, stream: *Stream },
 };
 
 /// What the peer sends, starting with any bytes that came with the
@@ -175,7 +175,7 @@ pub fn close(u: *Upgraded, io: Io) void {
         .conn => |conn| u.pool.close(io, .{ .h1 = conn }),
         .stream => |s| {
             if (u.write_failure == null) s.stream.endAndFinish(io) else s.stream.finish(io);
-            u.pool.unshare(io, s.h2);
+            u.pool.unshare(io, s.shared);
             for ([_]BufferPool.Buffer{ u.tunnel_buffer, u.tunnel_in }) |b| if (b.len != 0) u.ctx.buffers.release(io, b);
         },
     }

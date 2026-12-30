@@ -23,6 +23,8 @@ pub const Body = @import("transport/Body.zig");
 pub const Head = @import("transport/Head.zig");
 /// A request's stream on a connection that carries several at once.
 pub const Stream = @import("transport/Stream.zig");
+/// A connection that carries several requests at once.
+pub const Multiplexed = @import("transport/Multiplexed.zig");
 /// One HTTP/2 connection, its requests multiplexed over it.
 pub const H2 = @import("transport/H2.zig");
 /// The frames an HTTP/2 connection has for its socket, both ends'.
@@ -41,6 +43,7 @@ test {
     _ = Body;
     _ = Head;
     _ = Stream;
+    _ = Multiplexed;
     _ = H2;
     _ = @import("transport/H2Tunnel.zig");
     _ = Outbox;

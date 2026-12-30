@@ -25,7 +25,6 @@
 
 const std = @import("std");
 const place = @import("../place.zig");
-const sync = @import("../sync.zig");
 const aegis = @import("aegis");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -35,30 +34,42 @@ const hpack = wire.hpack;
 const Connection = @import("Connection.zig");
 const Context = @import("Context.zig");
 const Base = @import("Stream.zig");
+const Multiplexed = @import("Multiplexed.zig");
 const span = @import("../span.zig");
-const TlsInfo = @import("../tls.zig").Info;
 const Outbox = @import("Outbox.zig");
 const Ring = @import("Ring.zig");
 const Timed = @import("../net/Timed.zig");
 
 const H2 = @This();
 
+/// What the pool and an exchange know of the connection.
+base: Multiplexed,
 conn: *Connection,
 ctx: *Context,
-/// What TLS agreed on the connection, for its responses; null without it.
-tls: ?TlsInfo,
 /// Private: the protocol state and the streams, behind the write lock.
 shared: aegis.BlockingGuarded(Shared),
 /// Private: when the server was last asked whether it is there
 /// (`Context.http2.ping`). The reading token's.
 asked_at: ?Io.Timestamp = null,
-/// The exchanges using the connection now.
-users: sync.Gauge = .init(.fromRaw(0)),
 /// Private: what `create` allocated besides this value.
 memory: []align(64) u8,
 /// Private: the bytes the task holding the send role is writing, outside
 /// the lock.
 sending: std.ArrayList(u8) = .empty,
+
+const connection_calls: Multiplexed.VTable = .{
+    .canOpen = canOpen,
+    .usable = usable,
+    .alive = alive,
+    .open = open,
+    .takesConnect = takesConnect,
+    .close = close,
+};
+
+/// The connection `m` is, one of HTTP/2.
+pub fn of(m: *Multiplexed) *H2 {
+    return @alignCast(@fieldParentPtr("base", m)); // safe: these calls are installed only on an H2's base
+}
 
 const Shared = struct {
     proto: h2.Connection,
@@ -176,11 +187,11 @@ fn partSize(comptime T: type, n: usize) usize {
 /// Speak HTTP/2 on `conn`, whose TLS agreed `h2` by ALPN or which goes by
 /// prior knowledge: the preface and settings go out now, within the time of the
 /// exchange that opened it.
-pub fn create(ctx: *Context, io: Io, conn: *Connection) Connection.IoError!*H2 {
+pub fn create(ctx: *Context, io: Io, conn: *Connection) Connection.IoError!*Multiplexed {
     const h = try allocate(ctx, conn);
     errdefer h.abandon();
     try h.begin(io);
-    return h;
+    return &h.base;
 }
 
 /// What `upgraded` gives: the connection, and the stream the upgraded
@@ -255,9 +266,16 @@ fn allocate(ctx: *Context, conn: *Connection) Allocator.Error!*H2 {
     const h = try ctx.gpa.create(H2);
     errdefer ctx.gpa.destroy(h);
     h.* = .{
+        .base = .{
+            .vtable = &connection_calls,
+            .version = .h2,
+            .route = &conn.route,
+            .opened = conn.opened,
+            .peer = conn.peer,
+            .tls = conn.tlsInfo(),
+        },
         .conn = conn,
         .ctx = ctx,
-        .tls = conn.tlsInfo(),
         .memory = memory,
         .shared = .init(.{
             .proto = .init(.client, settings(ctx), .{
@@ -309,10 +327,8 @@ fn freeStreams(h: *H2, shared: *Shared) void {
     shared.streams.deinit(h.ctx.gpa);
 }
 
-/// Close the connection, telling the peer when it can still hear, within
-/// `Connection.last_word`, and free what it held. No exchange may be using it.
-/// A cancel waits until all is closed, as in `Connection.close`.
-pub fn close(h: *H2, io: Io) void {
+fn close(m: *Multiplexed, io: Io) void {
+    const h = of(m);
     const protection = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(protection);
     const shared = h.shared.teardown();
@@ -336,13 +352,11 @@ pub fn close(h: *H2, io: Io) void {
     h.ctx.gpa.destroy(h);
 }
 
-/// Whether a new exchange can go on the connection now: every one using it
-/// has a stream or is about to open one, so its users are what is counted
-/// against the streams the server allows.
-pub fn canOpen(h: *H2, io: Io) bool {
+fn canOpen(m: *Multiplexed, io: Io) bool {
+    const h = of(m);
     var held = h.shared.acquireUncancelable(io);
     defer held.deinit(io);
-    return h.holds(held.value(), @as(usize, h.users.load(.acquire).raw()) + 1);
+    return h.holds(held.value(), @as(usize, h.base.users.load(.acquire).raw()) + 1);
 }
 
 /// Whether the connection can carry `exchanges` at once, as the server
@@ -353,15 +367,11 @@ fn holds(h: *const H2, shared: *const Shared, exchanges: usize) bool {
     return exchanges <= @min(shared.proto.remote.max_concurrent_streams orelse most, most);
 }
 
-/// Whether the exchange just given the connection, one of its users already,
-/// can go on it, after a look at what came while no task read it: the whole
-/// frames waiting are taken, a GOAWAY among them, and the connection's end
-/// is found. It leaves the look to a task that is reading, and waits for
-/// nothing more, but where a silent server is asked after: one silent for that
-/// long answers first, no longer than `deadline`. Over TLS the session takes in
-/// the records that came, its own among them, so a close behind one is found
-/// too.
-pub fn alive(h: *H2, io: Io, deadline: ?Io.Timestamp) Io.Cancelable!bool {
+/// The whole frames waiting are taken, a GOAWAY among them. Over TLS the
+/// session takes in the records that came, its own among them, so a close
+/// behind one is found too.
+fn alive(m: *Multiplexed, io: Io, deadline: ?Io.Timestamp) Io.Cancelable!bool {
+    const h = of(m);
     var held = try h.shared.acquire(io);
     defer letGo(io, &held);
     if (!held.value().reading) {
@@ -399,7 +409,7 @@ pub fn alive(h: *H2, io: Io, deadline: ?Io.Timestamp) Io.Cancelable!bool {
         // The exchange finds its own time over; any other end is `failure`'s.
         else => break,
     };
-    return h.holds(held.value(), h.users.load(.acquire).raw());
+    return h.holds(held.value(), h.base.users.load(.acquire).raw());
 }
 
 /// Whether the server has said nothing since it was asked if it is there.
@@ -471,8 +481,8 @@ fn waitingFrame(h: *H2, io: Io) Io.Cancelable!union(enum) { none, frame: struct 
     return .{ .frame = .{ head, bytes[h2.head_len..whole] } };
 }
 
-/// Whether the connection can carry exchanges still.
-pub fn usable(h: *H2, io: Io) bool {
+fn usable(m: *Multiplexed, io: Io) bool {
+    const h = of(m);
     var held = h.shared.acquireUncancelable(io);
     defer held.deinit(io);
     const shared = held.value();
@@ -498,7 +508,7 @@ const Stream = struct {
     /// writer of its request's body.
     waiters: u8 = 0,
 
-    const calls: Base.VTable = .{
+    const stream_calls: Base.VTable = .{
         .write = write,
         .sendTrailers = sendTrailers,
         .awaitHead = awaitHead,
@@ -513,7 +523,7 @@ const Stream = struct {
     };
 
     fn init(h: *H2, id: u31, opens: Base.Opens) Stream {
-        return .{ .base = .init(&calls, &.{ .stream = streamRead }, opens), .h2 = h, .id = id };
+        return .{ .base = .init(&stream_calls, &.{ .stream = streamRead }, opens), .h2 = h, .id = id };
     }
 
     fn of(base: *Base) *Stream {
@@ -776,10 +786,9 @@ fn failed(h: *H2, st: *const Stream, shared: *const Shared) Error!void {
     };
 }
 
-/// The server's settings, once its first SETTINGS frame came, reading
-/// frames for every stream meanwhile, no longer than `deadline` or the
-/// activity timeout.
-pub fn awaitSettings(h: *H2, io: Io, deadline: ?Io.Timestamp) Error!h2.Settings {
+/// Reading frames for every stream until the server's first SETTINGS came.
+fn takesConnect(m: *Multiplexed, io: Io, deadline: ?Io.Timestamp) Error!bool {
+    const h = of(m);
     var held = h.shared.acquire(io) catch return error.Canceled;
     defer letGo(io, &held);
     const until = h.waitUntil(io, deadline);
@@ -793,15 +802,11 @@ pub fn awaitSettings(h: *H2, io: Io, deadline: ?Io.Timestamp) Error!h2.Settings 
         };
         try h.pump(io, &held, .frame, null, until);
     }
-    return held.value().proto.remote;
+    return held.value().proto.remote.enable_connect_protocol;
 }
 
-/// Open a stream with the request's head `fields`. One that
-/// cannot open leaves nothing on the connection, and the other streams as
-/// they were unless the connection failed, as it does when `opens.deadline`
-/// comes in the middle of the write; `HeadTooLarge` is a head past
-/// what one block may take.
-pub fn open(h: *H2, io: Io, fields: []const hpack.Field, opens: Base.Opens) (Error || error{HeadTooLarge})!*Base {
+fn open(m: *Multiplexed, io: Io, fields: []const hpack.Field, opens: Base.Opens) (Error || error{HeadTooLarge})!*Base {
+    const h = of(m);
     var held = h.shared.acquire(io) catch return error.Canceled;
     defer letGo(io, &held);
     const shared = held.value();

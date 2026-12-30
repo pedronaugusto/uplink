@@ -28,6 +28,7 @@ const hpack = wire.hpack;
 const h2_message = wire.h2.message;
 const Connection = @import("../transport/Connection.zig");
 const H2 = @import("../transport/H2.zig");
+const Multiplexed = @import("../transport/Multiplexed.zig");
 const Stream = @import("../transport/Stream.zig");
 const H2Tunnel = @import("../transport/H2Tunnel.zig");
 const ProxyAuth = @import("../transport/ProxyAuth.zig");
@@ -369,11 +370,11 @@ pub const Lease = struct { kind: Pool.Kind, reused: bool };
 /// no other. Asked before anything of it is sent.
 pub fn mayGoOn(run: *Run, io: Io, lease: Lease) H2Error!void {
     if (run.request.protocol == null) return;
-    const settings = switch (lease.kind) {
+    const takes = switch (lease.kind) {
         .h1 => return error.ExtendedConnectUnsupported,
-        .h2 => |h| h.awaitSettings(io, run.deadline) catch |err| return run.h2Failure(io, err),
+        .shared => |h| h.takesConnect(io, run.deadline) catch |err| return run.h2Failure(io, err),
     };
-    if (!settings.enable_connect_protocol) return error.ExtendedConnectUnsupported;
+    if (!takes) return error.ExtendedConnectUnsupported;
 }
 
 /// Give back a lease whose exchange failed: an HTTP/1.1 connection is
@@ -383,7 +384,7 @@ pub fn releaseFailed(run: *Run, io: Io, lease: Lease) void {
     const c = run.shared;
     switch (lease.kind) {
         .h1 => |conn| receiving.release(io, &c.context, &c.pool, conn, !run.sent),
-        .h2 => |h| receiving.releaseShared(io, &c.context, &c.pool, h),
+        .shared => |h| receiving.releaseShared(io, &c.context, &c.pool, h),
     }
 }
 
@@ -417,7 +418,7 @@ pub fn acquire(run: *Run, io: Io, r: Context.Route) Error!Lease {
                 }
                 _ = c.context.counters.in_use.fetchAddWrapping(.fromRaw(1), .monotonic);
                 if (c.context.observer) |o| o.emit(.{ .reused = .{ .host = r.host(), .port = r.port } });
-                return .{ .kind = .{ .h2 = h }, .reused = true };
+                return .{ .kind = .{ .shared = h }, .reused = true };
             },
             .idle => |k| {
                 // Only HTTP/1.1 connections are kept idle.
@@ -478,7 +479,7 @@ fn multiplex(run: *Run, io: Io, conn: *Connection) Error!Lease {
     errdefer {
         _ = c.context.counters.in_use.fetchSubWrapping(.fromRaw(1), .monotonic);
         h.users.store(.fromRaw(0), .monotonic);
-        c.pool.close(io, .{ .h2 = h });
+        c.pool.close(io, .{ .shared = h });
     }
     while (try c.pool.offer(io, h)) |other| {
         const alive = other.alive(io, run.deadline) catch |err| {
@@ -487,13 +488,13 @@ fn multiplex(run: *Run, io: Io, conn: *Connection) Error!Lease {
         };
         if (alive) {
             h.users.store(.fromRaw(0), .monotonic);
-            c.pool.close(io, .{ .h2 = h });
-            return .{ .kind = .{ .h2 = other }, .reused = true };
+            c.pool.close(io, .{ .shared = h });
+            return .{ .kind = .{ .shared = other }, .reused = true };
         }
         // Closed with its last exchange, this one or another.
         c.pool.unshare(io, other);
     }
-    return .{ .kind = .{ .h2 = h }, .reused = false };
+    return .{ .kind = .{ .shared = h }, .reused = false };
 }
 
 /// One attempt: a connection, the request on it, the response's head. A
@@ -517,7 +518,7 @@ fn attempt(run: *Run, io: Io) Error!Response {
             run.mayGoOn(io, lease) catch |err| break :result err;
             break :result switch (lease.kind) {
                 .h1 => run.exchange(io, &lease, r),
-                .h2 => |h| run.exchangeH2(io, h),
+                .shared => |h| run.exchangeH2(io, h),
             };
         };
         const response = result catch |failure| {
@@ -647,15 +648,16 @@ pub fn switchToH2(run: *Run, io: Io, switched: *Response, lease: *Lease) H2Error
     const up = try H2.upgraded(&c.context, io, conn, run.method.eql(.head));
     // Nobody else reads the connection before it is shared.
     up.stream.hears = run.request.interim != null;
-    up.h2.users.store(.fromRaw(1), .monotonic);
-    c.pool.share(io, up.h2) catch {
+    const m = &up.h2.base;
+    m.users.store(.fromRaw(1), .monotonic);
+    c.pool.share(io, m) catch {
         up.h2.abandon();
         return error.OutOfMemory;
     };
-    lease.kind = .{ .h2 = up.h2 };
+    lease.kind = .{ .shared = m };
     // Until the response holds it, the stream is the run's to finish.
     errdefer up.stream.finish(io);
-    return run.receiveH2(io, up.h2, up.stream);
+    return run.receiveH2(io, m, up.stream);
 }
 
 /// Errors from an exchange over HTTP/2: `Refused` when the server took
@@ -664,7 +666,7 @@ pub const H2Error = Error || error{Refused};
 
 /// The exchange as a stream of `h`: the head as fields, the body as data,
 /// the response's head read.
-fn exchangeH2(run: *Run, io: Io, h: *H2) H2Error!Response {
+fn exchangeH2(run: *Run, io: Io, h: *Multiplexed) H2Error!Response {
     const length: ?u64 = switch (run.body) {
         .none => if (run.method.eql(.post) or run.method.eql(.put) or run.method.eql(.patch)) 0 else null,
         .bytes => |b| b.len,
@@ -706,13 +708,13 @@ fn exchangeH2(run: *Run, io: Io, h: *H2) H2Error!Response {
 /// Open the request's stream on `h`: its head as HTTP/2 fields, the
 /// pseudo-fields first, then the fields HTTP/1.1 would write, less those
 /// of a connection's own; `end_stream` when no body follows.
-pub fn openStream(run: *Run, io: Io, h: *H2, length: ?u64, end_stream: bool, expect: bool) H2Error!*Stream {
+pub fn openStream(run: *Run, io: Io, h: *Multiplexed, length: ?u64, end_stream: bool, expect: bool) H2Error!*Stream {
     const c = run.shared;
     const buffer = try c.context.buffers.acquire(io, .large);
     defer c.context.buffers.release(io, buffer);
     var w: Io.Writer = .fixed(buffer);
     var list: [max_fields]hpack.Field = undefined;
-    const r = h.conn.route;
+    const r = h.route.*;
     run.url.writeAuthority(&w, false) catch return error.InvalidHeader;
     const authority_end = w.end;
     run.url.writeTarget(&w) catch return error.InvalidHeader;
@@ -817,7 +819,7 @@ pub fn endH2(run: *Run, io: Io, st: *Stream) H2Error!void {
 /// After a head that asked `Expect: 100-continue` on `st`: null to send
 /// the body — an interim head came, or nothing in time; else the server's
 /// final answer, and the body is never sent.
-pub fn awaitContinueH2(run: *Run, io: Io, h: *H2, st: *Stream) H2Error!?Response {
+pub fn awaitContinueH2(run: *Run, io: Io, h: *Multiplexed, st: *Stream) H2Error!?Response {
     const until = span.after(Io.Clock.awake.now(io), run.shared.options.expect_continue_timeout);
     st.awaitInterim(io, until) catch |err| return run.h2Failure(io, err);
     if (st.status == null) return null;
@@ -825,7 +827,7 @@ pub fn awaitContinueH2(run: *Run, io: Io, h: *H2, st: *Stream) H2Error!?Response
 }
 
 /// Read the response's head on `st`, which the response then holds.
-pub fn receiveH2(run: *Run, io: Io, h: *H2, st: *Stream) H2Error!Response {
+pub fn receiveH2(run: *Run, io: Io, h: *Multiplexed, st: *Stream) H2Error!Response {
     const c = run.shared;
     if (c.context.observer) |o| {
         o.emit(.{ .sent = .{ .method = run.method.name, .url = run.url_text } });
@@ -855,7 +857,7 @@ fn hear(run: *const Run, io: Io, status: std.http.Status, headers: *const fields
 
 /// The response whose head came on `st`, which it then holds; its body is
 /// the stream's data, its reads kept to the run's deadline.
-fn fromStream(run: *const Run, io: Io, h: *H2, st: *Stream) error{OutOfMemory}!Response {
+fn fromStream(run: *const Run, io: Io, h: *Multiplexed, st: *Stream) error{OutOfMemory}!Response {
     const ctx = &run.shared.context;
     const buffer = try ctx.buffers.acquire(io, .small);
     errdefer ctx.buffers.release(io, buffer);
@@ -868,15 +870,15 @@ fn fromStream(run: *const Run, io: Io, h: *H2, st: *Stream) error{OutOfMemory}!R
     st.read_deadline = run.deadline;
     var response: Response = .{
         .status = status,
-        .version = .h2,
+        .version = h.version,
         .reason = "",
         .headers = .init(st.fields),
         .ctx = ctx,
         .pool = &run.shared.pool,
         .conn = null,
-        .peer = h.conn.peer,
+        .peer = h.peer,
         .tls = h.tls,
-        .h2 = h,
+        .shared = h,
         .stream = st,
         .head_buffer = buffer,
         .body_buffer = buffer,

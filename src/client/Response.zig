@@ -21,7 +21,7 @@ const fields = wire.fields;
 const Version = wire.Version;
 const BufferPool = @import("../transport/BufferPool.zig");
 const Connection = @import("../transport/Connection.zig");
-const H2 = @import("../transport/H2.zig");
+const Multiplexed = @import("../transport/Multiplexed.zig");
 const Stream = @import("../transport/Stream.zig");
 const Context = @import("../transport/Context.zig");
 const Observer = @import("../transport/Observer.zig");
@@ -58,7 +58,7 @@ tls: ?TlsInfo = null,
 ctx: *Context,
 pool: *Pool,
 conn: ?*Connection,
-h2: ?*H2 = null,
+shared: ?*Multiplexed = null,
 stream: ?*Stream = null,
 /// Private: the head, its fields and the body reader's buffer.
 head_buffer: BufferPool.Buffer,
@@ -332,7 +332,7 @@ pub fn upgrade(r: *Response, io: Io) UpgradeError!Upgraded {
         st.write_patience = .{};
         st.interface.buffer = in;
         r.stream = null;
-        var u: Upgraded = .{ .ctx = r.ctx, .pool = r.pool, .carrier = .{ .stream = .{ .h2 = r.h2.?, .stream = st } }, .tunnel_buffer = out, .tunnel_in = in };
+        var u: Upgraded = .{ .ctx = r.ctx, .pool = r.pool, .carrier = .{ .stream = .{ .shared = r.shared.?, .stream = st } }, .tunnel_buffer = out, .tunnel_in = in };
         u.tunnel.buffer = out;
         return u;
     }
@@ -437,7 +437,7 @@ pub fn deinit(r: *Response, io: Io) void {
         receiving.release(io, r.ctx, r.pool, c, reusable);
     }
     if (r.stream) |st| {
-        const h = r.h2.?;
+        const h = r.shared.?;
         st.finish(io);
         receiving.releaseShared(io, r.ctx, r.pool, h);
     }

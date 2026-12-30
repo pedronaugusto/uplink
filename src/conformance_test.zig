@@ -23,6 +23,7 @@ const Request = @import("server/Request.zig");
 const Response = @import("server/Response.zig");
 const Files = @import("server.zig").Files;
 const Context = @import("transport/Context.zig");
+const H2 = @import("transport/H2.zig");
 const Proxy = @import("transport/Proxy.zig");
 const sync = @import("sync.zig");
 const ws = @import("ws.zig");
@@ -77,7 +78,7 @@ const Running = struct {
             defer held.deinit(io);
             const kept = held.value();
             if (kept.len != 0) break :conn kept.idle[0].kind.h1;
-            if (kept.multiplexed.items.len != 0) break :conn kept.multiplexed.items[0].h.conn;
+            if (kept.multiplexed.items.len != 0) break :conn H2.of(kept.multiplexed.items[0].h).conn;
             return error.NoConnectionKept;
         };
         const stream = conn.endpoint().socketStream().?;
