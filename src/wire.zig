@@ -55,7 +55,7 @@ pub const hpack = @import("wire/hpack.zig");
 /// QPACK, HTTP/3's field compression.
 pub const qpack = @import("wire/qpack.zig");
 /// HTTP/3's frames, settings, error codes and streams, without QUIC under
-/// them: there is no HTTP/3 client or server here yet.
+/// them: the client and the server that have it are the module `uplink.h3`.
 pub const h3 = @import("wire/h3.zig");
 /// Capsules, and with them the HTTP datagrams of a stream (RFC 9297).
 pub const capsule = @import("wire/capsule.zig");
