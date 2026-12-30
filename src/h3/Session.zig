@@ -542,7 +542,7 @@ pub const Fields = struct {
         answer.prioritize(io, @fromBackingInt(priority.urgency), priority.incremental) catch |err| switch (err) {
             // Its task hears of it where it waits.
             error.ConnectionClosed => {},
-            error.WrongDirection => aegis.assert.never("a request's stream goes both ways"),
+            error.WrongDirection, error.EarlyRejected => aegis.assert.never("a request's stream goes both ways, and a server refuses none it reads"),
         };
     }
 
@@ -608,7 +608,7 @@ pub fn encode(s: *Session, io: Io, stream: u62, fields: []const hpack.Field, out
     const encoder = shared.own.get(.encoder) orelse aegis.assert.never("a session begins before its requests");
     const credit = encoder.credit(io) catch |err| switch (err) {
         error.ConnectionClosed => |e| return e,
-        error.WrongDirection => aegis.assert.never("this end sends on it"),
+        error.WrongDirection, error.EarlyRejected => aegis.assert.never("this end sends on it, and opens it once the peer is proven"),
     };
     const frame = shared.protocol.head(stream, credit, fields, out) catch |err| switch (err) {
         error.HeadTooLarge => |e| return e,
