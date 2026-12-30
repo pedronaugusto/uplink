@@ -1,5 +1,5 @@
 //! Test-only: a server made by hand on jumpgate's own calls, as `H3Raw.zig` is a
-//! client: it answers one connection with the bytes a test gives it.
+//! client: it answers one connection at a time with the bytes a test gives it.
 
 const std = @import("std");
 const Io = std.Io;
@@ -70,6 +70,20 @@ pub fn leave(raw: *RawServer, io: Io) void {
 pub fn deinit(raw: *RawServer, io: Io) void {
     raw.leave(io);
     raw.endpoint.deinit(io);
+}
+
+/// Take one client after another, each with `open`'s `control` and no answer, until
+/// it goes: how many, in `accepted`.
+pub fn holdEach(world: *World, io: Io, control: []const u8, accepted: *u32) anyerror!void {
+    var raw: RawServer = undefined;
+    try raw.listen(world, io);
+    defer raw.endpoint.deinit(io);
+    while (true) {
+        try raw.take(world, io, try raw.endpoint.accept(io), control);
+        defer raw.leave(io);
+        accepted.* += 1;
+        try raw.connection.closed(io);
+    }
 }
 
 /// Read the next request to its end, and answer it with `parts` and no more.

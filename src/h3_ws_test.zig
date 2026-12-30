@@ -5,14 +5,12 @@
 const std = @import("std");
 const Io = std.Io;
 const testing = std.testing;
-const jumpgate = @import("jumpgate");
 const shakedown = @import("shakedown");
 const expect = shakedown.expect;
 const core = @import("uplink.core");
 const wire = @import("uplink.wire");
 const h3 = @import("h3.zig");
-const shake = @import("h3/shake.zig");
-const tuning = @import("h3/tuning.zig");
+const RawServer = @import("testing/H3RawServer.zig");
 const World = @import("testing/H3World.zig");
 const ws = core.ws;
 const Client = core.client.Client;
@@ -287,56 +285,19 @@ test "a WebSocket's pings are answered while nothing else is said, and find out 
     }
 }
 
-/// A server that speaks HTTP/3 and whose settings say nothing, so it takes no
-/// extended `CONNECT`.
-const Plain = struct {
-    /// The control stream's type, and a SETTINGS frame with nothing in it.
-    control: []const u8 = "\x00\x04\x00",
-    /// The connections it took.
-    accepted: u32 = 0,
-
-    fn serve(plain: *Plain, world: *World, io: Io) anyerror!void {
-        const context = &world.server.context;
-        const socket = try world.address.bind(io, .{ .mode = .dgram });
-        const endpoint = jumpgate.Endpoint.adopt(testing.allocator, io, socket, .{}, .{ .is_serving = true }) catch |err| {
-            socket.close(io);
-            return err;
-        };
-        defer endpoint.deinit(io);
-        while (true) try plain.hold(context, io, try endpoint.accept(io));
-    }
-
-    fn hold(plain: *Plain, context: *core.serving.Context, io: Io, incoming: jumpgate.endpoint.Incoming) anyerror!void {
-        var shaking: shake.Server = undefined;
-        defer shaking.deinit();
-        const offered = try shaking.options(context, io, &context.options.tls.?);
-        const connection = try incoming.accept(io, .{
-            .tls = offered,
-            .tuning = tuning.server(&context.options.http2_settings, false),
-            .handshake = .{ .timeout = .literal("10s"), .answerer = shaking.answerer.calls() },
-        });
-        defer connection.deinit(io);
-        plain.accepted += 1;
-        const control = try connection.open(io, .{ .direction = .unidirectional });
-        defer control.deinit(io);
-        try expect.equal(plain.control.len, try control.tryWrite(io, plain.control));
-        try connection.closed(io);
-    }
-};
-
 test "an extended CONNECT to a server whose settings take none is refused with nothing sent" {
     var echo: Echo = .{};
     try World.play(.{ .handler = &echo.handler, .serves = false }, struct {
         fn ask(world: *World, io: Io, client: *Client) anyerror!void {
             const server_io = world.server_node.io();
-            var plain: Plain = .{};
-            var serving = try server_io.concurrent(Plain.serve, .{ &plain, world, server_io });
+            var accepted: u32 = 0;
+            var serving = try server_io.concurrent(RawServer.holdEach, .{ world, server_io, RawServer.plain, &accepted });
             // it serves until it is canceled here
             defer serving.cancel(server_io) catch {};
             const request: core.client.Request = .{ .method = .connect, .url = World.url ++ "/", .protocol = "websocket" };
             try expect.failure(error.ExtendedConnectUnsupported, client.send(io, request));
             try expect.failure(error.ExtendedConnectUnsupported, client.begin(io, request));
-            try expect.equal(@as(u32, 1), plain.accepted);
+            try expect.equal(@as(u32, 1), accepted);
             try expect.equal(@as(u64, 1), client.stats().connections_opened);
         }
     }.ask);
@@ -349,8 +310,8 @@ test "a WebSocket goes over TCP where the origin's HTTP/3 takes none" {
         try World.play(.{ .handler = &echo.handler, .serves = false, .web = .{}, .http3 = .{ .negotiate = &h3.engine }, .client = options }, struct {
             fn ask(world: *World, io: Io, client: *Client) anyerror!void {
                 const server_io = world.server_node.io();
-                var plain: Plain = .{};
-                var serving = try server_io.concurrent(Plain.serve, .{ &plain, world, server_io });
+                var accepted: u32 = 0;
+                var serving = try server_io.concurrent(RawServer.holdEach, .{ world, server_io, RawServer.plain, &accepted });
                 // it serves until it is canceled here
                 defer serving.cancel(server_io) catch {};
                 // Which says where HTTP/3 is.
@@ -359,7 +320,7 @@ test "a WebSocket goes over TCP where the origin's HTTP/3 takes none" {
                 var opened: ws.Opened = undefined;
                 try ws.connect(&opened, client, testing.allocator, io, url ++ "/", .{});
                 defer opened.deinit(io);
-                try expect.equal(@as(u32, 1), plain.accepted);
+                try expect.equal(@as(u32, 1), accepted);
                 try expect.equal(if (world.setup.client.http2 == .off) wire.Version.http1_1 else wire.Version.h2, versionOf(&opened));
                 try expectEcho(io, &opened, "hello either way");
             }
@@ -372,8 +333,9 @@ test "a WebSocket goes over TCP where the origin's HTTP/3 has not sent its setti
     try World.play(.{ .handler = &echo.handler, .serves = false, .web = .{}, .http3 = .{ .negotiate = &h3.engine } }, struct {
         fn ask(world: *World, io: Io, client: *Client) anyerror!void {
             const server_io = world.server_node.io();
-            var plain: Plain = .{ .control = "\x00" };
-            var serving = try server_io.concurrent(Plain.serve, .{ &plain, world, server_io });
+            var accepted: u32 = 0;
+            // The control stream's type, and nothing behind it.
+            var serving = try server_io.concurrent(RawServer.holdEach, .{ world, server_io, "\x00", &accepted });
             // it serves until it is canceled here
             defer serving.cancel(server_io) catch {};
             // The first says where HTTP/3 is, and the second has it made ready.
@@ -382,7 +344,7 @@ test "a WebSocket goes over TCP where the origin's HTTP/3 has not sent its setti
                 response.deinit(io);
             }
             try io.sleep(second, .awake);
-            try expect.equal(@as(u32, 1), plain.accepted);
+            try expect.equal(@as(u32, 1), accepted);
             for ([_]i64{ 4000, 0 }) |least| {
                 const before = Io.Clock.awake.now(io);
                 var opened: ws.Opened = undefined;
@@ -394,7 +356,7 @@ test "a WebSocket goes over TCP where the origin's HTTP/3 has not sent its setti
                 try expect.equal(wire.Version.h2, versionOf(&opened));
                 try expectEcho(io, &opened, "hello either way");
             }
-            try expect.equal(@as(u32, 1), plain.accepted);
+            try expect.equal(@as(u32, 1), accepted);
         }
     }.ask);
 }

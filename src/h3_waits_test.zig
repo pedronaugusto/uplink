@@ -9,9 +9,8 @@ const shakedown = @import("shakedown");
 const expect = shakedown.expect;
 const core = @import("uplink.core");
 const wire = @import("uplink.wire");
-const shake = @import("h3/shake.zig");
-const tuning = @import("h3/tuning.zig");
 const Raw = @import("testing/H3Raw.zig");
+const RawServer = @import("testing/H3RawServer.zig");
 const World = @import("testing/H3World.zig");
 const Client = core.client.Client;
 const Server = core.server.Server;
@@ -124,56 +123,36 @@ fn decoderSays(raw: *Raw, io: Io) anyerror!u8 {
     return error.NoDecoder;
 }
 
-/// A server that speaks HTTP/3 by hand. It answers one request with a head that
-/// refers to an entry, and a second later brings that or gives the answer up.
-const Slow = struct {
-    const Then = enum { inserts, resets };
+/// What a server does a second after an answer's head that refers to an entry.
+const Then = enum { inserts, resets };
 
-    fn serve(world: *World, io: Io, then: Then) anyerror!void {
-        const context = &world.server.context;
-        const socket = try world.address.bind(io, .{ .mode = .dgram });
-        const endpoint = jumpgate.Endpoint.adopt(testing.allocator, io, socket, .{}, .{ .is_serving = true }) catch |err| {
-            socket.close(io);
-            return err;
-        };
-        defer endpoint.deinit(io);
-        const incoming = try endpoint.accept(io);
-        var shaking: shake.Server = undefined;
-        defer shaking.deinit();
-        const offered = try shaking.options(context, io, &context.options.tls.?);
-        const connection = try incoming.accept(io, .{
-            .tls = offered,
-            .tuning = tuning.server(&context.options.http2_settings, false),
-            .handshake = .{ .timeout = .literal("10s"), .answerer = shaking.answerer.calls() },
-        });
-        defer connection.deinit(io);
-        const control = try connection.open(io, .{ .direction = .unidirectional });
-        defer control.deinit(io);
-        // The control stream's type, and a SETTINGS frame with nothing in it.
-        try control.write(io, "\x00\x04\x00");
-        const stream = try connection.accept(io, .bidirectional);
-        defer stream.deinit(io);
-        // A HEADERS frame of `:status: 200` and the entry.
-        try stream.write(io, "\x01\x04" ++ Raw.late_section[0..2] ++ "\xd9" ++ Raw.late_section[2..]);
-        if (then == .inserts) try stream.finish(io);
-        try io.sleep(second, .awake);
-        if (then == .resets) {
-            try stream.reset(io, @backingInt(wire.h3.ErrorCode.internal_error));
-            return connection.closed(io);
-        }
-        const encoder = try connection.open(io, .{ .direction = .unidirectional });
-        defer encoder.deinit(io);
-        try encoder.write(io, Raw.late_entry);
-        try connection.closed(io);
+/// Take one client, and answer its request with such a head.
+fn answerLate(world: *World, io: Io, then: Then) anyerror!void {
+    var raw: RawServer = undefined;
+    try raw.open(world, io, RawServer.plain);
+    defer raw.deinit(io);
+    const stream = try raw.connection.accept(io, .bidirectional);
+    defer stream.deinit(io);
+    // A HEADERS frame of `:status: 200` and the entry.
+    try stream.write(io, "\x01\x04" ++ Raw.late_section[0..2] ++ "\xd9" ++ Raw.late_section[2..]);
+    if (then == .inserts) try stream.finish(io);
+    try io.sleep(second, .awake);
+    if (then == .resets) {
+        try stream.reset(io, @backingInt(wire.h3.ErrorCode.internal_error));
+        return raw.connection.closed(io);
     }
-};
+    const encoder = try raw.connection.open(io, .{ .direction = .unidirectional });
+    defer encoder.deinit(io);
+    try encoder.write(io, Raw.late_entry);
+    try raw.connection.closed(io);
+}
 
 test "an answer's section that waits for an entry is read once that is here" {
     var late: Late = .{ .in_trailers = false };
     try World.play(.{ .link = steady, .handler = &late.handler, .serves = false }, struct {
         fn ask(world: *World, io: Io, client: *Client) anyerror!void {
             const server_io = world.server_node.io();
-            var serving = try server_io.concurrent(Slow.serve, .{ world, server_io, .inserts });
+            var serving = try server_io.concurrent(answerLate, .{ world, server_io, .inserts });
             // it serves until it is canceled here
             defer serving.cancel(server_io) catch {};
             const before = Io.Clock.awake.now(io);
@@ -191,7 +170,7 @@ test "an answer given up while its section waits for an entry fails its request 
     try World.play(.{ .link = steady, .handler = &late.handler, .serves = false }, struct {
         fn ask(world: *World, io: Io, client: *Client) anyerror!void {
             const server_io = world.server_node.io();
-            var serving = try server_io.concurrent(Slow.serve, .{ world, server_io, .resets });
+            var serving = try server_io.concurrent(answerLate, .{ world, server_io, .resets });
             // it serves until it is canceled here
             defer serving.cancel(server_io) catch {};
             const before = Io.Clock.awake.now(io);
