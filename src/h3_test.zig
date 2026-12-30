@@ -4,6 +4,7 @@
 const std = @import("std");
 const Io = std.Io;
 const testing = std.testing;
+const cloak = @import("cloak");
 const shakedown = @import("shakedown");
 const expect = shakedown.expect;
 const core = @import("uplink.core");
@@ -987,6 +988,71 @@ test "a connection goes where it is told to, and the certificate is asked for th
         }
     }.ask);
 }
+
+/// A server's key for a hidden name, and the configs an HTTPS record publishes.
+const Hidden = struct {
+    pair: cloak.tls.ech.KeyPair,
+    config_room: [128]u8,
+    list_room: [140]u8,
+    list: []u8,
+    key: cloak.tls.ech.Key,
+
+    fn init(hidden: *Hidden, seed: u8) !void {
+        hidden.pair = cloak.tls.ech.keyPair(&@as([32]u8, @splat(seed)));
+        errdefer hidden.pair.deinit();
+        const config = try cloak.tls.ech.writeConfig(&hidden.config_room, .{ .id = seed, .public_key = hidden.pair.public, .public_name = "server.test" });
+        hidden.list = try cloak.tls.ech.writeList(&hidden.list_room, &.{config});
+        hidden.key = try .init(testing.allocator, config, hidden.pair.secret.expose());
+    }
+
+    fn deinit(hidden: *Hidden) void {
+        hidden.key.deinit();
+        hidden.pair.deinit();
+    }
+};
+
+test "a server's name goes hidden with the configs it published, and a server that took back its own is asked once more" {
+    var held: Hidden = undefined;
+    try held.init(1);
+    defer held.deinit();
+    var stale: Hidden = undefined;
+    try stale.init(2);
+    defer stale.deinit();
+    const keys = [_]cloak.tls.ech.Key{held.key};
+    const Case = struct { keys: []const cloak.tls.ech.Key, published: []const u8, is_hidden: bool };
+    for ([_]Case{
+        .{ .keys = &keys, .published = held.list, .is_hidden = true },
+        // Refused, with the configs the server has now.
+        .{ .keys = &keys, .published = stale.list, .is_hidden = true },
+        // Refused with none: it uses none any more.
+        .{ .keys = &.{}, .published = held.list, .is_hidden = false },
+    }) |case| {
+        var asked: Asked = .{ .configs = case.published, .is_hidden = case.is_hidden };
+        try World.play(.{ .link = steady, .handler = &asked.handler, .ech_keys = case.keys, .client = .{ .tls = .{ .resumption = null } } }, Asked.ask);
+    }
+}
+
+/// What the test above asks with, and expects.
+const Asked = struct {
+    handler: Server.Handler = .{ .handleFn = answer },
+    configs: []const u8,
+    is_hidden: bool,
+
+    fn answer(_: *Server.Handler, io: Io, request: *Request, response: *Response) anyerror!void {
+        return hello(io, request, response);
+    }
+
+    fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+        const asked: *Asked = @alignCast(@fieldParentPtr("handler", world.setup.handler));
+        const ctx = &client.shared.context;
+        var kept: core.transport.Engine.Kept = .init(null);
+        defer h3.engine.end(&kept, ctx, io);
+        const route: core.transport.Context.Route = try .init(true, "server.test", 8443, null);
+        const connection = try h3.engine.connect(&kept, ctx, io, &route, .{ .ech = asked.configs });
+        defer connection.close(io);
+        try expect.equal(asked.is_hidden, connection.tls.?.ech);
+    }
+};
 
 test "a CONNECT's stream that a handler takes over carries a large body each way at once" {
     var both: Both = .{};

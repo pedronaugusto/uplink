@@ -114,6 +114,16 @@ pub const Answerer = struct {
     }
 };
 
+/// How a client hides the name of the server it asks for (RFC 9849).
+pub const Ech = union(enum) {
+    /// Nobody published a config: the client's options say what goes instead.
+    unpublished,
+    /// With these configs.
+    configs: []const u8,
+    /// Not at all: the server, which was asked with a config, uses it no more.
+    off,
+};
+
 /// A client's side of one connection.
 pub const Client = struct {
     answerer: Answerer,
@@ -122,12 +132,14 @@ pub const Client = struct {
     suites: [max_suites]Suite,
     decoders: [2]tls.Decoder,
     codecs: [2]*tls.Codec,
+    /// The configs of `Ech.configs`, which the connection refers to.
+    configs: []u8,
 
     pub const Error = Context.TrustError || error{ClientCertificateSchemeUnsupported};
 
     /// How the client of `ctx` shakes hands with `host`. `c` is `deinit`'s from
     /// here, also after an error.
-    pub fn options(c: *Client, ctx: *Context, io: Io, host: []const u8) Error!Handshake.Options {
+    pub fn options(c: *Client, ctx: *Context, io: Io, host: []const u8, ech: Ech) Error!Handshake.Options {
         c.* = .{
             .answerer = .{ .gpa = ctx.gpa },
             .log = .{ .inner = if (ctx.key_log) |*sink| &sink.key_log else null, .io = io },
@@ -135,6 +147,7 @@ pub const Client = struct {
             .suites = undefined,
             .decoders = .{ .init(.zstd, ctx.gpa), .init(.zlib, ctx.gpa) },
             .codecs = undefined,
+            .configs = &.{},
         };
         c.codecs = .{ &c.decoders[0].codec, &c.decoders[1].codec };
         const trust = try ctx.targetTrust(io);
@@ -143,6 +156,7 @@ pub const Client = struct {
             if (auth.identity.noiseLength() == null) return error.ClientCertificateSchemeUnsupported;
             c.credential = .{.{ .auth = auth }};
         }
+        if (ech == .configs) c.configs = try ctx.gpa.dupe(u8, ech.configs);
         return .{
             .identity = tls.reference(host),
             .verify = if (trust) |snapshot| .{ .full = .{
@@ -160,7 +174,11 @@ pub const Client = struct {
                 .cache = try ctx.sessions.get(ctx.gpa, io, r),
                 .max_age = longest(trust, r.max_age),
             } else null,
-            .ech = ctx.greaseOr(),
+            .ech = switch (ech) {
+                .unpublished => ctx.greaseOr(),
+                .configs => .{ .config_list = c.configs },
+                .off => .off,
+            },
             .certificate_compression = switch (ctx.tls.certificate_compression) {
                 .zstd_zlib => &c.codecs,
                 .none => &.{},
@@ -171,6 +189,7 @@ pub const Client = struct {
     }
 
     pub fn deinit(c: *Client) void {
+        c.answerer.gpa.free(c.configs);
         c.answerer.deinit();
         c.* = undefined;
     }

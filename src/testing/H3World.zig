@@ -27,6 +27,8 @@ pub const Setup = struct {
     /// What they set beside TLS and HTTP/3.
     client: Client.Options = .{},
     server: Server.Options = .{},
+    /// The keys the server takes a hidden name with.
+    ech_keys: []const cloak.tls.ech.Key = &.{},
     /// Whether the server is there at all.
     serves: bool = true,
 };
@@ -113,7 +115,7 @@ fn run(world: *World, comptime body: Body) anyerror!void {
     const io = world.client_node.io();
     const server_io = world.server_node.io();
     var server_options = world.setup.server;
-    server_options.tls = .{ .credentials = .{ .fixed = &world.credentials } };
+    server_options.tls = .{ .credentials = .{ .fixed = &world.credentials }, .ech_keys = world.setup.ech_keys };
     var server: Server = .init(testing.allocator, world.setup.handler, server_options);
     defer server.deinit(server_io);
     world.server = &server;

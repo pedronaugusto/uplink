@@ -121,6 +121,8 @@ fn connect(kept: *Engine.Kept, ctx: *Context, io: Io, route: *const Context.Rout
         .local_address = ctx.dial.local_address,
         .resolver = ctx.resolve(),
     }, core.serving.Stream.awake(by), &ordered) catch |err| return if (err == error.TimedOut) ranOut(diagnostics, kind) else err;
+    var hiding: Hiding = .{ .ech = if (options.ech) |configs| .{ .configs = configs } else .unpublished };
+    defer hiding.deinit(ctx.gpa);
     var failure: OpenError = error.ConnectionFailed;
     for (found.addresses, 0..) |*address, i| {
         const now = Io.Clock.awake.now(io);
@@ -133,7 +135,7 @@ fn connect(kept: *Engine.Kept, ctx: *Context, io: Io, route: *const Context.Rout
         const handshake = ctx.timeouts.handshake;
         const bounded = handshake != null and span.shorter(handshake.?, share);
         if (diagnostics) |d| d.peer = address.*;
-        const conn = attempt(kept, ctx, io, route, address, if (bounded) handshake.? else share, diagnostics) catch |err| {
+        const conn = attemptHidden(kept, ctx, io, route, address, if (bounded) handshake.? else share, &hiding, diagnostics) catch |err| {
             failure = switch (err) {
                 error.TimedOut => ranOut(diagnostics, if (bounded) .handshake else if (more == 0 and by != null) kind else .connect),
                 // The next address may be another server's, or another way there.
@@ -172,15 +174,53 @@ fn portion(whole: Io.Duration, among: usize) Io.Duration {
     return part.toIoDuration();
 }
 
+/// How the attempts of one `connect` hide the server's name.
+const Hiding = struct {
+    ech: shake.Ech,
+    /// What a server gave to try again with.
+    given: ?[]u8 = null,
+
+    fn deinit(h: *Hiding, gpa: std.mem.Allocator) void {
+        if (h.given) |configs| gpa.free(configs);
+        h.* = undefined;
+    }
+
+    /// Whether the server that refused is to be asked once more, with what it
+    /// gave: its own configs, or none where it uses ECH no more. It proved that
+    /// it speaks for the config it was asked with (RFC 9849 §6.1.6).
+    fn takes(h: *Hiding, failure: *jumpgate.endpoint.Failure) bool {
+        if (h.ech != .configs or h.given != null) return false;
+        const configs = failure.ech_retry orelse return false;
+        failure.ech_retry = null;
+        h.given = configs;
+        h.ech = if (configs.len == 0) .off else .{ .configs = configs };
+        return true;
+    }
+};
+
+/// `attempt`, made once more where the server does not take the client's ECH.
+fn attemptHidden(kept: *Engine.Kept, ctx: *Context, io: Io, route: *const Context.Route, address: *const IpAddress, limit: Io.Duration, hiding: *Hiding, diagnostics: ?*Diagnostics) OpenError!*Conn {
+    const by = span.after(Io.Clock.awake.now(io), limit);
+    while (true) {
+        const left = Io.Clock.awake.now(io).durationTo(by);
+        if (span.spent(left)) return error.TimedOut;
+        return attempt(kept, ctx, io, route, address, left, hiding, diagnostics) catch |err| switch (err) {
+            // Once: `Hiding.takes` says so of one refusal alone.
+            error.EchRejected => continue,
+            else => |e| e,
+        };
+    }
+}
+
 /// A connection to one address: its handshake done, and its settings sent.
-fn attempt(kept: *Engine.Kept, ctx: *Context, io: Io, route: *const Context.Route, address: *const IpAddress, limit: Io.Duration, diagnostics: ?*Diagnostics) OpenError!*Conn {
+fn attempt(kept: *Engine.Kept, ctx: *Context, io: Io, route: *const Context.Route, address: *const IpAddress, limit: Io.Duration, hiding: *Hiding, diagnostics: ?*Diagnostics) (OpenError || error{EchRejected})!*Conn {
     const socket = try Sockets.acquire(kept, ctx, io, address);
     var is_broken = false;
     errdefer Sockets.release(kept, io, socket, if (is_broken) .broken else .sound);
     const conn = try ctx.gpa.create(Conn);
     errdefer ctx.gpa.destroy(conn);
     errdefer conn.shaking.deinit();
-    const offered = try conn.shaking.options(ctx, io, route.host());
+    const offered = try conn.shaking.options(ctx, io, route.host(), hiding.ech);
     var failure: jumpgate.endpoint.Failure = .{};
     defer failure.deinit(ctx.gpa);
     const quic = socket.endpoint.connect(io, address, .{
@@ -195,7 +235,7 @@ fn attempt(kept: *Engine.Kept, ctx: *Context, io: Io, route: *const Context.Rout
         error.Canceled => error.Canceled,
         error.OutOfMemory => error.OutOfMemory,
         error.HandshakeTimedOut => error.TimedOut,
-        error.HandshakeFailed => refused(&conn.shaking.answerer, &failure, diagnostics),
+        error.HandshakeFailed => if (hiding.takes(&failure)) error.EchRejected else refused(&conn.shaking.answerer, &failure, diagnostics),
         error.EndpointClosed, error.SocketFailed => {
             is_broken = true;
             return error.ConnectionFailed;

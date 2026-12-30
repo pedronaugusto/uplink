@@ -30,6 +30,9 @@ pub const Options = struct {
     /// of its own; null for the route's host and port. The certificate is asked
     /// for the route's host all the same.
     to: ?Target = null,
+    /// The ECH configs the origin's HTTPS record publishes, to hide its name with;
+    /// null for a client that uses none, or a record without.
+    ech: ?[]const u8 = null,
 };
 
 /// A connection to `route`, its handshake done, with no exchange on it yet:
