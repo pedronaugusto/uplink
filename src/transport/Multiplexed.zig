@@ -32,6 +32,8 @@ alternative: Alternative = .{},
 retired: sync.Latch = .init(.clear),
 /// What TLS agreed on it, for its responses; null without it.
 tls: ?TlsInfo,
+/// Private: a response came on it (`isFirstAnswer`).
+answered: sync.Latch = .init(.clear),
 /// The exchanges using the connection now.
 users: sync.Gauge = .init(.fromRaw(0)),
 
@@ -86,6 +88,16 @@ pub fn usable(m: *Multiplexed, io: Io) bool {
 /// long answers first, no longer than `deadline`.
 pub fn alive(m: *Multiplexed, io: Io, deadline: ?Io.Timestamp) Io.Cancelable!bool {
     return !m.isRetired() and try m.vtable.alive(m, io, deadline);
+}
+
+/// Note that a response came on the connection: whether it is the first.
+pub fn isFirstAnswer(m: *Multiplexed) bool {
+    return !m.hasAnswered() and m.answered.swap(.set, .acq_rel) == .clear;
+}
+
+/// Whether a response came on the connection.
+pub fn hasAnswered(m: *const Multiplexed) bool {
+    return m.answered.load(.acquire) == .set;
 }
 
 /// Let no new exchange on the connection: those under way go on, and the last

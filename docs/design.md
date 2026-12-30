@@ -1136,7 +1136,9 @@ carry no UDP, so TCP is there beside it. What is known of an origin is
 | Neither is there, and HTTP/3 known | QUIC first; TCP after 100 ms, or at once when QUIC fails. The first one done carries the request |
 | TCP is done first | QUIC goes on beside for up to 3 s: its connection is shared, or its failure remembered |
 | QUIC is done first | TCP's dial is canceled |
-| QUIC failed and TCP worked | HTTP/3 rests for 5 minutes, twice as long each time it fails again, 48 hours at most; once it works that is forgotten |
+| QUIC failed and TCP worked | HTTP/3 rests for 5 minutes, twice as long each time it fails again, 48 hours at most; once a response came over it that is forgotten |
+| An HTTP/3 connection ends, whoever ended it, before one response came on it | HTTP/3 rests in the same way, once TCP reaches the origin: the next request goes there, this one too where it may go again |
+| The server refuses a request twice over HTTP/3 | The third time it goes over TCP |
 | QUIC failed for want of memory or a task, by the machine's own socket, or was canceled | Nothing is remembered: it says nothing of the path or of the server |
 | Both failed | Nothing is remembered, and the caller is told TCP's error |
 | An HTTP/3 connection dies of silence under a request | HTTP/3 rests, where nothing came of the server on any stream since the request went out, the machine did not sleep meanwhile, and TCP then reaches the origin. The request goes again as any does (`Retries`), over TCP |

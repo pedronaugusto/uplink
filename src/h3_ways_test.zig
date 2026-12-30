@@ -10,6 +10,7 @@ const expect = shakedown.expect;
 const core = @import("uplink.core");
 const wire = @import("uplink.wire");
 const h3 = @import("h3.zig");
+const RawServer = @import("testing/H3RawServer.zig");
 const World = @import("testing/H3World.zig");
 const Client = core.client.Client;
 const Server = core.server.Server;
@@ -355,6 +356,84 @@ test "a request under which HTTP/3 falls silent goes again over TCP, which count
         var origin: Origin = .{};
         try World.play(.{ .web = .{}, .http3 = negotiate, .handler = &origin.handler }, Silent(sleeps).ask);
     }
+}
+
+/// Send a request that is not sent twice, over `version`.
+fn post(io: Io, client: *Client, version: wire.Version) anyerror!void {
+    var response = try client.send(io, .{ .method = .post, .url = World.url ++ "/", .body = .{ .bytes = "x" } });
+    defer response.deinit(io);
+    try expect.equal(std.http.Status.ok, response.status);
+    try expect.equal(version, response.version);
+}
+
+/// Take one connection after another, and end each at its first request.
+fn hangUp(world: *World, io: Io) anyerror!void {
+    while (true) {
+        var raw: RawServer = undefined;
+        try raw.open(world, io, RawServer.plain);
+        defer raw.deinit(io);
+        const stream = try raw.connection.accept(io, .bidirectional);
+        defer stream.deinit(io);
+        raw.connection.close(io, @backingInt(wire.h3.ErrorCode.internal_error), "");
+        // Its last packet goes before the socket does.
+        try io.sleep(.fromMilliseconds(100), .awake);
+    }
+}
+
+test "HTTP/3 that shakes hands and answers nothing rests, for twice as long each time" {
+    var origin: Origin = .{};
+    try World.play(.{ .web = .{}, .http3 = negotiate, .handler = &origin.handler, .client = cold, .serves = false }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            const server_io = world.server_node.io();
+            var serving = try server_io.concurrent(hangUp, .{ world, server_io });
+            // it takes connections until it is canceled here
+            defer serving.cancel(server_io) catch {};
+            _ = try took(io, client, .h2);
+            for ([_]i64{ 5, 10 }) |minutes| {
+                errdefer std.debug.print("minutes: {d}\n", .{minutes});
+                // The server may have acted on it, so its caller is told.
+                try expect.failure(error.ConnectionFailed, post(io, client, .h3));
+                try expect.equal(false, rests(io, client));
+                for (0..3) |_| try post(io, client, .h2);
+                try expect.equal(true, rests(io, client));
+                try io.sleep(.fromSeconds(minutes * 60 - 1), .awake);
+                try expect.equal(true, rests(io, client));
+                try io.sleep(.fromSeconds(1), .awake);
+            }
+            // One that may go again does, over TCP.
+            _ = try took(io, client, .h2);
+            try expect.equal(true, rests(io, client));
+        }
+    }.ask);
+}
+
+/// Take one connection, and refuse each of its requests: how many, in `refused`.
+fn refuseEach(world: *World, io: Io, refused: *u32) anyerror!void {
+    var raw: RawServer = undefined;
+    try raw.open(world, io, RawServer.plain);
+    defer raw.deinit(io);
+    while (true) {
+        const stream = try raw.connection.accept(io, .bidirectional);
+        defer stream.deinitWith(io, @backingInt(wire.h3.ErrorCode.request_rejected));
+        refused.* += 1;
+    }
+}
+
+test "a request that HTTP/3 refused twice goes over TCP" {
+    var origin: Origin = .{};
+    try World.play(.{ .web = .{}, .http3 = negotiate, .handler = &origin.handler, .serves = false }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            const server_io = world.server_node.io();
+            var refused: u32 = 0;
+            var serving = try server_io.concurrent(refuseEach, .{ world, server_io, &refused });
+            // it refuses until it is canceled here
+            defer serving.cancel(server_io) catch {};
+            for (0..2) |_| _ = try took(io, client, .h2);
+            try io.sleep(.fromSeconds(1), .awake);
+            try post(io, client, .h2);
+            try expect.equal(@as(u32, 2), refused);
+        }
+    }.ask);
 }
 
 test "a request that does not get through while the server is still heard says nothing against HTTP/3" {

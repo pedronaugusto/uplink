@@ -266,9 +266,9 @@ fn settle(w: *Ways, io: Io, d: *Dial, outcome: Outcome) void {
         break :without d.without;
     };
     switch (outcome) {
-        .shared => w.known.worked(io, d.route.host(), d.route.port),
+        // That it works a response says, and no handshake.
+        .shared, .under_way, .nothing => {},
         .failed => if (without) |it| w.known.failed(io, d.route.host(), d.route.port, it.from),
-        .under_way, .nothing => {},
     }
 }
 

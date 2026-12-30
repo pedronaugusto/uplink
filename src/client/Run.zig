@@ -135,9 +135,12 @@ revalidating: ?Revalidating = null,
 /// A 304 did not fit the variant asked about: the rest of the run asks no
 /// store, so that this happens once at most.
 anew: bool = false,
-/// An HTTP/3 connection fell silent under the last attempt, which it had
-/// nothing of: the next goes over TCP.
-fell_silent: bool = false,
+/// An HTTP/3 connection came to nothing under the last attempt: the next goes
+/// over TCP.
+goes_without: bool = false,
+/// When the current attempt was given an HTTP/3 connection; null for another, and
+/// for a client that does not find the ways to an origin itself.
+over_http3: ?Alternatives.Moment = null,
 /// The place an `Alt-Svc` named answered that it does not speak for the origin
 /// (421), and the request went again: once at most.
 was_misdirected: bool = false,
@@ -306,7 +309,7 @@ fn nextResponse(run: *Run, io: Io) Error!?Response {
         if (try run.retryFailure(io, err)) return null;
         if (try run.insteadOf(io, err)) |kept| {
             // The next request may be to another origin.
-            run.fell_silent = false;
+            run.goes_without = false;
             return kept;
         }
         return err;
@@ -339,6 +342,7 @@ fn learnWays(run: *Run, io: Io, response: *const Response) void {
     const c = run.shared;
     if (!c.options.http3.finds()) return;
     if (viaAlternative(response)) |h| if (response.status == .misdirected_request) {
+        _ = h.isFirstAnswer();
         h.retire();
         return c.ways.known.forget(io, run.url.host, run.url.port);
     };
@@ -346,7 +350,10 @@ fn learnWays(run: *Run, io: Io, response: *const Response) void {
     const carrier = response.carrier orelse return;
     const r = switch (carrier) {
         .conn => |conn| &conn.route,
-        .stream => |s| s.shared.route,
+        .stream => |s| route: {
+            if (s.shared.version == .h3 and s.shared.isFirstAnswer()) c.ways.known.worked(io, run.url.host, run.url.port);
+            break :route s.shared.route;
+        },
     };
     if (!r.secure or r.proxy != null or c.context.tls.verify != .full or response.status == .misdirected_request) return;
     c.ways.known.learn(io, run.url.host, run.url.port, &response.headers);
@@ -480,15 +487,45 @@ pub fn releaseFailed(run: *Run, io: Io, lease: Lease) void {
     const c = run.shared;
     switch (lease.kind) {
         .h1 => |conn| receiving.release(io, &c.context, &c.pool, conn, !run.sent),
-        .shared => |h| receiving.releaseShared(io, &c.context, &c.pool, h),
+        .shared => |h| {
+            run.heedEnd(io, h);
+            receiving.releaseShared(io, &c.context, &c.pool, h);
+        },
     }
+}
+
+/// The attempt on `h` failed, or was given up: an HTTP/3 connection that came to
+/// its end without one response on it says of HTTP/3 to the origin that it does
+/// not work, whoever ended it. On a machine that slept meanwhile it says nothing.
+pub fn heedEnd(run: *Run, io: Io, h: *Multiplexed) void {
+    const since = run.over_http3 orelse return;
+    if (h.version != .h3 or h.hasAnswered() or h.usable(io) or since.sleptUntil(.now(io))) return;
+    run.doubtHttp3(io);
+}
+
+/// The attempt on `st` failed: whether its connection ever carried a response, a
+/// server that is not heard any more is on no way that works.
+pub fn heedSilence(run: *Run, io: Io, st: *Stream) void {
+    const since = run.over_http3 orelse return;
+    if (st.unheard(io) and !since.sleptUntil(.now(io))) run.doubtHttp3(io);
+}
+
+/// The next attempt goes over TCP, this run's or another's; once that reaches the
+/// origin, HTTP/3 rests.
+fn doubtHttp3(run: *Run, io: Io) void {
+    run.goes_without = true;
+    run.shared.ways.known.doubt(io, run.url.host, run.url.port);
 }
 
 /// A connection for the request on `r`: one that is there and still looks
 /// alive, or a new one, waiting for one while the route is at its limit. A client
 /// that finds the ways to an origin itself goes over HTTP/3 where there is one.
 pub fn acquire(run: *Run, io: Io, r: Context.Route) Error!Lease {
-    if (run.shared.options.http3.finds() and run.fitsHttp3(r)) return run.acquireEither(io, &r);
+    if (run.shared.options.http3.finds() and run.fitsHttp3(r)) {
+        const lease = try run.acquireEither(io, &r);
+        if (lease.kind == .shared and lease.kind.shared.version == .h3) run.over_http3 = .now(io);
+        return lease;
+    }
     return run.acquireOn(io, &r, .asked_for);
 }
 
@@ -499,13 +536,18 @@ fn acquireEither(run: *Run, io: Io, r: *const Context.Route) Error!Lease {
     const ways = &c.ways;
     var quic = r.*;
     quic.protocol = .h3;
-    const fell_silent = run.fell_silent;
-    run.fell_silent = false;
-    if (!fell_silent) if (try run.takeOpen(io, &quic, .kept)) |lease| return lease;
+    const goes_without = run.goes_without;
+    run.goes_without = false;
+    if (!goes_without) if (try run.takeOpen(io, &quic, .kept)) |lease| return lease;
     const known = ways.known.of(io, r.host(), r.port);
-    if (fell_silent or known.rests) {
-        const lease = try run.acquireOn(io, r, .asked_for);
-        if (fell_silent) {
+    const is_doubted = goes_without or known.is_doubted;
+    if (is_doubted or known.rests) {
+        const lease = run.acquireOn(io, r, .asked_for) catch |err| {
+            // These say nothing of the way.
+            if (is_doubted and err != error.Canceled and err != error.OutOfMemory) ways.known.undoubt(io, r.host(), r.port);
+            return err;
+        };
+        if (is_doubted) {
             ways.known.failed(io, r.host(), r.port, lease.from());
         } else if (!lease.reused) if (lease.from()) |from| ways.known.reached(io, r.host(), r.port, from);
         return lease;
@@ -785,7 +827,8 @@ fn share(run: *Run, io: Io, h: *Multiplexed) Error!Lease {
 /// kept connection that fails before a byte of the response comes back is
 /// replaced once, when the request can go again and its retries cover a
 /// failed connection; a request an HTTP/2 server refused unprocessed goes
-/// again on another connection, while its body is whole.
+/// again on another connection, while its body is whole, the last time over TCP
+/// where the client finds the ways to an origin itself.
 fn attempt(run: *Run, io: Io) Error!Response {
     const c = run.shared;
     const r = if (run.stays) run.through.? else try run.route(io);
@@ -796,8 +839,9 @@ fn attempt(run: *Run, io: Io) Error!Response {
     while (true) {
         run.sent = false;
         run.progress = false;
+        run.over_http3 = null;
         run.releaseEntry(io);
-        var lease = try run.acquire(io, r);
+        var lease = try if (refusals < max_refusals - 1) run.acquire(io, r) else run.acquireOn(io, &r, .asked_for);
         const result: StreamError!Response = result: {
             run.mayGoOn(io, &lease, r) catch |err| break :result err;
             break :result switch (lease.kind) {
@@ -976,11 +1020,7 @@ fn exchangeStream(run: *Run, io: Io, h: *Multiplexed) StreamError!Response {
     errdefer st.finish(io);
     // As over HTTP/1.1, an answer that began is progress, a malformed one too.
     errdefer run.progress = run.progress or st.heard(io);
-    // A machine that slept meanwhile says nothing of the way there.
-    const asked: ?Alternatives.Moment = if (h.version == .h3 and run.shared.options.http3.finds()) .now(io) else null;
-    errdefer if (asked) |then| {
-        run.fell_silent = st.unheard(io) and !then.sleptUntil(.now(io));
-    };
+    errdefer run.heedSilence(io, st);
     if (expect) if (try run.awaitContinueStream(io, h, st)) |refused| return refused;
     if (has_body) {
         // Sent whole or answered before that: the response comes next.

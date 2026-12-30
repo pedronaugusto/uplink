@@ -50,6 +50,8 @@ const Known = struct {
 const Origin = struct {
     said: ?Said = null,
     failure: ?Failure = null,
+    /// When a connection over HTTP/3 came to nothing under a request (`doubt`).
+    doubted: ?Moment = null,
     /// `Known.next_turn` when it was asked for last.
     turn: u64,
 };
@@ -112,6 +114,9 @@ pub const Answer = struct {
     said: ?Place = null,
     /// HTTP/3 to it failed not long ago.
     rests: bool = false,
+    /// A connection over HTTP/3 came to nothing under a request, and the origin
+    /// was not asked since.
+    is_doubted: bool = false,
 };
 
 /// An origin's name in the store: its host lower-cased, and its port.
@@ -158,6 +163,11 @@ pub fn of(a: *Alternatives, io: Io, host: []const u8, port: u16) Answer {
         answer.rests = failure.holds(now);
         if (failure.at.sleptUntil(now)) origin.failure = null;
     }
+    if (origin.doubted) |at| {
+        const now: Moment = .now(io);
+        answer.is_doubted = !at.sleptUntil(now) and span.shorter(at.all.durationTo(now.all), first_rest);
+        if (!answer.is_doubted) origin.doubted = null;
+    }
     return answer;
 }
 
@@ -197,6 +207,32 @@ fn read(headers: *const wire.fields.Headers, now: Second) ?Said {
     return found;
 }
 
+/// A connection to the origin over HTTP/3 came to nothing under a request. The
+/// next goes without HTTP/3: that reaches the origin, and HTTP/3 `failed`, or it
+/// does not, and nothing is known (`undoubt`). A doubt nobody asked about for as
+/// long as the first rest is none any more.
+pub fn doubt(a: *Alternatives, io: Io, host: []const u8, port: u16) void {
+    var key: Key = .{};
+    const name = key.of(host, port) orelse return;
+    var held = a.known.acquireUncancelable(io);
+    defer held.deinit(io);
+    // Without memory for it, HTTP/3 is tried again.
+    const origin = a.enter(held.value(), name) orelse return;
+    origin.doubted = .now(io);
+}
+
+/// The origin was not reached without HTTP/3 either.
+pub fn undoubt(a: *Alternatives, io: Io, host: []const u8, port: u16) void {
+    if (a.isEmpty()) return;
+    var key: Key = .{};
+    const name = key.of(host, port) orelse return;
+    var held = a.known.acquireUncancelable(io);
+    defer held.deinit(io);
+    const origin = held.value().origins.getPtr(name) orelse return;
+    origin.doubted = null;
+    a.tidy(held.value(), name);
+}
+
 /// HTTP/3 to the origin did not work, and another connection did, from the
 /// machine's address `from`: leave it alone for a while. Two that failed at once
 /// failed once.
@@ -207,6 +243,7 @@ pub fn failed(a: *Alternatives, io: Io, host: []const u8, port: u16, from: ?IpAd
     defer held.deinit(io);
     // Without memory for it, it is tried again.
     const origin = a.enter(held.value(), name) orelse return;
+    origin.doubted = null;
     const now: Moment = .now(io);
     if (origin.failure) |*before| if (before.holds(now)) return;
     const rest = if (origin.failure) |before| if (before.at.sleptUntil(now)) first_rest else longer(before.rest) else first_rest;
@@ -218,7 +255,7 @@ fn longer(rest: Io.Duration) Io.Duration {
     return if (span.shorter(twice, longest_rest)) twice else longest_rest;
 }
 
-/// HTTP/3 to the origin works.
+/// HTTP/3 to the origin works: a response came over it.
 pub fn worked(a: *Alternatives, io: Io, host: []const u8, port: u16) void {
     a.forgive(io, host, port, null);
 }
@@ -230,7 +267,8 @@ pub fn reached(a: *Alternatives, io: Io, host: []const u8, port: u16, from: IpAd
     a.forgive(io, host, port, from);
 }
 
-/// Forget the failure; one of the network that `from` is on is kept.
+/// Forget the failure, and with it any doubt; with `from`, the failure alone, and
+/// not one of the network that is on.
 fn forgive(a: *Alternatives, io: Io, host: []const u8, port: u16, from: ?IpAddress) void {
     if (a.isEmpty()) return;
     var key: Key = .{};
@@ -238,8 +276,10 @@ fn forgive(a: *Alternatives, io: Io, host: []const u8, port: u16, from: ?IpAddre
     var held = a.known.acquireUncancelable(io);
     defer held.deinit(io);
     const origin = held.value().origins.getPtr(name) orelse return;
-    const failure = origin.failure orelse return;
-    if (from) |here| if (!isElsewhere(failure.from orelse return, here)) return;
+    if (from) |here| {
+        const failure = origin.failure orelse return;
+        if (!isElsewhere(failure.from orelse return, here)) return;
+    } else origin.doubted = null;
     origin.failure = null;
     a.tidy(held.value(), name);
 }
@@ -294,7 +334,7 @@ fn enter(a: *Alternatives, known: *Known, name: []const u8) ?*Origin {
 /// Let go of an origin nothing is known of any more.
 fn tidy(a: *Alternatives, known: *Known, name: []const u8) void {
     const origin = known.origins.getPtr(name) orelse return;
-    if (origin.said == null and origin.failure == null) a.drop(known, name);
+    if (origin.said == null and origin.failure == null and origin.doubted == null) a.drop(known, name);
 }
 
 fn dropOldest(a: *Alternatives, known: *Known) void {
@@ -430,6 +470,35 @@ test "a way that failed is left alone, for twice as long each time, until it wor
             try expect.equal(true, t.rests());
             t.says("a.example", "h3=\":2\"");
             try expect.equal(false, t.rests());
+        }
+    }.inSim, .{});
+}
+
+test "a doubt lasts until the origin is reached one way or the other, or nobody asked for as long as the first rest" {
+    try test_io.simulated(struct {
+        const After = enum { failed, undoubted, worked, time, sleep };
+
+        fn inSim() !void {
+            for (std.enums.values(After)) |after| {
+                errdefer std.debug.print("after: {t}\n", .{after});
+                var t: Try = undefined;
+                t.begin(testing.allocator);
+                defer t.store.deinit();
+                t.store.doubt(t.io, "a.example", 443);
+                t.clock.advance(.fromSeconds(5 * 60 - 1));
+                const known = t.store.of(t.io, "a.example", 443);
+                try testing.expect(known.is_doubted and !known.rests);
+                switch (after) {
+                    .failed => t.fails(),
+                    .undoubted => t.store.undoubt(t.io, "a.example", 443),
+                    .worked => t.store.worked(t.io, "a.example", 443),
+                    .time => t.clock.advance(.fromSeconds(1)),
+                    .sleep => t.clock.suspendFor(.fromSeconds(60)),
+                }
+                const then = t.store.of(t.io, "a.example", 443);
+                try expect.equal(false, then.is_doubted);
+                try expect.equal(after == .failed, then.rests);
+            }
         }
     }.inSim, .{});
 }

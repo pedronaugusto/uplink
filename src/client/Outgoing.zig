@@ -216,6 +216,7 @@ pub fn finish(o: *Outgoing, io: Io) FinishError!Response {
 /// `finish` on a stream: the data ended, or the server answered without the
 /// rest of it, and the response's head read.
 fn finishStream(o: *Outgoing, io: Io, h: *Multiplexed, st: *Stream) FinishError!Response {
+    errdefer o.run.heedSilence(io, st);
     const dw = &o.body.data;
     dw.io = io;
     if (dw.overflowed) return error.BodyTooLong;
@@ -245,6 +246,7 @@ pub fn deinit(o: *Outgoing, io: Io) void {
         .conn => |conn| receiving.release(io, &c.context, &c.pool, conn, false),
         .stream => |s| {
             s.stream.finish(io);
+            o.run.heedEnd(io, s.shared);
             receiving.releaseShared(io, &c.context, &c.pool, s.shared);
         },
     };
