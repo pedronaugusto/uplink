@@ -361,6 +361,21 @@ test "a request head past the server's limits is answered with a 431, and the co
     }.ask);
 }
 
+test "a client sends no head larger than the server says it takes, and the connection stays" {
+    try World.play(.{ .handler = .of(hello) }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            // The server's settings come with the first answer.
+            try expectGreeting(io, client, World.url ++ "/");
+            const long: [40_000]u8 = @splat('~');
+            try expect.failure(error.InvalidHeader, client.send(io, .{ .url = World.url ++ "/", .headers = &.{.{ .name = "x-long", .value = &long }} }));
+            try expectGreeting(io, client, World.url ++ "/");
+            const stats = world.server.stats(io);
+            try expect.equal(@as(u64, 1), stats.accepted);
+            try expect.equal(@as(u64, 2), stats.requests);
+        }
+    }.ask);
+}
+
 test "a server that is not there fails the request in the client's own time" {
     try World.play(.{ .handler = .of(hello), .serves = false, .client = .{ .retries = .none, .timeouts = .{ .connect = .fromSeconds(2) } } }, struct {
         fn ask(_: *World, io: Io, client: *Client) anyerror!void {
@@ -519,6 +534,135 @@ test "a request that is answered before all of it arrived still arrives whole, t
     }.ask);
 }
 
+test "a request on its way on a slow network arrives after its client was closed, however long it takes" {
+    var eager: Eager = .{};
+    try World.play(.{
+        .link = .{ .latency = .{ .fixed = .fromMilliseconds(10) }, .bandwidth = 1600 },
+        .handler = &eager.handler,
+        .client = .{ .timeouts = .{ .connect = .fromSeconds(60), .handshake = .fromSeconds(60) } },
+        .server = .{ .timeouts = .{ .handshake = .fromSeconds(60) } },
+    }, struct {
+        fn ask(world: *World, io: Io, _: *Client) anyerror!void {
+            const sent = try testing.allocator.alloc(u8, 60_000);
+            defer testing.allocator.free(sent);
+            fill(sent, 0);
+            var before: Io.Timestamp = undefined;
+            {
+                var client: Client = .init(testing.allocator, world.clientOptions());
+                defer client.deinit(io);
+                var response = try client.send(io, .{ .method = .post, .url = World.url ++ "/", .body = .{ .bytes = sent } });
+                defer response.deinit(io);
+                const body = try response.collect(testing.allocator, io, .limited(1 << 10));
+                defer testing.allocator.free(body);
+                try testing.expectEqualStrings(greeting, body);
+                before = Io.Clock.awake.now(io);
+            }
+            // Longer than a server may take nothing.
+            try testing.expect(before.durationTo(Io.Clock.awake.now(io)).toMilliseconds() > 30_000);
+            try io.sleep(.fromSeconds(1), .awake);
+            try expect.equal(@as(?usize, sent.len), Eager.of(world.setup.handler).taken);
+        }
+    }.ask);
+}
+
+test "a client whose network is gone gives its requests up in their time, and closes at once" {
+    try World.play(.{
+        .link = steady,
+        .handler = .of(largeOrSmall),
+        .client = .{ .retries = .none, .timeouts = .{ .activity = .fromSeconds(1) } },
+    }, struct {
+        fn ask(world: *World, io: Io, _: *Client) anyerror!void {
+            for ([_]Result.Kind{ .small, .echo }) |kind| {
+                errdefer std.debug.print("{t}\n", .{kind});
+                var before: Io.Timestamp = undefined;
+                {
+                    var client: Client = .init(testing.allocator, world.clientOptions());
+                    defer client.deinit(io);
+                    try expectGreeting(io, &client, World.url ++ "/small");
+                    world.part();
+                    var result: Result = .{};
+                    result.ask(io, &client, kind);
+                    try expect.equal(@as(?anyerror, error.TimedOut), result.err);
+                    before = Io.Clock.awake.now(io);
+                }
+                try testing.expect(before.durationTo(Io.Clock.awake.now(io)).toMilliseconds() < 100);
+                world.heal();
+            }
+        }
+    }.ask);
+}
+
+test "a client that never says it has the last of an answer keeps its connection no longer than the activity timeout" {
+    var seen: Seen = .{};
+    try World.play(.{
+        .link = steady,
+        .handler = .of(hello),
+        .server = .{ .timeouts = .{ .activity = .fromSeconds(2) }, .observer = &seen.observer },
+    }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            try expectGreeting(io, client, World.url ++ "/");
+            var results: [1]Result = .{.{}};
+            var asking = try io.concurrent(Result.ask, .{ &results[0], io, client, .small });
+            defer asking.cancel(io);
+            // The request arrived, and nothing after it does.
+            try io.sleep(.fromMilliseconds(15), .awake);
+            world.mute();
+            asking.await(io);
+            try Result.check(&results, small);
+            try io.sleep(.fromMilliseconds(1500), .awake);
+            try expect.equal(@as(u32, 1), world.server.stats(io).open);
+            try io.sleep(.fromSeconds(4), .awake);
+            try expect.equal(@as(u32, 0), world.server.stats(io).open);
+            try expect.equal(@as(u32, 1), Seen.of(world).ran_out.get(.activity));
+            world.heal();
+        }
+
+        fn small(_: usize) Result.Kind {
+            return .small;
+        }
+    }.ask);
+}
+
+/// Greets without a look at the request's body, and is done with it later.
+fn curt(io: Io, _: *Request, response: *Response) anyerror!void {
+    try response.send(io, greeting);
+    try io.sleep(.fromMilliseconds(200), .awake);
+}
+
+test "a client that never ends a request it was told to stop keeps its connection no longer than the activity timeout" {
+    var seen: Seen = .{};
+    try World.play(.{
+        .link = steady,
+        .handler = .of(curt),
+        .server = .{ .timeouts = .{ .activity = .fromSeconds(2) }, .observer = &seen.observer },
+    }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            var direct: Direct = .{ .context = &client.shared.context };
+            try direct.open(io);
+            defer direct.close(io);
+            const stream = try direct.connection.open(io, &.{
+                .{ .name = ":method", .value = "POST" },
+                .{ .name = ":scheme", .value = "https" },
+                .{ .name = ":authority", .value = "server.test:8443" },
+                .{ .name = ":path", .value = "/" },
+            }, .{});
+            defer stream.finish(io);
+            try stream.awaitHead(io, null);
+            try expect.equal(@as(?u10, 200), stream.status);
+            // The server hears that the answer is here, and not that the
+            // request ends.
+            try io.sleep(.fromMilliseconds(100), .awake);
+            world.mute();
+            try io.sleep(.fromMilliseconds(1500), .awake);
+            try expect.equal(@as(u32, 1), world.server.stats(io).open);
+            try io.sleep(.fromSeconds(4), .awake);
+            try expect.equal(@as(u32, 0), world.server.stats(io).open);
+            try expect.equal(@as(u32, 1), Seen.of(world).ran_out.get(.activity));
+            world.heal();
+        }
+    }.ask);
+}
+
 /// How long after a request began it, or its server, is struck.
 const Struck = struct {
     handler: Server.Handler = .{ .handleFn = answer },
@@ -632,7 +776,7 @@ test "a request's head that does not come to its end is given up in its time, an
         .link = .{ .latency = .{ .fixed = .fromMilliseconds(50) } },
         .handler = .of(hello),
         .client = .{ .retries = .none },
-        .server = .{ .timeouts = .{ .head = .fromSeconds(1) }, .observer = &seen.observer },
+        .server = .{ .limits = .{ .max_head = .literal("64KiB") }, .timeouts = .{ .head = .fromSeconds(1) }, .observer = &seen.observer },
     }, struct {
         fn ask(world: *World, io: Io, client: *Client) anyerror!void {
             try expectGreeting(io, client, World.url ++ "/");
@@ -787,6 +931,24 @@ test "a client that asks whether its body is wanted sends it once the server say
     }.ask);
 }
 
+/// A connection asked of the engine, for requests no `Client` sends over HTTP/3.
+const Direct = struct {
+    context: *core.transport.Context,
+    kept: core.transport.Engine.Kept = .init(null),
+    connection: *core.transport.Multiplexed = undefined,
+
+    fn open(direct: *Direct, io: Io) anyerror!void {
+        errdefer h3.engine.end(&direct.kept, direct.context, io);
+        const route: core.transport.Context.Route = try .init(true, "server.test", 8443, null);
+        direct.connection = try h3.engine.connect(&direct.kept, direct.context, io, &route, .{});
+    }
+
+    fn close(direct: *Direct, io: Io) void {
+        direct.connection.close(io);
+        h3.engine.end(&direct.kept, direct.context, io);
+    }
+};
+
 /// Takes the stream over, and writes a large body while it reads one.
 const Both = struct {
     handler: Server.Handler = .{ .handleFn = answer },
@@ -812,15 +974,11 @@ test "a CONNECT's stream that a handler takes over carries a large body each way
     var both: Both = .{};
     try World.play(.{ .link = bad, .handler = &both.handler }, struct {
         fn ask(world: *World, io: Io, client: *Client) anyerror!void {
-            // A client's own CONNECT goes over TCP: this one is asked of the
-            // engine.
-            const context = &client.shared.context;
-            var kept: core.transport.Engine.Kept = .init(null);
-            defer h3.engine.end(&kept, context, io);
-            const route: core.transport.Context.Route = try .init(true, "server.test", 8443, null);
-            const connection = try h3.engine.connect(&kept, context, io, &route, .{});
-            defer connection.close(io);
-            const tunnel = try connection.open(io, &.{
+            // A client's own CONNECT goes over TCP.
+            var direct: Direct = .{ .context = &client.shared.context };
+            try direct.open(io);
+            defer direct.close(io);
+            const tunnel = try direct.connection.open(io, &.{
                 .{ .name = ":method", .value = "CONNECT" },
                 .{ .name = ":authority", .value = "elsewhere.test:443" },
             }, .{});

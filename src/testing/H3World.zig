@@ -156,6 +156,11 @@ pub fn part(world: *World) void {
     world.sim.net().partition(&.{world.client_node}, &.{world.server_node});
 }
 
+/// Nothing the client sends arrives until `heal`; what the server sends does.
+pub fn mute(world: *World) void {
+    world.sim.net().partitionOneWay(&.{world.client_node}, &.{world.server_node});
+}
+
 pub fn heal(world: *World) void {
     world.sim.net().heal();
 }
