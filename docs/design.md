@@ -1010,12 +1010,14 @@ client's connections, and `h3.serve` a server's.
   uplink's own, over HTTP/3 as over HTTP/2.
 - **A request's stream is its task's.** What came stays in QUIC's hands until it
   is read, and its window holds the sender back, so a body nobody reads holds up
-  nothing. The connection's window is whole from the start for the same reason.
+  nothing. The connection's window has room for all of them from the start for the
+  same reason.
   A body is read from QUIC straight to where it goes; what `h3/Exchange.zig` keeps
   is the front of the message, 4 KiB, or one field section.
 - **What a peer can have kept is bounded.** 4 KiB of table each way, 16 requests
   that wait for an entry, 8 streams beside the requests, and for each request one
-  field section within the limits.
+  field section within the limits and, at a server, 64 KiB of its body until a
+  handler reads it.
 - **An idle connection is asked after.** QUIC forgets a connection that says
   nothing, and a network's translation of a UDP address goes sooner than TCP's.
   Without a `ping` of the program's, a silent peer is asked every 15 seconds.
