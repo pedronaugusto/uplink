@@ -15,6 +15,7 @@ const span = @import("../span.zig");
 const BufferPool = @import("../transport/BufferPool.zig");
 const Head = @import("../transport/Head.zig");
 const Context = @import("Context.zig");
+const Peer = @import("Peer.zig");
 const Socket = @import("Socket.zig");
 const Request = @import("Request.zig");
 const Response = @import("Response.zig");
@@ -52,11 +53,11 @@ pub fn serve(context: *Context, handler: *Handler, io: Io, endpoint: Endpoint) v
     while (c.serveOne()) if (!c.awaitRequest()) return;
 }
 
-/// Answer `bytes`, one request in HTTP/1.1 that came from `other`, as a
-/// connection that has just been accepted would, and no more. False when only
+/// Answer `bytes`, one request in HTTP/1.1 that came from `peer`, to `sink`, as
+/// a connection that has just been accepted would, and no more. False when only
 /// the connection's end would tell that the answer was cut short.
-pub fn answerOnce(context: *Context, handler: *Handler, io: Io, other: *Socket.Offline, bytes: []u8) bool {
-    var c: Connection = .{ .socket = .initOffline(context, io, other, bytes), .handler = handler };
+pub fn answerOnce(context: *Context, handler: *Handler, io: Io, sink: *Io.Writer, peer: Peer, bytes: []u8) bool {
+    var c: Connection = .{ .socket = .initOffline(context, io, sink, peer, bytes), .handler = handler };
     defer c.socket.closeOffline();
     c.socket.startHead(io);
     // Whether it may carry another request is nothing to a connection that ends here.
@@ -207,10 +208,10 @@ fn serveOne(c: *Connection) bool {
         .version = rh.version,
         .headers = rh.headers,
         .host = target.authority orelse host_field orelse "",
-        .remote = c.socket.remote(),
-        .secure = c.socket.overTls(),
-        .tls = c.socket.tlsInfo(),
-        .peer_certificate = c.socket.peerCertificate(),
+        .remote = c.socket.peer.remote,
+        .secure = c.socket.peer.secure,
+        .tls = c.socket.peer.tls,
+        .peer_certificate = c.socket.peer.certificate,
         .socket = &c.socket,
         .body = .initStrict(c.socket.reader(), framing, head.bodyBuffer()),
         .expects_continue = expects_continue,

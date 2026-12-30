@@ -20,6 +20,7 @@ const Networks = @import("../net/Networks.zig");
 const stream_owner = @import("../net/stream.zig");
 const reactor = @import("reactor");
 const Context = @import("Context.zig");
+const Peer = @import("Peer.zig");
 const BufferPool = @import("../transport/BufferPool.zig");
 
 const Socket = @This();
@@ -37,15 +38,15 @@ entry: Context.Entry,
 timed: Timed,
 /// When the request being answered ends, on the awake clock; null for no end.
 answer_by: ?Io.Timestamp = null,
-/// Private: there is no socket, and this stands for its other end.
-offline: ?*Offline = null,
+/// Private: there is no socket, and this takes every byte sent.
+offline: ?*Io.Writer = null,
 input: SocketReader,
 output: SocketWriter,
 /// Private: TLS, when the server speaks it.
 session: cloak.tls.Session = undefined,
 secure: bool = false,
-/// What TLS agreed, once its handshake is done.
-tls_info: ?tls.Info = null,
+/// Who the client is, as its requests say.
+peer: Peer,
 session_buffers: [2]BufferPool.Buffer = .{ &.{}, &.{} },
 /// Private: the certificates the session began with, where they may change:
 /// it points into them until it ends.
@@ -79,9 +80,6 @@ pulse: ?*Pulse = null,
 unanswered: bool = false,
 /// The handler took the connection over.
 hijacked: bool = false,
-/// Who the balancer connects for, by the PROXY protocol; null when the
-/// connection is the client's own.
-source: ?Io.net.IpAddress = null,
 /// The final head of the request being answered went out, on HTTP/1.1.
 responded: bool = false,
 /// Private: `close` ends the connection with a reset (`resetOnClose`).
@@ -193,29 +191,28 @@ pub fn init(context: *Context, io: Io, endpoint: stream_owner.Endpoint) Socket {
         .stream = .init(endpoint),
         .entry = .{ .endpoint = endpoint },
         .timed = .init(endpoint),
+        .peer = .{ .remote = addressOf(endpoint) },
         .input = .init(&.{}),
         .output = .init(&.{}),
     };
 }
 
-/// The other end of a connection that has no socket: a request in memory, and
-/// where its answer is written. Nothing on such a connection waits, so no
-/// timeout runs on it.
-pub const Offline = struct {
-    /// Takes every byte the connection sends.
-    sink: *Io.Writer,
-    /// What the connection says of its peer.
-    remote: ?Io.net.IpAddress = null,
-    secure: bool = false,
-    tls: ?tls.Info = null,
-    peer_certificate: ?[]const u8 = null,
-};
+/// The address at the other end of `endpoint`, over IP: none for a Unix socket
+/// or a named pipe.
+fn addressOf(endpoint: stream_owner.Endpoint) ?Io.net.IpAddress {
+    const stream = endpoint.socketStream() orelse return null;
+    const address = stream.socket.address;
+    return if (address == .ip4 or address == .ip6) address else null;
+}
 
-/// A connection to `other`, which has sent `request`. The caller keeps both
-/// until `closeOffline`, which it calls in place of `close`.
-pub fn initOffline(context: *Context, io: Io, other: *Offline, request: []u8) Socket {
+/// A connection that has no socket: `peer` has sent `request`, which is in
+/// memory, and `sink` takes every byte the connection sends. Nothing on it
+/// waits, so no timeout runs on it. The caller keeps `sink` and `request` until
+/// `closeOffline`, which it calls in place of `close`.
+pub fn initOffline(context: *Context, io: Io, sink: *Io.Writer, peer: Peer, request: []u8) Socket {
     var c: Socket = .init(context, io, .ofSocket(.{ .socket = .{ .handle = place.noSocket(), .address = .{ .ip4 = .loopback(0) } } }));
-    c.offline = other;
+    c.offline = sink;
+    c.peer = peer;
     c.input.interface = .fixed(request);
     c.output.interface.vtable = &.{ .drain = SocketWriter.drainOffline };
     return c;
@@ -281,7 +278,7 @@ pub fn gaveUp(c: *Socket) bool {
 
 /// The protocol ALPN agreed, empty without TLS or without one.
 pub fn alpn(c: *const Socket) []const u8 {
-    return if (c.tls_info) |i| i.protocol else "";
+    return if (c.peer.tls) |i| i.protocol else "";
 }
 
 /// Read what a request left of its body: until `time` from now.
@@ -296,21 +293,6 @@ pub fn startAnswer(c: *Socket) void {
     c.enter(.answer);
     c.until = null;
     c.responded = false;
-}
-
-/// The client's address: the one the PROXY protocol gave, else the peer's,
-/// when the connection is over IP: none for a Unix socket or a named pipe.
-pub fn remote(c: *Socket) ?Io.net.IpAddress {
-    if (c.offline) |o| return o.remote;
-    if (c.source) |s| return s;
-    const stream = c.stream.borrow().socketStream() orelse return null;
-    const address = stream.socket.address;
-    return if (address == .ip4 or address == .ip6) address else null;
-}
-
-/// Whether the client's bytes come over TLS.
-pub fn overTls(c: *const Socket) bool {
-    return if (c.offline) |o| o.secure else c.secure;
 }
 
 /// Wait up to `timeout` for the peer to send something; the wait ends
@@ -516,35 +498,24 @@ fn linger(c: *Socket) void {
     }
 }
 
-/// What TLS agreed, for a request; null without it.
-pub fn tlsInfo(c: *const Socket) ?tls.Info {
-    return if (c.offline) |o| o.tls else c.tls_info;
-}
-
-/// The client's leaf certificate, on a TLS connection that asked for and
-/// kept one; valid until the connection closes.
-pub fn peerCertificate(c: *const Socket) ?[]const u8 {
-    if (c.offline) |o| return o.peer_certificate;
-    if (!c.secure) return null;
-    return c.session.peerLeaf();
-}
-
 /// Read the PROXY protocol's header, before anything else on the connection:
 /// whether it came, from one of `from`. One that did not is the observer's to
 /// hear (`proxy_refused`).
 pub fn takeProxyHeader(c: *Socket, from: Networks) bool {
     c.startHead(c.io);
-    const peer = c.remote();
-    c.source = c.proxySource(peer, from) catch |err| {
-        if (c.context.options.observer) |o| o.emit(.{ .proxy_refused = .{ .remote = peer, .error_name = @errorName(err) } });
+    const balancer = c.peer.remote;
+    const source = c.proxySource(balancer, from) catch |err| {
+        if (c.context.options.observer) |o| o.emit(.{ .proxy_refused = .{ .remote = balancer, .error_name = @errorName(err) } });
         if (c.failed() == .timed_out) c.noteTimeout(.head);
         return false;
     };
+    // None when the connection is the balancer's own.
+    if (source) |client| c.peer.remote = client;
     return true;
 }
 
-fn proxySource(c: *Socket, peer: ?Io.net.IpAddress, from: Networks) (ReadError || error{ NotTrusted, InvalidProxyHeader, EndOfStream })!?Io.net.IpAddress {
-    if (!from.contains(peer)) return error.NotTrusted;
+fn proxySource(c: *Socket, balancer: ?Io.net.IpAddress, from: Networks) (ReadError || error{ NotTrusted, InvalidProxyHeader, EndOfStream })!?Io.net.IpAddress {
+    if (!from.contains(balancer)) return error.NotTrusted;
     const r = &c.input.interface;
     const header = while (true) {
         if (try wire.proxy.parse(r.buffered())) |whole| break whole;
@@ -630,7 +601,9 @@ pub fn handshake(c: *Socket, options: tls.ServerOptions) bool {
     };
     c.session_buffers = .{ read_buffer, write_buffer };
     c.secure = true;
-    c.tls_info = .of(&c.session);
+    c.peer.secure = true;
+    c.peer.tls = .of(&c.session);
+    c.peer.certificate = c.session.peerLeaf();
     return true;
 }
 
@@ -949,7 +922,7 @@ const SocketWriter = struct {
     fn drainOffline(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
         const sw: *SocketWriter = @alignCast(@fieldParentPtr("interface", w)); // safe: this vtable is installed only on a SocketWriter's interface
         const c: *Socket = @alignCast(@fieldParentPtr("output", sw)); // safe: a SocketWriter lives only in a Socket's `output`
-        const n = c.offline.?.sink.writeSplatHeader(w.buffered(), data, splat) catch |err| {
+        const n = c.offline.?.writeSplatHeader(w.buffered(), data, splat) catch |err| {
             c.note(.broken);
             return err;
         };
