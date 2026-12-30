@@ -10,6 +10,7 @@ const expect = shakedown.expect;
 const core = @import("uplink.core");
 const wire = @import("uplink.wire");
 const h3 = @import("h3.zig");
+const RawServer = @import("testing/H3RawServer.zig");
 const World = @import("testing/H3World.zig");
 const Client = core.client.Client;
 const Server = core.server.Server;
@@ -224,8 +225,8 @@ test "a server whose settings are others since takes nothing early" {
     try World.play(.{ .link = far, .handler = &site.handler, .client = forgetful, .server = taking }, struct {
         fn ask(world: *World, io: Io, client: *Client) anyerror!void {
             const options = &world.server.context.options;
-            const Change = enum { none, fewer_fields, datagrams };
-            for ([_]Change{ .none, .fewer_fields, .datagrams }) |change| {
+            const Change = enum { none, fewer_fields, datagrams, no_datagrams };
+            for (std.enums.values(Change)) |change| {
                 errdefer std.debug.print("{t}\n", .{change});
                 try expect.equal(.ok, (try send(io, client, .{ .url = World.url ++ "/early", .early = true })).status);
                 try io.sleep(.fromSeconds(25), .awake);
@@ -233,6 +234,7 @@ test "a server whose settings are others since takes nothing early" {
                     .none => {},
                     .fewer_fields => options.limits.max_fields -= 1,
                     .datagrams => options.http3_datagrams = true,
+                    .no_datagrams => options.http3_datagrams = false,
                 }
                 const got = try send(io, client, .{ .url = World.url ++ "/early", .early = true });
                 try expect.equal(if (change == .none) Request.Early.ahead else .no, got.early);
@@ -315,6 +317,122 @@ test "neither end does it by itself: a server that was not told to, and a client
     }
 }
 
+/// A body that is read anew for each time it goes, and how often that was.
+const Counted = struct {
+    source: core.client.Request.Source = .{ .openFn = open, .closeFn = close, .length = text.len },
+    reader: Io.Reader = undefined,
+    opened: u32 = 0,
+
+    const text = "read anew";
+
+    fn open(source: *core.client.Request.Source, _: Io) core.client.Request.Source.OpenError!*Io.Reader {
+        const counted: *Counted = @alignCast(@fieldParentPtr("source", source));
+        counted.opened += 1;
+        counted.reader = .fixed(text);
+        return &counted.reader;
+    }
+
+    fn close(_: *core.client.Request.Source, _: Io) void {}
+};
+
+test "a body that a source gives goes ahead where its length is known, and is read anew for what was not taken" {
+    var site: Site = .{};
+    try World.play(.{ .link = far, .handler = &site.handler, .client = forgetful, .server = taking }, struct {
+        fn ask(_: *World, io: Io, client: *Client) anyerror!void {
+            const Case = struct { knows_length: bool = true, early: Request.Early, opened: u32 };
+            // A server takes none for its first ten seconds.
+            try expect.equal(.ok, (try send(io, client, .{ .url = World.url ++ "/", .early = true })).status);
+            try io.sleep(.fromSeconds(6), .awake);
+            for ([_]Case{
+                .{ .early = .no, .opened = 2 },
+                .{ .early = .ahead, .opened = 1 },
+                .{ .knows_length = false, .early = .no, .opened = 1 },
+            }, 0..) |case, i| {
+                errdefer std.debug.print("case {d}\n", .{i});
+                var counted: Counted = .{};
+                if (!case.knows_length) counted.source.length = null;
+                const got = try send(io, client, .{ .method = .post, .url = World.url ++ "/early", .early = true, .body = .{ .source = &counted.source } });
+                try expect.equal(.ok, got.status);
+                try expect.equal(case.early, got.early);
+                try expect.equal(Counted.text.len, got.len);
+                try expect.equal(case.opened, counted.opened);
+                try io.sleep(.fromSeconds(25), .awake);
+            }
+        }
+    }.ask);
+}
+
+/// A server made by hand that takes its client, and takes it again when it is back.
+const ByHand = struct {
+    handler: Server.Handler = .{ .handleFn = answer },
+    /// Whether it turns the client away first, once that is back.
+    turns_away: bool = false,
+    /// How the client was there the last time: with something to prove its address,
+    /// and with requests ahead of its handshake.
+    is_proven: bool = false,
+    is_early: bool = false,
+
+    fn of(world: *const World) *ByHand {
+        return @alignCast(@fieldParentPtr("handler", world.setup.handler));
+    }
+
+    /// The origin's own over TCP, which nobody is to need.
+    fn answer(_: *Server.Handler, io: Io, _: *Request, response: *Response) anyerror!void {
+        response.status = .not_found;
+        try response.send(io, "");
+    }
+
+    fn serve(by: *ByHand, world: *World, io: Io) anyerror!void {
+        var raw: RawServer = undefined;
+        try raw.listen(world, io);
+        defer raw.endpoint.deinit(io);
+        for ([_]bool{ false, by.turns_away }) |turns_away| {
+            if (turns_away) try (try raw.endpoint.accept(io)).refuse(io, "no room");
+            const incoming = try raw.endpoint.accept(io);
+            by.is_proven = incoming.isProven();
+            try raw.take(world, io, incoming, RawServer.plain);
+            defer raw.leave(io);
+            by.is_early = raw.connection.early(io) != .none;
+            try raw.answer(io, &.{RawServer.ok});
+            try raw.connection.closed(io);
+        }
+    }
+};
+
+/// Ask over HTTP/3 with a body, which is read `opened` times for it.
+fn askWith(io: Io, client: *Client, opened: u32) anyerror!void {
+    var counted: Counted = .{};
+    var response = try client.send(io, .{ .method = .post, .url = World.url ++ "/", .early = true, .body = .{ .source = &counted.source }, .retries = .none });
+    defer response.deinit(io);
+    try expect.equal(.ok, response.status);
+    try expect.equal(.h3, response.version);
+    try expect.equal(opened, counted.opened);
+}
+
+test "a client that is back proves its address with what the server gave it, but for one that resumes nothing" {
+    for ([_]bool{ true, false }) |resumes| {
+        errdefer std.debug.print("resumes: {}\n", .{resumes});
+        var by: ByHand = .{};
+        var options = forgetful;
+        if (!resumes) options.tls.resumption = null;
+        try World.play(.{ .link = far, .handler = &by.handler, .client = options, .server = taking, .serves = false }, struct {
+            fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+                const at = ByHand.of(world);
+                const server_io = world.server_node.io();
+                var serving = try server_io.concurrent(ByHand.serve, .{ at, world, server_io });
+                // what it met shows in what the client did
+                defer serving.cancel(server_io) catch {};
+                try askWith(io, client, 1);
+                try expect.equal(false, at.is_proven);
+                try io.sleep(.fromSeconds(25), .awake);
+                try askWith(io, client, 1);
+                try expect.equal(client.shared.context.tls.resumption != null, at.is_proven);
+                try expect.equal(client.shared.context.tls.resumption != null, at.is_early);
+            }
+        }.ask);
+    }
+}
+
 /// The origin's HTTPS record, which leads to HTTP/3 at `alt.test`.
 const Published = struct {
     interface: Resolver.Interface = .{ .lookupFn = lookup, .serviceFn = service },
@@ -368,6 +486,76 @@ test "requests that find HTTP/3 beside TCP go ahead too, several on one connecti
             try expect.equal(wire.Version.h3, got.version);
             try expect.equal(.ahead, got.early);
             try within(got.ms, 80, 100);
+        }
+    }.ask);
+}
+
+test "a request that went ahead on a connection the server turned away goes on the next, and nothing counts against HTTP/3" {
+    for ([_]bool{ false, true }) |finds| {
+        errdefer std.debug.print("the client finds HTTP/3 itself: {}\n", .{finds});
+        var by: ByHand = .{ .turns_away = true };
+        var published: Published = .{};
+        var options = forgetful;
+        if (finds) options.resolver = .{ .interface = &published.interface };
+        try World.play(.{
+            .link = .{ .latency = .{ .fixed = .fromMilliseconds(10) } },
+            .web = if (finds) .{} else null,
+            .http3 = if (finds) .{ .negotiate = &h3.engine } else .{ .prior_knowledge = &h3.engine },
+            .handler = &by.handler,
+            .client = options,
+            .server = taking,
+            .serves = false,
+        }, struct {
+            fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+                const at = ByHand.of(world);
+                const server_io = world.server_node.io();
+                var serving = try server_io.concurrent(ByHand.serve, .{ at, world, server_io });
+                // what it met shows in what the client did
+                defer serving.cancel(server_io) catch {};
+                try askWith(io, client, 1);
+                try io.sleep(.fromSeconds(25), .awake);
+                // Once for each connection, and ahead on the first alone.
+                try askWith(io, client, 2);
+                try expect.equal(false, at.is_early);
+                try expectWorks(io, client);
+            }
+        }.ask);
+    }
+}
+
+/// Whether nothing is held against HTTP/3 to the origin.
+fn expectWorks(io: Io, client: *Client) !void {
+    const known = client.shared.ways.known.of(io, "server.test", 8443);
+    try testing.expect(!known.rests and !known.is_doubted and !known.came_to_nothing);
+}
+
+test "requests that a server does not take ahead say nothing against HTTP/3" {
+    var site: Site = .{};
+    var published: Published = .{};
+    var options = forgetful;
+    options.resolver = .{ .interface = &published.interface };
+    try World.play(.{
+        .link = .{ .latency = .{ .fixed = .fromMilliseconds(10) } },
+        .web = .{},
+        .http3 = .{ .negotiate = &h3.engine },
+        .handler = &site.handler,
+        .client = options,
+        .server = taking,
+    }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            const early: core.client.Request = .{ .url = World.url ++ "/early", .early = true };
+            // A server takes none for its first ten seconds.
+            try expect.equal(.h3, (try send(io, client, early)).version);
+            try io.sleep(.fromSeconds(6), .awake);
+            const got = try send(io, client, early);
+            try expect.equal(.h3, got.version);
+            try expect.equal(.no, got.early);
+            // As long as it takes with nothing sent ahead but the request.
+            try within(got.ms, 40, 60);
+            try expectWorks(io, client);
+            try io.sleep(.fromSeconds(25), .awake);
+            try expect.equal(.ahead, (try send(io, client, early)).early);
+            try expect.equal(@as(u64, 0), world.web.stats(io).requests);
         }
     }.ask);
 }

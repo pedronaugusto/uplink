@@ -24,24 +24,35 @@ pub const takes_connect = "\x00\x04\x02\x08\x01";
 /// A HEADERS frame of `:status: 200` alone.
 pub const ok = "\x01\x03\x00\x00\xd9";
 
-/// Take the client that comes to the world's address first, on the server's
-/// machine, whose own server does not serve. The control stream begins with
+/// Listen at the world's address, on the server's machine, whose own server does not
+/// serve, and take the client that comes first. The control stream begins with
 /// `control`.
 pub fn open(raw: *RawServer, world: *World, io: Io, control: []const u8) anyerror!void {
-    const context = &world.server.context;
+    try raw.listen(world, io);
+    errdefer raw.endpoint.deinit(io);
+    try raw.take(world, io, try raw.endpoint.accept(io), control);
+}
+
+/// The first half of `open`: `endpoint` alone is there then, and its `deinit` ends it.
+pub fn listen(raw: *RawServer, world: *World, io: Io) anyerror!void {
     const socket = try world.address.bind(io, .{ .mode = .dgram });
     raw.endpoint = jumpgate.Endpoint.adopt(testing.allocator, io, socket, .{}, .{ .is_serving = true }) catch |err| {
         socket.close(io);
         return err;
     };
-    errdefer raw.endpoint.deinit(io);
-    const incoming = try raw.endpoint.accept(io);
+}
+
+/// The second half: take `incoming`, whose requests may be early where the world's
+/// server takes such. `leave` before the next.
+pub fn take(raw: *RawServer, world: *World, io: Io, incoming: jumpgate.endpoint.Incoming, control: []const u8) anyerror!void {
+    const context = &world.server.context;
     errdefer raw.shaking.deinit();
     const offered = try raw.shaking.options(context, io, &context.options.tls.?);
     raw.connection = try incoming.accept(io, .{
         .tls = offered,
         .tuning = tuning.server(&context.options.http2_settings, false),
         .handshake = .{ .timeout = .literal("10s"), .answerer = raw.shaking.answerer.calls() },
+        .early = if (try context.replayGuard(io)) |guard| .{ .guard = guard } else null,
     });
     errdefer raw.connection.deinit(io);
     raw.control = try raw.connection.open(io, .{ .direction = .unidirectional });
@@ -49,10 +60,15 @@ pub fn open(raw: *RawServer, world: *World, io: Io, control: []const u8) anyerro
     try raw.control.write(io, control);
 }
 
-pub fn deinit(raw: *RawServer, io: Io) void {
+/// Let go of the connection.
+pub fn leave(raw: *RawServer, io: Io) void {
     raw.control.deinit(io);
     raw.connection.deinit(io);
     raw.shaking.deinit();
+}
+
+pub fn deinit(raw: *RawServer, io: Io) void {
+    raw.leave(io);
     raw.endpoint.deinit(io);
 }
 
