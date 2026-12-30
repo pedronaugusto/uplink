@@ -29,6 +29,13 @@ pub fn ofStream(authority: ?[]const u8, scheme: ?[]const u8, fields: []const Fie
     return named orelse "";
 }
 
+/// Whether a request of `scheme` has a host, as an `http` or an `https` URI does:
+/// over HTTP/3 one that names none is malformed (RFC 9114 §4.3.1).
+pub fn isNeeded(scheme: ?[]const u8) bool {
+    const named = scheme orelse return false;
+    return std.ascii.eqlIgnoreCase(named, "https") or std.ascii.eqlIgnoreCase(named, "http");
+}
+
 /// Whether two valid hosts are one: names compare without their case, and
 /// a port left out or empty is the scheme's own.
 pub fn same(a: []const u8, b: []const u8, scheme: ?[]const u8) bool {

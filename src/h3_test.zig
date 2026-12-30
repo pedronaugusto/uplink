@@ -370,6 +370,42 @@ test "a request head past the server's limits is answered with a 431, and the co
     }.ask);
 }
 
+test "a request names its host once, by :authority or Host or both alike, and is a 400 otherwise" {
+    const Case = struct { u10, ?[]const u8, ?[]const u8 };
+    const cases = [_]Case{
+        .{ 200, "server.test:8443", null },
+        .{ 200, null, "server.test:8443" },
+        .{ 200, "server.test:8443", "SERVER.test:8443" },
+        .{ 400, null, null },
+        .{ 400, "", null },
+        .{ 400, null, "" },
+        .{ 400, "server.test:8443", "other.test" },
+        .{ 400, "somebody@server.test:8443", null },
+    };
+    try World.play(.{ .handler = .of(hello) }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            var direct: Direct = .{ .context = &client.shared.context };
+            try direct.open(io);
+            defer direct.close(io);
+            for (cases) |case| {
+                const wanted, const authority, const host = case;
+                errdefer std.debug.print("authority {?s}, host {?s}\n", .{ authority, host });
+                var fields: [5]wire.hpack.Field = undefined;
+                var n = try (wire.message.Pseudo{ .method = "GET", .scheme = "https", .authority = authority, .path = "/" }).put(&fields);
+                if (host) |value| {
+                    fields[n] = .{ .name = "host", .value = value };
+                    n += 1;
+                }
+                const stream = try direct.connection.open(io, fields[0..n], .{ .end_stream = true });
+                defer stream.finish(io);
+                try stream.awaitHead(io, null);
+                try expect.equal(@as(?u10, wanted), stream.status);
+            }
+            try expect.equal(@as(u32, 1), world.server.stats(io).open);
+        }
+    }.ask);
+}
+
 test "a client sends no head larger than the server says it takes, and the connection stays" {
     try World.play(.{ .handler = .of(hello) }, struct {
         fn ask(world: *World, io: Io, client: *Client) anyerror!void {

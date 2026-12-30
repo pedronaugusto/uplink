@@ -61,7 +61,7 @@ pub fn answer(handler: *Handler, st: *Stream, peer: *const Peer, version: wire.V
     };
     defer response.release(io);
     sync.bump(&context.counters.requests);
-    if (host == null) return refuse(st, io, &response, .bad_request, "host");
+    if (host == null or (version == .h3 and host.?.len == 0 and hosts.isNeeded(head.scheme))) return refuse(st, io, &response, .bad_request, "host");
     if (too_large) return refuse(st, io, &response, .payload_too_large, "body too large");
     // For the observer and the request's own time alone.
     const limit = context.options.timeouts.request;
