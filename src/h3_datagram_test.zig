@@ -239,6 +239,8 @@ test "an end that receives nothing is told how many gave way, and one that sends
             try open(&opened, client, io, "/count");
             defer opened.deinit(io);
             for (0..200) |_| try opened.conn.send(io, &@as([1000]u8, @splat('d')), .{});
+            // Those that still wait take turns with the stream: they go first.
+            try io.sleep(.fromSeconds(10), .awake);
             try opened.conn.sendCapsule(io, own, "end");
             try expectMessage(&opened.conn, io, own, "end");
             try testing.expect(opened.conn.displaced(io) > 0);
