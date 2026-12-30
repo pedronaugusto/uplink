@@ -1869,6 +1869,43 @@ test "a request's timeout ends its wait within an HTTP/2 frame too, and leaves t
     }.inSim, .{});
 }
 
+test "a request that a server wants over HTTP/1.1 instead of HTTP/2 goes so, whatever its method" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
+            defer listener.deinit(io);
+            // Not the retries': the server's word is enough.
+            var client: Client = .init(testing.allocator, .{ .http2 = .prior_knowledge, .retries = .none });
+            defer client.deinit(io);
+            var buf: [64]u8 = undefined;
+            const url = try std.mem.print(&buf, "http://127.0.0.1:{d}/", .{listener.socket.address.getPort()});
+            var asked: Sending = .{};
+            var sending = io.concurrent(Sending.run, .{ &asked, &client, .{ .method = .post, .url = url, .body = .{ .bytes = "whole" } } }) catch return error.SkipZigTest;
+            defer sending.cancel(io);
+            var server: RawServer = undefined;
+            try server.accept(&listener, .{});
+            defer server.close();
+            // HTTP_1_1_REQUIRED.
+            try server.frame(.rst_stream, 0, try server.request(), "\x00\x00\x00\x0d");
+
+            const stream = try listener.accept(io);
+            defer stream.close(io);
+            var read_buffer: [4096]u8 = undefined;
+            var in = stream.reader(io, &read_buffer);
+            while (!std.mem.endsWith(u8, in.interface.buffered(), "\r\n\r\nwhole")) try in.interface.fillMore();
+            try testing.expect(std.mem.startsWith(u8, in.interface.buffered(), "POST / HTTP/1.1\r\n"));
+            var write_buffer: [64]u8 = undefined;
+            var out = stream.writer(io, &write_buffer);
+            try out.interface.writeAll("HTTP/1.1 204 No Content\r\n\r\n");
+            try out.interface.flush();
+            sending.await(io);
+            try expect.equal(std.http.Status.no_content, asked.status.?);
+            try expect.equal(@as(u64, 2), client.stats().connections_opened);
+        }
+    }.inSim, .{});
+}
+
 /// Refuses the first request, before its body or, with `after_data`, once
 /// some of it came, and gives the next one the go-ahead: a 200 when its
 /// body is as long as `body`, else a 400.

@@ -38,6 +38,10 @@ hears: bool = false,
 interims: std.ArrayList(Interim) = .empty,
 /// Some of the response came, taken or refused.
 began: bool = false,
+/// The server refused the request over this version of HTTP, and wants it over an
+/// earlier one: HTTP/1.1 where this is HTTP/2 (`HTTP_1_1_REQUIRED`, RFC 9113 §7),
+/// and TCP's where this is HTTP/3 (`H3_VERSION_FALLBACK`, RFC 9114 §8.1).
+falls_back: bool = false,
 /// The server's side ended: all of the response came.
 recv_end: bool = false,
 /// The length the response's head declared.
@@ -85,7 +89,8 @@ pub const Error = error{
     ConnectionFailed,
     TlsFailed,
     ClientCertificateRejected,
-    /// The peer went away before it processed the stream: it may go again.
+    /// The peer did not process the stream, as it went away before or wants it
+    /// over an earlier version (`falls_back`): it may go again.
     Refused,
     TimedOut,
     /// No task and no bound of the `Io`'s own could keep an operation's

@@ -551,14 +551,15 @@ test "a request whose connection ends before anything of it was sent goes on ano
     }.ask);
 }
 
-/// Take one connection, and refuse each of its requests: how many, in `refused`.
-fn refuseEach(world: *World, io: Io, refused: *u32) anyerror!void {
+/// Take one connection, and reset each of its requests with `code`: how many, in
+/// `refused`.
+fn refuseEach(world: *World, io: Io, code: wire.h3.ErrorCode, refused: *u32) anyerror!void {
     var raw: RawServer = undefined;
     try raw.open(world, io, RawServer.plain);
     defer raw.deinit(io);
     while (true) {
         const stream = try raw.connection.accept(io, .bidirectional);
-        defer stream.deinitWith(io, @backingInt(wire.h3.ErrorCode.request_rejected));
+        defer stream.deinitWith(io, @backingInt(code));
         refused.* += 1;
     }
 }
@@ -569,13 +570,33 @@ test "a request that HTTP/3 refused twice goes over TCP" {
         fn ask(world: *World, io: Io, client: *Client) anyerror!void {
             const server_io = world.server_node.io();
             var refused: u32 = 0;
-            var serving = try server_io.concurrent(refuseEach, .{ world, server_io, &refused });
+            var serving = try server_io.concurrent(refuseEach, .{ world, server_io, .request_rejected, &refused });
             // it refuses until it is canceled here
             defer serving.cancel(server_io) catch {};
             for (0..2) |_| _ = try took(io, client, .h2);
             try io.sleep(.fromSeconds(1), .awake);
             try post(io, client, .h2);
             try expect.equal(@as(u32, 2), refused);
+        }
+    }.ask);
+}
+
+test "a request that the server wants over an earlier version goes over TCP, whatever its method, and HTTP/3 rests" {
+    var origin: Origin = .{};
+    try World.play(.{ .web = .{}, .http3 = negotiate, .handler = &origin.handler, .serves = false, .client = .{ .retries = .none } }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            const server_io = world.server_node.io();
+            var refused: u32 = 0;
+            var serving = try server_io.concurrent(refuseEach, .{ world, server_io, .version_fallback, &refused });
+            // it refuses until it is canceled here
+            defer serving.cancel(server_io) catch {};
+            for (0..2) |_| _ = try took(io, client, .h2);
+            try io.sleep(.fromSeconds(1), .awake);
+            for (0..2) |_| {
+                try post(io, client, .h2);
+                try expect.equal(@as(u32, 1), refused);
+                try expect.equal(true, rests(io, client));
+            }
         }
     }.ask);
 }

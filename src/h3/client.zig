@@ -655,7 +655,10 @@ const Stream = struct {
                 .nothing => return .nothing,
                 .body => return .body,
                 .end => st.base.recv_end = true,
-                .reset => |code| return if (code == @backingInt(ErrorCode.request_rejected)) error.Refused else error.ConnectionFailed,
+                .reset => |code| {
+                    st.base.falls_back = code == @backingInt(ErrorCode.version_fallback);
+                    return if (code == @backingInt(ErrorCode.request_rejected) or st.base.falls_back) error.Refused else error.ConnectionFailed;
+                },
                 .section_too_large => {
                     st.base.began = true;
                     return error.ConnectionFailed;

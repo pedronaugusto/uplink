@@ -216,7 +216,7 @@ pub fn finish(o: *Outgoing, io: Io) FinishError!Response {
 /// `finish` on a stream: the data ended, or the server answered without the
 /// rest of it, and the response's head read.
 fn finishStream(o: *Outgoing, io: Io, h: *Multiplexed, st: *Stream) FinishError!Response {
-    errdefer o.run.heedSilence(io, h, st);
+    errdefer o.run.heedFailure(io, h, st);
     const dw = &o.body.data;
     dw.io = io;
     if (dw.overflowed) return error.BodyTooLong;

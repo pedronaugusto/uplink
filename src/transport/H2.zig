@@ -783,7 +783,7 @@ pub const ConnSink = struct {
 fn failed(h: *H2, st: *const Stream, shared: *const Shared) Error!void {
     _ = h;
     if (st.refused) return error.Refused;
-    if (st.reset_code) |code| return if (code == .refused_stream) error.Refused else error.ConnectionFailed;
+    if (st.reset_code) |code| return if (code == .refused_stream or st.base.falls_back) error.Refused else error.ConnectionFailed;
     if (shared.failure) |f| return switch (f) {
         // What its GOAWAY did not count as unprocessed (`refused`) it may
         // have acted on (RFC 9113 §6.8): such a stream does not go again.
@@ -1204,6 +1204,7 @@ fn dispatch(h: *H2, io: Io, shared: *Shared, event: h2.Connection.Event) Allocat
         },
         .reset => |rs| if (find(shared, rs.stream)) |st| {
             st.reset_code = rs.code;
+            st.base.falls_back = rs.code == .http_1_1_required;
             wakeStream(io, shared, st);
         },
         .reset_sent => |rs| if (find(shared, rs.stream)) |st| {

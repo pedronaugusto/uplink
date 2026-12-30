@@ -138,6 +138,9 @@ anew: bool = false,
 /// An HTTP/3 connection came to nothing under the last attempt: the next goes
 /// over TCP.
 goes_without: bool = false,
+/// A server wanted the request over HTTP/1.1 instead of HTTP/2: the rest of the run
+/// goes so.
+needs_http1: bool = false,
 /// When the current attempt was given an HTTP/3 connection; null for another, and
 /// for a client that does not find the ways to an origin itself.
 over_http3: ?Alternatives.Moment = null,
@@ -418,7 +421,7 @@ fn protocolFor(run: *const Run, r: Context.Route) Context.Route.Protocol {
     const choice = run.shared.options.http2;
     // An extended `CONNECT` goes as any request that may, and a connection in
     // HTTP/1.1 refuses it.
-    if (choice == .off or run.opensTunnel() or named(run.headers, "upgrade") or absoluteForm(r)) return .http1;
+    if (choice == .off or run.needs_http1 or run.opensTunnel() or named(run.headers, "upgrade") or absoluteForm(r)) return .http1;
     if (r.secure) return .negotiate;
     return switch (choice) {
         .prior_knowledge => .h2_prior_knowledge,
@@ -432,7 +435,7 @@ fn fitsHttp3(run: *const Run, r: Context.Route) bool {
     const context = &run.shared.context;
     if (!r.secure or r.proxy != null or !context.tls.allowsTls13()) return false;
     if (context.dial.unix_socket != null or context.dial.named_pipe != null) return false;
-    return !run.opensTunnel() and !named(run.headers, "upgrade");
+    return !run.needs_http1 and !run.opensTunnel() and !named(run.headers, "upgrade");
 }
 
 /// Whether the request is a `CONNECT` to another host, not an extended one, whose
@@ -512,12 +515,25 @@ pub fn heedEnd(run: *Run, io: Io, h: *Multiplexed) void {
 
 /// The attempt on `st`, a stream of `h`, failed: whether `h` ever carried a
 /// response, a server that is not heard any more is on no way that works. No other
-/// request goes on `h`.
-pub fn heedSilence(run: *Run, io: Io, h: *Multiplexed, st: *Stream) void {
+/// request goes on `h` then.
+pub fn heedFailure(run: *Run, io: Io, h: *Multiplexed, st: *Stream) void {
+    if (st.falls_back) return run.fallBack(io, h);
     if (!st.unheard(io)) return;
     h.retire();
     const since = run.over_http3 orelse return;
     if (!since.sleptUntil(.now(io))) run.doubtHttp3(io);
+}
+
+/// The server at `h` wants the request over an earlier version: HTTP/1.1 instead of
+/// HTTP/2, and TCP's instead of HTTP/3, where the client goes by more than that.
+fn fallBack(run: *Run, io: Io, h: *Multiplexed) void {
+    if (h.version != .h3) {
+        run.needs_http1 = true;
+        return;
+    }
+    if (run.over_http3 == null) return;
+    h.retire();
+    run.doubtHttp3(io);
 }
 
 /// The next attempt goes over TCP, this run's or another's; once that reaches the
@@ -840,10 +856,11 @@ fn share(run: *Run, io: Io, h: *Multiplexed) Error!Lease {
 /// replaced once, when the request can go again and its retries cover a
 /// failed connection; a request an HTTP/2 server refused unprocessed goes
 /// again on another connection, while its body is whole, the last time over TCP
-/// where the client finds the ways to an origin itself.
+/// where the client finds the ways to an origin itself. One it wants over HTTP/1.1
+/// goes so.
 fn attempt(run: *Run, io: Io) Error!Response {
     const c = run.shared;
-    const r = if (run.stays) run.through.? else try run.route(io);
+    var r = if (run.stays) run.through.? else try run.route(io);
     run.stays = false;
     run.through = r;
     var resent = false;
@@ -866,6 +883,8 @@ fn attempt(run: *Run, io: Io) Error!Response {
             const err = switch (failure) {
                 error.Refused => {
                     refusals += 1;
+                    if (run.needs_http1) r.protocol = .http1;
+                    run.through = r;
                     if (refusals < max_refusals and run.bodyWhole()) continue;
                     return error.ConnectionFailed;
                 },
@@ -1032,7 +1051,7 @@ fn exchangeStream(run: *Run, io: Io, h: *Multiplexed) StreamError!Response {
     errdefer st.finish(io);
     // As over HTTP/1.1, an answer that began is progress, a malformed one too.
     errdefer run.progress = run.progress or st.heard(io);
-    errdefer run.heedSilence(io, h, st);
+    errdefer run.heedFailure(io, h, st);
     if (expect) if (try run.awaitContinueStream(io, h, st)) |refused| return refused;
     if (has_body) {
         // Sent whole or answered before that: the response comes next.

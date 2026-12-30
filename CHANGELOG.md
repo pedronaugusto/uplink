@@ -41,6 +41,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Over HTTP/2, a PRIORITY_UPDATE that names no request, one too short to name any, and one from a server end the connection, as RFC 9218 §7.1 asks. They were passed over.
 - `Diagnostics.timeout` names the limit that ran out while an `https` origin was looked up or connected to: it was null there, and set for `http` and through a proxy.
 - A task that reads a WebSocket over HTTP/2 no longer hears `Canceled` for a cancel of the task that writes it, nor the other way round.
+- A request that an HTTP/2 server resets with `HTTP_1_1_REQUIRED` goes again over HTTP/1.1, whatever its method, while its body is whole.
 - A request whose HTTP/2 connection is over before any of it was sent goes on another connection, whatever its method and `Retries`, as one the server says it did not process does.
 
 ## [0.16.0] - 2026-12-30
