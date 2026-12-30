@@ -1019,12 +1019,12 @@ client's connections, and `h3.serve` a server's.
   A body is read from QUIC straight to where it goes; what `h3/Exchange.zig` keeps
   is the front of the message, 4 KiB, or one field section.
 - **What a peer can have kept is bounded.** 4 KiB of table each way, 16 requests
-  that wait for an entry, 8 streams beside the requests, and for each request one
-  field section within the limits and, at a server, 64 KiB of its body until a
-  handler reads it. All bodies of a connection together have its window, 1 MiB at
-  a server until its handlers read what comes, and QUIC's memory for them is less
-  than twice that. What this end sent stays, up to 8 MiB a connection, until the
-  peer has it.
+  that wait for an entry, 8 streams beside the requests, 16 priorities said for
+  requests to come, and for each request one field section within the limits and,
+  at a server, 64 KiB of its body until a handler reads it. All bodies of a
+  connection together have its window, 1 MiB at a server until its handlers read
+  what comes, and QUIC's memory for them is less than twice that. What this end
+  sent stays, up to 8 MiB a connection, until the peer has it.
 - **A silence is judged by what the peer lacks.** QUIC takes a whole window of a
   body at once, and a slow network carries it for longer than the activity
   timeout. A write that finds no room, or a read that finds nothing, is out of
@@ -1045,6 +1045,10 @@ client's connections, and `h3.serve` a server's.
   the other, but for answers that are of use in parts, which share. It is QUIC's
   scheduler that keeps the order, so what a handler has written and is done with
   is in it too. HTTP/2's answers take turns whatever their requests say.
+- **What is said beside a request goes before its field** (PRIORITY_UPDATE). It
+  holds for an answer under way at once, and is kept for a request whose head was
+  not read yet: the latest of each, for 16 of them. For a seventeenth the one that
+  came first is dropped, and its answer goes as its field says.
 - **A connection ends once the other end has what was sent.** An answer is
   written long before a slow network has carried it. A server's idle time runs
   only while no request's stream is left, and `Server.shutdown` waits for the

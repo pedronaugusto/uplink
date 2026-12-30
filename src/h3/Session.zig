@@ -11,8 +11,8 @@
 //!
 //! What a peer can have this end keep is bounded: a table of `table` bytes
 //! each way, `max_blocked` requests that wait for one, `max_theirs` streams
-//! beside the requests with a frame of each, and what `Exchange` says of a
-//! request.
+//! beside the requests with a frame of each, `max_told` priorities of answers
+//! whose requests are to come, and what `Exchange` says of a request.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -56,6 +56,8 @@ const max_sections = 64;
 /// The streams beside the requests a peer may have open: its three, and some
 /// of a kind not known here.
 pub const max_theirs = 8;
+/// The priorities kept for requests whose head was not read yet.
+const max_told = 16;
 /// A head's pseudo-fields stand beside its fields: a request's five at most.
 const max_pseudo = 5;
 /// How often one of the peer's streams is read before the task goes on: a peer
@@ -70,10 +72,46 @@ const Shared = struct {
     fields: []hpack.Field,
     /// The requests whose section waits for the peer's encoder (`Waiting`).
     waiting: std.DoublyLinkedList = .{},
+    /// At a server: what the client said beside a request of how soon its answer
+    /// goes, where that may have come before the request's head.
+    told: [max_told]?Told = @splat(null),
     /// The peer broke a rule, and the connection was closed for it: nothing
     /// more is asked of the protocol state.
     failed: bool = false,
+
+    /// Keep `said`, the latest of its request. Where there is no more room, the
+    /// request that came first goes without: its head was most likely read, and
+    /// if not, its answer goes as the head says.
+    fn tell(shared: *Shared, said: Told) void {
+        for (&shared.told) |*slot| if (slot.*) |*kept| if (kept.stream == said.stream) {
+            kept.priority = said.priority;
+            return;
+        };
+        var first: ?*Told = null;
+        for (&shared.told) |*slot| {
+            const kept = if (slot.*) |*kept| kept else {
+                slot.* = said;
+                return;
+            };
+            if (first == null or kept.stream < first.?.stream) first = kept;
+        }
+        if (first) |oldest| if (oldest.stream < said.stream) {
+            oldest.* = said;
+        };
+    }
+
+    /// What was said beside the request on `stream`, which is kept no longer.
+    fn takeTold(shared: *Shared, stream: u62) ?wire.Priority {
+        for (&shared.told) |*slot| if (slot.*) |kept| if (kept.stream == stream) {
+            slot.* = null;
+            return kept.priority;
+        };
+        return null;
+    }
 };
+
+/// A priority the client gave beside the request on `stream` (RFC 9218 §7.2).
+const Told = struct { stream: u62, priority: wire.Priority };
 
 /// A stream beside the requests that the peer opened.
 const Theirs = struct {
@@ -245,7 +283,7 @@ fn takeFrom(s: *Session, io: Io, shared: *Shared, theirs: *Theirs) Protocol.Erro
                 shared.protocol.came(&theirs.uni, n);
                 while (try shared.protocol.next(&theirs.uni)) |event| {
                     if (event == .unknown) return .over;
-                    s.heed(io, shared, event);
+                    try s.heed(io, shared, event);
                 }
             },
         }
@@ -253,11 +291,21 @@ fn takeFrom(s: *Session, io: Io, shared: *Shared, theirs: *Theirs) Protocol.Erro
     return .open;
 }
 
-fn heed(s: *Session, io: Io, shared: *Shared, event: Protocol.Event) void {
+fn heed(s: *Session, io: Io, shared: *Shared, event: Protocol.Event) Protocol.Error!void {
     switch (event) {
         .settings, .goaway => s.raise(io),
-        // A response goes as soon as it can, whatever its place.
-        .priority => {},
+        .priority => |said| {
+            const which = s.quic.prioritize(io, .fromInt(said.stream), @fromBackingInt(said.priority.urgency), said.priority.incremental) catch |err| switch (err) {
+                // Every answer is over with it.
+                error.ConnectionClosed => Quic.Which.over,
+            };
+            switch (which) {
+                // Its head may be still to read, and says another perhaps.
+                .there, .to_come => shared.tell(.{ .stream = said.stream, .priority = said.priority }),
+                .over => {},
+                .not_allowed => return error.IdError,
+            }
+        },
         .unblocked => |id| {
             var next = shared.waiting.first;
             while (next) |node| {
@@ -382,10 +430,11 @@ pub const Fields = struct {
     items: []const hpack.Field,
 
     /// At a server: these were a request's head, and `asked` what it says of
-    /// how soon its answer goes (RFC 9218 §5). An answer whose request says
-    /// nothing takes turns with the others, as over HTTP/2.
-    pub fn arrange(_: *const Fields, io: Io, answer: QuicStream, asked: ?wire.Priority) void {
-        const priority = asked orelse return;
+    /// how soon its answer goes (RFC 9218 §5). What the client said beside the
+    /// request goes before it (§7). An answer of which neither says anything takes
+    /// turns with the others, as over HTTP/2.
+    pub fn arrange(f: *Fields, io: Io, answer: QuicStream, asked: ?wire.Priority) void {
+        const priority = f.held.value().takeTold(answer.id.int()) orelse asked orelse return;
         answer.prioritize(io, @fromBackingInt(priority.urgency), priority.incremental) catch |err| switch (err) {
             // Its task hears of it where it waits.
             error.ConnectionClosed => {},
