@@ -268,6 +268,9 @@ pub const OpenOptions = struct {
     deadline: ?Io.Timestamp = null,
     /// The HTTPS records of an `https` origin that no proxy is between.
     records: dial.Https.Records = .asked_for,
+    /// How long the lookup of `records` took, where they are given: the connect
+    /// timeout covers both.
+    records_took: Io.Duration = .zero,
 };
 
 /// A connection to `route`, through its proxy, with every layer started.
@@ -284,9 +287,12 @@ pub fn open(ctx: *Context, io: Io, route: Context.Route, options: OpenOptions) O
     // `untouched` is only an address that says cloak wrote no retry configs; its byte is never read
     var retry: []u8 = &untouched;
     defer if (retry.ptr != &untouched) ctx.gpa.free(retry);
+    var once = options;
     while (true) : (attempts += 1) {
+        // Each connection has a connect timeout of its own.
+        if (attempts != 0) once.records_took = .zero;
         var again = false;
-        return openOnce(ctx, io, route, options, &again, ech, if (ech == .published) &retry else null) catch |err| switch (err) {
+        return openOnce(ctx, io, route, once, &again, ech, if (ech == .published) &retry else null) catch |err| switch (err) {
             error.ProxyAuthenticationRequired => if (attempts < 2 and again) continue else error.ProxyAuthenticationRequired,
             // Tried once more on a new connection: with the configs the
             // server gave, or with ECH off when it gave none.
@@ -324,9 +330,9 @@ fn openOnce(ctx: *Context, io: Io, route: Context.Route, options: OpenOptions, a
     const first_port = if (proxy) |p| p.port else route.port;
     if (diagnostics) |d| d.stage = .connect;
     const started = Io.Clock.awake.now(io);
-    // The connect timeout, or what is left of the exchange's, whichever is
+    // What is left of the connect timeout, or of the exchange's, whichever is
     // shorter.
-    var limit = ctx.timeouts.connect;
+    var limit: ?Io.Duration = if (ctx.timeouts.connect) |whole| span.after(.zero, options.records_took).durationTo(span.after(.zero, whole)) else null;
     var limit_kind: Diagnostics.Timeout = .connect;
     if (options.deadline) |d| {
         const left = started.durationTo(d);

@@ -85,6 +85,16 @@ const Published = struct {
     }
 };
 
+/// Says after 900 ms that no name has records.
+const Hesitant = struct {
+    interface: Resolver.Interface = .{ .lookupFn = Published.lookup, .serviceFn = service },
+
+    fn service(_: std.mem.Allocator, io: Io, _: *Resolver.Interface, _: []const u8) Resolver.ServiceError!?Resolver.Binding {
+        try io.sleep(.fromMilliseconds(900), .awake);
+        return null;
+    }
+};
+
 /// Counts the HTTP/3 connections that came to nothing.
 const Told = struct {
     observer: Observer = .{ .eventFn = hear },
@@ -278,6 +288,25 @@ test "an origin at a public address leads its client to no private one" {
         fn ask(world: *World, io: Io, client: *Client) anyerror!void {
             for (0..4) |_| try within(try took(io, client, .h2), 0, 50);
             try expect.equal(@as(u64, 0), world.server.stats(io).accepted);
+        }
+    }.ask);
+}
+
+test "the lookup of an origin's records and the connection to it have one connect timeout together" {
+    var origin: Origin = .{};
+    var hesitant: Hesitant = .{};
+    try World.play(.{ .web = .{}, .http3 = negotiate, .handler = &origin.handler, .client = .{
+        .retries = .none,
+        .timeouts = .{ .connect = .fromSeconds(1) },
+        .resolver = .{ .interface = &hesitant.interface },
+    } }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            world.partAll();
+            const before = Io.Clock.awake.now(io);
+            var diagnostics: core.transport.Diagnostics = .{};
+            try expect.failure(error.TimedOut, client.send(io, .{ .url = World.url ++ "/", .diagnostics = &diagnostics }));
+            try within(before.durationTo(Io.Clock.awake.now(io)).toMilliseconds(), 1000, 1050);
+            try expect.equal(core.transport.Diagnostics.Timeout.connect, diagnostics.timeout.?);
         }
     }.ask);
 }

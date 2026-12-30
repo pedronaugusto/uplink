@@ -141,6 +141,8 @@ goes_without: bool = false,
 /// When the current attempt was given an HTTP/3 connection; null for another, and
 /// for a client that does not find the ways to an origin itself.
 over_http3: ?Alternatives.Moment = null,
+/// Private: how long the lookup of the records that are given to a dial took.
+records_took: Io.Duration = .zero,
 /// The place an `Alt-Svc` named answered that it does not speak for the origin
 /// (421), and the request went again: once at most.
 was_misdirected: bool = false,
@@ -587,6 +589,7 @@ fn serviceRecords(run: *Run, io: Io, r: *const Context.Route) Error!?Resolver.Bi
     const connect_by: ?Io.Timestamp = if (context.timeouts.connect) |limit| span.after(now, limit) else null;
     const by = span.nearer(connect_by, run.deadline);
     const limit: ?Io.Duration = if (by) |t| now.durationTo(t) else null;
+    defer run.records_took = span.since(io, now);
     return dial.records(context.gpa, io, r.host(), r.port, .{ .resolver = resolver, .timeout = limit }) catch |err| switch (err) {
         error.TimedOut => {
             if (run.diagnostics()) |d| d.timeout = if (run.deadline != null and span.order(by.?, run.deadline.?) == .eq) .deadline else .connect;
@@ -756,7 +759,7 @@ fn openNew(run: *Run, io: Io, r: *const Context.Route, is_awaited: bool, records
         if (is_awaited) c.pool.dialed(io, r, .shared);
         return lease;
     }
-    const options: Connection.OpenOptions = .{ .diagnostics = d, .deadline = run.deadline, .records = records };
+    const options: Connection.OpenOptions = .{ .diagnostics = d, .deadline = run.deadline, .records = records, .records_took = if (records == .given) run.records_took else .zero };
     const opened = if (H2Tunnel.serves(r.*)) H2Tunnel.open(&c.context, io, r.*, options) else Connection.open(&c.context, io, r.*, options);
     const conn = opened catch |err| {
         c.pool.closed(io, r);
