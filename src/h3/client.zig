@@ -226,8 +226,8 @@ fn attempt(kept: *Engine.Kept, ctx: *Context, io: Io, route: *const Context.Rout
     defer failure.deinit(ctx.gpa);
     const quic = socket.endpoint.connect(io, address, .{
         .tls = offered,
-        .shaking = .{
-            .tuning = tuning.client(&ctx.http2, ctx.http3_datagrams),
+        .tuning = tuning.client(&ctx.http2, ctx.http3_datagrams),
+        .handshake = .{
             .timeout = tuning.spanOf(limit),
             .answerer = conn.shaking.answerer.calls(),
             .failure = &failure,
@@ -400,7 +400,7 @@ fn open(m: *Multiplexed, io: Io, fields: []const hpack.Field, opens: Base.Opens)
 
 /// A stream of the connection's, waited for where the server allows no more
 /// now.
-fn openStream(conn: *Conn, io: Io, bound: *Exchange.Bound) Error!jumpgate.endpoint.Stream {
+fn openStream(conn: *Conn, io: Io, bound: *Exchange.Bound) Error!jumpgate.Stream {
     const quic = conn.session.quic;
     var news = conn.session.heardNow();
     while (true) {
@@ -419,7 +419,7 @@ fn openStream(conn: *Conn, io: Io, bound: *Exchange.Bound) Error!jumpgate.endpoi
 
 /// Wait for `own`, or for what the server says beside the requests, before there
 /// is a stream for one: with none of it sent, it may go on another connection.
-fn waitFor(conn: *Conn, io: Io, own: []const jumpgate.endpoint.Connection.Wanted, news: *u32, bound: *Exchange.Bound) Error!void {
+fn waitFor(conn: *Conn, io: Io, own: []const jumpgate.Connection.Wanted, news: *u32, bound: *Exchange.Bound) Error!void {
     if (!conn.session.opens(io)) return error.Refused;
     conn.session.wait(io, own, news, .{ .tends = true, .asks = true }, bound.at(io)) catch |err| return switch (err) {
         error.Canceled => error.Canceled,

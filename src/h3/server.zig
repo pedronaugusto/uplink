@@ -29,7 +29,7 @@ const WriteError = Base.WriteError;
 const ReadError = Base.ReadError;
 const hpack = wire.hpack;
 const ErrorCode = wire.h3.ErrorCode;
-const QuicStream = jumpgate.endpoint.Stream;
+const QuicStream = jumpgate.Stream;
 
 pub const ServeError = error{
     /// The socket is no good any more.
@@ -59,14 +59,13 @@ pub fn serve(server: *Server, io: Io, socket: Io.net.Socket) ServeError!void {
     var limits: jumpgate.endpoint.Options = .{ .is_serving = true };
     // The server's own count is the one that holds.
     if (options.max_connections) |max| limits.limits.connections = @max(limits.limits.connections, max);
-    const endpoint = jumpgate.Endpoint.take(context.gpa, io, socket, .{}, null, limits) catch |err| {
+    const endpoint = jumpgate.Endpoint.adopt(context.gpa, io, socket, .{}, limits) catch |err| {
         socket.close(io);
         return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.Canceled => error.Canceled,
             error.ConcurrencyUnavailable => error.ConcurrencyUnavailable,
             error.EntropyUnavailable => error.EntropyUnavailable,
-            error.GroupFull, error.SecretOfGroup => aegis.assert.never("the endpoint is in no group"),
             error.OptionUnsupported, error.AddressUnavailable, error.AccessDenied, error.SystemResources, error.Unexpected => aegis.assert.never("the endpoint is kept to no interface"),
         };
     };
@@ -235,7 +234,7 @@ const Serving = struct {
 
     /// Shake hands: null where no connection came of it, which the observer or
     /// the counters were told.
-    fn handshake(context: *Context, io: Io, incoming: jumpgate.endpoint.Incoming, shaking: *shake.Server) ?jumpgate.endpoint.Connection {
+    fn handshake(context: *Context, io: Io, incoming: jumpgate.endpoint.Incoming, shaking: *shake.Server) ?jumpgate.Connection {
         const from = &context.options.tls.?; // `serve` holds its caller to it
         const offered = shaking.options(context, io, from) catch |err| {
             // Whatever it is, the client may come again.
@@ -245,8 +244,8 @@ const Serving = struct {
         };
         return incoming.accept(io, .{
             .tls = offered,
-            .shaking = .{
-                .tuning = tuning.server(&context.options.http2_settings, context.options.http3_datagrams),
+            .tuning = tuning.server(&context.options.http2_settings, context.options.http3_datagrams),
+            .handshake = .{
                 .timeout = if (context.options.timeouts.handshake) |time| tuning.spanOf(time) else unlimited,
                 .answerer = shaking.answerer.calls(),
             },
@@ -369,7 +368,7 @@ const Conn = struct {
                 }
             }
             const until = span.nearer(rest.?.until, if (leaving == .soon) leaving.soon else null);
-            const wanted = [_]jumpgate.endpoint.Connection.Wanted{ .{ .opened = .bidirectional }, .settled };
+            const wanted = [_]jumpgate.Connection.Wanted{ .{ .opened = .bidirectional }, .settled };
             conn.session.wait(io, wanted[0..if (is_settled) 1 else 2], &heard, .{ .tends = true, .asks = !is_settled }, Base.awake(until)) catch |err| switch (err) {
                 error.ConnectionClosed => {
                     if (!is_settled and conn.session.fellSilent(io)) conn.ranOut(.activity);
@@ -595,7 +594,7 @@ const Stream = struct {
         };
     }
 
-    fn sendRefusal(st: *Stream) (Exchange.SendError || jumpgate.endpoint.Connection.WaitError || error{HeadTooLarge})!void {
+    fn sendRefusal(st: *Stream) (Exchange.SendError || jumpgate.Connection.WaitError || error{HeadTooLarge})!void {
         const conn = st.conn;
         const io = conn.io;
         if (conn.context.options.observer) |o| o.emit(Base.too_large);
@@ -738,7 +737,7 @@ const Stream = struct {
         if (st.ex.out == .ended and !base.ended) return true;
         var bound: Exchange.Bound = .{ .patience = .{ .until = span.ending(io, timeout) } };
         // An answer that is whole holds from its end on, and says nothing.
-        const wanted = [_]jumpgate.endpoint.Connection.Wanted{.{ .delivered = st.ex.quic.id }};
+        const wanted = [_]jumpgate.Connection.Wanted{.{ .delivered = st.ex.quic.id }};
         const count: usize = if (base.ended) 0 else wanted.len;
         while (!st.isGone()) session.wait(io, wanted[0..count], &st.ex.heard_in, .{ .tends = false }, bound.at(io)) catch |err| return switch (err) {
             error.Canceled => error.Canceled,
@@ -756,7 +755,7 @@ const Stream = struct {
     // Writing.
 
     /// Have QUIC take all of `out`.
-    fn send(st: *Stream, io: Io, out: *Exchange.Outgoing, bound: *Exchange.Bound) (Exchange.SendError || jumpgate.endpoint.Connection.WaitError)!void {
+    fn send(st: *Stream, io: Io, out: *Exchange.Outgoing, bound: *Exchange.Bound) (Exchange.SendError || jumpgate.Connection.WaitError)!void {
         while (!out.isDone()) {
             const n = try st.ex.push(io, out);
             st.moved += n;

@@ -65,7 +65,7 @@ pub const Answerer = struct {
         a.* = undefined;
     }
 
-    /// For `jumpgate.endpoint.Shaking.answerer`.
+    /// For `jumpgate.endpoint.Handshake.answerer`.
     pub fn calls(a: *Answerer) jumpgate.endpoint.Answerer {
         return .{ .context = a, .answer = answer };
     }
@@ -165,7 +165,6 @@ pub const Client = struct {
                 .pins = ctx.tls.pins,
                 .evidence = .{ .crls = ctx.tls.crls },
             } } else if (ctx.tls.pins.len != 0) .{ .leaf_key = .{ .pins = ctx.tls.pins } } else .none,
-            .parameters = "",
             .alpn = tls.http3_protocols,
             .suites = suitesOf(ctx.tls.suites, &c.suites),
             .groups = ctx.tls.groups,
@@ -236,7 +235,6 @@ pub const Server = struct {
         };
         return .{
             .credentials = credentials,
-            .parameters = "",
             .alpn = tls.http3_protocols,
             .suites = suitesOf(from.suites, &s.suites),
             .groups = from.groups,

@@ -17,8 +17,8 @@ const Raw = @This();
 
 endpoint: jumpgate.Endpoint,
 shaking: shake.Client,
-connection: jumpgate.endpoint.Connection,
-control: jumpgate.endpoint.Stream,
+connection: jumpgate.Connection,
+control: jumpgate.Stream,
 
 /// Connect to the world's server, with the trust and the windows of `client`.
 pub fn open(raw: *Raw, world: *World, io: Io, client: *Client) anyerror!void {
@@ -29,7 +29,8 @@ pub fn open(raw: *Raw, world: *World, io: Io, client: *Client) anyerror!void {
     const offered = try raw.shaking.options(context, io, "server.test", .unpublished);
     raw.connection = try raw.endpoint.connect(io, &world.address, .{
         .tls = offered,
-        .shaking = .{ .tuning = tuning.client(&context.http2, context.http3_datagrams), .timeout = .literal("10s"), .answerer = raw.shaking.answerer.calls() },
+        .tuning = tuning.client(&context.http2, context.http3_datagrams),
+        .handshake = .{ .timeout = .literal("10s"), .answerer = raw.shaking.answerer.calls() },
     });
     errdefer raw.connection.deinit(io);
     raw.control = try raw.connection.open(io, .{ .direction = .unidirectional });
@@ -65,7 +66,7 @@ pub const Asks = struct {
 };
 
 /// Ask for `/` on the next stream.
-pub fn ask(raw: *Raw, io: Io, asks: Asks) anyerror!jumpgate.endpoint.Stream {
+pub fn ask(raw: *Raw, io: Io, asks: Asks) anyerror!jumpgate.Stream {
     var buffer: [64]u8 = undefined;
     var w: Io.Writer = .fixed(&buffer);
     // The prefix of a section that takes nothing from the table, CONNECT or GET,

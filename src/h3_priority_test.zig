@@ -151,7 +151,7 @@ test "a request says its priority as it was given, and its own field goes before
 
 /// An answer on its way to `Raw`, and when it was whole, counted from `began`.
 const Reading = struct {
-    stream: jumpgate.endpoint.Stream,
+    stream: jumpgate.Stream,
     err: ?anyerror = error.NotRead,
     took: Io.Duration = .zero,
 

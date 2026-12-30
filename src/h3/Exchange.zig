@@ -27,8 +27,8 @@ const hpack = wire.hpack;
 const Incoming = wire.h3.Incoming;
 const Protocol = wire.h3.Connection;
 const ErrorCode = wire.h3.ErrorCode;
-const Quic = jumpgate.endpoint.Connection;
-const QuicStream = jumpgate.endpoint.Stream;
+const Quic = jumpgate.Connection;
+const QuicStream = jumpgate.Stream;
 
 const Exchange = @This();
 
@@ -408,7 +408,7 @@ fn sendDatagram(beside: *core.transport.Datagrams, io: Io, payload: []const u8, 
     var w: Io.Writer = .fixed(&buffer);
     (wire.h3.Datagram{ .stream = ex.datagrams.stream, .payload = "" }).write(&w) catch aegis.assert.never("a number takes 8 bytes at most");
     ex.session.quic.sendDatagramParts(io, &.{ w.buffered(), payload }, .{
-        .expires = if (lasts) |time| jumpgate.Endpoint.now(io).saturatingAdd(tuning.spanOf(time)) else null,
+        .expires = if (lasts) |time| tuning.spanOf(time) else null,
         // Before what any stream carries: it is of use now, or not at all.
         .urgency = .highest,
     }) catch |err| return switch (err) {

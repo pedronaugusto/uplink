@@ -281,7 +281,7 @@ const Plain = struct {
     fn serve(plain: *Plain, world: *World, io: Io) anyerror!void {
         const context = &world.server.context;
         const socket = try world.address.bind(io, .{ .mode = .dgram });
-        const endpoint = jumpgate.Endpoint.take(testing.allocator, io, socket, .{}, null, .{ .is_serving = true }) catch |err| {
+        const endpoint = jumpgate.Endpoint.adopt(testing.allocator, io, socket, .{}, .{ .is_serving = true }) catch |err| {
             socket.close(io);
             return err;
         };
@@ -295,7 +295,8 @@ const Plain = struct {
         const offered = try shaking.options(context, io, &context.options.tls.?);
         const connection = try incoming.accept(io, .{
             .tls = offered,
-            .shaking = .{ .tuning = tuning.server(&context.options.http2_settings, false), .timeout = .literal("10s"), .answerer = shaking.answerer.calls() },
+            .tuning = tuning.server(&context.options.http2_settings, false),
+            .handshake = .{ .timeout = .literal("10s"), .answerer = shaking.answerer.calls() },
         });
         defer connection.deinit(io);
         plain.accepted += 1;
