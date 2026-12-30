@@ -10,6 +10,7 @@ const expect = shakedown.expect;
 const core = @import("uplink.core");
 const wire = @import("uplink.wire");
 const h3 = @import("h3.zig");
+const Raw = @import("testing/H3Raw.zig");
 const World = @import("testing/H3World.zig");
 const Client = core.client.Client;
 const Server = core.server.Server;
@@ -680,6 +681,94 @@ const Struck = struct {
         return largeOrSmall(io, request, response);
     }
 };
+
+/// A handler at one of its waits, and how it came out of it.
+const Waiting = struct {
+    handler: Server.Handler = .{ .handleFn = answer },
+    way: Way,
+    end: End,
+    told: ?anyerror = null,
+
+    /// It reads the request's body; writes its answer; gives an answer whole;
+    /// waits for its client to leave; or does work of its own for 40 seconds, and
+    /// answers after it.
+    const Way = enum { read, write, send, gone, work };
+
+    /// How the connection ends under it.
+    const End = enum { silence, close, shutdown };
+
+    const whole: [large]u8 = @splat('x');
+
+    fn of(world: *const World) *Waiting {
+        return @alignCast(@fieldParentPtr("handler", world.setup.handler));
+    }
+
+    fn answer(handler: *Server.Handler, io: Io, request: *Request, response: *Response) anyerror!void {
+        const waiting: *Waiting = @alignCast(@fieldParentPtr("handler", handler));
+        waiting.wait(io, request, response) catch |err| {
+            waiting.told = err;
+            return err;
+        };
+    }
+
+    fn wait(waiting: *const Waiting, io: Io, request: *Request, response: *Response) anyerror!void {
+        switch (waiting.way) {
+            .read => _ = request.reader(io).discardRemaining() catch return request.failure(),
+            .write => writeLarge(try response.writer(io)) catch return response.failure(),
+            .send => try response.send(io, &whole),
+            .gone => return if (try request.gone(io, .none)) error.ClientGone else error.ClientStays,
+            .work => {
+                try io.sleep(.fromSeconds(40), .awake);
+                try response.send(io, greeting);
+            },
+        }
+    }
+
+    /// What it is told. A cancel comes to one that waits for nothing of the
+    /// connection's, and only from the server's own end.
+    fn expected(waiting: *const Waiting) anyerror {
+        return switch (waiting.way) {
+            .read => error.ConnectionFailed,
+            .write, .send => error.WriteFailed,
+            .gone => error.ClientGone,
+            .work => if (waiting.end == .shutdown) error.Canceled else error.WriteFailed,
+        };
+    }
+};
+
+test "a handler hears that its connection is over, whichever way it waits and whoever ended it, and is canceled only by the server's end" {
+    for (std.enums.values(Waiting.End)) |end| for (std.enums.values(Waiting.Way)) |way| {
+        errdefer std.debug.print("{t} at {t}\n", .{ way, end });
+        var waiting: Waiting = .{ .way = way, .end = end };
+        try World.play(.{
+            .handler = &waiting.handler,
+            .server = .{ .timeouts = .{ .activity = null, .shutdown = .fromSeconds(2) } },
+        }, struct {
+            fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+                const at = Waiting.of(world);
+                var raw: Raw = undefined;
+                try raw.open(world, io, client);
+                defer raw.deinit(io);
+                const stream = try raw.ask(io, .{ .ends = at.way != .read });
+                defer stream.deinit(io);
+                try io.sleep(.fromSeconds(1), .awake);
+                try expect.equal(@as(?anyerror, null), at.told);
+                switch (at.end) {
+                    .silence => world.part(),
+                    .close => raw.connection.close(io, @backingInt(wire.h3.ErrorCode.no_error), ""),
+                    .shutdown => {
+                        var stopping = try world.stopServer();
+                        stopping.await(world.server_node.io());
+                    },
+                }
+                // QUIC finds a silence out within 30 seconds.
+                try io.sleep(.fromSeconds(60), .awake);
+                try expect.equal(@as(?anyerror, at.expected()), at.told);
+                try expect.equal(@as(u32, 0), world.server.stats(io).open);
+            }
+        }.ask);
+    };
+}
 
 /// Every round trip of the handshake, the request and the answer takes 20 ms.
 const steady: shakedown.Sim.Net.Link = .{ .latency = .{ .fixed = .fromMilliseconds(10) } };

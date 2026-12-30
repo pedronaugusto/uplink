@@ -322,8 +322,10 @@ const Conn = struct {
     /// stops.
     fn run(conn: *Conn) void {
         const io = conn.io;
-        // They end with the connection.
-        defer conn.requests.cancel(io);
+        // The connection is over by then, which whoever waits on it was told: a
+        // handler ends by that, or goes on with what it does until it asks. It is
+        // canceled only where this task is, whose cancel stays asked for.
+        defer conn.requests.await(io) catch io.recancel();
         conn.session.begin(io) catch |err| {
             if (err == error.OutOfMemory) sync.bump(&conn.context.counters.dropped);
             return;
@@ -370,7 +372,10 @@ const Conn = struct {
             const wanted = [_]jumpgate.endpoint.Connection.Wanted{ .{ .opened = .bidirectional }, .settled };
             conn.session.wait(io, wanted[0..if (is_settled) 1 else 2], &heard, .{ .tends = true }, Base.awake(until)) catch |err| switch (err) {
                 error.ConnectionClosed => return,
-                error.Canceled => return conn.session.close(io, .no_error),
+                error.Canceled => {
+                    conn.session.close(io, .no_error);
+                    return io.recancel();
+                },
                 // The next turn finds out which.
                 error.Timeout => {},
             };
