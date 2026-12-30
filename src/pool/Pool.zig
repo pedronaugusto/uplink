@@ -115,7 +115,11 @@ pub const Options = struct {
     /// them; the one idle longest is closed for a new one.
     max_idle: u16 = 64,
     /// Connections open to one route at once, idle ones included, at least
-    /// one; null is no limit. Past it, an exchange waits for one.
+    /// one; null is no limit. Past it, an exchange waits for one. A route is an
+    /// origin with its proxy and the HTTP its connections speak: those over HTTP/3
+    /// are counted apart from those over TCP, so an origin reached both ways may have
+    /// this many of each. One over HTTP/3 that closes counts until it is gone, two
+    /// minutes at most.
     max_per_route: ?u16 = null,
     /// A connection idle longer is closed instead of used; null keeps it
     /// until the server closes it.
