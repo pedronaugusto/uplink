@@ -418,6 +418,14 @@ fn streamError(st: *const Stream) ReadError {
 /// Release the response. Its connection is kept for the next exchange when
 /// the body was read to its end, or what was left of it ended within the
 /// pool's `drain` (its bytes, by its time), and nothing said to close it.
+///
+/// A server may answer before all of the request has arrived, and what is still
+/// on its way then goes as its version has it, however little of the answer was
+/// read. Over HTTP/3 it arrives whole: the server is told that the rest of the
+/// answer is wanted no more, and that alone. Over HTTP/2 a stream ends both ways
+/// at once, so where the answer's end has not come, the server may drop what it
+/// has not read of the request. Over HTTP/1.1 it arrives where the connection is
+/// kept; one that is closed with more of the answer to come may take it along.
 pub fn deinit(r: *Response, io: Io) void {
     if (r.tee) |*t| {
         if (!t.dropped) r.readFramingEnd(io, t);
