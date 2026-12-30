@@ -636,21 +636,34 @@ pub fn takeDatagram(s: *Session, io: Io, mine: *Datagrams) ?[]const u8 {
             return null;
         };
         if (datagram.stream == mine.stream) return datagram.payload;
-        if (s.handOn(io, shared, came[0].bytes, &datagram)) is_handed = true;
+        const is_heard = s.handOn(io, shared, came[0].bytes, &datagram) catch |err| {
+            s.fail(io, shared, err);
+            return null;
+        };
+        if (is_heard) is_handed = true;
     }
     return null;
 }
 
 /// Give `data`, which is `datagram`, to whoever listens for it, or keep it for
 /// who will: whether someone listens, who is then to be told. One of a request that
-/// is over stays until newer ones take its room.
-fn handOn(s: *Session, io: Io, shared: *Shared, data: []const u8, datagram: *const wire.h3.Datagram) bool {
+/// is over is dropped, and one of a request the peer may not ask is a fault (§2.1).
+fn handOn(s: *Session, io: Io, shared: *Shared, data: []const u8, datagram: *const wire.h3.Datagram) error{IdError}!bool {
     var next = shared.listening.first;
     while (next) |node| : (next = node.next) {
         const other: *Datagrams = @fieldParentPtr("node", node);
         if (other.stream != datagram.stream) continue;
         s.keep(io, other, datagram.payload);
         return true;
+    }
+    const which = s.quic.which(io, .fromInt(datagram.stream)) catch |err| switch (err) {
+        // Every request is over with it.
+        error.ConnectionClosed => Quic.Which.over,
+    };
+    switch (which) {
+        .there, .to_come => {},
+        .over => return false,
+        .not_allowed => return error.IdError,
     }
     if (shared.early.buffer.len == 0) shared.early.buffer = (s.buffers.acquire(io, .record) catch null) orelse return false; // it is lost, as any may be
     _ = shared.early.push(data);

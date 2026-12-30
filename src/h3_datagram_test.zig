@@ -275,10 +275,10 @@ test "a datagram that overtakes its request is kept for it" {
             defer first.deinit(io);
             var buffer: [64]u8 = undefined;
             // The first request's handler is there, and takes what comes.
-            try raw.connection.sendDatagram(io, "\x00one", .{});
+            _ = try raw.connection.sendDatagram(io, "\x00one", .{});
             try testing.expectEqualStrings("\x00one", (try raw.connection.receiveDatagram(io, &buffer)).bytes);
             // For the second request, stream 4, which is not there yet.
-            try raw.connection.sendDatagram(io, "\x01two", .{});
+            _ = try raw.connection.sendDatagram(io, "\x01two", .{});
             try io.sleep(.fromSeconds(1), .awake);
             const second = try raw.ask(io, .{ .protocol = "test", .ends = false });
             defer second.deinit(io);
@@ -287,21 +287,28 @@ test "a datagram that overtakes its request is kept for it" {
     }.ask);
 }
 
-test "a datagram that says no stream ends the connection" {
-    var peer: Peer = .{};
-    try World.play(setup(&peer, .{}), struct {
+/// A datagram that ends the connection, and the code it ends with.
+fn Refused(comptime data: []const u8, comptime code: wire.h3.ErrorCode) type {
+    return struct {
         fn ask(world: *World, io: Io, client: *Client) anyerror!void {
             var raw: Raw = undefined;
             try raw.open(world, io, client);
             defer raw.deinit(io);
             const stream = try raw.ask(io, .{ .protocol = "test", .ends = false });
             defer stream.deinit(io);
-            // The first of two bytes of a number.
-            try raw.connection.sendDatagram(io, "\x40", .{});
+            _ = try raw.connection.sendDatagram(io, data, .{});
             try raw.connection.closed(io);
             const ending = raw.connection.ending(io) orelse return error.StillOpen;
             try testing.expect(ending == .peer and ending.peer == .application);
-            try expect.equal(@as(u62, @backingInt(wire.h3.ErrorCode.datagram_error)), ending.peer.application);
+            try expect.equal(@as(u62, @backingInt(code)), ending.peer.application);
         }
-    }.ask);
+    };
+}
+
+test "a datagram that says no stream, or one its client may not open, ends the connection" {
+    var peer: Peer = .{};
+    // The first of two bytes of a number.
+    try World.play(setup(&peer, .{}), Refused("\x40", .datagram_error).ask);
+    // The request after 16382 others.
+    try World.play(setup(&peer, .{}), Refused("\x7f\xffx", .id_error).ask);
 }
