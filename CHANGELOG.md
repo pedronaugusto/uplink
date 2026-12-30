@@ -13,6 +13,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - In private fields, what an exchange goes on is one union. `server.Request` and `server.Response` are made of other private fields for it. `client.Response.carrier` (`Response.carrier`) is in place of `client.Response.conn`, `client.Response.h2` and `client.Response.stream` (`Response.conn`, `Response.h2`, `Response.stream`); `client.Outgoing.carrier` (`Outgoing.carrier`) in place of `client.Outgoing.conn`, `client.Outgoing.h2` and `client.Outgoing.stream` (`Outgoing.conn`, `Outgoing.h2`, `Outgoing.stream`); `server.Request.carrier` in place of `server.Request.socket` and `server.Request.stream`; and `server.Response.carrier` in place of `server.Response.socket` and `server.Response.stream`. `client.Outgoing.DataWriter.h2` (`Outgoing.DataWriter.h2`) is gone, and `client.Outgoing.DataWriter.stream`, `client.Outgoing.DataWriter.failure`, `client.Upgraded.write_failure` (`Outgoing.DataWriter.stream`, `Outgoing.DataWriter.failure`, `Upgraded.write_failure`) and `server.Response.cut` name types of another file. Migration: none, for no program had to read them.
 - `wire.h2.message` (`h2.message` in the module `uplink.wire`) is `wire.message` (`message`), as HTTP/3's messages are checked by it too: `wire.h2.message.connectionSpecific`, `wire.h2.message.Request`, `wire.h2.message.Response`, `wire.h2.message.checkRequest`, `wire.h2.message.checkResponse`, `wire.h2.message.checkTrailers`, `wire.h2.message.appendLines`, `wire.h2.message.copySize`, `wire.h2.message.Layout`, `wire.h2.message.copy` and `wire.h2.message.copyRequest` are what they were, under the new name. Migration: write `wire.message` for `wire.h2.message`.
 - `wire.hpack.huffmanDecode`, `wire.hpack.huffmanLen` and `wire.hpack.huffmanEncode` (`hpack.huffmanDecode`, `hpack.huffmanLen` and `hpack.huffmanEncode` in the module `uplink.wire`) are gone: the code has a file of its own, `wire.huffman`. Migration: `wire.huffman.decode`, which returns `error.InvalidCode` for `error.Compression` and `error.NoSpaceLeft` for `error.HeaderListTooLarge`; `wire.huffman.encodedLen`; `wire.huffman.encode`.
+- `transport.Observer.Event` (`uplink.Observer.Event`) has one more member, `http3_failed`: an exhaustive `switch` over it names it.
 
 ### Added
 
@@ -31,6 +32,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `wire.capsule`: the capsules of RFC 9297 read and written, for any version of HTTP, and `Capsule-Protocol` read.
 - `wire.Priority`: RFC 9218's `Priority` field and the value of a PRIORITY_UPDATE frame, read and written.
 - `wire.hpack.Table` has `addHashed`, `addAgain`, `place`, `hashOf` and `textOf`, which QPACK's table needs.
+
+### Fixed
+
+- `Diagnostics.timeout` names the limit that ran out while an `https` origin was looked up or connected to: it was null there, and set for `http` and through a proxy.
 
 ## [0.16.0] - 2026-12-30
 
@@ -116,7 +121,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- `Diagnostics.timeout` names the limit that ran out while an `https` origin was looked up or connected to: it was null there, and set for `http` and through a proxy.
 - Over HTTP/2, a peer that changes `SETTINGS_HEADER_TABLE_SIZE` after the first message is told the size its table really had: both ends keep the same header table, and the connection goes on.
 - `stale-if-error` serves the stored response, once the retries are used up, for a server that cannot be reached or does not answer in time (`ConnectionFailed`, `TimedOut`) as for one that answers with an error, which is a 500, 502, 503 or 504 (RFC 5861 §4) and no other status.
 - `stale-if-error` serves a stored response that has no `ETag` and no `Last-Modified` as one that has.
