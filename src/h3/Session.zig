@@ -261,7 +261,8 @@ pub fn begin(s: *Session, io: Io) Error!void {
     defer if (early != .none) s.raise(io);
     for (std.enums.values(Own)) |own| {
         // With the word also a server that has taken a request early opens them now:
-        // what they say is no secret, whoever the client is.
+        // what they say is no secret, whoever the client is. A client's handshake is
+        // done, so no refusal of what it sent early is of these.
         const stream = try s.quic.tryOpen(io, .{ .direction = .unidirectional, .early = true }) orelse {
             // A peer allows three at least (§6.2).
             s.close(io, .general_protocol_error);
@@ -327,7 +328,7 @@ fn takeFrom(s: *Session, io: Io, shared: *Shared, theirs: *Theirs) Protocol.Erro
     for (0..max_reads) |_| {
         const taken = theirs.quic.tryRead(io, shared.protocol.room(&theirs.uni)) catch |err| switch (err) {
             error.ConnectionClosed => return .open,
-            error.WrongDirection, error.StreamEnded, error.EarlyRejected => aegis.assert.never("the peer sends on it, and it is let go of under the lock this holds"),
+            error.WrongDirection, error.StreamEnded, error.EarlyRejected => aegis.assert.never("the peer sends on it, none of what a client reads is early, and it is let go of under the lock this holds"),
         };
         switch (taken) {
             .empty => return .open,
@@ -393,7 +394,7 @@ fn flush(s: *Session, io: Io, shared: *Shared) void {
                     shared.failed = true;
                     return s.close(io, .internal_error);
                 },
-                error.WrongDirection, error.StreamEnded, error.EarlyRejected => aegis.assert.never("this end sends on it, and never ends it"),
+                error.WrongDirection, error.StreamEnded, error.EarlyRejected => aegis.assert.never("this end sends on it, never ends it, and opened it once early data was decided"),
             };
             if (n == 0) break;
             shared.protocol.sent(own, n);
@@ -640,7 +641,7 @@ pub fn encode(s: *Session, io: Io, stream: u62, fields: []const hpack.Field, out
     // Ahead of the handshake there is none, and so nothing for the table.
     const credit = if (shared.own.get(.encoder)) |encoder| encoder.credit(io) catch |err| switch (err) {
         error.ConnectionClosed => |e| return e,
-        error.WrongDirection, error.EarlyRejected => aegis.assert.never("this end sends on it, and nobody refuses it"),
+        error.WrongDirection, error.EarlyRejected => aegis.assert.never("this end sends on it, and opened it once early data was decided"),
     } else 0;
     const frame = shared.protocol.head(stream, credit, fields, out) catch |err| switch (err) {
         error.HeadTooLarge => |e| return e,

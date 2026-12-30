@@ -22,6 +22,7 @@ test {
     _ = h3;
     _ = @import("h3/Datagrams.zig");
     _ = @import("h3_datagram_test.zig");
+    _ = @import("h3_early_test.zig");
     _ = @import("h3_message_test.zig");
     _ = @import("h3_priority_test.zig");
     _ = @import("h3_rules_test.zig");
