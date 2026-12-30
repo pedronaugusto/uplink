@@ -43,14 +43,14 @@ pub fn serveUpgraded(context: *Context, handler: *Handler, socket: *Socket, fiel
 
 fn run(context: *Context, handler: *Handler, socket: *Socket, upgrade: ?Upgrade) void {
     const io = socket.io;
-    // A frame and its head must fit the read buffer.
-    socket.holdRecord() catch return;
+    // A frame and its head must fit the read buffer. A connection with no
+    // memory for that, or for its session, closes, counted.
+    socket.holdRecord() catch return sync.bump(&context.counters.dropped);
     // Before any stream's task: from here on the streams write while this
     // task reads.
     socket.multiplex();
     var tasks: Io.Group = .init;
     const concurrent = probeConcurrency(io);
-    // A connection with no memory for its session closes, counted.
     var session = Session.init(context, socket, !concurrent) catch return sync.bump(&context.counters.dropped);
     defer session.deinit();
     defer tasks.cancel(io);
