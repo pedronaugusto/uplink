@@ -26,7 +26,7 @@ to use it.
  tls        how connections use cloak's TLS: client options, what an alert says
             about a client certificate, the shape of the buffers
  wire       sans-I/O codecs: HTTP/1.1 heads and bodies, HTTP/2 and HPACK,
-            WebSocket frames, fields, dates, ranges, cookies, cache rules, auth
+            HTTP/3's frames and QPACK, capsules, WebSocket frames, fields, dates, ranges, cookies, cache rules, auth
             challenges, SigV4, netrc, DNS, SOCKS, SSE, form, multipart, URLs
 ```
 
@@ -937,14 +937,56 @@ the lock, and say so where they are declared.
   taken does not depend on what carried it, and a cache can read again what it
   stored. A head that grows past them as the store writes it, a space after each
   colon, is not stored.
-- **One way to say what HTTP/2 refuses.** `wire.h2.message` checks request,
-  response and trailer blocks and turns HTTP/1.1 field lines into fields,
-  dropping those of a connection's own; the server and the client both use
-  it. A request's `cookie` fields are kept as one (RFC 9113 §8.2.3), so a
+- **One way to say what HTTP/2 refuses.** `wire.message` checks request,
+  response and trailer blocks, puts a request's pseudo-fields first and turns
+  HTTP/1.1 field lines into fields, dropping those of a connection's own; the
+  server and the client both use it, and HTTP/3's request streams do, since
+  the two versions refuse the same messages. A request's `cookie` fields are kept as one (RFC 9113 §8.2.3), so a
   handler reads them, and `ReverseProxy` sends them on, as over HTTP/1.1.
 - **HTTP/2 over TLS rests on a full-duplex session.** A connection reads in
   one task while others write; cloak's `tls.Session` (0.5.0 on) keeps the two
   halves apart, so both ends offer `h2` first by ALPN.
+
+### HTTP/3's wire
+
+`wire.h3` and `wire.qpack` are HTTP/3 (RFC 9114) and its field compression
+(RFC 9204) without a connection under them: no client or server here speaks it
+yet.
+
+- **A state for each stream, none for the connection.** HTTP/3 has no frames
+  of its own for streams, windows or resets, which are QUIC's, so there is no
+  counterpart of `h2.Connection`. `h3.Control` reads the peer's control
+  stream, `h3.Streams` tells its unidirectional streams apart, `h3.Incoming`
+  reads the message on a request stream, and a driver ties them together.
+- **The readers keep no bytes.** Each is given all that came on its stream and
+  was not used, and says how much is done with. A body is lent as it came. A
+  field section, a control frame and a QPACK instruction are read whole, each
+  with a bound on what the caller keeps for it: a section past
+  `h1.Limits.max_head`, the limit HTTP/1.1 and HTTP/2 have, is never waited for.
+- **Every error has its code.** The errors are named after the RFCs' codes,
+  `h3.ErrorCode.of` gives the number, and `h3.endsConnection` says whether it
+  costs the stream or the connection.
+- **The encoder blocks no stream.** A section refers only to entries the peer
+  has confirmed, so it never waits for the encoder stream. That costs a field a
+  round trip before its index can be used, and spares every request the wait
+  behind a lost packet that is not its own, which HTTP/3 is there to avoid. An
+  instruction goes whole within the credit it is told of or not at all.
+- **An entry is earned.** A field goes into the table the second time it is
+  sent, so that ids and dates, which never come back, do not push out what
+  does. Entries that a section not yet acknowledged refers to are never
+  evicted; one of the oldest quarter is copied to the front instead of being
+  held there by its use.
+- **What a peer can make grow is the caller's memory.** The tables, the
+  streams that wait and the sections unacknowledged are slices given at the
+  start. Work without a use is counted too: frames that carry nothing, and
+  entries inserted while no section is read.
+- **One copy of what HPACK and QPACK share.** The Huffman code, the prefixed
+  integers and strings, and the dynamic table are files of their own under
+  both.
+- **Capsules, priorities and WebSockets belong to no version.** `wire.capsule`
+  and `wire.Priority` serve HTTP/2 and HTTP/1.1 as well. Extended `CONNECT` is
+  one set of pseudo-fields (`message.Pseudo`), so `ws` needs nothing of its own
+  for HTTP/3.
 
 ### HTTPS records
 
@@ -1096,8 +1138,9 @@ point. The shape is in the README; what the design depends on is:
 
 - **A TLS engine of uplink's own** never will be: the `Session` layer
   assumes no one TLS engine.
-- **HTTP/3** belongs to a QUIC package of its own: QUIC is a transport, as large
-  as this package, with users that have no HTTP.
+- **QUIC** belongs to a package of its own: it is a transport, as large as this
+  package, with users that have no HTTP. HTTP/3's wire is here, and its client and
+  server wait for one.
 - **NTLM, Negotiate and SOCKS5 GSSAPI** need the system's SSPI or GSSAPI. **PAC
   files** need a JavaScript engine. **OCSP** is gone from the ecosystem in favour of
   short-lived certificates. **0-RTT** carries replay risk.
