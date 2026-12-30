@@ -853,6 +853,13 @@ the lock, and say so where they are declared.
 - **An answer of the proxy's own keeps what is around it.** What was set from
   the upstream is forgotten, and what a handler around the proxy set stays, so
   a page of an origin `Cors` allows can read a 502 as well.
+- **Each piece as it comes, both ways.** A body whose length nobody declared may be
+  one that a client writes while it reads something else, an event stream or a call
+  that lasts. What came of it goes on before the proxy waits for more, over every
+  version. One of a known length is gathered to whole records.
+- **HTTP/3 is a side like the others.** The front is served by `h3.serve` and the
+  upstream reached by the client's `http3`, each on its own: nothing here names a
+  version but where a protocol is switched.
 - **One time for both.** The upstream has the nearer of `Options.timeout`
   and the request's own deadline; when that is what ran out it is lifted,
   so that the 504 can be written.
@@ -1118,6 +1125,55 @@ client's connections, and `h3.serve` a server's.
   is one for transport and TLS, so a second try costs a server a handshake, not a
   packet, and only one that needs longer than the delay has a second. A server that
   TLS refuses is refused at its other addresses too, and ends the attempt.
+
+### Requests ahead of the handshake
+
+A client that was at a server before can send requests in its first packets (0-RTT).
+They save a round trip, and whoever saw them go by can send them again. The server's
+memory of what it took (`http3_early`) refuses a copy, but not one sent to another
+server with the same ticket keys, and RFC 8470 says what is left to HTTP. So nothing
+goes or is taken early until the program has written the word, at both ends.
+
+- **The caller's word is about the request, not the method.** `Request.early` says
+  that anybody may repeat it, any number of times. `idempotent` says that this client
+  may, after a failure: a DELETE that comes again a day later is idempotent and does
+  harm. So `early` implies `idempotent`, and never the other way round; a GET is not
+  early by itself either, as only the caller knows what it does.
+- **What is not taken goes once more, by itself.** A server that refuses the early
+  packets did nothing with them, so the request goes on the same connection after the
+  handshake; that is no retry of `Retries`. One answered with a 425 goes again as any
+  other request goes, once. Both need the body again, so only `bytes` and a `source`
+  go early, up to 16 KiB: more would wait for the server's window anyway.
+- **A connection that dies before its handshake is done** says nothing of what the
+  server did. The request may go again on a new one, since it may be repeated, and
+  goes ahead no more.
+- **The attempt behind an early one is an ordinary one.** Where a connection with
+  requests on it fails, the client makes the next as if there had been none, in the
+  time that is left. ECH that was refused, an address that does not answer and the
+  time-outs are met in one place so.
+- **What a client goes by ahead of the handshake is HTTP/3's defaults**
+  (RFC 9114 §7.2.4.2): no table for the fields, no extended `CONNECT`, no datagram.
+- **A server takes none under other settings than it gave.** Its own settings are
+  part of what a ticket is good for, compared for being the same. One that takes less
+  now than the client may remember, in any setting, would have to end the connection
+  (RFC 9114 §7.2.4.2, RFC 9297 §2.1.1).
+- **A server waits before it asks a handler** (RFC 8470 §3). To wait is as good as to
+  refuse, and costs what was to be saved; to take a request at once is safe only by
+  what it does, so the route says it. `Request.confirm` is for a handler that finds
+  out on the way. A request whose client never proves to be there reaches no other
+  handler, and nobody is answered.
+- **Until then nothing is known of the client.** `Request.remote` may be an address
+  somebody else wrote on the packet, and `tls` is null. A rule by address has to
+  `confirm` first; `ReverseProxy` waits before it believes a `trusted` one.
+- **A proxy says what it did not wait for.** `Early-Data: 1` stands on such a request,
+  whatever a rewrite left of its fields, and the origin's 425 goes back to the client,
+  which knows whether it can ask again. A request that came with the field cannot be
+  waited for here: the handshake is another machine's. It is answered with the 425 by
+  default, over every version, as a proxy in front expects of an origin that does not
+  want it.
+- **What is remembered of early requests is bounded** by `max_remembered`, for `window`.
+  Full, just started or in doubt, the server refuses them, and the clients wait a
+  round trip.
 
 ### How a client comes to HTTP/3
 

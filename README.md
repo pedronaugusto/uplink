@@ -579,11 +579,19 @@ Handlers, requests and responses are the same, and `http2_settings` has the wind
 the requests at once and the question to a silent peer. The server sends its answers
 in the order `Request.priority`, the `Priority` field of RFC 9218, asks for.
 
+A request can go in the first packets to a server that was reached before, a round
+trip sooner (0-RTT). Whoever sees those packets can send them again, so both ends have
+to say so: a client with `Request.early`, for what does no harm however often it is
+done, and a server with `Options.http3_early`. There it still waits for the client's
+handshake, unless its route takes it at once (`Router.takeEarly`) and its handler asks
+`Request.confirm` before whatever must not happen twice. `ReverseProxy.Options.early`
+passes such a request on, marked as one (RFC 8470).
+
 ## Scope
 
 - No server push, which browsers dropped. There is no TLS engine of
   uplink's own (TLS is cloak's), nor QUIC (jumpgate's). A client speaks HTTP/3
-  where it is told to, and never of itself. Over HTTP/3 there is no 0-RTT.
+  where it is told to, and never of itself.
 - No middleware framework, sessions, templating or JSON binding: a handler
   is a function, and the rest is a program's own. The reverse proxy opens no
   tunnel: a `CONNECT` that is no WebSocket's is a 501.
