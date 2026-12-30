@@ -112,31 +112,52 @@ fn deinit(world: *World) void {
 fn run(world: *World, comptime body: Body) anyerror!void {
     const io = world.client_node.io();
     const server_io = world.server_node.io();
-    var client_options = world.setup.client;
-    client_options.tls.trust = world.trust;
-    client_options.http3 = .{ .prior_knowledge = &h3.engine };
     var server_options = world.setup.server;
     server_options.tls = .{ .credentials = .{ .fixed = &world.credentials } };
     var server: Server = .init(testing.allocator, world.setup.handler, server_options);
     defer server.deinit(server_io);
     world.server = &server;
-    if (!world.setup.serves) return ask(io, client_options, world, body);
+    if (!world.setup.serves) return ask(io, world, body);
     const socket = try world.address.bind(server_io, .{ .mode = .dgram });
     var serving = server_io.concurrent(h3.serve, .{ &server, server_io, socket }) catch |err| {
         socket.close(server_io);
         return err;
     };
-    const asked = ask(io, client_options, world, body);
+    const asked = ask(io, world, body);
     server.shutdown(server_io);
     const served = serving.await(server_io);
     try asked;
     try served;
 }
 
-fn ask(io: Io, options: Client.Options, world: *World, comptime body: Body) anyerror!void {
-    var client: Client = .init(testing.allocator, options);
+fn ask(io: Io, world: *World, comptime body: Body) anyerror!void {
+    var client: Client = .init(testing.allocator, world.clientOptions());
     defer client.deinit(io);
     return body(world, io, &client);
+}
+
+/// What the body's client was made with, for another like it.
+pub fn clientOptions(world: *const World) Client.Options {
+    var options = world.setup.client;
+    options.tls.trust = world.trust;
+    options.http3 = .{ .prior_knowledge = &h3.engine };
+    return options;
+}
+
+/// Shut the server down, on its own machine, on a task whose end is the
+/// shutdown's.
+pub fn stopServer(world: *World) Io.ConcurrentError!Io.Future(void) {
+    const io = world.server_node.io();
+    return io.concurrent(Server.shutdown, .{ world.server, io });
+}
+
+/// Nothing gets from one machine to the other until `heal`.
+pub fn part(world: *World) void {
+    world.sim.net().partition(&.{world.client_node}, &.{world.server_node});
+}
+
+pub fn heal(world: *World) void {
+    world.sim.net().heal();
 }
 
 fn issue(key: cloak.PrivateKey) ![]u8 {

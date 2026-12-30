@@ -7,14 +7,17 @@ const testing = std.testing;
 const shakedown = @import("shakedown");
 const expect = shakedown.expect;
 const core = @import("uplink.core");
+const wire = @import("uplink.wire");
+const h3 = @import("h3.zig");
 const World = @import("testing/H3World.zig");
 const Client = core.client.Client;
 const Server = core.server.Server;
 const Request = core.server.Request;
 const Response = core.server.Response;
+const Interim = core.client.Request.Interim;
 
 test {
-    _ = @import("h3.zig");
+    _ = h3;
 }
 
 const greeting = "hello over QUIC";
@@ -33,17 +36,22 @@ fn echo(io: Io, request: *Request, response: *Response) anyerror!void {
 /// More than any window either end begins with.
 const large = 3 << 20;
 
-/// `/large` is answered with `large` bytes, anything else with the greeting.
+/// `/large` is answered with `large` bytes, `/echo` with the request's own, and
+/// anything else with the greeting.
 fn largeOrSmall(io: Io, request: *Request, response: *Response) anyerror!void {
+    if (std.mem.eql(u8, request.path, "/echo")) return echo(io, request, response);
     if (!std.mem.eql(u8, request.path, "/large")) return response.send(io, greeting);
-    const w = try response.writer(io);
+    try writeLarge(try response.writer(io));
+    try response.end(io);
+}
+
+fn writeLarge(w: *Io.Writer) Io.Writer.Error!void {
     var chunk: [4096]u8 = undefined;
     var sent: usize = 0;
     while (sent < large) : (sent += chunk.len) {
         fill(&chunk, sent);
         try w.writeAll(&chunk);
     }
-    try response.end(io);
 }
 
 /// The bytes every large body has at `offset`.
@@ -93,10 +101,14 @@ fn sleepOn(io: Io, _: *Request, response: *Response) anyerror!void {
 
 /// Read a large body to its end and check each byte; `got` is how much came.
 fn expectLarge(io: Io, response: *core.client.Response, got: *usize) anyerror!void {
+    return readLarge(response.reader(io), got);
+}
+
+fn readLarge(r: *Io.Reader, got: *usize) anyerror!void {
     var chunk: [4096]u8 = undefined;
     var wanted: [4096]u8 = undefined;
     while (true) {
-        const n = try response.reader(io).readSliceShort(&chunk);
+        const n = try r.readSliceShort(&chunk);
         fill(wanted[0..n], got.*);
         try expect.equalSlices(u8, wanted[0..n], chunk[0..n]);
         got.* += n;
@@ -104,6 +116,37 @@ fn expectLarge(io: Io, response: *core.client.Response, got: *usize) anyerror!vo
     }
     try expect.equal(@as(usize, large), got.*);
 }
+
+/// Send a body and have it back.
+fn expectEcho(io: Io, client: *Client, len: usize) anyerror!void {
+    const sent = try testing.allocator.alloc(u8, len);
+    defer testing.allocator.free(sent);
+    fill(sent, 0);
+    var response = try client.send(io, .{ .method = .post, .url = World.url ++ "/echo", .body = .{ .bytes = sent } });
+    defer response.deinit(io);
+    try expect.equal(std.http.Status.ok, response.status);
+    const got = try response.collect(testing.allocator, io, .limited(sent.len + 1));
+    defer testing.allocator.free(got);
+    try expect.equalSlices(u8, sent, got);
+}
+
+/// What the server said of the waits that ran out.
+const Seen = struct {
+    observer: Server.Observer = .{ .eventFn = hear },
+    ran_out: std.EnumArray(Server.Timeout, u32) = .initFill(0),
+
+    fn of(world: *const World) *Seen {
+        return @alignCast(@fieldParentPtr("observer", world.setup.server.observer.?));
+    }
+
+    fn hear(observer: *Server.Observer, event: Server.Observer.Event) void {
+        const seen: *Seen = @alignCast(@fieldParentPtr("observer", observer));
+        switch (event) {
+            .timed_out => |wait| seen.ran_out.getPtr(wait.phase).* += 1,
+            else => {},
+        }
+    }
+};
 
 /// What became of one request of many.
 const Result = struct {
@@ -114,7 +157,8 @@ const Result = struct {
     got: usize = 0,
     took: Io.Duration = .zero,
 
-    const Kind = enum { small, whole, part };
+    /// A small answer; a large one, or the front of it; a body sent back.
+    const Kind = enum { small, whole, part, echo };
 
     fn ask(result: *Result, io: Io, client: *Client, kind: Kind) void {
         const before = Io.Clock.awake.now(io);
@@ -126,6 +170,7 @@ const Result = struct {
 
     fn fetch(result: *Result, io: Io, client: *Client, kind: Kind) anyerror!void {
         if (kind == .small) return expectGreeting(io, client, World.url ++ "/small");
+        if (kind == .echo) return expectEcho(io, client, 100_000);
         var response = try client.send(io, .{ .url = World.url ++ "/large" });
         defer response.deinit(io);
         result.read(io, &response, kind) catch |err| {
@@ -175,15 +220,7 @@ test "requests are answered over HTTP/3, one after the other on one connection" 
 test "a body goes both ways as it comes, over a network that loses, repeats and reorders" {
     for ([_]u64{ 1, 2, 3, 4 }) |seed| try World.play(.{ .seed = seed, .link = bad, .handler = .of(echo) }, struct {
         fn ask(_: *World, io: Io, client: *Client) anyerror!void {
-            const sent = try testing.allocator.alloc(u8, 300_000);
-            defer testing.allocator.free(sent);
-            fill(sent, 0);
-            var response = try client.send(io, .{ .method = .post, .url = World.url ++ "/", .body = .{ .bytes = sent } });
-            defer response.deinit(io);
-            try expect.equal(std.http.Status.ok, response.status);
-            const got = try response.collect(testing.allocator, io, .limited(sent.len + 1));
-            defer testing.allocator.free(got);
-            try expect.equalSlices(u8, sent, got);
+            try expectEcho(io, client, 300_000);
         }
     }.ask);
 }
@@ -333,6 +370,482 @@ test "a server that is not there fails the request in the client's own time" {
             try expect.equal(core.transport.Diagnostics.Timeout.connect, diagnostics.timeout.?);
             const took = before.durationTo(Io.Clock.awake.now(io)).toMilliseconds();
             try testing.expect(took >= 2000 and took < 4000);
+        }
+    }.ask);
+}
+
+// How a connection ends.
+
+test "a large answer is whole however long a slow network takes past the server's idle time" {
+    try World.play(.{
+        .link = narrow,
+        .handler = .of(largeOrSmall),
+        .server = .{ .timeouts = .{ .idle = .fromSeconds(1) } },
+    }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            var results: [1]Result = .{.{}};
+            results[0].ask(io, client, .whole);
+            try Result.check(&results, whole);
+            try expect.equal(@as(u64, 1), world.server.stats(io).accepted);
+        }
+
+        fn whole(_: usize) Result.Kind {
+            return .whole;
+        }
+    }.ask);
+}
+
+test "a connection nobody asks anything on ends after the server's idle time, and the next request opens another" {
+    var seen: Seen = .{};
+    try World.play(.{
+        .handler = .of(hello),
+        .server = .{ .timeouts = .{ .idle = .fromSeconds(2) }, .observer = &seen.observer },
+    }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            try expectGreeting(io, client, World.url ++ "/");
+            try io.sleep(.fromSeconds(1), .awake);
+            // The time begins again with each request.
+            try expectGreeting(io, client, World.url ++ "/");
+            try io.sleep(.fromMilliseconds(1500), .awake);
+            try expect.equal(@as(u32, 1), world.server.stats(io).open);
+            try io.sleep(.fromSeconds(1), .awake);
+            try expect.equal(@as(u32, 0), world.server.stats(io).open);
+            try expect.equal(@as(u32, 1), Seen.of(world).ran_out.get(.idle));
+            try expect.equal(@as(u64, 1), world.server.stats(io).accepted);
+            try expectGreeting(io, client, World.url ++ "/");
+            try expect.equal(@as(u64, 2), world.server.stats(io).accepted);
+        }
+    }.ask);
+}
+
+test "a shutdown lets an answer arrive that a slow network still carries" {
+    try World.play(.{
+        .link = narrow,
+        .handler = .of(largeOrSmall),
+        .server = .{ .timeouts = .{ .shutdown = .fromSeconds(120) } },
+    }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            var response = try client.send(io, .{ .url = World.url ++ "/large" });
+            defer response.deinit(io);
+            const before = Io.Clock.awake.now(io);
+            var stopping = try world.stopServer();
+            var got: usize = 0;
+            const read = expectLarge(io, &response, &got);
+            stopping.await(world.server_node.io());
+            try read;
+            // It ends with the answer, not with its time.
+            try testing.expect(before.durationTo(Io.Clock.awake.now(io)).toMilliseconds() < 100_000);
+        }
+    }.ask);
+}
+
+test "a shutdown whose time runs out cuts the answer, and the client says that it is not whole" {
+    try World.play(.{
+        .link = narrow,
+        .handler = .of(largeOrSmall),
+        .server = .{ .timeouts = .{ .shutdown = .fromSeconds(2) } },
+    }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            var response = try client.send(io, .{ .url = World.url ++ "/large" });
+            defer response.deinit(io);
+            const before = Io.Clock.awake.now(io);
+            var stopping = try world.stopServer();
+            var got: usize = 0;
+            const read = expectLarge(io, &response, &got);
+            const took = before.durationTo(Io.Clock.awake.now(io)).toMilliseconds();
+            stopping.await(world.server_node.io());
+            try expect.failure(error.ReadFailed, read);
+            try expect.equal(error.ConnectionFailed, response.failure());
+            try testing.expect(got > 0 and got < large);
+            // What the network had taken before comes first.
+            try testing.expect(took >= 2000 and took < 10_000);
+        }
+    }.ask);
+}
+
+test "a request on its way when the server begins to shut down is answered" {
+    try World.play(.{
+        .link = .{ .latency = .{ .fixed = .fromMilliseconds(50) } },
+        .handler = .of(hello),
+        .client = .{ .retries = .none },
+    }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            try expectGreeting(io, client, World.url ++ "/");
+            var stopping = try world.stopServer();
+            // The client hears of it when half of this one's time is over.
+            const asked = expectGreeting(io, client, World.url ++ "/");
+            stopping.await(world.server_node.io());
+            try asked;
+            try expect.equal(@as(u64, 1), world.server.stats(io).accepted);
+            try expect.equal(@as(u64, 2), world.server.stats(io).requests);
+        }
+    }.ask);
+}
+
+/// Greets before it takes the request's body, and counts what it took.
+const Eager = struct {
+    handler: Server.Handler = .{ .handleFn = answer },
+    taken: ?usize = null,
+
+    fn of(handler: *Server.Handler) *Eager {
+        return @alignCast(@fieldParentPtr("handler", handler));
+    }
+
+    fn answer(handler: *Server.Handler, io: Io, request: *Request, response: *Response) anyerror!void {
+        try response.send(io, greeting);
+        Eager.of(handler).taken = try request.reader(io).discardRemaining();
+    }
+};
+
+test "a request that is answered before all of it arrived still arrives whole, though its client is closed" {
+    var eager: Eager = .{};
+    try World.play(.{ .link = narrow, .handler = &eager.handler }, struct {
+        fn ask(world: *World, io: Io, _: *Client) anyerror!void {
+            // As much as goes without waiting for the server's leave.
+            const sent = try testing.allocator.alloc(u8, 60_000);
+            defer testing.allocator.free(sent);
+            fill(sent, 0);
+            {
+                var client: Client = .init(testing.allocator, world.clientOptions());
+                defer client.deinit(io);
+                var response = try client.send(io, .{ .method = .post, .url = World.url ++ "/", .body = .{ .bytes = sent } });
+                defer response.deinit(io);
+                try expect.equal(std.http.Status.ok, response.status);
+                try expect.equal(null, Eager.of(world.setup.handler).taken);
+            }
+            try io.sleep(.fromMilliseconds(100), .awake);
+            try expect.equal(@as(?usize, sent.len), Eager.of(world.setup.handler).taken);
+        }
+    }.ask);
+}
+
+/// How long after a request began it, or its server, is struck.
+const Struck = struct {
+    handler: Server.Handler = .{ .handleFn = answer },
+    after: Io.Duration,
+
+    fn of(world: *const World) *Struck {
+        return @alignCast(@fieldParentPtr("handler", world.setup.handler));
+    }
+
+    fn answer(_: *Server.Handler, io: Io, request: *Request, response: *Response) anyerror!void {
+        return largeOrSmall(io, request, response);
+    }
+};
+
+/// Every round trip of the handshake, the request and the answer takes 20 ms.
+const steady: shakedown.Sim.Net.Link = .{ .latency = .{ .fixed = .fromMilliseconds(10) } };
+
+test "a server that ends at any moment fails its request or has answered it, and nothing is left" {
+    var moment: i64 = 0;
+    while (moment <= 200) : (moment += 8) {
+        errdefer std.debug.print("after {d} ms\n", .{moment});
+        var struck: Struck = .{ .after = .fromMilliseconds(moment) };
+        try World.play(.{
+            .link = steady,
+            .handler = &struck.handler,
+            .server = .{ .timeouts = .{ .shutdown = .zero } },
+            .client = .{ .retries = .none, .timeouts = .{ .connect = .fromSeconds(2) } },
+        }, struct {
+            fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+                var result: Result = .{};
+                var asking = try io.concurrent(Result.ask, .{ &result, io, client, .echo });
+                defer asking.cancel(io);
+                try io.sleep(Struck.of(world).after, .awake);
+                var stopping = try world.stopServer();
+                stopping.await(world.server_node.io());
+                asking.await(io);
+                const err = result.err orelse return;
+                switch (err) {
+                    error.ConnectionFailed, error.TlsFailed, error.TimedOut => {},
+                    else => return err,
+                }
+                try testing.expect(result.took.toMilliseconds() < 3000);
+            }
+        }.ask);
+    }
+}
+
+test "a request canceled at any moment says so, and the next on its client is answered" {
+    try World.play(.{ .link = steady, .handler = .of(largeOrSmall) }, struct {
+        fn ask(world: *World, io: Io, _: *Client) anyerror!void {
+            for ([_]struct { Result.Kind, i64 }{ .{ .echo, 5 }, .{ .whole, 25 } }) |case| {
+                const kind, const step = case;
+                var moment: i64 = 0;
+                while (moment <= 200) : (moment += step) {
+                    errdefer std.debug.print("{t}, after {d} ms\n", .{ kind, moment });
+                    var client: Client = .init(testing.allocator, world.clientOptions());
+                    defer client.deinit(io);
+                    // Once where its connection is to be made, and once where it is there.
+                    for (0..2) |_| {
+                        var result: Result = .{};
+                        var asking = try io.concurrent(Result.ask, .{ &result, io, &client, kind });
+                        io.sleep(.fromMilliseconds(moment), .awake) catch |err| {
+                            asking.cancel(io);
+                            return err;
+                        };
+                        asking.cancel(io);
+                        if (result.err) |err| try expect.equal(@as(anyerror, error.Canceled), result.cause orelse err);
+                        try expectGreeting(io, &client, World.url ++ "/small");
+                    }
+                }
+            }
+            // Every client is closed, and no connection of theirs is left.
+            try io.sleep(.fromSeconds(1), .awake);
+            try expect.equal(@as(u32, 0), world.server.stats(io).open);
+        }
+    }.ask);
+}
+
+// The times there are for a wait.
+
+test "a handshake that comes to a stop is given up in its time, at both ends" {
+    var seen: Seen = .{};
+    try World.play(.{
+        .link = steady,
+        .handler = .of(hello),
+        .client = .{ .retries = .none, .timeouts = .{ .handshake = .fromSeconds(1) } },
+        .server = .{ .timeouts = .{ .handshake = .fromSeconds(2) }, .observer = &seen.observer },
+    }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            var result: Result = .{};
+            var asking = try io.concurrent(Result.ask, .{ &result, io, client, .small });
+            defer asking.cancel(io);
+            // The server has the client's first word, and the client not its answer.
+            try io.sleep(.fromMilliseconds(15), .awake);
+            world.part();
+            asking.await(io);
+            try expect.equal(@as(?anyerror, error.TimedOut), result.err);
+            try testing.expect(result.took.toMilliseconds() >= 1000 and result.took.toMilliseconds() < 1500);
+            try io.sleep(.fromMilliseconds(1500), .awake);
+            try expect.equal(@as(u32, 1), Seen.of(world).ran_out.get(.handshake));
+            try expect.equal(@as(u32, 0), world.server.stats(io).open);
+            world.heal();
+            try expectGreeting(io, client, World.url ++ "/");
+        }
+    }.ask);
+}
+
+test "a request's head that does not come to its end is given up in its time, and the connection stays" {
+    var seen: Seen = .{};
+    try World.play(.{
+        .link = .{ .latency = .{ .fixed = .fromMilliseconds(50) } },
+        .handler = .of(hello),
+        .client = .{ .retries = .none },
+        .server = .{ .timeouts = .{ .head = .fromSeconds(1) }, .observer = &seen.observer },
+    }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            try expectGreeting(io, client, World.url ++ "/");
+            var asked: anyerror!void = {};
+            var asking = try io.concurrent(long, .{ io, client, &asked });
+            defer asking.cancel(io);
+            // As much of the head is there as goes without a word from the server.
+            try io.sleep(.fromMilliseconds(75), .awake);
+            world.part();
+            try io.sleep(.fromMilliseconds(1500), .awake);
+            try expect.equal(@as(u32, 1), Seen.of(world).ran_out.get(.head));
+            world.heal();
+            asking.await(io);
+            try expect.failure(error.ConnectionFailed, asked);
+            try expectGreeting(io, client, World.url ++ "/");
+            try expect.equal(@as(u64, 1), world.server.stats(io).accepted);
+            try expect.equal(@as(u64, 2), world.server.stats(io).requests);
+        }
+
+        /// A head of some thirty packets, in letters no code makes shorter.
+        fn long(io: Io, client: *Client, asked: *anyerror!void) void {
+            const value: [40_000]u8 = @splat('~');
+            var response = client.send(io, .{ .url = World.url ++ "/", .headers = &.{.{ .name = "x-long", .value = &value }} }) catch |err| {
+                asked.* = err;
+                return;
+            };
+            response.deinit(io);
+        }
+    }.ask);
+}
+
+test "an answer that takes longer than a request may is cut, and the connection stays" {
+    var watched: Watched = .{};
+    try World.play(.{
+        .link = narrow,
+        .handler = &watched.handler,
+        .server = .{ .timeouts = .{ .request = .fromSeconds(1) } },
+    }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            var response = try client.send(io, .{ .url = World.url ++ "/large" });
+            defer response.deinit(io);
+            var got: usize = 0;
+            try expect.failure(error.ReadFailed, expectLarge(io, &response, &got));
+            try expect.equal(error.ConnectionFailed, response.failure());
+            const gave_up = Watched.of(world.setup.handler).gave_up orelse return error.HandlerStillWrites;
+            try testing.expect(gave_up.toMilliseconds() >= 1000 and gave_up.toMilliseconds() < 1500);
+            try expectGreeting(io, client, World.url ++ "/small");
+            try expect.equal(@as(u64, 1), world.server.stats(io).accepted);
+        }
+    }.ask);
+}
+
+// What goes beside a body.
+
+/// Sends back the request's body, and its trailers after that.
+fn trailing(io: Io, request: *Request, response: *Response) anyerror!void {
+    const w = try response.writer(io);
+    _ = try request.reader(io).streamRemaining(w);
+    if (request.trailers()) |sent| for (sent.fields) |field| try response.trailer(field.name, field.value);
+    try response.end(io);
+}
+
+test "trailers follow a body both ways, whether it is empty, small or large" {
+    try World.play(.{ .link = bad, .handler = .of(trailing) }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            const sent = try testing.allocator.alloc(u8, 200_000);
+            defer testing.allocator.free(sent);
+            fill(sent, 0);
+            const trailers: core.client.Request.Trailers = .{ .fields = &.{.{ .name = "X-Sum", .value = "8" }} };
+            for ([_]usize{ 0, 100, sent.len }) |len| {
+                errdefer std.debug.print("{d} bytes\n", .{len});
+                var response = try client.send(io, .{ .method = .post, .url = World.url ++ "/", .body = .{ .bytes = sent[0..len] }, .trailers = trailers });
+                defer response.deinit(io);
+                try expectTrailing(io, &response, sent[0..len], "8");
+            }
+            var written = try client.begin(io, .{ .method = .post, .url = World.url ++ "/", .body = .{ .streamed = .{} }, .trailers = trailers });
+            defer written.deinit(io);
+            try written.writer().writeAll(sent);
+            var response = try written.finish(io);
+            defer response.deinit(io);
+            try expectTrailing(io, &response, sent, "8");
+            // One without has none back.
+            var without = try client.send(io, .{ .method = .post, .url = World.url ++ "/", .body = .{ .bytes = "x" } });
+            defer without.deinit(io);
+            try expectTrailing(io, &without, "x", null);
+            try expect.equal(@as(u64, 1), world.server.stats(io).accepted);
+        }
+
+        fn expectTrailing(io: Io, response: *core.client.Response, body: []const u8, sum: ?[]const u8) anyerror!void {
+            try expect.equal(std.http.Status.ok, response.status);
+            const got = try response.collect(testing.allocator, io, .limited(body.len + 1));
+            defer testing.allocator.free(got);
+            try expect.equalSlices(u8, body, got);
+            const back = if (response.trailers()) |trailers| trailers.get("x-sum") else null;
+            if (sum) |wanted| try testing.expectEqualStrings(wanted, back orelse return error.TrailersMissing) else try testing.expect(back == null);
+        }
+    }.ask);
+}
+
+/// Two early answers, then the answer.
+fn hinted(io: Io, _: *Request, response: *Response) anyerror!void {
+    try response.interim(io, .early_hints, &.{.{ .name = "Link", .value = "</a.css>; rel=preload" }});
+    try response.interim(io, .processing, &.{});
+    try response.send(io, greeting);
+}
+
+/// Writes each early answer it is told of as `status link|`.
+const Hearing = struct {
+    interim: Interim = .{ .headFn = head },
+    text: [256]u8 = undefined,
+    len: usize = 0,
+
+    fn head(interim: *Interim, _: Io, status: std.http.Status, headers: *const wire.fields.Headers) void {
+        const hearing: *Hearing = @alignCast(@fieldParentPtr("interim", interim));
+        const written = std.mem.print(hearing.text[hearing.len..], "{d} {s}|", .{ @backingInt(status), headers.get("link") orelse "-" }) catch unreachable; // unreachable: the test's two fit
+        hearing.len += written.len;
+    }
+};
+
+test "answers before the answer reach who asks to hear them, in order, and nobody else is held up by them" {
+    try World.play(.{ .handler = .of(hinted) }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            for ([_]bool{ true, false, true }) |hears| {
+                var hearing: Hearing = .{};
+                var response = try client.send(io, .{ .url = World.url ++ "/", .interim = if (hears) &hearing.interim else null });
+                defer response.deinit(io);
+                try expect.equal(std.http.Status.ok, response.status);
+                try testing.expect(response.headers.get("link") == null);
+                const body = try response.collect(testing.allocator, io, .limited(1 << 10));
+                defer testing.allocator.free(body);
+                try testing.expectEqualStrings(greeting, body);
+                try testing.expectEqualStrings(if (hears) "103 </a.css>; rel=preload|102 -|" else "", hearing.text[0..hearing.len]);
+            }
+            try expect.equal(@as(u64, 1), world.server.stats(io).accepted);
+        }
+    }.ask);
+}
+
+test "a client that asks whether its body is wanted sends it once the server says so" {
+    try World.play(.{
+        .link = steady,
+        .handler = .of(swallow),
+        .client = .{ .expect_continue_timeout = .fromSeconds(10) },
+    }, struct {
+        fn ask(_: *World, io: Io, client: *Client) anyerror!void {
+            const before = Io.Clock.awake.now(io);
+            var response = try client.send(io, .{ .method = .post, .url = World.url ++ "/", .body = .{ .bytes = "payload" }, .expect_continue = true });
+            defer response.deinit(io);
+            try expect.equal(std.http.Status.ok, response.status);
+            try testing.expect(before.durationTo(Io.Clock.awake.now(io)).toMilliseconds() < 1000);
+        }
+    }.ask);
+}
+
+/// Takes the stream over, and writes a large body while it reads one.
+const Both = struct {
+    handler: Server.Handler = .{ .handleFn = answer },
+    got: usize = 0,
+
+    fn of(world: *const World) *Both {
+        return @alignCast(@fieldParentPtr("handler", world.setup.handler));
+    }
+
+    fn answer(handler: *Server.Handler, io: Io, _: *Request, response: *Response) anyerror!void {
+        const both: *Both = @alignCast(@fieldParentPtr("handler", handler));
+        const taken = try response.hijack(io);
+        var reading = try io.concurrent(readLarge, .{ taken.reader, &both.got });
+        // what the read came to is the awaited result below
+        defer reading.cancel(io) catch {};
+        try writeLarge(taken.writer);
+        try taken.flush();
+        try reading.await(io);
+    }
+};
+
+test "a CONNECT's stream that a handler takes over carries a large body each way at once" {
+    var both: Both = .{};
+    try World.play(.{ .link = bad, .handler = &both.handler }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            // A client's own CONNECT goes over TCP: this one is asked of the
+            // engine.
+            const context = &client.shared.context;
+            var kept: core.transport.Engine.Kept = .init(null);
+            defer h3.engine.end(&kept, context, io);
+            const route: core.transport.Context.Route = try .init(true, "server.test", 8443, null);
+            const connection = try h3.engine.connect(&kept, context, io, &route, .{});
+            defer connection.close(io);
+            const tunnel = try connection.open(io, &.{
+                .{ .name = ":method", .value = "CONNECT" },
+                .{ .name = ":authority", .value = "elsewhere.test:443" },
+            }, .{});
+            defer tunnel.finish(io);
+            try tunnel.awaitHead(io, null);
+            try expect.equal(@as(?u10, 200), tunnel.status);
+            tunnel.unbound = true;
+            var buffer: [4096]u8 = undefined;
+            tunnel.interface.buffer = &buffer;
+            var sending = try io.concurrent(sendLarge, .{ tunnel, io });
+            // what the sends came to is the awaited result below
+            defer sending.cancel(io) catch {};
+            var got: usize = 0;
+            try readLarge(tunnel.reader(io), &got);
+            try sending.await(io);
+            try expect.equal(@as(usize, large), Both.of(world).got);
+        }
+
+        fn sendLarge(tunnel: *core.transport.Stream, io: Io) anyerror!void {
+            var chunk: [4096]u8 = undefined;
+            var sent: usize = 0;
+            while (sent < large) : (sent += chunk.len) {
+                fill(&chunk, sent);
+                try tunnel.send(io, &chunk, sent + chunk.len == large, null);
+            }
         }
     }.ask);
 }
