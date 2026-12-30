@@ -9,7 +9,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
 
     //=====================================================================
-    // The modules, pure Zig. Two are published. `uplink.wire` is the codecs,
+    // The modules, pure Zig. Two are published here, and `h3` makes a third. `uplink.wire` is the codecs,
     // sans I/O, and imports `std`, aegis and almanac, the family's calendar,
     // alone. `uplink` is everything, a list of names over `uplink.core`:
     // the client on top of the codecs, with reactor, the family's evented
@@ -63,6 +63,36 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "uplink.core", .module = core },
             .{ .name = "uplink.wire", .module = wire },
+        },
+    });
+}
+
+/// `uplink.h3`, HTTP/3 for the client and the server of `dep`, a dependency on uplink, in its
+/// target and mode. Made where a program's build asks for it, as its QUIC is a package
+/// nobody else fetches: null while that is still to be fetched, and Zig then runs the build
+/// again.
+///
+///     if (@import("uplink").h3(uplink)) |module| exe.root_module.addImport("uplink.h3", module);
+pub fn h3(dep: *std.Build.Dependency) ?*std.Build.Module {
+    const d = dep.builder;
+    if (d.modules.get("uplink.h3")) |made| return made;
+    const base = dep.module("uplink");
+    const target = base.resolved_target.?; // `build` gives it one
+    const optimize = base.optimize.?; // and this
+    const jumpgate = d.dependencyLazy("jumpgate", .{ .target = target, .optimize = optimize }) catch |err| switch (err) {
+        error.LazyDependencyNeeded => return null,
+    };
+    return d.addModule("uplink.h3", .{
+        .root_source_file = d.path("src/h3.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "aegis", .module = d.dependency("aegis", .{ .target = target, .optimize = optimize }).module("aegis") },
+            .{ .name = "cloak", .module = d.dependency("cloak", .{ .target = target, .optimize = optimize }).module("cloak") },
+            .{ .name = "jumpgate", .module = jumpgate.module("jumpgate") },
+            // The one core `uplink` is made of, so a client and a server are the same type here.
+            .{ .name = "uplink.core", .module = base.import_table.get("uplink.core").? }, // `build` gives it
+            .{ .name = "uplink.wire", .module = dep.module("uplink.wire") },
         },
     });
 }
@@ -149,13 +179,26 @@ pub fn dev(b: *std.Build, tools: type) void {
     wire_tests.root_module.addImport("shakedown", shakedown.module("shakedown"));
     wire_tests.root_module.addImport("json_schema", jsonSchema(b, p));
 
+    // `uplink.h3`'s, over the module a program gets: the test's files are its own, and the core
+    // is the package's.
+    const h3_module = h3(package) orelse return;
+    const h3_tests = b.addTest(.{
+        .name = "uplink-h3-tests",
+        .filters = if (test_filter) |filter| &.{filter} else &.{},
+        .root_module = b.createModule(.{ .root_source_file = p.path("src/h3_test.zig"), .target = target, .optimize = optimize }),
+    });
+    for (h3_module.import_table.keys(), h3_module.import_table.values()) |name, imported| h3_tests.root_module.addImport(name, imported);
+    h3_tests.root_module.addImport("shakedown", shakedown.module("shakedown"));
+
     const test_step = b.step("test", "Run the tests and the example");
     const tests_run = b.addRunArtifact(tests);
     const wire_run = b.addRunArtifact(wire_tests);
+    const h3_run = b.addRunArtifact(h3_tests);
     test_step.dependOn(&tests_run.step);
     const check_step = b.step("check", "Compile the tests and the example without running them");
     check_step.dependOn(&tests.step);
     check_step.dependOn(&wire_tests.step);
+    check_step.dependOn(&h3_tests.step);
     var previous = &tests_run.step;
     for (backends(target.result.os.tag)) |backend| {
         const evented_tests = addTests(b, b.fmt("uplink-tests-{s}", .{backend}), backend, test_inputs);
@@ -167,11 +210,14 @@ pub fn dev(b: *std.Build, tools: type) void {
     }
     wire_run.step.dependOn(previous);
     test_step.dependOn(&wire_run.step);
+    h3_run.step.dependOn(&wire_run.step);
+    test_step.dependOn(&h3_run.step);
 
     // The codecs alone, and the suite on `Io.Threaded` alone: the release
     // tier fuzzes the codecs' properties and runs the threaded suite under
     // ThreadSanitizer.
     b.step("wire", "Run uplink.wire's tests alone").dependOn(&b.addRunArtifact(wire_tests).step);
+    b.step("h3", "Run uplink.h3's tests alone").dependOn(&b.addRunArtifact(h3_tests).step);
     b.step("unit", "Run the suite on Io.Threaded alone").dependOn(&b.addRunArtifact(tests).step);
 
     //=====================================================================
@@ -255,7 +301,7 @@ pub fn dev(b: *std.Build, tools: type) void {
     // (and what they depend on) there and nothing to fetch from: the build a
     // client's user gets.
     const packages: []const *std.Build.Dependency = &.{ aegis_package, almanac_package, reactor_package, cloak_package, warp_package, xenoglyph_package, airlock_package };
-    preflight.addConsumerCheck(b, p, .{ .package = "uplink", .program = p.path("ci/consumer.zig"), .modules = &.{ "uplink", "uplink.wire" } });
+    preflight.addConsumerCheck(b, p, .{ .package = "uplink", .program = p.path("ci/consumer.zig"), .modules = &.{ "uplink", "uplink.wire" }, .functions = &.{"h3"} });
     // The host's, but x86_64 Linux where the lint reads the types: the check's programs are
     // then linted on every machine as on a hosted one.
     addWireConsumerCheck(b, p, preflight.toolTarget(b), packages);

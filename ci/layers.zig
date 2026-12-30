@@ -262,6 +262,23 @@ pub const layers: []const gantry.rules.Layer = &.{
     .{ .name = "core", .patterns = &.{
         "src/core.zig",
     } },
+    // HTTP/3's module, over the core and QUIC.
+    .{ .name = "h3 session", .patterns = &.{
+        "src/h3/shake.zig",
+        "src/h3/Sockets.zig",
+        "src/h3/Session.zig",
+    } },
+    .{ .name = "h3 exchange", .patterns = &.{
+        "src/h3/tuning.zig",
+        "src/h3/Exchange.zig",
+    } },
+    .{ .name = "h3 ends", .patterns = &.{
+        "src/h3/client.zig",
+        "src/h3/server.zig",
+    } },
+    .{ .name = "h3", .patterns = &.{
+        "src/h3.zig",
+    } },
     .{ .name = "public", .patterns = &.{
         "src/uplink.zig",
     } },
@@ -272,6 +289,9 @@ pub const entries: []const []const u8 = &.{};
 pub const modules: []const gantry.NamedModule = &.{
     .{ .name = "uplink.wire", .path = "src/wire.zig", .from = "src/**" },
     .{ .name = "uplink.core", .path = "src/core.zig", .from = "src/uplink.zig" },
+    .{ .name = "uplink.core", .path = "src/core.zig", .from = "src/h3/**" },
+    .{ .name = "uplink.core", .path = "src/core.zig", .from = "src/h3_test.zig" },
+    .{ .name = "uplink.core", .path = "src/core.zig", .from = "src/testing/H3World.zig" },
 };
 
 pub const references: []const gantry.rules.ReferenceRule = &.{
@@ -285,6 +305,7 @@ pub const references: []const gantry.rules.ReferenceRule = &.{
         "warp",
         "xenoglyph",
         "json_schema",
+        "jumpgate",
         "reactor",
         "reactor.testing",
         "shakedown",
@@ -295,6 +316,8 @@ pub const references: []const gantry.rules.ReferenceRule = &.{
     .{ .name = "source siblings", .suffix = ".zig", .relative = true, .except_targets = &.{"src/**"} },
     // Two modules may not hold one file.
     .{ .name = "the public root reaches the core by uplink.core", .from = "src/uplink.zig", .relative = true, .suffix = ".zig" },
+    .{ .name = "HTTP/3's root reaches the core by uplink.core", .from = "src/h3.zig", .relative = true, .suffix = ".zig", .except_targets = &.{"src/h3/**"} },
+    .{ .name = "HTTP/3 reaches the core by uplink.core", .from = "src/h3/**", .relative = true, .suffix = ".zig", .except_targets = &.{"src/h3/**"} },
 };
 
 pub const required = blk: {

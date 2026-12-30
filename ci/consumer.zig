@@ -4,6 +4,7 @@
 const std = @import("std");
 const uplink = @import("uplink");
 const wire = @import("uplink.wire");
+const h3 = @import("uplink.h3");
 
 pub fn main() void {
     comptime {
@@ -24,4 +25,9 @@ pub fn main() void {
     _ = &uplink.wire.sse.Reader.next;
     _ = &uplink.tls.refusesCertificate;
     _ = &wire.h1.parseResponse;
+    // The client and the server HTTP/3 is given are `uplink`'s own.
+    const options: uplink.Client.Options = .{ .http3 = .{ .prior_knowledge = &h3.engine } };
+    _ = &options;
+    const serve: *const fn (*uplink.Server, std.Io, std.Io.net.Socket) h3.ServeError!void = &h3.serve;
+    _ = &serve;
 }
