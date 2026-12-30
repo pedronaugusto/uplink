@@ -63,15 +63,37 @@ pub const Asks = struct {
     protocol: ?[]const u8 = null,
     /// Whether the request is whole; otherwise a body is still to come.
     ends: bool = true,
+    /// Whether its last field is the entry that `insert` brings.
+    refers: bool = false,
 };
+
+/// A section of one field, the first entry of the table: the prefix says that one
+/// is needed, and that the count goes from there.
+pub const late_section = "\x02\x00\x80";
+
+/// What the entry of `late_section` is.
+pub const late: std.http.Header = .{ .name = "x-late", .value = "here" };
+
+/// The bytes of an encoder's stream that bring it: the stream's type, a table of
+/// 220 bytes, and the entry.
+pub const late_entry = "\x02\x3f\xbd\x01\x46x-late\x04here";
+
+/// Open the encoder's stream and insert the entry a section of `late_section` waits
+/// for. The stream is kept as long as the connection, which ends with it.
+pub fn insert(raw: *Raw, io: Io) anyerror!jumpgate.Stream {
+    const encoder = try raw.connection.open(io, .{ .direction = .unidirectional });
+    errdefer encoder.deinit(io);
+    try encoder.write(io, late_entry);
+    return encoder;
+}
 
 /// Ask for `/` on the next stream.
 pub fn ask(raw: *Raw, io: Io, asks: Asks) anyerror!jumpgate.Stream {
     var buffer: [64]u8 = undefined;
     var w: Io.Writer = .fixed(&buffer);
-    // The prefix of a section that takes nothing from the table, CONNECT or GET,
-    // https, the authority, and the path `/`.
-    try w.writeAll("\x00\x00");
+    // The prefix of a section that takes nothing from the table, or its first
+    // entry; CONNECT or GET, https, the authority, and the path `/`.
+    try w.writeAll(if (asks.refers) late_section[0..2] else "\x00\x00");
     try w.writeByte(if (asks.protocol == null) 0xd1 else 0xcf);
     try w.writeAll("\xd7\x50\x10server.test:8443\xc1");
     if (asks.protocol) |value| {
@@ -84,6 +106,7 @@ pub fn ask(raw: *Raw, io: Io, asks: Asks) anyerror!jumpgate.Stream {
         try w.writeByte(@intCast(value.len));
         try w.writeAll(value);
     }
+    if (asks.refers) try w.writeAll(late_section[2..]);
     const stream = try raw.connection.open(io, .{});
     errdefer stream.deinit(io);
     // A HEADERS frame, whose length is one byte below 64.

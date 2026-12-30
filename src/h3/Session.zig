@@ -495,25 +495,27 @@ const Watched = struct {
 
 /// Put what a task that tends waits for into `out`: a stream the peer opens,
 /// those that have not said what they are, its control stream, and its
-/// encoder's for a task that waits for an entry. What the peer says on the
-/// others is read when something else is.
+/// encoder's: at a server always, as the requests whose sections wait for an
+/// entry do not tend, and at a client for a task whose own does. What the peer
+/// says on the others is read when something else is.
 fn watch(s: *Session, io: Io, blocked: bool, out: []Quic.Wanted) Watched {
     var held = s.guarded.acquireUncancelable(io);
     defer held.deinit(io);
+    const shared = held.value();
     out[0] = .{ .opened = .unidirectional };
     var count: usize = 1;
-    for (&held.value().theirs) |*slot| {
+    for (&shared.theirs) |*slot| {
         const theirs = if (slot.*) |*theirs| theirs else continue;
         const wants = if (theirs.uni.kind) |kind| switch (kind) {
             .control => true,
-            .encoder => blocked,
+            .encoder => blocked or shared.protocol.role == .server,
             .decoder, .unknown => false,
         } else true;
         if (!wants) continue;
         out[count] = .{ .readable = theirs.quic.id };
         count += 1;
     }
-    return .{ .count = count, .silent_at = held.value().silent_at };
+    return .{ .count = count, .silent_at = shared.silent_at };
 }
 
 /// What became of a section.

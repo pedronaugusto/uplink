@@ -1,0 +1,133 @@
+//! What a task of an HTTP/3 connection waits for, and what ends its wait: peers
+//! made by hand, on shakedown's simulated network.
+
+const std = @import("std");
+const Io = std.Io;
+const testing = std.testing;
+const jumpgate = @import("jumpgate");
+const shakedown = @import("shakedown");
+const expect = shakedown.expect;
+const core = @import("uplink.core");
+const shake = @import("h3/shake.zig");
+const tuning = @import("h3/tuning.zig");
+const Raw = @import("testing/H3Raw.zig");
+const World = @import("testing/H3World.zig");
+const Client = core.client.Client;
+const Server = core.server.Server;
+const Request = core.server.Request;
+const Response = core.server.Response;
+
+const second: Io.Duration = .fromSeconds(1);
+/// A round trip is 20 milliseconds.
+const steady: shakedown.Sim.Net.Link = .{ .latency = .{ .fixed = .fromMilliseconds(10) } };
+
+/// The milliseconds since `before`.
+fn since(io: Io, before: Io.Timestamp) i64 {
+    return before.durationTo(Io.Clock.awake.now(io)).toMilliseconds();
+}
+
+/// Reads a request to its end, and greets one that has `Raw.late` in its head or
+/// in its trailers.
+const Late = struct {
+    handler: Server.Handler = .{ .handleFn = answer },
+    in_trailers: bool,
+    taken: u32 = 0,
+
+    fn of(world: *const World) *Late {
+        return @alignCast(@fieldParentPtr("handler", world.setup.handler));
+    }
+
+    fn answer(handler: *Server.Handler, io: Io, request: *Request, response: *Response) anyerror!void {
+        const at: *Late = @alignCast(@fieldParentPtr("handler", handler));
+        _ = try request.reader(io).discardRemaining();
+        const fields = if (at.in_trailers) request.trailers() orelse return error.NoTrailers else request.headers;
+        try testing.expectEqualStrings(Raw.late.value, fields.get(Raw.late.name) orelse return error.NoField);
+        at.taken += 1;
+        try response.send(io, "hello");
+    }
+};
+
+test "a request's section that waits for an entry is read once that is here, with nothing else sent" {
+    for ([_]bool{ false, true }) |in_trailers| {
+        var late: Late = .{ .in_trailers = in_trailers };
+        try World.play(.{ .link = steady, .handler = &late.handler }, struct {
+            fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+                const at = Late.of(world);
+                var raw: Raw = undefined;
+                try raw.open(world, io, client);
+                defer raw.deinit(io);
+                const stream = try raw.ask(io, .{ .refers = !at.in_trailers, .ends = !at.in_trailers });
+                defer stream.deinit(io);
+                if (at.in_trailers) {
+                    try stream.write(io, "\x01\x03" ++ Raw.late_section);
+                    try stream.finish(io);
+                }
+                try io.sleep(second, .awake);
+                try expect.equal(@as(u32, 0), at.taken);
+                const before = Io.Clock.awake.now(io);
+                const encoder = try raw.insert(io);
+                defer encoder.deinit(io);
+                var first: [64]u8 = undefined;
+                try testing.expect(try stream.read(io, &first) != 0);
+                try testing.expect(since(io, before) < 100);
+                try expect.equal(@as(u32, 1), at.taken);
+            }
+        }.ask);
+    }
+}
+
+/// A server that speaks HTTP/3 by hand. It answers one request with a head that
+/// refers to an entry, and brings that a second later.
+const Slow = struct {
+    fn serve(world: *World, io: Io) anyerror!void {
+        const context = &world.server.context;
+        const socket = try world.address.bind(io, .{ .mode = .dgram });
+        const endpoint = jumpgate.Endpoint.adopt(testing.allocator, io, socket, .{}, .{ .is_serving = true }) catch |err| {
+            socket.close(io);
+            return err;
+        };
+        defer endpoint.deinit(io);
+        const incoming = try endpoint.accept(io);
+        var shaking: shake.Server = undefined;
+        defer shaking.deinit();
+        const offered = try shaking.options(context, io, &context.options.tls.?);
+        const connection = try incoming.accept(io, .{
+            .tls = offered,
+            .tuning = tuning.server(&context.options.http2_settings, false),
+            .handshake = .{ .timeout = .literal("10s"), .answerer = shaking.answerer.calls() },
+        });
+        defer connection.deinit(io);
+        const control = try connection.open(io, .{ .direction = .unidirectional });
+        defer control.deinit(io);
+        // The control stream's type, and a SETTINGS frame with nothing in it.
+        try control.write(io, "\x00\x04\x00");
+        const stream = try connection.accept(io, .bidirectional);
+        defer stream.deinit(io);
+        // A HEADERS frame of `:status: 200` and the entry.
+        try stream.write(io, "\x01\x04" ++ Raw.late_section[0..2] ++ "\xd9" ++ Raw.late_section[2..]);
+        try stream.finish(io);
+        try io.sleep(second, .awake);
+        const encoder = try connection.open(io, .{ .direction = .unidirectional });
+        defer encoder.deinit(io);
+        try encoder.write(io, Raw.late_entry);
+        try connection.closed(io);
+    }
+};
+
+test "an answer's section that waits for an entry is read once that is here" {
+    var late: Late = .{ .in_trailers = false };
+    try World.play(.{ .link = steady, .handler = &late.handler, .serves = false }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            const server_io = world.server_node.io();
+            var serving = try server_io.concurrent(Slow.serve, .{ world, server_io });
+            // it serves until it is canceled here
+            defer serving.cancel(server_io) catch {};
+            const before = Io.Clock.awake.now(io);
+            var response = try client.send(io, .{ .url = World.url ++ "/" });
+            defer response.deinit(io);
+            const took = since(io, before);
+            try testing.expect(took >= 1000 and took < 1500);
+            try testing.expectEqualStrings(Raw.late.value, response.headers.get(Raw.late.name) orelse return error.NoField);
+        }
+    }.ask);
+}
