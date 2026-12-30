@@ -24,6 +24,8 @@ pub const server = core.server;
 pub const Server = server.Server;
 /// WebSocket on the client and the server.
 pub const ws = core.ws;
+/// Datagrams and capsules on the client and the server (RFC 9297).
+pub const capsules = core.capsules;
 /// A server handler that sends each request on to an upstream through a
 /// client, and answers with what came back.
 pub const ReverseProxy = core.ReverseProxy;

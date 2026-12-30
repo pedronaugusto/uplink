@@ -11,6 +11,8 @@ test {
     _ = @import("transport/Scratch.zig");
     _ = @import("coding.zig");
     _ = @import("pool.zig");
+    _ = @import("capsules.zig");
+    _ = @import("capsules_test.zig");
     _ = @import("client.zig");
     _ = @import("client/client_test.zig");
     _ = @import("client/policy_test.zig");

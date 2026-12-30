@@ -21,6 +21,7 @@ const Interim = core.client.Request.Interim;
 test {
     _ = h3;
     _ = @import("h3/Datagrams.zig");
+    _ = @import("h3_datagram_test.zig");
     _ = @import("h3_priority_test.zig");
     _ = @import("h3_ways_test.zig");
     _ = @import("h3_ws_test.zig");

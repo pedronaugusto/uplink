@@ -21,6 +21,8 @@ pub fn main() void {
     _ = &uplink.Proxy.fromEnvironment;
     _ = &uplink.CookieJar.writeField;
     _ = &uplink.Upgraded.close;
+    _ = &uplink.capsules.connect;
+    _ = &uplink.capsules.accept;
     _ = &uplink.net.Resolver.Static.parseEntry;
     _ = &uplink.wire.sse.Reader.next;
     _ = &uplink.tls.refusesCertificate;

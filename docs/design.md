@@ -9,8 +9,9 @@ to use it.
 ## Layers
 
 ```
- ws         WebSocket over what a client or a server hands over; ReverseProxy,
-            a server's handler over a client
+ ws         WebSocket over what a client or a server hands over; capsules, the
+            datagrams of RFC 9297 over the same; ReverseProxy, a server's handler
+            over a client
  server     Server, its connections, Request, Response, Handler; Router and the
             comptime routes; Files
  client     Client, Request, Response, Outgoing; the policy: redirects, retries,
@@ -1034,6 +1035,24 @@ client's connections, and `h3.serve` a server's.
   out within twice the timeout. One that speaks and never says it has an answer
   keeps that answer's handler, as one that reads a byte at a time does: of those
   a connection has as many as `http2_settings.streams` allows.
+- **Datagrams go beside a stream, not on it.** RFC 9297 lets a request have
+  datagrams in QUIC's own, and capsules that carry the same where there are none.
+  `capsules.Conn` is one call for both: which it is depends on the version and on both
+  ends' settings, and a program sees it in `maxDatagram` alone. They go before what
+  any stream carries, but for an answer asked for as the most urgent, which takes
+  turns with them. A receiver looks at them before the stream, and gives the stream a
+  turn after 64, so a flood of them holds no capsule back for good.
+- **Who waits for a datagram shares them out.** A connection has one row of them. The
+  receiver of one request takes what is there, keeps its own and hands on the rest;
+  other tasks are woken only for theirs. A task that did nothing else would cost
+  every connection one. What nobody waits for stays with QUIC.
+- **A datagram that finds no room is lost, the oldest first.** QUIC keeps 128 each
+  way, 1.5 KB each at most. A request whose datagrams another's receiver took has 72
+  KiB for them, taken once there is one; those of requests nobody listens for yet
+  have 16 KiB together, as the first may overtake its request. No datagram costs an
+  allocation of uplink's. A peer can have all that kept, so `http3_datagrams` is off at
+  first; and a handler that takes a stream over without `capsules` would not hear of
+  them.
 - **An idle connection is asked after.** QUIC forgets a connection that says
   nothing, and a network's translation of a UDP address goes sooner than TCP's.
   Without a `ping` of the program's, a silent peer is asked after 15 seconds: by a

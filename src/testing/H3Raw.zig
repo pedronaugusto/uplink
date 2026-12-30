@@ -34,8 +34,9 @@ pub fn open(raw: *Raw, world: *World, io: Io, client: *Client) anyerror!void {
     errdefer raw.connection.deinit(io);
     raw.control = try raw.connection.open(io, .unidirectional);
     errdefer raw.control.deinit(io);
-    // The control stream's type, and a SETTINGS frame with nothing in it.
-    try raw.control.write(io, "\x00\x04\x00");
+    // The control stream's type, and a SETTINGS frame with nothing in it, or that
+    // datagrams are taken.
+    try raw.control.write(io, if (context.http3_datagrams) "\x00\x04\x02\x33\x01" else "\x00\x04\x00");
 }
 
 pub fn deinit(raw: *Raw, io: Io) void {
@@ -57,6 +58,8 @@ pub fn prioritize(raw: *Raw, io: Io, stream: u62, priority: wire.Priority) anyer
 pub const Asks = struct {
     /// The request's `Priority` field.
     priority: ?[]const u8 = null,
+    /// The protocol of an extended `CONNECT`, in place of a GET.
+    protocol: ?[]const u8 = null,
     /// Whether the request is whole; otherwise a body is still to come.
     ends: bool = true,
 };
@@ -65,9 +68,16 @@ pub const Asks = struct {
 pub fn ask(raw: *Raw, io: Io, asks: Asks) anyerror!jumpgate.endpoint.Stream {
     var buffer: [64]u8 = undefined;
     var w: Io.Writer = .fixed(&buffer);
-    // The prefix of a section that takes nothing from the table, GET, https,
-    // the authority, and the path `/`.
-    try w.writeAll("\x00\x00\xd1\xd7\x50\x10server.test:8443\xc1");
+    // The prefix of a section that takes nothing from the table, CONNECT or GET,
+    // https, the authority, and the path `/`.
+    try w.writeAll("\x00\x00");
+    try w.writeByte(if (asks.protocol == null) 0xd1 else 0xcf);
+    try w.writeAll("\xd7\x50\x10server.test:8443\xc1");
+    if (asks.protocol) |value| {
+        try w.writeAll("\x27\x02:protocol");
+        try w.writeByte(@intCast(value.len));
+        try w.writeAll(value);
+    }
     if (asks.priority) |value| {
         try w.writeAll("\x27\x01priority");
         try w.writeByte(@intCast(value.len));

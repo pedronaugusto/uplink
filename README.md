@@ -455,6 +455,16 @@ extended `CONNECT` (RFC 8441, RFC 9220), a stream of a shared connection carryin
 its frames: the client asks so when it speaks either and the server's settings
 allow it, and by HTTP/1.1's `Upgrade` otherwise.
 
+**Datagrams.** `capsules.accept` and `capsules.connect` do the same for protocols
+that carry packets over HTTP (RFC 9297), such as CONNECT-UDP: a `capsules.Conn`
+sends and receives datagrams, and capsules of the protocol's own kinds. Over HTTP/3,
+with `http3_datagrams` set at both ends, a datagram goes beside the stream in QUIC's
+own: it is lost or it arrives, and waits for nothing sent before it. `send` then
+never blocks, and refuses one larger than `maxDatagram`; where too many wait, the
+oldest gives way. Over the other versions, and to a peer that takes none so, a
+datagram goes on the stream. The protocols themselves, a proxy's among them, are the
+program's.
+
 **Behind a balancer.** `Server.Options.proxy_protocol` names the load
 balancers that begin each connection with the PROXY protocol, version 1 or 2,
 and `Request.remote` is then who they connect for. A connection from anywhere
@@ -573,8 +583,7 @@ in the order `Request.priority`, the `Priority` field of RFC 9218, asks for.
 
 - No server push, which browsers dropped. There is no TLS engine of
   uplink's own (TLS is cloak's), nor QUIC (jumpgate's). A client speaks HTTP/3
-  where it is told to, and never of itself. Over HTTP/3 there are no
-  datagrams and no 0-RTT.
+  where it is told to, and never of itself. Over HTTP/3 there is no 0-RTT.
 - No middleware framework, sessions, templating or JSON binding: a handler
   is a function, and the rest is a program's own. The reverse proxy opens no
   tunnel: a `CONNECT` that is no WebSocket's is a 501.

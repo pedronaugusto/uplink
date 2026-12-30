@@ -6,6 +6,7 @@
 //! by; nothing here imports a root.
 
 // What `uplink` publishes, whole or in part.
+pub const capsules = @import("capsules.zig");
 pub const client = @import("client.zig");
 pub const net = @import("net.zig");
 pub const ReverseProxy = @import("ReverseProxy.zig");
@@ -31,6 +32,7 @@ test {
     _ = transport;
     _ = server;
     _ = ws;
+    _ = capsules;
     _ = ReverseProxy;
     _ = tls;
     _ = net;

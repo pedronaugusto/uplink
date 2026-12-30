@@ -254,11 +254,17 @@ pub const layers: []const gantry.rules.Layer = &.{
         "src/ws/Conn.zig",
         "src/ws/Writing.zig",
     } },
+    .{ .name = "capsules connection", .patterns = &.{
+        "src/capsules/Conn.zig",
+    } },
     .{ .name = "client namespace", .patterns = &.{
         "src/client.zig",
     } },
     .{ .name = "ws", .patterns = &.{
         "src/ws.zig",
+    } },
+    .{ .name = "capsules", .patterns = &.{
+        "src/capsules.zig",
     } },
     .{ .name = "reverse proxy", .patterns = &.{
         "src/ReverseProxy.zig",
@@ -297,6 +303,7 @@ pub const modules: []const gantry.NamedModule = &.{
     .{ .name = "uplink.core", .path = "src/core.zig", .from = "src/uplink.zig" },
     .{ .name = "uplink.core", .path = "src/core.zig", .from = "src/h3/**" },
     .{ .name = "uplink.core", .path = "src/core.zig", .from = "src/h3_test.zig" },
+    .{ .name = "uplink.core", .path = "src/core.zig", .from = "src/h3_datagram_test.zig" },
     .{ .name = "uplink.core", .path = "src/core.zig", .from = "src/h3_priority_test.zig" },
     .{ .name = "uplink.core", .path = "src/core.zig", .from = "src/h3_ways_test.zig" },
     .{ .name = "uplink.core", .path = "src/core.zig", .from = "src/h3_ws_test.zig" },
