@@ -235,12 +235,14 @@ pub fn answered(in: *Incoming, status_code: u10, content_length: ?u64) error{ Me
 /// Check a trailer section.
 pub fn trailers(in: *Incoming, fields: []const Field) error{MessageError}!void {
     if (!message.checkTrailers(fields)) return error.MessageError;
-    in.trailed();
+    return in.trailed();
 }
 
-/// `trailers`, for a section that `message.checkTrailers` passed.
-pub fn trailed(in: *Incoming) void {
+/// `trailers`, for a section that `message.checkTrailers` passed. The body is
+/// whole then, or it was not what the head declared.
+pub fn trailed(in: *Incoming) error{MessageError}!void {
     in.take(false);
+    if (in.declared) |all| if (in.received != all) return error.MessageError;
     in.go(.trailers);
 }
 
