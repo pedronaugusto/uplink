@@ -59,7 +59,7 @@ pub fn serve(server: *Server, io: Io, socket: Io.net.Socket) ServeError!void {
     var limits: jumpgate.endpoint.Options = .{ .is_serving = true };
     // The server's own count is the one that holds.
     if (options.max_connections) |max| limits.limits.connections = @max(limits.limits.connections, max);
-    const endpoint = jumpgate.Endpoint.take(context.gpa, io, socket, null, limits) catch |err| {
+    const endpoint = jumpgate.Endpoint.take(context.gpa, io, socket, .{}, null, limits) catch |err| {
         socket.close(io);
         return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
