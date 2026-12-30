@@ -1297,8 +1297,8 @@ pub fn sendData(run: *Run, io: Io, st: *Stream, bytes: []const u8, end_stream: b
     return st.sendBody(io, bytes, end_stream, run.deadline) catch |err| return run.streamFailure(io, err);
 }
 
-/// A body from a reader, as data: exactly `length` bytes, or to its end;
-/// less when the server answers without the rest.
+/// A body from a reader, as data: exactly `length` bytes, or to its end, each
+/// piece as it comes then; less when the server answers without the rest.
 fn sendReader(run: *Run, io: Io, st: *Stream, source: *Io.Reader, length: ?u64) StreamError!void {
     const pooled = try run.shared.context.buffers.acquire(io, .record);
     defer run.shared.context.buffers.release(io, pooled);
@@ -1307,7 +1307,7 @@ fn sendReader(run: *Run, io: Io, st: *Stream, source: *Io.Reader, length: ?u64) 
     while (true) {
         const want: usize = if (left) |n| @min(n, buffer.len) else buffer.len;
         if (want == 0) return run.endData(io, st);
-        const got = source.readSliceShort(buffer[0..want]) catch return error.BodyReadFailed;
+        const got = (if (left == null) readSome(source, buffer) else source.readSliceShort(buffer[0..want])) catch return error.BodyReadFailed;
         if (got == 0) {
             if (left != null) return error.BodyIncomplete;
             return run.endData(io, st);
@@ -1315,6 +1315,25 @@ fn sendReader(run: *Run, io: Io, st: *Stream, source: *Io.Reader, length: ?u64) 
         run.body_taken = true;
         if (left) |*n| n.* -= got;
         if (try run.sendData(io, st, buffer[0..got], false) == .answered) return;
+    }
+}
+
+/// What `source` has now, or gives next: how much, 0 at its end.
+fn readSome(source: *Io.Reader, into: []u8) error{ReadFailed}!usize {
+    while (true) {
+        const held = source.buffered();
+        if (held.len != 0) {
+            const n = @min(held.len, into.len);
+            @memcpy(into[0..n], held[0..n]);
+            source.toss(n);
+            return n;
+        }
+        var parts: [1][]u8 = .{into};
+        const n = source.readVec(&parts) catch |err| return switch (err) {
+            error.EndOfStream => 0,
+            error.ReadFailed => |e| e,
+        };
+        if (n != 0) return n;
     }
 }
 
@@ -1535,15 +1554,16 @@ fn takeTarget(run: *Run, io: Io) std.mem.Allocator.Error!void {
 /// `framing`; no more of it is read once the server answered without it.
 fn writeReader(run: *Run, io: Io, conn: *Connection, in: Incoming, framing: h1.Framing) Error!void {
     if (in.length != 0) run.body_taken = true;
-    if (framing != .chunked) return copyBody(conn, in, conn.writer());
+    if (framing != .chunked) return copyBody(conn, in, conn.writer(), .whole);
     const buffer = try run.shared.context.buffers.acquire(io, .record);
     defer run.shared.context.buffers.release(io, buffer);
     var chunked: h1.ChunkedWriter = .init(conn.writer(), buffer);
-    try copyBody(conn, in, &chunked.interface);
+    try copyBody(conn, in, &chunked.interface, if (in.length == null) .streams else .whole);
     return run.endChunked(io, conn, &chunked);
 }
 
-fn copyBody(conn: *Connection, in: Incoming, w: *Io.Writer) Error!void {
+/// `in` to `w`. Of one that `.streams`, what came goes on before the wait for more.
+fn copyBody(conn: *Connection, in: Incoming, w: *Io.Writer, how: enum { whole, streams }) Error!void {
     var left = in.length;
     while (left != 0 and !conn.answeredEarly()) {
         const n = in.reader.stream(w, if (left) |n| .limited64(n) else .unlimited) catch |err| switch (err) {
@@ -1552,6 +1572,9 @@ fn copyBody(conn: *Connection, in: Incoming, w: *Io.Writer) Error!void {
             error.WriteFailed => return conn.writeError(),
         };
         if (left) |*l| l.* -= n;
+        if (how == .whole or n == 0 or in.reader.bufferedLen() != 0) continue;
+        w.flush() catch return conn.writeError();
+        conn.flush() catch return conn.writeError();
     }
 }
 

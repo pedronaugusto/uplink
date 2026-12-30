@@ -96,8 +96,8 @@ pub const Body = union(enum) {
     /// that needs the body.
     bytes: []const u8,
     /// What `reader` gives: `length` bytes with that `Content-Length`, or
-    /// to its end in chunks. Read once: a redirect or retry that would send
-    /// it again fails with `BodyNotReplayable`.
+    /// to its end in chunks, each piece as `reader` gives it. Read once: a
+    /// redirect or retry that would send it again fails with `BodyNotReplayable`.
     reader: struct { reader: *Io.Reader, length: ?u64 = null },
     /// What a source gives each time it is opened: read from its start again
     /// for a redirect, a retry or a challenge. `FileBody` is a file's.
