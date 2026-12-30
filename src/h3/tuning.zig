@@ -11,12 +11,14 @@ const span = core.span;
 const Span = jumpgate.connection.Span;
 const Tuning = jumpgate.endpoint.Tuning;
 
-/// After how long without a word the peer is asked, and after how long
-/// without an answer the connection is over, where the program asks for no
-/// question of its own: QUIC ends a connection that is silent, and one whose
-/// answer takes its time is not to end by it.
-const keep_alive = aegis.units.Duration(.second, u32).literal("15s").toIoDuration();
-const idle = aegis.units.Duration(.second, u32).literal("30s").toIoDuration();
+/// After how long without a word the peer is asked, and how long it then has to
+/// answer, where the program asks for no question of its own: QUIC ends a
+/// connection that is silent, and one whose answer takes its time is not to end
+/// by it.
+const question_of_ours: settings.Ping = .{
+    .after = aegis.units.Duration(.second, u32).literal("15s").toIoDuration(),
+    .timeout = aegis.units.Duration(.second, u32).literal("15s").toIoDuration(),
+};
 
 /// How much of one request may come at first, before its reader has kept up. A
 /// stream's memory reaches to the last byte that came, so a client may have it
@@ -40,7 +42,7 @@ pub fn server(from: *const settings.Server) Tuning {
 }
 
 fn of(window: u32, connection_window: u32, first: u32, connection_first: u32, requests: u32, ping: ?settings.Ping) Tuning {
-    const question: settings.Ping = ping orelse .{ .after = keep_alive, .timeout = .fromNanoseconds(idle.toNanoseconds() - keep_alive.toNanoseconds()) };
+    const question: settings.Ping = ping orelse question_of_ours;
     return .{
         .idle = spanOf(span.sum(question.after, question.timeout)),
         .keep_alive = spanOf(question.after),

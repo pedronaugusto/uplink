@@ -313,14 +313,13 @@ fn stranger(c: *Connection) error{ExcessiveLoad}!void {
 /// it; it stays where it is until something else is asked of the connection.
 pub fn pending(c: *Connection, own: Own) []const u8 {
     // Entries that no section spoke for are told of once, for all that came.
-    if (own == .decoder) if (c.answering()) |answers| {
-        var w: Io.Writer = .fixed(answers.room());
+    // Without room for it they are told with the next that finds some.
+    const answers: ?*Held = if (own == .decoder) c.answering() catch null else null;
+    if (answers) |held| {
+        var w: Io.Writer = .fixed(held.room());
         c.decoder.increment(&w) catch aegis.assert.never("the room holds one answer");
-        answers.end += w.end;
-    } else |err| switch (err) {
-        // Told with the next that finds room.
-        error.ExcessiveLoad => {},
-    };
+        held.end += w.end;
+    }
     return c.out.getPtr(own).items();
 }
 

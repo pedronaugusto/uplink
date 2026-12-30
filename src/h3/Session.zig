@@ -352,7 +352,7 @@ pub fn wait(s: *Session, io: Io, own: []const Quic.Wanted, heard: *u32, beside: 
     if (try s.quic.wait(io, wanted[0 .. alone + watched.count], timeout) >= alone) s.tend(io);
 }
 
-const Slots = std.StaticBitSet(max_theirs);
+const Slots = std.bit_set.Static(max_theirs);
 
 /// Put what a task that tends waits for into `out`: a stream the peer opens,
 /// those that have not said what they are, its control stream, and its

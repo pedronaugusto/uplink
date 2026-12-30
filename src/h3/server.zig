@@ -150,9 +150,13 @@ const Serving = struct {
     fn acceptLoop(serving: *Serving) void {
         serving.accept() catch |err| switch (err) {
             // Asked for by the task that serves, which knows why.
-            error.Canceled => return,
-            error.EndpointClosed, error.SocketFailed => {},
+            error.Canceled => serving.io.recancel(),
+            error.EndpointClosed, error.SocketFailed => serving.fails(),
         };
+    }
+
+    /// The endpoint gives no more connections: the task that serves hears of it.
+    fn fails(serving: *Serving) void {
         {
             var held = serving.state.acquireUncancelable(serving.io);
             defer held.deinit(serving.io);
@@ -303,11 +307,14 @@ const Conn = struct {
         var idle_by: ?Io.Timestamp = null;
         while (true) {
             conn.session.tend(io);
-            while (conn.session.quic.tryAccept(io, .bidirectional) catch return) |stream| {
+            while (conn.session.quic.tryAccept(io, .bidirectional) catch |err| switch (err) {
+                // The wait says so.
+                error.ConnectionClosed => null,
+            }) |stream| {
                 idle_by = null;
                 conn.start(stream);
             }
-            const is_idle = conn.open.load(.acquire).raw() == 0;
+            const is_idle = conn.open.load(.acquire).eql(.fromRaw(0));
             if (conn.context.isStopping()) {
                 conn.session.leave(io);
                 if (is_idle) return conn.finish();
@@ -341,14 +348,22 @@ const Conn = struct {
     /// Answer the request on `stream` on a task of its own. Without one, or
     /// where this end closes, the client is told that it may ask again.
     fn start(conn: *Conn, stream: QuicStream) void {
-        const io = conn.io;
-        if (conn.session.takes(io, stream.id.int())) {
-            _ = conn.open.fetchAddWrapping(.fromRaw(1), .monotonic);
-            if (conn.requests.concurrent(io, serveRequest, .{ conn, stream })) |_| return else |_| {}
-            _ = conn.open.fetchSubWrapping(.fromRaw(1), .monotonic);
-        }
+        if (conn.session.takes(conn.io, stream.id.int()) and conn.begin(stream)) return;
         var ex = conn.exchange(stream);
-        ex.deinit(io, .request_rejected);
+        ex.deinit(conn.io, .request_rejected);
+    }
+
+    /// Start the task that answers the request on `stream`: whether there was
+    /// one.
+    fn begin(conn: *Conn, stream: QuicStream) bool {
+        _ = conn.open.fetchAddWrapping(.fromRaw(1), .monotonic);
+        conn.requests.concurrent(conn.io, serveRequest, .{ conn, stream }) catch |err| switch (err) {
+            error.ConcurrencyUnavailable => {
+                _ = conn.open.fetchSubWrapping(.fromRaw(1), .monotonic);
+                return false;
+            },
+        };
+        return true;
     }
 
     fn exchange(conn: *Conn, stream: QuicStream) Exchange {
@@ -358,7 +373,7 @@ const Conn = struct {
     fn serveRequest(conn: *Conn, quic: QuicStream) void {
         const io = conn.io;
         // The last one tells the connection's task that it is idle.
-        defer if (conn.open.fetchSubWrapping(.fromRaw(1), .release).raw() == 1) conn.session.raise(io);
+        defer if (conn.open.fetchSubWrapping(.fromRaw(1), .release).eql(.fromRaw(1))) conn.session.raise(io);
         var st: Stream = .{ .base = undefined, .conn = conn, .ex = conn.exchange(quic) };
         defer st.ex.deinit(io, st.code);
         const asked = st.readHead() orelse return;
@@ -444,6 +459,7 @@ const Stream = struct {
             }
             st.ex.wait(io, .readable, false, bound.at(io)) catch |err| {
                 st.code = .request_cancelled;
+                if (err == error.Canceled) io.recancel();
                 if (err == error.Timeout) if (conn.context.options.observer) |o| o.emit(.{ .timed_out = .{ .phase = .head } });
                 return null;
             };
@@ -496,16 +512,24 @@ const Stream = struct {
 
     /// A head past the limits is answered as HTTP/1.1's is.
     fn refuseHead(st: *Stream) void {
+        st.sendRefusal() catch |err| {
+            // What did not go is given up, as `code` says.
+            st.ex.cut();
+            if (err == error.Canceled) st.conn.io.recancel();
+        };
+    }
+
+    fn sendRefusal(st: *Stream) (Exchange.SendError || jumpgate.endpoint.Connection.WaitError || error{HeadTooLarge})!void {
         const conn = st.conn;
         const io = conn.io;
         if (conn.context.options.observer) |o| o.emit(Base.too_large);
         var date: [span.http_date_len]u8 = undefined;
         var fields: [3]hpack.Field = undefined;
-        const framed = st.ex.frameHead(io, Base.tooLarge(io, &date, &fields), "") catch return; // the stream is reset, as `code` says
+        const framed = try st.ex.frameHead(io, Base.tooLarge(io, &date, &fields), "");
         defer conn.context.buffers.release(io, framed.buffer);
         var bound: Exchange.Bound = .{ .patience = .{ .silence = conn.context.options.timeouts.activity } };
-        st.send(io, framed.bytes, &bound) catch return st.ex.cut();
-        st.ex.end(io) catch return; // it is given up, or the connection is over
+        try st.send(io, framed.bytes, &bound);
+        try st.ex.end(io);
         st.code = .no_error;
     }
 

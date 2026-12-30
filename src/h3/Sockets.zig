@@ -67,7 +67,10 @@ pub fn acquire(kept: *Kept, ctx: *Context, io: Io, peer: *const IpAddress) Error
 
 /// What `kept` keeps, made at the first call.
 fn of(slot: *?*anyopaque, gpa: Allocator) Allocator.Error!*Sockets {
-    if (slot.*) |known| return @ptrCast(@alignCast(known)); // safe: this engine alone fills the slot, with a Sockets
+    if (slot.*) |known| {
+        const there: *Sockets = @ptrCast(@alignCast(known)); // safe: this engine alone fills the slot, with a Sockets
+        return there;
+    }
     const sockets = try gpa.create(Sockets);
     sockets.* = .{ .gpa = gpa };
     slot.* = sockets;

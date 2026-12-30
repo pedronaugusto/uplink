@@ -157,7 +157,9 @@ fn shorter(a: Io.Duration, b: Io.Duration) Io.Duration {
 
 /// One of `among` parts of `whole`.
 fn portion(whole: Io.Duration, among: usize) Io.Duration {
-    return .fromNanoseconds(@divFloor(whole.toNanoseconds(), @as(i96, @intCast(among)))); // safe: of at most `dial.max_addresses`
+    const counted: aegis.units.Duration(.nanosecond, u64) = .fromIoDurationClamped(whole, .exact);
+    const part = counted.divTrunc(among) catch aegis.assert.never("there is an address to share the time");
+    return part.toIoDuration();
 }
 
 /// A connection to one address: its handshake done, and its settings sent.
@@ -641,10 +643,8 @@ fn awaitReadable(base: *Base, io: Io, timeout: Io.Timeout) Io.Cancelable!Timed.R
 
 fn endAndFinish(base: *Base, io: Io) void {
     const st = Stream.of(base);
-    if (!base.sent_end) st.endSide(io) catch |err| switch (err) {
-        // Then the stream is given up, which `finish` says.
-        else => {},
-    };
+    // One that does not end is given up, which `finish` tells the server.
+    if (!base.sent_end) st.endSide(io) catch st.ex.cut();
     finish(base, io);
 }
 
