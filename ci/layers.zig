@@ -229,6 +229,10 @@ pub const layers: []const gantry.rules.Layer = &.{
     .{ .name = "reverse proxy", .patterns = &.{
         "src/ReverseProxy.zig",
     } },
+    // The core module's root: the core is everything up to here.
+    .{ .name = "core", .patterns = &.{
+        "src/core.zig",
+    } },
     .{ .name = "public", .patterns = &.{
         "src/uplink.zig",
     } },
@@ -238,6 +242,7 @@ pub const entries: []const []const u8 = &.{};
 
 pub const modules: []const gantry.NamedModule = &.{
     .{ .name = "uplink.wire", .path = "src/wire.zig", .from = "src/**" },
+    .{ .name = "uplink.core", .path = "src/core.zig", .from = "src/uplink.zig" },
 };
 
 pub const references: []const gantry.rules.ReferenceRule = &.{
@@ -259,6 +264,8 @@ pub const references: []const gantry.rules.ReferenceRule = &.{
         "uplink",
     } },
     .{ .name = "source siblings", .suffix = ".zig", .relative = true, .except_targets = &.{"src/**"} },
+    // Two modules may not hold one file.
+    .{ .name = "the public root reaches the core by uplink.core", .from = "src/uplink.zig", .relative = true, .suffix = ".zig" },
 };
 
 pub const required = blk: {

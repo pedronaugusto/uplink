@@ -10,6 +10,8 @@ pub fn main() void {
         // One declaration whichever way the codecs are named.
         std.debug.assert(uplink.wire.h1 == wire.h1);
         std.debug.assert(uplink.Method == wire.Method);
+        // Every name there is comes to something.
+        for (std.meta.declarations(uplink)) |name| _ = @field(uplink, name);
     }
     _ = &uplink.Client.init;
     _ = &uplink.Client.send;
@@ -22,5 +24,4 @@ pub fn main() void {
     _ = &uplink.wire.sse.Reader.next;
     _ = &uplink.tls.refusesCertificate;
     _ = &wire.h1.parseResponse;
-    _ = std;
 }

@@ -1,7 +1,7 @@
 //! The test root: every unit test, and the tests that drive the package
 //! from outside.
 test {
-    _ = @import("uplink.zig");
+    _ = @import("core.zig");
     _ = @import("span.zig");
     _ = @import("tls.zig");
     _ = @import("net.zig");

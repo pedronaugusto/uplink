@@ -48,7 +48,11 @@ allocator in the call.
 
 Two modules are published. `uplink.wire` is `src/wire.zig` and what it
 reaches, on `std`, aegis and almanac. `uplink` is everything else on top of it, and
-re-exports it as `wire`. The client imports the codecs through the module, never
+re-exports it as `wire`. It is `src/uplink.zig` alone, a list of names over a third
+module, `uplink.core` (`src/core.zig` and what it reaches), which the build makes and
+does not publish: no program can name it. So another public module can stand on the
+same connections and bodies, with the same types, and hold what only some programs
+should compile. The client imports the codecs through the module, never
 by path, so a type is one declaration whichever name a program reaches it by,
 and the compiler holds `wire` to its three imports.
 
@@ -62,7 +66,7 @@ for the client's runtime or its TLS. `tls`, `net`, `transport`, `coding`, `pool`
 `client` are not modules: they share reactor, cloak and warp, and no user wants one
 without the rest.
 
-The build has no option. Both modules are always declared, and reactor, cloak, warp,
+The build has no option. Every module is always declared, and reactor, cloak, warp,
 xenoglyph and airlock are plain dependencies, for `uplink` needs them all: Zig downloads
 them with uplink before its `build` runs, and compiles them only in a program that imports
 `uplink`. A wire-only user imports `uplink.wire` and compiles `std`, aegis and almanac; the common

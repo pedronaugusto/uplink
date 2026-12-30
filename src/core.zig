@@ -1,0 +1,28 @@
+//! uplink's core: every file but the public root, `src/uplink.zig`, and the
+//! codecs, which are the module `uplink.wire`. Not an API: the build makes it
+//! under a name no consumer can import, `uplink.core`, and a public module is
+//! built over the one instance of it, so that what each hands out is the same
+//! type. This is a plain list of its namespaces, for such a root to reach them
+//! by; nothing here imports a root.
+
+// What `uplink` publishes, whole or in part.
+pub const client = @import("client.zig");
+pub const net = @import("net.zig");
+pub const ReverseProxy = @import("ReverseProxy.zig");
+pub const server = @import("server.zig");
+pub const tls = @import("tls.zig");
+pub const transport = @import("transport.zig");
+pub const ws = @import("ws.zig");
+
+test {
+    _ = client;
+    _ = transport;
+    _ = server;
+    _ = ws;
+    _ = ReverseProxy;
+    _ = tls;
+    _ = net;
+    _ = @import("coding.zig");
+    _ = @import("uplink.wire");
+    _ = @import("pool.zig");
+}

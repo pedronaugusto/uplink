@@ -6,8 +6,9 @@
 //! on both; a reverse proxy; and the codecs they are built from.
 
 const std = @import("std");
-const client = @import("client.zig");
-const transport = @import("transport.zig");
+const core = @import("uplink.core");
+const client = core.client;
+const transport = core.transport;
 
 /// An HTTP client: HTTP/1.1, and HTTP/2 where it is agreed.
 pub const Client = client.Client;
@@ -18,14 +19,14 @@ pub const FileBody = client.FileBody;
 /// A response: its head, and its body read through `reader`.
 pub const Response = client.Response;
 /// An HTTP server, its requests and its responses, its routers and files.
-pub const server = @import("server.zig");
+pub const server = core.server;
 /// An HTTP server: HTTP/1.1, and HTTP/2.
 pub const Server = server.Server;
 /// WebSocket on the client and the server.
-pub const ws = @import("ws.zig");
+pub const ws = core.ws;
 /// A server handler that sends each request on to an upstream through a
 /// client, and answers with what came back.
-pub const ReverseProxy = @import("ReverseProxy.zig");
+pub const ReverseProxy = core.ReverseProxy;
 /// A request whose body the caller writes.
 pub const Outgoing = client.Outgoing;
 /// A connection a response handed over: after a 101, or a `CONNECT`.
@@ -62,9 +63,9 @@ pub const Dial = transport.Context.Dial;
 /// Why an exchange failed, in detail.
 pub const Diagnostics = transport.Diagnostics;
 /// TLS: the options a client takes for cloak's TLS: authorities, client certificates, a key log.
-pub const tls = @import("tls.zig");
+pub const tls = core.tls;
 /// Name lookup and connections.
-pub const net = @import("net.zig");
+pub const net = core.net;
 /// The codecs, sans I/O.
 pub const wire = @import("uplink.wire");
 /// A request method: any token.
@@ -77,16 +78,3 @@ pub const Header = std.http.Header;
 pub const Version = wire.Version;
 /// A read-only view of a head's fields.
 pub const Headers = wire.fields.Headers;
-
-test {
-    _ = client;
-    _ = transport;
-    _ = server;
-    _ = ws;
-    _ = ReverseProxy;
-    _ = tls;
-    _ = net;
-    _ = @import("coding.zig");
-    _ = wire;
-    _ = @import("pool.zig");
-}

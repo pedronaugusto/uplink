@@ -11,7 +11,7 @@ pub fn build(b: *std.Build) void {
     //=====================================================================
     // The modules, pure Zig. Two are published. `uplink.wire` is the codecs,
     // sans I/O, and imports `std`, aegis and almanac, the family's calendar,
-    // alone. `uplink` is everything:
+    // alone. `uplink` is everything, a list of names over `uplink.core`:
     // the client on top of the codecs, with reactor, the family's evented
     // `std.Io`, which owns the sockets' deadlines, name lookup and connecting
     // (uplink runs on any `Io`, and on reactor's it needs no task of its own
@@ -38,10 +38,11 @@ pub fn build(b: *std.Build) void {
             .{ .name = "almanac", .module = almanac },
         },
     });
-    // One set of source files per module: `uplink` imports `uplink.wire` rather than its
-    // files, so a type is one declaration whichever a user names.
-    _ = b.addModule("uplink", .{
-        .root_source_file = b.path("src/uplink.zig"),
+    // One set of source files per module: the core imports `uplink.wire` rather than its
+    // files, so a type is one declaration whichever a user names. The core is made and not
+    // added, so no program can name it: `uplink` is what it gives of it.
+    const core = b.createModule(.{
+        .root_source_file = b.path("src/core.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{
@@ -52,6 +53,15 @@ pub fn build(b: *std.Build) void {
             .{ .name = "warp", .module = b.dependency("warp", .{ .target = target, .optimize = optimize }).module("warp") },
             .{ .name = "xenoglyph", .module = b.dependency("xenoglyph", .{ .target = target, .optimize = optimize }).module("xenoglyph") },
             .{ .name = "airlock", .module = b.dependency("airlock", .{ .target = target, .optimize = optimize }).module("airlock") },
+            .{ .name = "uplink.wire", .module = wire },
+        },
+    });
+    _ = b.addModule("uplink", .{
+        .root_source_file = b.path("src/uplink.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "uplink.core", .module = core },
             .{ .name = "uplink.wire", .module = wire },
         },
     });
