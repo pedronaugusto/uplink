@@ -254,7 +254,25 @@ pub const Entry = struct {
     /// `stop` leaves the handle alone, which may already name another
     /// socket. Under the list's lock.
     closed: bool = false,
-    endpoint: Endpoint,
+    ends: Ends,
+
+    /// How `stop` ends it.
+    pub const Ends = union(enum) {
+        /// It has a socket or a pipe of its own, which is ended under it.
+        endpoint: Endpoint,
+        /// It has none, as a connection over QUIC, and is told. The function
+        /// holds the list's lock: it waits for nothing, and does not come back
+        /// here.
+        told: *const fn (entry: *Entry, io: Io, stop: Stop) void,
+    };
+
+    /// What one that is told is to do.
+    pub const Stop = enum {
+        /// Finish what has begun, and begin nothing more.
+        leave,
+        /// End now.
+        cut,
+    };
 };
 
 /// A context for a server with `options`.
@@ -427,7 +445,8 @@ fn drain(c: *Context, io: Io, grace: Io.Timeout) void {
     };
 }
 
-/// End the sockets of the idle connections, or of all of them.
+/// End the sockets of the idle connections, or of all of them, and tell those
+/// that have none.
 fn abort(c: *Context, io: Io, which: enum { idle, all }) void {
     var held = c.live.acquireUncancelable(io);
     defer held.deinit(io);
@@ -436,9 +455,12 @@ fn abort(c: *Context, io: Io, which: enum { idle, all }) void {
     while (it) |node| : (it = node.next) {
         const entry: *Entry = @fieldParentPtr("node", node);
         if (entry.closed) continue;
-        if (which == .all or entry.idle) switch (entry.endpoint) {
-            .socket, .unix => |stream| reactor.net.abort(io, stream.get().socket.handle),
-            .pipe => |file| reactor.net.pipe.disconnect(io, file.get()),
-        };
+        switch (entry.ends) {
+            .told => |tell| tell(entry, io, if (which == .all) .cut else .leave),
+            .endpoint => |endpoint| if (which == .all or entry.idle) switch (endpoint) {
+                .socket, .unix => |stream| reactor.net.abort(io, stream.get().socket.handle),
+                .pipe => |file| reactor.net.pipe.disconnect(io, file.get()),
+            },
+        }
     }
 }

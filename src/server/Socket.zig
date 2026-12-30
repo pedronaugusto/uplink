@@ -189,7 +189,7 @@ pub fn init(context: *Context, io: Io, endpoint: stream_owner.Endpoint) Socket {
         .context = context,
         .io = io,
         .stream = .init(endpoint),
-        .entry = .{ .endpoint = endpoint },
+        .entry = .{ .ends = .{ .endpoint = endpoint } },
         .timed = .init(endpoint),
         .peer = .{ .remote = addressOf(endpoint) },
         .input = .init(&.{}),

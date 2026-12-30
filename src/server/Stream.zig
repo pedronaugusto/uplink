@@ -195,8 +195,8 @@ pub const Kept = struct {
     fields: []Field,
     /// What the fields left of the buffer, for the body reader.
     rest: []u8,
-    /// The length it declares.
-    content_length: ?u64,
+    /// What they say.
+    head: message.Request,
 };
 
 /// For the version that has the stream: the fields `received`, all of the
@@ -212,13 +212,25 @@ pub fn keepHead(context: *Context, io: Io, received: []const hpack.Field, end: b
         context.buffers.release(io, buffer);
         return .malformed;
     }
+    const head = checked.?;
     // The body reader has what the head left of its buffer, as an HTTP/1.1
     // request's has: a kilobyte or more, by the class asked for, and no
     // more than a taken-over stream's own buffer (`Response.hijack`).
     const used = message.Layout.of(received).len(received.len);
     const rest = buffer[used..][0..@min(buffer.len - used, BufferPool.Class.record.len())];
-    return .{ .kept = .{ .buffer = buffer, .fields = fields, .rest = rest, .content_length = checked.?.content_length } };
+    return .{ .kept = .{ .buffer = buffer, .fields = fields, .rest = rest, .head = head } };
 }
+
+/// For the version that has the stream: the answer to a request whose head is
+/// too large to keep, a 431 as HTTP/1.1's is. `date` holds its date.
+pub fn tooLarge(io: Io, date: *[span.http_date_len]u8, out: *[3]hpack.Field) []const hpack.Field {
+    out[0..2].* = .{ .{ .name = ":status", .value = "431" }, .{ .name = "content-length", .value = "0" } };
+    out[2] = .{ .name = "date", .value = span.httpDateOf(span.calendar(io), date) orelse return out[0..2] };
+    return out;
+}
+
+/// What the observer is told of it.
+pub const too_large: Context.Observer.Event = .{ .refused = .{ .status = @backingInt(std.http.Status.request_header_fields_too_large), .reason = "head too large" } };
 
 /// For the version that has the stream: a stream of the request `kept`, all of
 /// it where `end`, read through `read_vtable`.
@@ -231,7 +243,7 @@ pub fn init(vtable: *const VTable, read_vtable: *const Io.Reader.VTable, context
         .fields = kept.fields,
         .recv_end = end,
         .bodiless = end,
-        .content_length = kept.content_length,
+        .content_length = kept.head.content_length,
         .interface = .{ .vtable = read_vtable, .buffer = kept.rest, .seek = 0, .end = 0 },
     };
 }

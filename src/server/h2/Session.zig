@@ -477,7 +477,7 @@ pub fn readFrame(s: *Session) Read {
     // Told outside the lock, as the observer is of every other thing.
     if (s.refused_head) {
         s.refused_head = false;
-        if (s.context.options.observer) |o| o.emit(.{ .refused = .{ .status = @backingInt(std.http.Status.request_header_fields_too_large), .reason = "head too large" } });
+        if (s.context.options.observer) |o| o.emit(Base.too_large);
     }
     const consumed = handled and if (whole <= in.buffer.len) consumed: {
         in.toss(whole);
@@ -562,7 +562,7 @@ pub fn startStream(s: *Session, shared: *Shared, id: u31, fields: []const hpack.
         },
     };
     errdefer s.context.buffers.release(s.socket.io, kept.buffer);
-    if (shared.conn.stream(id)) |slot| slot.content_length = kept.content_length;
+    if (shared.conn.stream(id)) |slot| slot.content_length = kept.head.content_length;
     const gpa = s.context.gpa;
     const st = shared.spare.pop() orelse try gpa.create(Stream);
     errdefer gpa.destroy(st);
@@ -577,16 +577,11 @@ pub fn startStream(s: *Session, shared: *Shared, id: u31, fields: []const hpack.
 /// to stop sending what `end_stream` says is still to come.
 fn refuseHead(s: *Session, shared: *Shared, id: u31, end_stream: bool) void {
     var fields: [3]hpack.Field = undefined;
-    fields[0..2].* = .{ .{ .name = ":status", .value = "431" }, .{ .name = "content-length", .value = "0" } };
-    var n: usize = 2;
-    var date_buf: [span.http_date_len]u8 = undefined;
-    if (span.httpDateOf(span.calendar(s.socket.io), &date_buf)) |date| {
-        fields[n] = .{ .name = "date", .value = date };
-        n += 1;
-    }
+    var date: [span.http_date_len]u8 = undefined;
+    const answer = Base.tooLarge(s.socket.io, &date, &fields);
     s.refused_head = true;
     // What is cut short in the outbox leaves nothing after it to be read.
-    shared.conn.writeHeaders(out(shared), id, fields[0..n], true, shared.scratch) catch {
+    shared.conn.writeHeaders(out(shared), id, answer, true, shared.scratch) catch {
         s.hangUp(shared);
         return s.socket.cut();
     };
