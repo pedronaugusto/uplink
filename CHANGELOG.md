@@ -28,7 +28,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `wire.Priority`: RFC 9218's `Priority` field and the value of a PRIORITY_UPDATE frame, read and written.
 - `wire.hpack.Table` has `addHashed`, `addAgain`, `place`, `hashOf` and `textOf`, which QPACK's table needs.
 
-## [0.16.0] - 2026-12-29
+## [0.16.0] - 2026-12-30
 
 ### Breaking
 
