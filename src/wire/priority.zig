@@ -28,13 +28,12 @@ pub const Priority = struct {
         };
     }
 
-    /// The priority the `Priority` field gives, over all the lines it was
-    /// sent on, or null when there is none.
-    pub fn ofFields(headers: *const fields.Headers) ?Priority {
+    /// The priority the `Priority` field of a message's `all` gives, over all
+    /// the lines it was sent on, or null when there is none.
+    pub fn ofFields(all: []const fields.Field) ?Priority {
         var p: Priority = .{};
         var found = false;
-        var it = headers.iterator();
-        while (it.next()) |f| {
+        for (all) |f| {
             if (!std.ascii.eqlIgnoreCase(f.name, "priority")) continue;
             found = true;
             // One line that is no dictionary makes the whole field none.
@@ -100,10 +99,7 @@ test "every priority is written as it is read" {
 }
 
 test "a Priority field on two lines is one, and a broken line voids it" {
-    const none: fields.Headers = .init(&.{.{ .name = "accept", .value = "*/*" }});
-    try testing.expect(Priority.ofFields(&none) == null);
-    const two: fields.Headers = .init(&.{ .{ .name = "priority", .value = "u=1" }, .{ .name = "Priority", .value = "i" } });
-    try expect.equal(Priority{ .urgency = 1, .incremental = true }, Priority.ofFields(&two).?);
-    const broken: fields.Headers = .init(&.{ .{ .name = "priority", .value = "u=1" }, .{ .name = "priority", .value = "i=" } });
-    try expect.equal(Priority{}, Priority.ofFields(&broken).?);
+    try testing.expect(Priority.ofFields(&.{.{ .name = "accept", .value = "*/*" }}) == null);
+    try expect.equal(Priority{ .urgency = 1, .incremental = true }, Priority.ofFields(&.{ .{ .name = "priority", .value = "u=1" }, .{ .name = "Priority", .value = "i" } }).?);
+    try expect.equal(Priority{}, Priority.ofFields(&.{ .{ .name = "priority", .value = "u=1" }, .{ .name = "priority", .value = "i=" } }).?);
 }

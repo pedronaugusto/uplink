@@ -381,6 +381,18 @@ pub const Fields = struct {
     text: BufferPool.Buffer,
     items: []const hpack.Field,
 
+    /// At a server: these were a request's head, and `asked` what it says of
+    /// how soon its answer goes (RFC 9218 §5). An answer whose request says
+    /// nothing takes turns with the others, as over HTTP/2.
+    pub fn arrange(_: *const Fields, io: Io, answer: QuicStream, asked: ?wire.Priority) void {
+        const priority = asked orelse return;
+        answer.prioritize(io, @fromBackingInt(priority.urgency), priority.incremental) catch |err| switch (err) {
+            // Its task hears of it where it waits.
+            error.ConnectionClosed => {},
+            error.WrongDirection => aegis.assert.never("a request's stream goes both ways"),
+        };
+    }
+
     pub fn deinit(f: *Fields, io: Io) void {
         // That the section was read is to be said.
         f.session.flush(io, f.held.value());

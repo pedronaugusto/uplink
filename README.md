@@ -566,14 +566,15 @@ by `Client.Options.http3`:
   where it fails.
 
 Handlers, requests and responses are the same, and `http2_settings` has the windows,
-the requests at once and the question to a silent peer.
+the requests at once and the question to a silent peer. The server sends its answers
+in the order `Request.priority`, the `Priority` field of RFC 9218, asks for.
 
 ## Scope
 
 - No server push, which browsers dropped. There is no TLS engine of
   uplink's own (TLS is cloak's), nor QUIC (jumpgate's). A client speaks HTTP/3
-  where it is told to, and never of itself. Over HTTP/3 there are no priorities,
-  datagrams or 0-RTT.
+  where it is told to, and never of itself. Over HTTP/3 there are no
+  datagrams and no 0-RTT.
 - No middleware framework, sessions, templating or JSON binding: a handler
   is a function, and the rest is a program's own. The reverse proxy opens no
   tunnel: a `CONNECT` that is no WebSocket's is a 501.

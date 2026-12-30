@@ -561,6 +561,7 @@ const Stream = struct {
                 return .failed;
             },
         };
+        fields.arrange(io, st.ex.quic, wire.Priority.ofFields(kept.head.fields));
         st.ex.took();
         return .{ .kept = kept };
     }

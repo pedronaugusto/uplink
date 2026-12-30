@@ -1039,6 +1039,12 @@ client's connections, and `h3.serve` a server's.
   close, so its connection is never idle meanwhile, and no timeout of a request's
   ends it: how long it may say nothing is its `ping_interval`'s to say. QUIC's
   questions tell of a peer that is gone.
+- **Answers go in the order their client asks for** (RFC 9218). A request that says
+  nothing takes turns with the others, as over HTTP/2; one with a `Priority` field
+  is taken at its word: the more urgent first, and among those as urgent one after
+  the other, but for answers that are of use in parts, which share. It is QUIC's
+  scheduler that keeps the order, so what a handler has written and is done with
+  is in it too. HTTP/2's answers take turns whatever their requests say.
 - **A connection ends once the other end has what was sent.** An answer is
   written long before a slow network has carried it. A server's idle time runs
   only while no request's stream is left, and `Server.shutdown` waits for the
