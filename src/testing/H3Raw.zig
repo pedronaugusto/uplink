@@ -6,6 +6,7 @@ const std = @import("std");
 const Io = std.Io;
 const testing = std.testing;
 const jumpgate = @import("jumpgate");
+const wire = @import("uplink.wire");
 const core = @import("uplink.core");
 const shake = @import("../h3/shake.zig");
 const tuning = @import("../h3/tuning.zig");
@@ -42,6 +43,15 @@ pub fn deinit(raw: *Raw, io: Io) void {
     raw.connection.deinit(io);
     raw.shaking.deinit();
     raw.endpoint.deinit(io);
+}
+
+/// Say `priority` of the answer on `stream`, beside its request
+/// (PRIORITY_UPDATE, RFC 9218 §7.2).
+pub fn prioritize(raw: *Raw, io: Io, stream: u62, priority: wire.Priority) anyerror!void {
+    var buffer: [32]u8 = undefined;
+    var w: Io.Writer = .fixed(&buffer);
+    try wire.h3.writePriorityUpdate(&w, stream, priority);
+    try raw.control.write(io, w.buffered());
 }
 
 pub const Asks = struct {
