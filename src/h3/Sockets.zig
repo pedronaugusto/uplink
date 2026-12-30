@@ -16,6 +16,8 @@ const Sockets = @This();
 
 gpa: Allocator,
 all: std.ArrayList(*Socket) = .empty,
+/// The tasks of `beside`.
+last_words: Io.Group = .init,
 
 pub const Socket = struct {
     endpoint: jumpgate.Endpoint,
@@ -65,12 +67,16 @@ pub fn acquire(kept: *Kept, ctx: *Context, io: Io, peer: *const IpAddress) Error
     return socket;
 }
 
+/// What `kept` keeps, once there is something.
+fn there(slot: *const ?*anyopaque) ?*Sockets {
+    const known = slot.* orelse return null;
+    const sockets: *Sockets = @ptrCast(@alignCast(known)); // safe: this engine alone fills the slot, with a Sockets
+    return sockets;
+}
+
 /// What `kept` keeps, made at the first call.
 fn of(slot: *?*anyopaque, gpa: Allocator) Allocator.Error!*Sockets {
-    if (slot.*) |known| {
-        const there: *Sockets = @ptrCast(@alignCast(known)); // safe: this engine alone fills the slot, with a Sockets
-        return there;
-    }
+    if (there(slot)) |known| return known;
     const sockets = try gpa.create(Sockets);
     sockets.* = .{ .gpa = gpa };
     slot.* = sockets;
@@ -82,7 +88,7 @@ fn of(slot: *?*anyopaque, gpa: Allocator) Allocator.Error!*Sockets {
 pub fn release(kept: *Kept, io: Io, socket: *Socket, how: enum { sound, broken }) void {
     var held = kept.acquireUncancelable(io);
     defer held.deinit(io);
-    const sockets: *Sockets = @ptrCast(@alignCast(held.value().*.?)); // safe: a socket was acquired of it
+    const sockets = there(held.value()).?; // a socket was acquired of it
     if (how == .broken) socket.broken = true;
     socket.users -= 1;
     if (!socket.broken or socket.users != 0) return;
@@ -96,10 +102,32 @@ fn free(sockets: *Sockets, io: Io, socket: *Socket) void {
     sockets.gpa.destroy(socket);
 }
 
-/// The client ends, its connections closed.
+/// Run `function`, which ends a connection on one of the sockets, on a task of
+/// the client's own that `end` waits for: whether there was one to spare.
+pub fn beside(kept: *Kept, io: Io, comptime function: anytype, args: std.meta.ArgsTuple(@TypeOf(function))) bool {
+    var held = kept.acquireUncancelable(io);
+    defer held.deinit(io);
+    const sockets = there(held.value()).?; // the connection's socket was acquired of it
+    sockets.last_words.concurrent(io, function, args) catch |err| switch (err) {
+        error.ConcurrencyUnavailable => return false,
+    };
+    return true;
+}
+
+/// The client ends, its connections closed: once what `beside` runs is done, or
+/// at once where the task is canceled.
 pub fn end(kept: *Kept, io: Io) void {
+    const waited = waited: {
+        var held = kept.acquireUncancelable(io);
+        defer held.deinit(io);
+        break :waited there(held.value());
+    } orelse return;
+    // Without the lock, which its tasks take.
+    waited.last_words.await(io) catch |err| switch (err) {
+        error.Canceled => io.recancel(),
+    };
     const slot = kept.teardown();
-    const sockets: *Sockets = @ptrCast(@alignCast(slot.* orelse return)); // safe: this engine alone fills the slot, with a Sockets
+    const sockets = there(slot).?; // it was there above, and no other task has the client now
     slot.* = null;
     for (sockets.all.items) |socket| sockets.free(io, socket);
     sockets.all.deinit(sockets.gpa);

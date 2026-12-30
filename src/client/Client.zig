@@ -51,7 +51,8 @@ pub fn init(gpa: Allocator, options: Options) Client {
 }
 
 /// Close every kept connection, TLS close_notify sent as a courtesy within
-/// the activity timeout, and release everything. Exchanges still holding
+/// the activity timeout, and release everything. What was sent over HTTP/3 and
+/// is on its way still has that long to arrive. Exchanges still holding
 /// connections must have been released first.
 pub fn deinit(c: *Client, io: Io) void {
     const s = &c.shared;

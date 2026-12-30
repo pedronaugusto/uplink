@@ -80,6 +80,14 @@ const Conn = struct {
         const alert = received(ending) orelse return error.ConnectionFailed;
         return if (conn.session.quic.certificateRequested(io) and tls.refusesCertificate(alert)) error.ClientCertificateRejected else error.TlsFailed;
     }
+
+    fn free(conn: *Conn, io: Io) void {
+        const gpa = conn.ctx.gpa;
+        conn.session.deinit(io);
+        conn.shaking.deinit();
+        Sockets.release(conn.kept, io, conn.socket, .sound);
+        gpa.destroy(conn);
+    }
 };
 
 /// The TLS alert the peer ended a connection with.
@@ -243,13 +251,24 @@ fn refused(answerer: *const shake.Answerer, failure: *const jumpgate.endpoint.Fa
 
 // The connection's calls.
 
+/// What was sent goes on its way first: a request answered before all of it
+/// arrived, or the last bytes of a tunnel. TCP does that by itself once a
+/// program has closed; here a task of the client's own sees to it, so that the
+/// one that closes, which may be another request's, waits for nothing.
 fn close(m: *Multiplexed, io: Io) void {
     const conn = Conn.of(m);
-    const gpa = conn.ctx.gpa;
-    conn.session.deinit(io);
-    conn.shaking.deinit();
-    Sockets.release(conn.kept, io, conn.socket, .sound);
-    gpa.destroy(conn);
+    if (conn.session.quic.isSettled(io) or conn.session.quic.ending(io) != null) return conn.free(io);
+    if (!Sockets.beside(conn.kept, io, finishAndFree, .{ conn, io })) finishAndFree(conn, io);
+}
+
+/// The server has the activity timeout to take what is on its way.
+fn finishAndFree(conn: *Conn, io: Io) void {
+    const limit = conn.ctx.timeouts.activity orelse unbounded_last;
+    conn.session.quic.finish(io, @backingInt(ErrorCode.no_error), "", tuning.spanOf(limit)) catch |err| switch (err) {
+        // The connection goes at once then.
+        error.Canceled => io.recancel(),
+    };
+    conn.free(io);
 }
 
 fn canOpen(m: *Multiplexed, io: Io) bool {

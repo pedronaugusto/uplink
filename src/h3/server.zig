@@ -50,7 +50,8 @@ pub const ServeError = error{
 /// port.
 ///
 /// Of `Options.http2_settings` HTTP/3 has the windows, the requests at once and
-/// `ping`. `Options.socket` and `Options.proxy_protocol` are TCP's alone.
+/// `ping`. `Options.socket`, `Options.proxy_protocol` and `Timeouts.linger` are
+/// TCP's alone: a connection here ends once the client has every answer.
 pub fn serve(server: *Server, io: Io, socket: Io.net.Socket) ServeError!void {
     const context = &server.context;
     const options = &context.options;
@@ -278,9 +279,19 @@ const Conn = struct {
     entry: Context.Entry,
     peer: Peer,
     session: Session,
-    /// The requests' tasks, and how many there are.
+    /// The requests' tasks.
     requests: Io.Group = .init,
-    open: sync.Gauge = .init(.fromRaw(0)),
+
+    /// How this end leaves (§5.2): the client hears first that it does, and
+    /// which request was the last only once it knows that, so that none on its
+    /// way meanwhile is refused.
+    const Leaving = union(enum) {
+        no,
+        /// The client was told, and knows by then.
+        soon: Io.Timestamp,
+        /// No other request is taken.
+        now,
+    };
 
     /// `Server.shutdown` speaks. The connection's task looks at the server
     /// itself.
@@ -305,6 +316,7 @@ const Conn = struct {
         const quiet = conn.context.options.timeouts.idle;
         var heard = conn.session.heardNow();
         var idle_by: ?Io.Timestamp = null;
+        var leaving: Leaving = .no;
         while (true) {
             conn.session.tend(io);
             while (conn.session.quic.tryAccept(io, .bidirectional) catch |err| switch (err) {
@@ -314,35 +326,44 @@ const Conn = struct {
                 idle_by = null;
                 conn.start(stream);
             }
-            const is_idle = conn.open.load(.acquire).eql(.fromRaw(0));
-            if (conn.context.isStopping()) {
-                conn.session.leave(io);
-                if (is_idle) return conn.finish();
+            if (leaving == .no and conn.context.isStopping()) leaving = conn.leave();
+            if (leaving == .soon and !span.before(Io.Clock.awake.now(io), leaving.soon)) {
+                conn.session.leave(io, .now);
+                leaving = .now;
             }
-            if (!is_idle) idle_by = null else if (idle_by == null) {
+            // An answer is written long before a slow client has it, and until
+            // then the connection is not idle. A stream that came since the
+            // look above counts too.
+            const is_settled = conn.session.quic.isSettled(io);
+            if (is_settled and leaving == .now) return;
+            if (!is_settled) idle_by = null else if (idle_by == null) {
                 if (quiet) |time| idle_by = span.after(Io.Clock.awake.now(io), time);
             }
-            conn.session.wait(io, &.{.{ .opened = .bidirectional }}, &heard, .{ .tends = true }, Base.awake(idle_by)) catch |err| switch (err) {
+            const until = switch (leaving) {
+                .no => idle_by,
+                .soon => |at| at,
+                // `Server.shutdown` ends what takes too long.
+                .now => null,
+            };
+            const wanted = [_]jumpgate.endpoint.Connection.Wanted{ .{ .opened = .bidirectional }, .settled };
+            conn.session.wait(io, wanted[0..if (is_settled) 1 else 2], &heard, .{ .tends = true }, Base.awake(until)) catch |err| switch (err) {
                 error.ConnectionClosed => return,
                 error.Canceled => return conn.session.close(io, .no_error),
-                error.Timeout => {
+                error.Timeout => if (leaving == .no) {
                     if (conn.context.options.observer) |o| o.emit(.{ .timed_out = .{ .phase = .idle } });
-                    conn.session.leave(io);
-                    return conn.finish();
+                    leaving = conn.leave();
                 },
             };
         }
     }
 
-    /// Every request has its answer: the client is given a moment to have all
-    /// of it.
-    fn finish(conn: *Conn) void {
+    /// Tell the client that this end leaves. It has two round trips to hear of
+    /// it, and for what it sent before to come.
+    fn leave(conn: *Conn) Leaving {
         const io = conn.io;
-        const linger = conn.context.options.timeouts.linger orelse return;
-        conn.session.quic.finish(io, @backingInt(ErrorCode.no_error), "", tuning.spanOf(linger)) catch |err| switch (err) {
-            // The connection's end is next, and nothing waits after it.
-            error.Canceled => io.recancel(),
-        };
+        conn.session.leave(io, .soon);
+        const trip = conn.session.quic.sending(io).smoothed.toIoDuration();
+        return .{ .soon = span.after(span.after(Io.Clock.awake.now(io), trip), trip) };
     }
 
     /// Answer the request on `stream` on a task of its own. Without one, or
@@ -356,12 +377,8 @@ const Conn = struct {
     /// Start the task that answers the request on `stream`: whether there was
     /// one.
     fn begin(conn: *Conn, stream: QuicStream) bool {
-        _ = conn.open.fetchAddWrapping(.fromRaw(1), .monotonic);
         conn.requests.concurrent(conn.io, serveRequest, .{ conn, stream }) catch |err| switch (err) {
-            error.ConcurrencyUnavailable => {
-                _ = conn.open.fetchSubWrapping(.fromRaw(1), .monotonic);
-                return false;
-            },
+            error.ConcurrencyUnavailable => return false,
         };
         return true;
     }
@@ -372,8 +389,6 @@ const Conn = struct {
 
     fn serveRequest(conn: *Conn, quic: QuicStream) void {
         const io = conn.io;
-        // The last one tells the connection's task that it is idle.
-        defer if (conn.open.fetchSubWrapping(.fromRaw(1), .release).eql(.fromRaw(1))) conn.session.raise(io);
         var st: Stream = .{ .base = undefined, .conn = conn, .ex = conn.exchange(quic) };
         defer st.ex.deinit(io, st.code);
         const asked = st.readHead() orelse return;

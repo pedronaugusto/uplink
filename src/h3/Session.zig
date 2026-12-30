@@ -498,13 +498,13 @@ pub fn unprocessed(s: *Session, io: Io, stream: u62) bool {
     return held.value().protocol.unprocessed(stream);
 }
 
-/// At a server: say that it closes. The requests that have begun are answered,
-/// and no other is taken.
-pub fn leave(s: *Session, io: Io) void {
+/// At a server: say that it closes, or `now` that it takes no request but those
+/// that have begun (§5.2).
+pub fn leave(s: *Session, io: Io, how: Protocol.Leave) void {
     var held = s.guarded.acquireUncancelable(io);
     defer held.deinit(io);
     const shared = held.value();
     if (shared.failed) return;
-    shared.protocol.leave(.now);
+    shared.protocol.leave(how);
     s.flush(io, shared);
 }

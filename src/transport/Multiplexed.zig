@@ -76,7 +76,9 @@ pub fn takesConnect(m: *Multiplexed, io: Io, deadline: ?Io.Timestamp) Stream.Err
 
 /// Close the connection, telling the peer when it can still hear, within
 /// `Connection.last_word`, and free what it held. No exchange may be using it.
-/// A cancel waits until all is closed, as in `Connection.close`.
+/// A cancel waits until all is closed, as in `Connection.close`. One whose
+/// transport is a program's own, as QUIC is, may see to what is on its way
+/// after this, on a task the client waits for at its end.
 pub fn close(m: *Multiplexed, io: Io) void {
     m.vtable.close(m, io);
 }

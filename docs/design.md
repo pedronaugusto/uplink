@@ -1031,6 +1031,15 @@ client's connections, and `h3.serve` a server's.
   Without a `ping` of the program's, a silent peer is asked after 15 seconds: by a
   client for as long as it keeps the connection, by a server while a request is
   open.
+- **A connection ends once the other end has what was sent.** An answer is
+  written long before a slow network has carried it. A server's idle time runs
+  only while no request's stream is left, and `Server.shutdown` waits for the
+  client to have every answer, up to `Timeouts.shutdown`. A client closes a
+  connection whose request or tunnel is still on its way on a task of its own,
+  which `Client.deinit` waits for, up to the activity timeout.
+- **A server leaves in two steps** (RFC 9114 §5.2). Its first GOAWAY says that it
+  will and refuses nothing; the second, two round trips later, says which request
+  was the last. One that was on its way meanwhile is answered.
 - **The addresses are tried one after another.** The handshake is one for
   transport and TLS, so what a try costs is a handshake, not a packet. A server
   that TLS refuses is refused at its other addresses too, and ends the attempt.
