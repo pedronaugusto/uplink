@@ -788,7 +788,7 @@ const Failed = struct {
     /// finds this.
     fn open(f: *Failed) *ws.Conn {
         f.reader.buffer = &f.in;
-        f.conn = .init(testing.allocator, .server, .{ .reader = &f.reader, .writer = &f.writer, .flushFn = flush, .readableFn = readable, .canceledFn = canceledFn }, .{}, null);
+        f.conn = .init(testing.allocator, .server, .{ .reader = &f.reader, .writer = &f.writer, .flushFn = flush, .readableFn = readable, .readCanceledFn = wasCanceled, .writeCanceledFn = wasCanceled }, .{}, null);
         return &f.conn;
     }
 
@@ -800,7 +800,7 @@ const Failed = struct {
         return .ready;
     }
 
-    fn canceledFn(t: *ws.Conn.Transport) bool {
+    fn wasCanceled(t: *ws.Conn.Transport) bool {
         const conn: *ws.Conn = @alignCast(@fieldParentPtr("transport", t));
         const f: *Failed = @alignCast(@fieldParentPtr("conn", conn));
         return f.canceled;
@@ -1140,7 +1140,7 @@ const Frames = struct {
     fn open(f: *Frames, bytes: []const u8) *ws.Conn {
         f.reader = .fixed(bytes);
         f.writer = .fixed(&f.sink);
-        f.conn = .init(testing.allocator, .client, .{ .reader = &f.reader, .writer = &f.writer, .flushFn = flush, .readableFn = Failed.readable, .canceledFn = never }, .{}, null);
+        f.conn = .init(testing.allocator, .client, .{ .reader = &f.reader, .writer = &f.writer, .flushFn = flush, .readableFn = Failed.readable, .readCanceledFn = never, .writeCanceledFn = never }, .{}, null);
         return &f.conn;
     }
 

@@ -666,8 +666,8 @@ const Pipe = struct {
         const hijacked = try pipe.awaitTaken(io);
         while (true) {
             try io.checkCancel();
-            pump(hijacked.reader, pipe.to_upstream) catch return pipe.ended(hijacked);
-            pipe.to_upstream.flush() catch return pipe.ended(hijacked);
+            pump(hijacked.reader, pipe.to_upstream) catch return ended(hijacked, pipe.upgraded);
+            pipe.to_upstream.flush() catch return ended(hijacked, pipe.upgraded);
         }
     }
 
@@ -676,16 +676,16 @@ const Pipe = struct {
         const hijacked = try pipe.awaitTaken(io);
         while (true) {
             try io.checkCancel();
-            pump(pipe.from_upstream, hijacked.writer) catch return pipe.ended(hijacked);
-            hijacked.flush() catch return pipe.ended(hijacked);
+            pump(pipe.from_upstream, hijacked.writer) catch return ended(pipe.upgraded, hijacked);
+            hijacked.flush() catch return ended(pipe.upgraded, hijacked);
         }
     }
 
-    /// Why a direction stopped: a read or write either connection failed for
-    /// a cancel is the task's cancel; anything else (a stream's end, a broken
-    /// connection) ends the pipe.
-    fn ended(pipe: *Pipe, hijacked: Response.Hijacked) Io.Cancelable!void {
-        if (hijacked.canceled() or pipe.upgraded.canceled()) return error.Canceled;
+    /// Why the direction that reads `from` and writes `to` stopped: what a
+    /// cancel failed is the task's cancel; anything else (a stream's end, a
+    /// broken connection) ends the pipe.
+    fn ended(from: anytype, to: anytype) Io.Cancelable!void {
+        if (from.readCanceled() or to.writeCanceled()) return error.Canceled;
     }
 
     /// One read's worth from `from` into `to`; the end of either is a

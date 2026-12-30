@@ -315,6 +315,37 @@ test "a wait for datagrams ends with the stream, with the connection, and by a c
     }.ask);
 }
 
+test "of two tasks on one stream each is told of its own cancel, and not of the other's" {
+    var peer: Peer = .{};
+    // Both ways go by the stream.
+    try World.play(.{ .handler = &peer.handler }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            var one: capsules.Opened = undefined;
+            try open(&one, client, io, "/late");
+            defer one.deinit(io);
+            var two: capsules.Opened = undefined;
+            try open(&two, client, io, "/late");
+            defer two.deinit(io);
+            // More than the server takes while nobody reads there.
+            const payload = try testing.allocator.alloc(u8, 3 << 20);
+            defer testing.allocator.free(payload);
+            @memset(payload, 'x');
+            var writing = try io.concurrent(capsules.Conn.sendCapsule, .{ &one.conn, io, own, payload });
+            var reading = try io.concurrent(capsules.Conn.receive, .{ &two.conn, io });
+            try io.sleep(.fromSeconds(1), .awake);
+            try expect.failure(error.Canceled, writing.cancel(io));
+            try expect.failure(error.Canceled, reading.cancel(io));
+            try two.conn.sendCapsule(io, own, "still");
+
+            // Nothing comes any more, which QUIC finds out by itself.
+            world.part();
+            defer world.heal();
+            try expect.failure(error.ReadFailed, one.conn.receive(io));
+            try expect.failure(error.WriteFailed, two.conn.sendCapsule(io, own, "too late"));
+        }
+    }.ask);
+}
+
 test "a datagram that overtakes its request is kept for it" {
     var peer: Peer = .{};
     try World.play(setup(&peer, .{}), struct {

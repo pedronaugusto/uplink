@@ -95,7 +95,7 @@ pub fn receive(c: *Conn, io: Io) ReceiveError!?Message {
                 try c.capsules.end(r.bufferedLen());
                 return null;
             },
-            error.ReadFailed => return if (c.canceled()) error.Canceled else error.ReadFailed,
+            error.ReadFailed => return if (c.readCanceled()) error.Canceled else error.ReadFailed,
         };
         // It is the stream's turn, and what came on it goes before the datagrams that
         // are here.
@@ -156,14 +156,14 @@ pub fn send(c: *Conn, io: Io, payload: []const u8, options: SendOptions) SendErr
 /// Send a capsule on the stream, whatever its kind, once the other end has room
 /// for it.
 pub fn sendCapsule(c: *Conn, io: Io, kind: capsule.Type, value: []const u8) WriteError!void {
-    c.write(io, kind, value) catch return if (c.canceled()) error.Canceled else error.WriteFailed;
+    c.write(io, kind, value) catch return if (c.writeCanceled()) error.Canceled else error.WriteFailed;
 }
 
 fn write(c: *Conn, io: Io, kind: capsule.Type, value: []const u8) Io.Writer.Error!void {
     switch (c.carrier) {
         .opened => |stream| {
             try capsule.write(stream.writer(io), kind, value);
-            stream.flush(io) catch return error.WriteFailed; // `canceled` says whether it was that
+            stream.flush(io) catch return error.WriteFailed; // `writeCanceled` says whether it was a cancel
         },
         .accepted => |stream| {
             try capsule.write(stream.writer, kind, value);
@@ -213,8 +213,14 @@ fn reader(c: *const Conn, io: Io) *Io.Reader {
     };
 }
 
-fn canceled(c: *const Conn) bool {
+fn readCanceled(c: *const Conn) bool {
     return switch (c.carrier) {
-        inline else => |stream| stream.canceled(),
+        inline else => |stream| stream.readCanceled(),
+    };
+}
+
+fn writeCanceled(c: *const Conn) bool {
+    return switch (c.carrier) {
+        inline else => |stream| stream.writeCanceled(),
     };
 }

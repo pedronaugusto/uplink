@@ -585,13 +585,19 @@ pub const Hijacked = struct {
         };
     }
 
-    /// Whether a read or write failed for a cancelation: the handler's
-    /// task's, or the connection's.
-    pub fn canceled(h: Hijacked) bool {
-        if (h.response.failure() == error.Canceled) return true;
+    /// Whether the read that just failed did for a cancelation: its task's, or
+    /// the connection's. HTTP/1.1's connection is ended by the cancel of either
+    /// way, and says so of both. For the reading task.
+    pub fn readCanceled(h: Hijacked) bool {
+        if (h.carrier.canceled()) return true;
         const st = h.carrier.asStream() orelse return false;
         const failed = st.read_failure orelse return false;
         return failed == error.Canceled;
+    }
+
+    /// `readCanceled`, of a write. For the writing task.
+    pub fn writeCanceled(h: Hijacked) bool {
+        return h.response.failure() == error.Canceled;
     }
 };
 

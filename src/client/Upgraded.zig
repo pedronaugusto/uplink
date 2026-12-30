@@ -103,12 +103,21 @@ pub fn readFailure(u: *Upgraded) Error {
     };
 }
 
-/// Whether a read or a write failed for a cancelation: the calling task's,
-/// read from the connection's own record (or the stream's).
-pub fn canceled(u: *const Upgraded) bool {
+/// Whether the read that just failed did for a cancelation of its task. A
+/// connection of its own is ended by the cancel of either way, and says so of
+/// both. For the reading task.
+pub fn readCanceled(u: *const Upgraded) bool {
     return switch (u.carrier) {
         .conn => |conn| conn.failed() == .canceled,
-        .stream => |s| isCancel(s.stream.read_failure) or isCancel(u.write_failure),
+        .stream => |s| isCancel(s.stream.read_failure),
+    };
+}
+
+/// `readCanceled`, of a write. For the writing task.
+pub fn writeCanceled(u: *const Upgraded) bool {
+    return switch (u.carrier) {
+        .conn => |conn| conn.failed() == .canceled,
+        .stream => isCancel(u.write_failure),
     };
 }
 

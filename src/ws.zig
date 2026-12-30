@@ -131,7 +131,8 @@ pub fn accept(out: *Accepted, gpa: Allocator, io: Io, request: *ServerRequest, r
         .writer = stream.writer,
         .flushFn = flushAccepted,
         .readableFn = readableAccepted,
-        .canceledFn = canceledAccepted,
+        .readCanceledFn = readAcceptedCanceled,
+        .writeCanceledFn = writeAcceptedCanceled,
         .readByFn = readAcceptedBy,
         .boundWritesFn = boundAcceptedWrites,
         .timedOutFn = timedOutAccepted,
@@ -165,8 +166,12 @@ fn readableAccepted(t: *Conn.Transport, io: Io, timeout: Io.Timeout) Io.Cancelab
     return acceptedOf(t).stream.awaitReadable(io, timeout);
 }
 
-fn canceledAccepted(t: *Conn.Transport) bool {
-    return acceptedOf(t).stream.canceled();
+fn readAcceptedCanceled(t: *Conn.Transport) bool {
+    return acceptedOf(t).stream.readCanceled();
+}
+
+fn writeAcceptedCanceled(t: *Conn.Transport) bool {
+    return acceptedOf(t).stream.writeCanceled();
 }
 
 fn readAcceptedBy(t: *Conn.Transport, until: ?Io.Timestamp) void {
@@ -377,7 +382,8 @@ fn open(out: *Opened, client: *Client, gpa: Allocator, io: Io, http_url: []const
         .writer = out.stream.writer(io),
         .flushFn = flushOpened,
         .readableFn = readableOpened,
-        .canceledFn = canceledOpened,
+        .readCanceledFn = readOpenedCanceled,
+        .writeCanceledFn = writeOpenedCanceled,
         .readByFn = readOpenedBy,
         .boundWritesFn = boundOpenedWrites,
         .timedOutFn = timedOutOpened,
@@ -402,8 +408,12 @@ fn readableOpened(t: *Conn.Transport, io: Io, timeout: Io.Timeout) Io.Cancelable
     return openedOf(t).stream.awaitReadable(io, timeout);
 }
 
-fn canceledOpened(t: *Conn.Transport) bool {
-    return openedOf(t).stream.canceled();
+fn readOpenedCanceled(t: *Conn.Transport) bool {
+    return openedOf(t).stream.readCanceled();
+}
+
+fn writeOpenedCanceled(t: *Conn.Transport) bool {
+    return openedOf(t).stream.writeCanceled();
 }
 
 fn readOpenedBy(t: *Conn.Transport, until: ?Io.Timestamp) void {

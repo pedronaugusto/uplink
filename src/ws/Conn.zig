@@ -129,9 +129,11 @@ pub const Transport = struct {
     /// Wait up to `timeout`, or with `.none` for as long as it takes, for
     /// something to read, without ending the stream when nothing comes.
     readableFn: *const fn (t: *Transport, io: Io, timeout: Io.Timeout) Io.Cancelable!Timed.Readiness,
-    /// Whether the stream's read or write failed for a cancelation, after
-    /// the reader or writer reported a failure.
-    canceledFn: *const fn (t: *Transport) bool,
+    /// Whether the read that the reader just reported failed did for a
+    /// cancelation; the reading task asks.
+    readCanceledFn: *const fn (t: *Transport) bool,
+    /// The same of a write or a flush; the writing task asks.
+    writeCanceledFn: *const fn (t: *Transport) bool,
     /// End every read from here on at `until`, on the awake clock, or at
     /// none; a stream a read ran out on is read no more. Null for a stream
     /// that cannot: `ping_interval` and `close_timeout` then bound the wait
@@ -329,12 +331,6 @@ fn readError(c: *const Conn) ReadError {
     return c.reading.failed orelse aegis.assert.never("the message's reader keeps why it failed");
 }
 
-/// The stream failed under a read or write: `error.Canceled` when it was
-/// for a cancelation.
-fn streamFailed(c: *Conn) error{ ConnectionFailed, Canceled } {
-    return if (c.transport.canceledFn(&c.transport)) error.Canceled else error.ConnectionFailed;
-}
-
 /// A control frame's write failing under a read.
 fn answerFailed(err: WriteError) ReadError {
     return switch (err) {
@@ -444,11 +440,12 @@ fn lost(c: *Conn, io: Io, err: Io.Reader.Error) ReadError {
             return error.ConnectionFailed;
         },
         error.ReadFailed => {
-            if (!c.transport.canceledFn(&c.transport)) if (c.read_by) |until| {
+            const is_canceled = c.transport.readCanceledFn(&c.transport);
+            if (!is_canceled) if (c.read_by) |until| {
                 if (!span.before(Io.Clock.awake.now(io), until)) return c.silent(io);
             };
             if (c.failure == null) c.failure = ws.Close.abnormal;
-            return c.streamFailed();
+            return if (is_canceled) error.Canceled else error.ConnectionFailed;
         },
     };
 }
@@ -729,7 +726,7 @@ fn takeTurn(c: *Conn, io: Io, limit: span.Patience) error{ TimedOut, Canceled }!
 /// A write of the stream failed: nothing more goes on it.
 fn cutOff(c: *Conn, w: *Writing) WriteError {
     const stalled = if (c.transport.timedOutFn) |timedOut| timedOut(&c.transport) else false;
-    const why: WriteError = if (stalled) error.TimedOut else c.streamFailed();
+    const why: WriteError = if (stalled) error.TimedOut else if (c.transport.writeCanceledFn(&c.transport)) error.Canceled else error.ConnectionFailed;
     w.broken = why;
     return why;
 }
