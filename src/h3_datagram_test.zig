@@ -36,6 +36,9 @@ const Peer = struct {
     last: u8 = 0,
     turn: ?usize = null,
     dropped: u64 = 0,
+    overflowed: u64 = 0,
+    /// The number it waits for, the last there is.
+    until: u8 = 99,
 
     fn of(world: *const World) *Peer {
         return @alignCast(@fieldParentPtr("handler", world.setup.handler));
@@ -60,7 +63,7 @@ const Peer = struct {
         }
     }
 
-    /// Take nothing for a minute, and then all there is, up to the hundredth.
+    /// Take nothing for a minute, and then all there is, up to the last.
     fn takeLate(at: *Peer, io: Io, conn: *capsules.Conn) anyerror!void {
         try io.sleep(.fromSeconds(60), .awake);
         while (try conn.receive(io)) |message| {
@@ -72,9 +75,10 @@ const Peer = struct {
             if (at.first == null) at.first = number else try testing.expect(number > at.last);
             at.last = number;
             at.datagrams += 1;
-            if (number == 99) break;
+            if (number == at.until) break;
         }
         at.dropped = conn.dropped(io);
+        at.overflowed = conn.overflowed(io);
         try conn.sendCapsule(io, own, "taken");
     }
 };
@@ -204,6 +208,41 @@ test "of what nobody takes the oldest gives way and is counted, and the stream h
             try expect.equal(@as(u8, 99), at.last);
             // A flood of datagrams does not hold a capsule back for good.
             try expect.equal(@as(?usize, 64), at.turn);
+        }
+    }.ask);
+}
+
+test "an end that receives nothing is told how many gave way, and one that sends too much how many never went" {
+    var peer: Peer = .{ .until = 199 };
+    try World.play(setup(&peer, .{}), struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            const at = Peer.of(world);
+            var opened: capsules.Opened = undefined;
+            try open(&opened, client, io, "/late");
+            defer opened.deinit(io);
+            for (0..200) |i| {
+                try opened.conn.send(io, &@as([1000]u8, @splat(@intCast(i))), .{});
+                try io.sleep(.fromMilliseconds(5), .awake);
+            }
+            try expectMessage(&opened.conn, io, own, "taken");
+            try expect.equal(@as(u64, 0), opened.conn.displaced());
+            try expect.equal(@as(u64, 72), at.overflowed);
+            try expect.equal(@as(usize, 128), at.datagrams);
+            try expect.equal(@as(u64, 0), at.dropped);
+        }
+    }.ask);
+    peer = .{};
+    try World.play(setup(&peer, narrow), struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            const at = Peer.of(world);
+            var opened: capsules.Opened = undefined;
+            try open(&opened, client, io, "/count");
+            defer opened.deinit(io);
+            for (0..200) |_| try opened.conn.send(io, &@as([1000]u8, @splat('d')), .{});
+            try opened.conn.sendCapsule(io, own, "end");
+            try expectMessage(&opened.conn, io, own, "end");
+            try testing.expect(opened.conn.displaced() > 0);
+            try expect.equal(@as(u64, 200), at.datagrams + opened.conn.displaced());
         }
     }.ask);
 }

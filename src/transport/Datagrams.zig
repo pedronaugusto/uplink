@@ -18,6 +18,7 @@ pub const VTable = struct {
     take: *const fn (d: *Datagrams, io: Io) ?[]const u8,
     wait: *const fn (d: *Datagrams, io: Io) Io.Cancelable!Found,
     dropped: *const fn (d: *Datagrams, io: Io) u64,
+    overflowed: *const fn (d: *Datagrams, io: Io) u64,
 };
 
 /// Why a datagram was not sent.
@@ -33,6 +34,9 @@ pub const SendError = error{
 pub const Way = enum {
     /// Beside the stream: it is on its way, or waits for the network.
     beside,
+    /// So too, and an older one of the connection's, of whichever stream, gave
+    /// way to it unsent.
+    in_place,
     /// Nothing was sent: the peer takes none beside the stream, or has not said
     /// yet that it does.
     by_stream,
@@ -73,4 +77,10 @@ pub fn wait(d: *Datagrams, io: Io) Io.Cancelable!Found {
 /// taken.
 pub fn dropped(d: *Datagrams, io: Io) u64 {
     return d.vtable.dropped(d, io);
+}
+
+/// How many that came on the whole connection gave way before anyone saw whose
+/// they were.
+pub fn overflowed(d: *Datagrams, io: Io) u64 {
+    return d.vtable.overflowed(d, io);
 }

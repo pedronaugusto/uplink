@@ -384,6 +384,7 @@ const datagram_calls: core.transport.Datagrams.VTable = .{
     .take = takeDatagram,
     .wait = awaitAny,
     .dropped = droppedDatagrams,
+    .overflowed = overflowedDatagrams,
 };
 
 fn ofBeside(beside: *core.transport.Datagrams) *Exchange {
@@ -401,12 +402,11 @@ fn sendDatagram(beside: *core.transport.Datagrams, io: Io, payload: []const u8, 
     // None goes for a side that is over (RFC 9297 §2.1).
     if (ex.out != .open) return error.StreamClosed;
     if (!ex.isAgreed(io)) return .by_stream;
-    const datagram: wire.h3.Datagram = .{ .stream = ex.datagrams.stream, .payload = payload };
-    var buffer: [Datagrams.max_len]u8 = undefined;
-    if (payload.len > buffer.len - wire.h3.Datagram.headLen(datagram.stream)) return error.TooLarge;
+    // What goes before the payload, which is copied once, to where it waits.
+    var buffer: [8]u8 = undefined;
     var w: Io.Writer = .fixed(&buffer);
-    datagram.write(&w) catch aegis.assert.never("its length was looked at");
-    ex.session.quic.sendDatagram(io, w.buffered(), .{
+    (wire.h3.Datagram{ .stream = ex.datagrams.stream, .payload = "" }).write(&w) catch aegis.assert.never("a number takes 8 bytes at most");
+    const sent = ex.session.quic.sendDatagramParts(io, &.{ w.buffered(), payload }, .{
         .expires = if (lasts) |time| jumpgate.Endpoint.now(io).saturatingAdd(tuning.spanOf(time)) else null,
         // Before what any stream carries: it is of use now, or not at all.
         .urgency = .highest,
@@ -415,14 +415,17 @@ fn sendDatagram(beside: *core.transport.Datagrams, io: Io, payload: []const u8, 
         error.ConnectionClosed => error.StreamClosed,
         error.TooManyReports => aegis.assert.never("no report is asked for"),
     };
-    return .beside;
+    return switch (sent) {
+        .queued => .beside,
+        .displaced => .in_place,
+    };
 }
 
 fn mostDatagram(beside: *core.transport.Datagrams, io: Io) ?usize {
     const ex = ofBeside(beside);
     // Not `isAgreed`, whose answer is the writer's to keep.
     if (!ex.session.sendsDatagrams(io)) return null;
-    return @min(ex.session.quic.maxDatagram(io), Datagrams.max_len) -| wire.h3.Datagram.headLen(ex.datagrams.stream);
+    return ex.session.quic.maxDatagram(io) -| wire.h3.Datagram.headLen(ex.datagrams.stream);
 }
 
 fn takeDatagram(beside: *core.transport.Datagrams, io: Io) ?[]const u8 {
@@ -447,6 +450,10 @@ fn awaitAny(beside: *core.transport.Datagrams, io: Io) Io.Cancelable!core.transp
 fn droppedDatagrams(beside: *core.transport.Datagrams, io: Io) u64 {
     const ex = ofBeside(beside);
     return ex.session.droppedOf(io, &ex.datagrams);
+}
+
+fn overflowedDatagrams(beside: *core.transport.Datagrams, io: Io) u64 {
+    return ofBeside(beside).session.quic.overflowed(io);
 }
 
 // What goes.

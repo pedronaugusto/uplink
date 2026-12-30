@@ -461,7 +461,7 @@ sends and receives datagrams, and capsules of the protocol's own kinds. Over HTT
 with `http3_datagrams` set at both ends, a datagram goes beside the stream in QUIC's
 own: it is lost or it arrives, and waits for nothing sent before it. `send` then
 never blocks, and refuses one larger than `maxDatagram`; where too many wait, the
-oldest gives way. Over the other versions, and to a peer that takes none so, a
+oldest gives way, and `displaced`, `dropped` and `overflowed` count them. Over the other versions, and to a peer that takes none so, a
 datagram goes on the stream. The protocols themselves, a proxy's among them, are the
 program's.
 

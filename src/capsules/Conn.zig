@@ -32,6 +32,8 @@ given: u32 = 0,
 /// Private: the receiving task's: the other end ended the stream, and what comes
 /// beside it after that is dropped (RFC 9297 §2.1).
 is_ended: bool = false,
+/// Private: the sending task's: how many datagrams `send` pushed out.
+pushed_out: u64 = 0,
 
 /// The stream taken over, at either end.
 pub const Carrier = union(enum) {
@@ -136,7 +138,14 @@ pub fn send(c: *Conn, io: Io, payload: []const u8, options: SendOptions) SendErr
             error.StreamClosed => error.WriteFailed,
             error.TooLarge, error.OutOfMemory => |e| e,
         };
-        if (way == .beside) return;
+        switch (way) {
+            .beside => return,
+            .in_place => {
+                c.pushed_out += 1;
+                return;
+            },
+            .by_stream => {},
+        }
     }
     return c.sendCapsule(io, .datagram, payload);
 }
@@ -170,13 +179,28 @@ pub fn maxDatagram(c: *Conn, io: Io) ?usize {
     return datagrams.most(io);
 }
 
+/// How often `send` found so many waiting to go that the oldest gave way unsent,
+/// this stream's or another's of the same connection: more is sent than the network
+/// takes. For the sending task.
+pub fn displaced(c: *const Conn) u64 {
+    return c.pushed_out;
+}
+
 /// How many datagrams came and were not given, as newer ones took their place
 /// once they were this stream's, or as they were larger than this end reads. Those
-/// that gave way before that, in QUIC's own queue, are not counted, nor those
-/// lost on their way. For the receiving task.
+/// `overflowed` counts are not among them, nor those lost on their way. For the
+/// receiving task.
 pub fn dropped(c: *const Conn, io: Io) u64 {
     const datagrams = c.beside orelse return c.passed;
     return c.passed + datagrams.dropped(io);
+}
+
+/// How many datagrams that came gave way to newer ones before anyone saw whose they
+/// were, on the whole connection, which other streams may share: nobody received
+/// for a while.
+pub fn overflowed(c: *const Conn, io: Io) u64 {
+    const datagrams = c.beside orelse return 0;
+    return datagrams.overflowed(io);
 }
 
 fn reader(c: *const Conn, io: Io) *Io.Reader {

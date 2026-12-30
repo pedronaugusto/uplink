@@ -28,8 +28,8 @@ dropped: u64 = 0,
 /// Private: the peer takes them too. The writer's own.
 is_agreed: bool = false,
 
-/// The largest QUIC datagram either end takes or sends, which is more than a
-/// packet has room for on most networks.
+/// The largest QUIC datagram this end takes, which is more than a packet has room
+/// for on most networks.
 pub const max_len = 4 << 10;
 
 /// How many QUIC keeps of a connection's, each way: those that wait to go, and
