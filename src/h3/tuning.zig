@@ -58,7 +58,9 @@ pub fn client(from: *const settings.Client) Tuning {
 pub fn server(from: *const settings.Server) Tuning {
     const window = from.window.raw();
     const connection_window = from.connection_window.raw();
-    const first = @min(first_window, window);
+    // Named types: `@min` gives the narrowest there is, which has no room for their product.
+    const first: u32 = @min(first_window, window);
+    const unread: u32 = @min(from.streams, unread_at_first);
     var tuning = asked(from.ping);
     tuning.keep_alive_for = .streams;
     tuning.streams = .{
@@ -66,7 +68,7 @@ pub fn server(from: *const settings.Server) Tuning {
         .unidirectional = Session.max_theirs,
         .window = first,
         .max_window = window,
-        .connection_window = @min(first * @min(from.streams, unread_at_first), connection_window),
+        .connection_window = @min(first * unread, connection_window),
         .max_connection_window = connection_window,
     };
     return tuning;
