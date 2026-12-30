@@ -552,9 +552,19 @@ refused.
 **HTTP/3.** It is a module of its own, `uplink.h3`, as QUIC is a package that
 only its programs fetch. In build.zig, `@import("uplink").h3(uplink)` makes it for
 the dependency `uplink`; it is null on the run in which Zig finds out that
-the package is to be fetched. A client goes by it to every `https` origin with
-`.http3 = .{ .prior_knowledge = &h3.engine }`, and a server is served on a UDP
-socket by `h3.serve(&server, io, socket)`, beside its own `serve` on TCP.
+the package is to be fetched. A server is served on a UDP socket by
+`h3.serve(&server, io, socket)`, beside its own `serve` on TCP. A client is told
+by `Client.Options.http3`:
+
+- `.{ .negotiate = &h3.engine }`: HTTP/3 to an `https` origin that says it answers
+  there, by its HTTPS record (which `net.Dns` reads and the system's lookup does
+  not) or by `Alt-Svc`, and TCP to the others. Where UDP does not get through, the
+  first request waits 100 ms before TCP is tried beside, and those after it wait
+  for nothing.
+- `.{ .race = &h3.engine }`: the same, and origins that say nothing are tried too.
+- `.{ .prior_knowledge = &h3.engine }`: HTTP/3 to every `https` origin, and no TCP
+  where it fails.
+
 Handlers, requests and responses are the same, and `http2_settings` has the windows,
 the requests at once and the question to a silent peer.
 
@@ -562,9 +572,8 @@ the requests at once and the question to a silent peer.
 
 - No server push, which browsers dropped. There is no TLS engine of
   uplink's own (TLS is cloak's), nor QUIC (jumpgate's). A client speaks HTTP/3
-  where it is told to, and finds out from no server that it might: neither an
-  HTTPS record nor `Alt-Svc` is followed there. Over HTTP/3 there are no
-  WebSockets, priorities or 0-RTT.
+  where it is told to, and never of itself. Over HTTP/3 there are no WebSockets,
+  priorities or 0-RTT.
 - No middleware framework, sessions, templating or JSON binding: a handler
   is a function, and the rest is a program's own. The reverse proxy opens no
   tunnel: a `CONNECT` that is no WebSocket's is a 501.

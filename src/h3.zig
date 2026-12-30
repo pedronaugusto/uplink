@@ -6,7 +6,8 @@
 //! `@import("uplink").h3(dependency)`, null while the package is still to be
 //! fetched.
 //!
-//! A client is told by its options, `.http3 = .{ .prior_knowledge = &h3.engine }`.
+//! A client is told by its options, `.http3 = .{ .negotiate = &h3.engine }`, or
+//! another of `Client.Http3`'s ways.
 //! A server's `uplink.Server` is served on a UDP socket by `serve`, beside its
 //! own `serve` on TCP. Requests, responses and handlers are the same.
 

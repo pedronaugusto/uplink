@@ -16,7 +16,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- HTTP/3, as the module `uplink.h3`, which the function `h3` of build.zig makes for a program that asks: its QUIC is jumpgate, a lazy dependency nobody else fetches. `h3.engine` is given to a client in `Client.Options.http3` (`Client.Http3`), which then goes by HTTP/3 to every `https` origin; `h3.serve` serves a `Server` on a UDP socket, with the handler and options it has.
+- HTTP/3, as the module `uplink.h3`, which the function `h3` of build.zig makes for a program that asks: its QUIC is jumpgate, a lazy dependency nobody else fetches. `h3.engine` is given to a client in `Client.Options.http3` (`Client.Http3`): with `.negotiate` it goes by HTTP/3 to an `https` origin whose HTTPS record or `Alt-Svc` says that it answers there, with TCP tried beside it 100 ms later, and leaves HTTP/3 alone for a while where it failed; with `.race` to every other `https` origin as well; with `.prior_knowledge` over HTTP/3 alone. `h3.serve` serves a `Server` on a UDP socket, with the handler and options it has.
+- `transport.Observer.Event.http3_failed` tells of an HTTP/3 connection made beside the requests that came to nothing. A client that makes such connections calls its observer from a task of its own for them.
 - `net.dial.candidates`, `net.dial.Candidates`, `net.dial.Target` and `net.dial.max_addresses`: the addresses of a name, or of an HTTPS record's endpoint, in the order a dial tries them.
 - `net.dial.records` asks for an origin's HTTPS records, and `net.dial.Https.records` gives them to `net.dial.dialHttps`, for a caller who chooses by them first.
 - `tls.Info.agreed`, of cloak's own `Info`; `tls.http3_protocols`, the ALPN of HTTP/3; and `tls.ClientOptions.allowsTls13`.

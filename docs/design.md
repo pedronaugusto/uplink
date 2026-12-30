@@ -97,6 +97,7 @@ because a module's tests run only from the build that has it as root.
 | Cookies | `CookieJar`, the caller's, shareable between clients |
 | Hosts reached over TLS alone | `Hsts`, the caller's, shareable between clients |
 | Where an origin answers over HTTP/3, and where that failed | `client.Alternatives`, a client's own |
+| The HTTP/3 connection being made to an origin, and who waits for it | `client.Ways`, a client's own |
 | Name answers | `net.Resolver.Cache` (a client's own) around the caller's or the system's resolver |
 | Body framing state | the exchange's `transport.Body` |
 | Everything a request of one client shares | `client.Shared` |
@@ -123,8 +124,9 @@ the lock, and say so where they are declared.
   or done inline.
 - **No task per client connection.** An idle one has none, on any `Io`: idle
   expiry is judged when a connection is taken or kept, and a wait is its
-  caller's. An operation with a deadline costs none on a reactor runtime, where
-  the kernel keeps it, and one while it lasts on any other `Io`.
+  caller's. An HTTP/3 connection made beside the requests has one while it is
+  made. An operation with a deadline costs none on a reactor runtime, where the
+  kernel keeps it, and one while it lasts on any other `Io`.
 - **A warm exchange allocates nothing.** On a kept HTTP/1.1 connection,
   cookies and a kept answer to a challenge included, a small exchange takes
   buffers from the client's pool, writes with one `writev`, reads once and
@@ -1053,17 +1055,18 @@ client's connections, and `h3.serve` a server's.
 
 ### How a client comes to HTTP/3
 
-This is the design of an option between never and always, `Http3.negotiate`. Its
-parts are made one by one, and until the last is there no client goes by it: the
-option has `.off` and `.prior_knowledge`.
+`Client.Options.http3` is `.off`, or one of three: `.prior_knowledge`, HTTP/3 and
+nothing else to every `https` origin; `.negotiate`, HTTP/3 to those that say they
+answer there; `.race`, which asks the others too. This is what the last two do.
 
 A server answers over HTTP/3 on another transport, so somebody has to say that
 it does: its HTTPS record, or `Alt-Svc` in an answer (RFC 7838). And a network may
-carry no UDP, so TCP is there beside it.
+carry no UDP, so TCP is there beside it. What is known of an origin is
+`client.Alternatives`', and the connections being made are `client.Ways`'.
 
 | Case | What the client does |
 |---|---|
-| Nothing known of the origin | TCP, with no guess |
+| Nothing known of the origin | TCP, with no guess. With `.race`, as HTTP/3 known at the origin's own host and port |
 | Its HTTPS record names `h3` | QUIC to the record's target, port and hints: the record goes before `Alt-Svc` |
 | A response over checked TLS has `Alt-Svc: h3=…; ma=…` | Kept for the origin until `ma` is over, less the response's `Age`; `clear`, or a field without `h3`, takes it back |
 | `persist` | Nothing: what is known lives in memory, with the client |
@@ -1073,9 +1076,9 @@ carry no UDP, so TCP is there beside it.
 | TCP is done first | QUIC goes on beside for up to 3 s: its connection is shared, or its failure remembered |
 | QUIC is done first | TCP's dial is canceled |
 | QUIC failed and TCP worked | HTTP/3 rests for 5 minutes, twice as long each time it fails again, 48 hours at most; once it works that is forgotten |
-| QUIC failed for want of memory or a task, or was canceled | Nothing is remembered: it says nothing of the path or of the server |
+| QUIC failed for want of memory or a task, by the machine's own socket, or was canceled | Nothing is remembered: it says nothing of the path or of the server |
 | Both failed | Nothing is remembered, and the caller is told TCP's error |
-| An HTTP/3 connection dies of silence under a request | HTTP/3 rests, where nothing at all came since the request went out and the machine did not sleep meanwhile. The request goes again as any does (`Retries`) |
+| An HTTP/3 connection dies of silence under a request | HTTP/3 rests, where the server acknowledged nothing of the request, the machine did not sleep meanwhile, and TCP then reaches the origin. The request goes again as any does (`Retries`), over TCP |
 | The machine slept, or reaches the origin from another address of its own | What rests is tried again |
 | The certificate at the alternative is not the origin's | As any failure: TCP. It is checked against the origin's name, never the alternative's |
 | A 421 from an alternative | The alternative is forgotten, and the origin asked itself |
@@ -1086,6 +1089,10 @@ carry no UDP, so TCP is there beside it.
   with TLS 1.3 after two, so QUIC is done first at any distance; the head start
   spares a connection that nobody would use. Without UDP it is waited for once for
   each origin and rest.
+- **One HTTP/3 connection is made to an origin at a time**, on a task of the
+  client's own, so it outlives the request that began it. Requests that come
+  meanwhile join it, and the 100 ms count from its beginning: one that comes
+  later than that waits for nothing.
 - **Only connections race.** A request is written on the one it goes on, so no
   server is sent one twice.
 - **What failed, failed on one network.** No `Io` tells of the machine's networks,
@@ -1250,8 +1257,6 @@ point. The shape is in the README; what the design depends on is:
   assumes no one TLS engine.
 - **QUIC** belongs to a package of its own: it is a transport, as large as this
   package, with users that have no HTTP. `uplink.h3` stands on jumpgate's.
-- **HTTP/3 chosen by itself** is still to come: by an HTTPS record or `Alt-Svc`,
-  with TCP tried beside it.
 - **NTLM, Negotiate and SOCKS5 GSSAPI** need the system's SSPI or GSSAPI. **PAC
   files** need a JavaScript engine. **OCSP** is gone from the ecosystem in favour of
   short-lived certificates. **0-RTT** carries replay risk.
