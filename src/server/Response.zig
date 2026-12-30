@@ -224,7 +224,7 @@ pub fn interim(r: *Response, io: Io, status: std.http.Status, headers: []const s
     defer buffers.release(io, buffer);
     var lines: Io.Writer = .fixed(buffer);
     for (headers) |h| h1.writeField(&lines, h) catch aegis.assert.never("the buffer was taken for these lines");
-    var list: [max_h2_fields]hpack.Field = undefined;
+    var list: [max_fields]hpack.Field = undefined;
     var digits: [3]u8 = undefined;
     list[0] = .{ .name = ":status", .value = digits[0..std.fmt.printInt(&digits, code, 10, .lower, .{})] };
     const n = wire.h2.message.appendLines(&list, 1, lines.buffered()) catch return error.HeadTooLarge;
@@ -404,7 +404,7 @@ fn endBody(r: *Response) Error!void {
 /// trailer, and what says that it is whole.
 fn endFraming(r: *Response) Error!void {
     if (r.carrier.asStream()) |st| {
-        if (!st.ended) try r.endH2(st);
+        if (!st.ended) try r.endStream(st);
         r.advance(.finish);
         return;
     }
@@ -419,11 +419,11 @@ fn endFraming(r: *Response) Error!void {
     r.flushOut() catch return r.fail();
 }
 
-/// End an HTTP/2 response: its trailers, or an empty DATA, with
+/// End a response on a stream: its trailers, or an empty DATA, with
 /// END_STREAM.
-fn endH2(r: *Response, st: *Stream) Error!void {
+fn endStream(r: *Response, st: *Stream) Error!void {
     if (r.trailer_len != 0) {
-        var list: [max_h2_fields]hpack.Field = undefined;
+        var list: [max_fields]hpack.Field = undefined;
         const n = wire.h2.message.appendLines(&list, 0, r.trailer_buffer[0..r.trailer_len]) catch return error.HeadTooLarge;
         st.writeHeaders(st.io, list[0..n], true) catch |err| return r.failStream(err);
         return;
@@ -505,7 +505,7 @@ fn sendWhole(r: *Response, body: []const u8) Error!void {
     if (r.carrier.asStream()) |st| {
         // The head took the body along, and ended the stream.
         r.remaining = 0;
-        if (!st.ended) try r.endH2(st);
+        if (!st.ended) try r.endStream(st);
         return r.advance(.finish);
     }
     try r.bodyBytes(&.{body}, 1);
@@ -841,7 +841,7 @@ fn sendHead(r: *Response, want: Framing, coded: ?Encoder.Coding) Error!void {
     return r.sendHeadWith(want, coded, "");
 }
 
-/// `sendHead`, on HTTP/2 with `whole` after it in the same write: a body
+/// `sendHead`, on a stream with `whole` after it in the same write: a body
 /// known whole, which ends the stream. HTTP/1.1's is the caller's to write.
 fn sendHeadWith(r: *Response, want: Framing, coded: ?Encoder.Coding, whole: []const u8) Error!void {
     aegis.assert.invariant(r.state.current() == .open, "r.state.current() == .open");
@@ -854,7 +854,7 @@ fn sendHeadWith(r: *Response, want: Framing, coded: ?Encoder.Coding, whole: []co
     // A 304 has its 200's tag and `Vary`, and says no more of it.
     const named = if (r.status == .not_modified) null else under;
     const length = r.saidLength(want, unsent);
-    if (r.carrier.asStream()) |st| return r.sendHeadH2(st, streamed, named, length, whole);
+    if (r.carrier.asStream()) |st| return r.sendStreamHead(st, streamed, named, length, whole);
     const code = @backingInt(r.status);
     if (r.framing == .close) r.closing = true;
     const socket = r.carrier.socket;
@@ -901,15 +901,15 @@ fn weakenTag(r: *Response) Error!void {
     }
 }
 
-/// The head as HTTP/2 HEADERS: the status and the fields with lower-case
+/// The head on a stream: the status and the fields with lower-case
 /// names, those of a connection's own left out; the stream ends with them
 /// when neither a body nor a trailer follows. `streamed` is the coding the
 /// body starts under here, `named` the one the head says, `length` the length
 /// it says.
-fn sendHeadH2(r: *Response, st: *Stream, streamed: ?Encoder.Coding, named: ?Encoder.Coding, length: ?u64, whole: []const u8) Error!void {
+fn sendStreamHead(r: *Response, st: *Stream, streamed: ?Encoder.Coding, named: ?Encoder.Coding, length: ?u64, whole: []const u8) Error!void {
     const code = @backingInt(r.status);
     if (streamed) |c| try r.startEncoder(c, .small);
-    var list: [max_h2_fields]hpack.Field = undefined;
+    var list: [max_fields]hpack.Field = undefined;
     var n: usize = 0;
     var status_buf: [4]u8 = undefined;
     list[n] = .{ .name = ":status", .value = status_buf[0..std.fmt.printInt(&status_buf, code, 10, .lower, .{})] };
@@ -941,8 +941,8 @@ fn sendHeadH2(r: *Response, st: *Stream, streamed: ?Encoder.Coding, named: ?Enco
     written catch |err| return r.failStream(err);
 }
 
-/// The most fields an HTTP/2 head carries.
-const max_h2_fields = 128;
+/// The most fields a head on a stream carries.
+const max_fields = 128;
 
 /// Start the encoder of a body, its output framed through a buffer of
 /// `class`. A body given whole has its own at work when its head goes out.
