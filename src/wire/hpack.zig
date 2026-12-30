@@ -570,7 +570,9 @@ pub const Encoder = struct {
     pub fn setLimit(e: *Encoder, size: usize) void {
         const fits = @min(size, e.table.bytes.len / 2);
         e.table.setMaxSize(fits);
-        e.pending = .{ .least = if (e.pending) |p| @min(p.least, fits) else fits, .now = fits };
+        // Worked out first: in the literal below `pending` would already be the new one.
+        const least = if (e.pending) |p| @min(p.least, fits) else fits;
+        e.pending = .{ .least = least, .now = fits };
     }
 
     /// Whether `fields` surely encode within `room` bytes, counting none as
@@ -844,6 +846,33 @@ test "a table made smaller and larger again before a block is announced as both"
     w = .fixed(&block);
     try e.encode(&w, &.{field});
     try expect.equal(@as(usize, 1), w.buffered().len);
+}
+
+test "whatever sizes a peer allows between blocks, both tables stay the same" {
+    var eb: [Table.bytesFor(4096)]u8 = undefined;
+    var ee: [Table.entriesFor(4096)]Table.Entry = undefined;
+    var db: [Table.bytesFor(4096)]u8 = undefined;
+    var de: [Table.entriesFor(4096)]Table.Entry = undefined;
+    const names = [_]Field{ .{ .name = "x-a", .value = "1" }, .{ .name = "x-b", .value = "2" }, .{ .name = "x-c", .value = "3" } };
+    // Each line's sizes come before one block. Two fields are left at 100, one at 40, none at 0.
+    const sizes = [_][]const usize{ &.{4096}, &.{ 100, 4096 }, &.{4096}, &.{ 4096, 100, 200 }, &.{ 40, 4096, 300 }, &.{ 0, 4096 }, &.{ 300, 200, 4096 } };
+    var e: Encoder = .init(.init(&eb, &ee, 4096));
+    var d: Decoder = .init(.init(&db, &de, 4096));
+    var block: [64]u8 = undefined;
+    var out: [64]u8 = undefined;
+    var fields: [names.len]Field = undefined;
+    var w: Io.Writer = .fixed(&block);
+    try e.encode(&w, &names);
+    _ = try d.decode(w.buffered(), &out, &fields);
+    for (sizes) |between| {
+        for (between) |size| e.setLimit(size);
+        try expect.equal(std.mem.min(usize, between), e.pending.?.least);
+        w = .fixed(&block);
+        try e.encode(&w, &names);
+        const read = try d.decode(w.buffered(), &out, &fields);
+        for (names, read) |want, got| try testing.expectEqualStrings(want.value, got.value);
+        try expectSameTable(&e.table, &d.table);
+    }
 }
 
 test "fields said to fit a room encode within it" {
