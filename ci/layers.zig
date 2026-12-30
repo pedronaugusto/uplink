@@ -172,8 +172,9 @@ pub const layers: []const gantry.rules.Layer = &.{
     .{ .name = "server context", .patterns = &.{
         "src/server/Context.zig",
     } },
-    .{ .name = "server peer", .patterns = &.{
+    .{ .name = "server streams", .patterns = &.{
         "src/server/Peer.zig",
+        "src/server/Stream.zig",
     } },
     .{ .name = "server socket", .patterns = &.{
         "src/server/Socket.zig",

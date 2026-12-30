@@ -136,7 +136,7 @@ pub fn accept(out: *Accepted, gpa: Allocator, io: Io, request: *ServerRequest, r
         .boundWritesFn = boundAcceptedWrites,
         .timedOutFn = timedOutAccepted,
     }, options.conn, agreed);
-    out.conn.compressors = &response.socket.context.compressors;
+    out.conn.compressors = &response.carrier.context().compressors;
     out.conn.keepsPingInterval(io) catch |err| {
         out.conn.deinit();
         return err;

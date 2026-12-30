@@ -37,7 +37,7 @@ const Timed = @import("../net/Timed.zig");
 const Outbox = @import("../transport/Outbox.zig");
 const Socket = @import("Socket.zig");
 const Request = @import("Request.zig");
-const Session = @import("h2/Session.zig");
+const Stream = @import("Stream.zig");
 const hpack = wire.hpack;
 
 const Response = @This();
@@ -45,8 +45,8 @@ const Response = @This();
 /// The status the head will carry; 200 unless set before the head goes.
 status: Status = .ok,
 
-/// Private: the connection the response goes out on.
-socket: *Socket,
+/// Private: what the response goes out on: what its request came on.
+carrier: Request.Carrier,
 /// Private: the request answered, on HTTP/1.1, whose body `hijack` reads to
 /// its end.
 request: ?*Request = null,
@@ -82,9 +82,9 @@ has_vary: bool = false,
 compressible: bool = false,
 /// Private: a write failed; the connection is closed after.
 broken: bool = false,
-/// Private: why a write on the HTTP/2 stream failed: part of it may have
+/// Private: why a write on the stream failed: part of it may have
 /// gone, and nothing more does.
-cut: ?Session.WriteError = null,
+cut: ?Stream.WriteError = null,
 /// Private: the trailer's fields, for a chunked body.
 trailer_buffer: BufferPool.Buffer = &.{},
 trailer_len: usize = 0,
@@ -93,12 +93,10 @@ trailer_len: usize = 0,
 encoder: ?*Encoder = null,
 framed: Io.Writer = .{ .vtable = &.{ .drain = drainFramed }, .buffer = &.{} },
 framed_buffer: BufferPool.Buffer = &.{},
-/// Private: a taken-over HTTP/2 stream's writer: its bytes as DATA.
+/// Private: a taken-over stream's writer: its bytes as DATA.
 tunnel: Io.Writer = .{ .vtable = &.{ .drain = drainTunnel }, .buffer = &.{} },
-/// Private: the buffer a taken-over HTTP/2 stream is read through.
+/// Private: the buffer a taken-over stream is read through.
 tunnel_in: BufferPool.Buffer = &.{},
-/// Private: the HTTP/2 stream the response goes on, if it does.
-stream: ?*Session.Stream = null,
 /// Private: the body writer.
 interface: Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
 
@@ -204,7 +202,7 @@ pub fn setCookie(r: *Response, cookie: wire.cookie.New) Error!void {
 /// its own call: `100`, sent when the body is first read, and `101`
 /// (`hijack`). An HTTP/1.0 client knows none, and is sent none.
 pub fn interim(r: *Response, io: Io, status: std.http.Status, headers: []const std.http.Header) Error!void {
-    r.socket.adopt(io);
+    r.carrier.adopt(io);
     if (r.state.current() != .open) return error.HeadSent;
     const code = @backingInt(status);
     if (code < 102 or code > 199) return error.InvalidHeader;
@@ -215,14 +213,14 @@ pub fn interim(r: *Response, io: Io, status: std.http.Status, headers: []const s
         room += h.name.len + h.value.len + ": \r\n".len;
     }
     if (r.http1_0) return;
-    const st = r.stream orelse {
-        const w = r.socket.writer();
+    const st = r.carrier.asStream() orelse {
+        const w = r.out();
         h1.writeStatusLine(w, status) catch return r.fail();
         for (headers) |h| h1.writeField(w, h) catch return r.fail();
         w.writeAll("\r\n") catch return r.fail();
-        return r.socket.flush() catch return r.fail();
+        return r.flushOut() catch return r.fail();
     };
-    const buffers = &r.socket.context.buffers;
+    const buffers = &r.carrier.context().buffers;
     const buffer = try buffers.acquire(io, BufferPool.Class.fitting(room) orelse return error.HeadTooLarge);
     defer buffers.release(io, buffer);
     var lines: Io.Writer = .fixed(buffer);
@@ -245,7 +243,7 @@ pub fn standFor(r: *Response, content_type: []const u8, length: u64) void {
 
 /// Whether compression is on for a body of `content_type`.
 fn covers(r: *const Response, content_type: []const u8) bool {
-    const c = r.socket.context.options.compression orelse return false;
+    const c = r.carrier.context().options.compression orelse return false;
     return c.covers(content_type);
 }
 
@@ -260,8 +258,8 @@ fn appendField(r: *Response, buffer: *BufferPool.Buffer, len: *usize, name: []co
 /// Room for `need` more bytes after `len` in `buffer`, taken from the pool
 /// or moved to a larger buffer.
 fn reserve(r: *Response, buffer: *BufferPool.Buffer, len: usize, need: usize) Error!void {
-    const pool = &r.socket.context.buffers;
-    const io = r.socket.io;
+    const pool = &r.carrier.context().buffers;
+    const io = r.carrier.ownIo();
     if (buffer.len - len >= need) return;
     const class = BufferPool.Class.fitting(len + need) orelse return error.HeadTooLarge;
     const larger = try pool.acquire(io, class);
@@ -289,13 +287,13 @@ pub fn closeAfter(r: *Response) void {
 /// longer length was declared (`setLength`): a body that fits goes out with its
 /// length counted.
 pub fn writer(r: *Response, io: Io) Error!*Io.Writer {
-    r.socket.adopt(io);
+    r.carrier.adopt(io);
     if (r.state.current() == .hijacked or r.state.current() == .ended) return error.HeadSent;
     if (r.body_buffer.len == 0) {
         // A long body moves in steps of its buffer, each a read of its source
         // and a write.
         const wanted = if (r.head_only) 0 else std.math.lossyCast(usize, r.declared orelse 0);
-        r.body_buffer = try r.socket.context.buffers.acquire(io, BufferPool.Class.fitting(wanted) orelse .large);
+        r.body_buffer = try r.carrier.context().buffers.acquire(io, BufferPool.Class.fitting(wanted) orelse .large);
         r.interface.buffer = r.body_buffer;
     }
     return &r.interface;
@@ -303,7 +301,7 @@ pub fn writer(r: *Response, io: Io) Error!*Io.Writer {
 
 /// Send `body` whole, and end the response.
 pub fn send(r: *Response, io: Io, body: []const u8) Error!void {
-    r.socket.adopt(io);
+    r.carrier.adopt(io);
     if (r.state.current() != .open) return error.HeadSent;
     if (r.declared) |n| if (n != body.len) return error.BodyNotAllowed;
     return r.sendWhole(body);
@@ -316,7 +314,7 @@ pub fn send(r: *Response, io: Io, body: []const u8) Error!void {
 /// the client as it is written cannot wait in a compressor. One already
 /// under a coding pushes as much as the coding has put out.
 pub fn flush(r: *Response, io: Io) Error!void {
-    r.socket.adopt(io);
+    r.carrier.adopt(io);
     switch (r.state.current()) {
         .open => {
             r.compressible = false;
@@ -338,7 +336,7 @@ pub fn flush(r: *Response, io: Io) Error!void {
 pub fn trailer(r: *Response, name: []const u8, value: []const u8) Error!void {
     if (r.state.current() == .ended or r.state.current() == .hijacked) return error.HeadSent;
     if (r.state.current() == .streaming and !r.head_only and !r.http1_0) {
-        const open = if (r.stream) |st| !st.ended else r.framing == .chunked;
+        const open = if (r.carrier.asStream()) |st| !st.ended else r.framing == .chunked;
         if (!open) return error.HeadSent;
     }
     h1.checkHeader(.{ .name = name, .value = value }) catch return error.InvalidHeader;
@@ -350,13 +348,13 @@ pub fn trailer(r: *Response, name: []const u8, value: []const u8) Error!void {
 /// buffer holds, a chunked body's last chunk and trailer, and everything
 /// pushed to the client.
 pub fn end(r: *Response, io: Io) Error!void {
-    r.socket.adopt(io);
+    r.carrier.adopt(io);
     switch (r.state.current()) {
         .ended => return,
         .hijacked => {
             // A taken-over stream ends with the handler, as a connection
             // taken over closes.
-            if (r.stream) |st| if (!st.ended) {
+            if (r.carrier.asStream()) |st| if (!st.ended) {
                 if (r.cut != null) return r.failure();
                 // The handler is done: what is left to say keeps the
                 // server's time again.
@@ -406,7 +404,7 @@ fn endBody(r: *Response) Error!void {
 /// The end of a body whose bytes have all gone through its framing: the
 /// trailer, and what says that it is whole.
 fn endFraming(r: *Response) Error!void {
-    if (r.stream) |st| {
+    if (r.carrier.asStream()) |st| {
         if (!st.ended) try r.endH2(st);
         r.advance(.finish);
         return;
@@ -424,14 +422,14 @@ fn endFraming(r: *Response) Error!void {
 
 /// End an HTTP/2 response: its trailers, or an empty DATA, with
 /// END_STREAM.
-fn endH2(r: *Response, st: *Session.Stream) Error!void {
+fn endH2(r: *Response, st: *Stream) Error!void {
     if (r.trailer_len != 0) {
         var list: [max_h2_fields]hpack.Field = undefined;
         const n = wire.h2.message.appendLines(&list, 0, r.trailer_buffer[0..r.trailer_len]) catch return error.HeadTooLarge;
-        st.writeHeaders(r.socket.io, list[0..n], true) catch |err| return r.failStream(err);
+        st.writeHeaders(st.io, list[0..n], true) catch |err| return r.failStream(err);
         return;
     }
-    st.writeData(r.socket.io, "", true) catch |err| return r.failStream(err);
+    st.writeData(st.io, "", true) catch |err| return r.failStream(err);
 }
 
 /// The client counts on a longer body: the connection ends short instead,
@@ -439,13 +437,14 @@ fn endH2(r: *Response, st: *Session.Stream) Error!void {
 fn finishShort(r: *Response) Error {
     r.broken = true;
     r.advance(.finish);
-    if (r.stream) |st| {
-        st.reset(r.socket.io, .internal_error);
+    if (r.carrier.asStream()) |st| {
+        st.reset(st.io, .failed);
         return error.BodyIncomplete;
     }
     // The connection closes next; what went out goes out cut, and a flush
     // that fails marks it broken.
-    r.socket.flush() catch r.socket.noteBroken();
+    const socket = r.carrier.socket;
+    socket.flush() catch socket.noteBroken();
     return error.BodyIncomplete;
 }
 
@@ -456,7 +455,7 @@ fn finishShort(r: *Response) Error {
 /// HTTP/1.0 client's connection, or there is no memory for the encoder, and
 /// coding is optional.
 fn sendCoded(r: *Response, c: Encoder.Coding, body: []const u8) Error!bool {
-    const io = r.socket.io;
+    const io = r.carrier.ownIo();
     r.declared = body.len;
     r.startEncoder(c, .large) catch {
         r.dropEncoder(io);
@@ -483,7 +482,7 @@ fn sendCoded(r: *Response, c: Encoder.Coding, body: []const u8) Error!bool {
     try r.sendHeadWith(.length, c, coded);
     r.remaining = 0;
     r.advance(.finish);
-    if (r.stream != null) return true;
+    if (r.carrier == .stream) return true;
     r.out().writeAll(coded) catch return r.fail();
     r.flushOut() catch return r.fail();
     return true;
@@ -504,7 +503,7 @@ fn sendWhole(r: *Response, body: []const u8) Error!void {
         if (body.len != 0) return error.BodyNotAllowed;
     } else if (!(r.head_only and body.len == 0 and r.declared != null)) r.declared = body.len;
     try r.sendHeadWith(.length, null, body);
-    if (r.stream) |st| {
+    if (r.carrier.asStream()) |st| {
         // The head took the body along, and ended the stream.
         r.remaining = 0;
         if (!st.ended) try r.endH2(st);
@@ -523,30 +522,35 @@ fn sendWhole(r: *Response, body: []const u8) Error!void {
 pub const Hijacked = struct {
     reader: *Io.Reader,
     writer: *Io.Writer,
-    socket: *Socket,
-    /// The HTTP/2 stream taken over, when it is one.
-    stream: ?*Session.Stream = null,
+    /// The connection, or the stream, taken over.
+    carrier: Request.Carrier,
     /// Private: the response taken over, whose writes the stream's are.
     response: *const Response,
 
     /// Push what was written to the peer.
     pub fn flush(h: Hijacked) Io.Writer.Error!void {
-        if (h.stream != null) return h.writer.flush();
-        return h.socket.flush();
+        return switch (h.carrier) {
+            .socket => |socket| socket.flush(),
+            .stream => h.writer.flush(),
+        };
     }
 
     /// Wait up to `timeout`, or with `.none` for as long as it takes, for
     /// the peer to send something; the wait ends nothing when nothing comes.
     pub fn awaitReadable(h: Hijacked, io: Io, timeout: Io.Timeout) Io.Cancelable!Timed.Readiness {
-        if (h.stream) |st| return st.awaitReadable(io, timeout);
-        return h.socket.awaitReadable(io, timeout);
+        return switch (h.carrier) {
+            inline else => |on| on.awaitReadable(io, timeout),
+        };
     }
 
     /// End every read from here on at `until`, on the awake clock; null, as
     /// at first, ends none. A read that runs out fails, and the stream is
     /// read no more. For the reading task.
     pub fn readBy(h: Hijacked, until: ?Io.Timestamp) void {
-        if (h.stream) |st| st.read_until = until else h.socket.until = until;
+        switch (h.carrier) {
+            .socket => |socket| socket.until = until,
+            .stream => |st| st.read_until = until,
+        }
     }
 
     /// End every write from here on that waits `silence` with the peer taking
@@ -555,20 +559,24 @@ pub const Hijacked = struct {
     /// the writing task.
     pub fn boundWrites(h: Hijacked, silence: ?Io.Duration, until: ?Io.Timestamp) void {
         const patience: span.Patience = .{ .silence = silence, .until = until };
-        if (h.stream) |st| st.write_patience = patience else h.socket.write_patience = patience;
+        switch (h.carrier) {
+            inline else => |on| on.write_patience = patience,
+        }
     }
 
     /// Whether the write that just failed ran out of its time.
     pub fn timedOut(h: Hijacked) bool {
-        if (h.stream == null) return h.socket.failed() == .timed_out;
-        return if (h.response.cut) |err| err == error.TimedOut else false;
+        return switch (h.carrier) {
+            .socket => |socket| socket.failed() == .timed_out,
+            .stream => if (h.response.cut) |err| err == error.TimedOut else false,
+        };
     }
 
     /// Whether a read or write failed for a cancelation: the handler's
     /// task's, or the connection's.
     pub fn canceled(h: Hijacked) bool {
         if (h.response.failure() == error.Canceled) return true;
-        const st = h.stream orelse return false;
+        const st = h.carrier.asStream() orelse return false;
         const failed = st.read_failure orelse return false;
         return failed == error.Canceled;
     }
@@ -590,19 +598,19 @@ pub const HijackError = Error || error{
 /// HTTP/2, after a 2xx to an extended `CONNECT` (RFC 8441), the stream is
 /// what is taken over: its data both ways, until either end ends it.
 pub fn hijack(r: *Response, io: Io) HijackError!Hijacked {
-    r.socket.adopt(io);
+    r.carrier.adopt(io);
     if (r.state.current() != .open) return error.HeadSent;
-    if (r.stream) |st| {
+    if (r.carrier.asStream()) |st| {
         if (@backingInt(r.status) / 100 != 2) return error.HeadSent;
         // The stream carries another protocol's bytes: never coded.
         r.compressible = false;
         try r.sendHead(.chunked, null);
-        r.body_buffer = try r.socket.context.buffers.acquire(io, .small);
+        r.body_buffer = try r.carrier.context().buffers.acquire(io, .small);
         r.tunnel.buffer = r.body_buffer;
         // What the stream carries is read as a connection would be,
         // through a buffer of its own, beginning with what the body's
         // reader held, which has no more room than it.
-        r.tunnel_in = try r.socket.context.buffers.acquire(io, .record);
+        r.tunnel_in = try r.carrier.context().buffers.acquire(io, .record);
         const in = st.reader(io);
         const held = in.buffered();
         @memcpy(r.tunnel_in[0..held.len], held);
@@ -615,16 +623,17 @@ pub fn hijack(r: *Response, io: Io) HijackError!Hijacked {
         st.unbound = true;
         st.answer_by = null;
         r.advance(.hijack);
-        return .{ .reader = in, .writer = &r.tunnel, .socket = r.socket, .stream = st, .response = r };
+        return .{ .reader = in, .writer = &r.tunnel, .carrier = r.carrier, .response = r };
     }
     if (r.request) |request| if (!try passBody(request)) return error.BodyUnread;
     try r.sendHead(.none, null);
     r.flushOut() catch return r.fail();
     r.advance(.hijack);
-    r.socket.hijacked = true;
-    r.socket.answer_by = null;
-    r.socket.enter(.hijack);
-    return .{ .reader = r.socket.reader(), .writer = r.socket.writer(), .socket = r.socket, .response = r };
+    const socket = r.carrier.socket;
+    socket.hijacked = true;
+    socket.answer_by = null;
+    socket.enter(.hijack);
+    return .{ .reader = socket.reader(), .writer = socket.writer(), .carrier = r.carrier, .response = r };
 }
 
 /// Read an HTTP/1.1 request's body to its end, asking for one its client
@@ -632,11 +641,12 @@ pub fn hijack(r: *Response, io: Io) HijackError!Hijacked {
 /// The connection is back at its answer after.
 fn passBody(request: *Request) Io.Cancelable!bool {
     if (request.body.complete()) return true;
+    const socket = request.carrier.socket;
     if (request.expects_continue and !request.continued) {
         request.continued = true;
-        request.socket.sendContinue();
+        socket.sendContinue();
     }
-    defer request.socket.startAnswer();
+    defer socket.startAnswer();
     return request.finishBody();
 }
 
@@ -647,7 +657,7 @@ pub fn headSent(r: *const Response) bool {
 
 /// Whether the connection can carry another exchange after this response.
 pub fn keepsConnection(r: *const Response) bool {
-    if (r.stream != null) return r.state.current() == .ended and !r.broken;
+    if (r.carrier == .stream) return r.state.current() == .ended and !r.broken;
     return r.state.current() == .ended and !r.closing and !r.broken and r.framing != .close;
 }
 
@@ -660,7 +670,7 @@ pub fn cutShort(r: *const Response) bool {
 
 /// Private: give back the response's buffers and its encoder.
 pub fn release(r: *Response, io: Io) void {
-    const pool = &r.socket.context.buffers;
+    const pool = &r.carrier.context().buffers;
     r.dropEncoder(io);
     r.dropFramed(io);
     for ([_]BufferPool.Buffer{ r.fields_buffer, r.body_buffer, r.trailer_buffer, r.tunnel_in }) |b| if (b.len != 0) pool.release(io, b);
@@ -713,25 +723,26 @@ pub fn resetTo(r: *Response, io: Io, to: Mark) void {
         .has_content_encoding = to.has_content_encoding,
         .has_vary = to.has_vary,
         .compressible = to.compressible,
-        .socket = kept.socket,
+        .carrier = kept.carrier,
         .request = kept.request,
         .head_only = kept.head_only,
         .http1_0 = kept.http1_0,
         .accept_encoding = kept.accept_encoding,
         .closing = kept.closing,
-        .stream = kept.stream,
     };
 }
 
 fn out(r: *Response) *Io.Writer {
-    return r.socket.writer();
+    return r.carrier.socket.writer();
 }
 
-/// Push what was written: the socket's buffer on HTTP/1.1; HTTP/2's
+/// Push what was written: the socket's buffer on HTTP/1.1; a stream's
 /// frames go as they are written.
 fn flushOut(r: *Response) Io.Writer.Error!void {
-    if (r.stream != null) return;
-    return r.socket.flush();
+    return switch (r.carrier) {
+        .socket => |socket| socket.flush(),
+        .stream => {},
+    };
 }
 
 fn fail(r: *Response) Error {
@@ -739,19 +750,19 @@ fn fail(r: *Response) Error {
     return r.failure();
 }
 
-/// An HTTP/2 stream's write failed.
-fn failStream(r: *Response, err: Session.WriteError) Error {
+/// A stream's write failed.
+fn failStream(r: *Response, err: Stream.WriteError) Error {
     r.noteStream(err);
     return r.failure();
 }
 
 /// A taken-over stream's write failed, for its writer.
-fn tunnelFailed(r: *Response, err: Session.WriteError) error{WriteFailed} {
+fn tunnelFailed(r: *Response, err: Stream.WriteError) error{WriteFailed} {
     r.noteStream(err);
     return error.WriteFailed;
 }
 
-fn noteStream(r: *Response, err: Session.WriteError) void {
+fn noteStream(r: *Response, err: Stream.WriteError) void {
     r.broken = true;
     if (r.cut == null) r.cut = err;
 }
@@ -760,7 +771,7 @@ fn noteStream(r: *Response, err: Session.WriteError) void {
 /// `error.WriteFailed` alone): `error.Canceled` when the writing task was
 /// canceled, or the connection's task.
 pub fn failure(r: *const Response) error{ WriteFailed, Canceled } {
-    return if (r.writeCanceled() or r.socket.failed() == .canceled) error.Canceled else error.WriteFailed;
+    return if (r.writeCanceled() or r.carrier.canceled()) error.Canceled else error.WriteFailed;
 }
 
 fn writeCanceled(r: *const Response) bool {
@@ -792,7 +803,7 @@ fn unsentCoding(r: *const Response) ?Encoder.Coding {
 /// on, the body is one it covers and long enough, nothing else coded it, and
 /// the client accepts one offered.
 fn codingOf(r: *const Response, length: ?u64) ?Encoder.Coding {
-    const c = r.socket.context.options.compression orelse return null;
+    const c = r.carrier.context().options.compression orelse return null;
     if (r.has_content_encoding or !r.compressible or r.status == .partial_content) return null;
     if (length) |n| if (aegis.units.Bytes(u64).fromRaw(n).compare(c.min_size.convert(u64)) == .lt) return null;
     var offered: [std.enums.values(Encoder.Coding).len]wire.coding.ContentCoding = undefined;
@@ -810,9 +821,9 @@ fn codingOf(r: *const Response, length: ?u64) ?Encoder.Coding {
 fn framingFor(r: *const Response, want: Framing, streamed: ?Encoder.Coding) Framing {
     if (bodiless(r.status) or want == .none) return .none;
     if (want == .length) return .length;
-    const trailed = r.trailer_len != 0 and r.stream == null and !r.http1_0;
+    const trailed = r.trailer_len != 0 and r.carrier == .socket and !r.http1_0;
     if (r.declared != null and streamed == null and !trailed) return .length;
-    if (r.stream != null) return .frames;
+    if (r.carrier == .stream) return .frames;
     return if (r.http1_0) .close else .chunked;
 }
 
@@ -844,14 +855,15 @@ fn sendHeadWith(r: *Response, want: Framing, coded: ?Encoder.Coding, whole: []co
     // A 304 has its 200's tag and `Vary`, and says no more of it.
     const named = if (r.status == .not_modified) null else under;
     const length = r.saidLength(want, unsent);
-    if (r.stream) |st| return r.sendHeadH2(st, streamed, named, length, whole);
+    if (r.carrier.asStream()) |st| return r.sendHeadH2(st, streamed, named, length, whole);
     const code = @backingInt(r.status);
     if (r.framing == .close) r.closing = true;
-    if (r.socket.context.isStopping()) r.closing = true;
+    const socket = r.carrier.socket;
+    if (socket.context.isStopping()) r.closing = true;
     if (streamed) |c| try r.startEncoder(c, .small);
     const w = r.out();
     h1.writeStatusLine(w, r.status) catch return r.fail();
-    if (!r.has_date) r.socket.writeDate() catch return r.fail();
+    if (!r.has_date) socket.writeDate() catch return r.fail();
     if (length) |n| w.print("Content-Length: {d}\r\n", .{n}) catch return r.fail();
     if (r.framing == .chunked) w.writeAll("Transfer-Encoding: chunked\r\n") catch return r.fail();
     if (r.declared) |n| r.remaining = n;
@@ -864,7 +876,7 @@ fn sendHeadWith(r: *Response, want: Framing, coded: ?Encoder.Coding, whole: []co
     } else if (r.http1_0) w.writeAll("Connection: keep-alive\r\n") catch return r.fail();
     w.writeAll(r.fields_buffer[0..r.fields_len]) catch return r.fail();
     w.writeAll("\r\n") catch return r.fail();
-    r.socket.responded = true;
+    socket.responded = true;
     r.advance(.head);
 }
 
@@ -895,7 +907,7 @@ fn weakenTag(r: *Response) Error!void {
 /// when neither a body nor a trailer follows. `streamed` is the coding the
 /// body starts under here, `named` the one the head says, `length` the length
 /// it says.
-fn sendHeadH2(r: *Response, st: *Session.Stream, streamed: ?Encoder.Coding, named: ?Encoder.Coding, length: ?u64, whole: []const u8) Error!void {
+fn sendHeadH2(r: *Response, st: *Stream, streamed: ?Encoder.Coding, named: ?Encoder.Coding, length: ?u64, whole: []const u8) Error!void {
     const code = @backingInt(r.status);
     if (streamed) |c| try r.startEncoder(c, .small);
     var list: [max_h2_fields]hpack.Field = undefined;
@@ -904,7 +916,7 @@ fn sendHeadH2(r: *Response, st: *Session.Stream, streamed: ?Encoder.Coding, name
     list[n] = .{ .name = ":status", .value = status_buf[0..std.fmt.printInt(&status_buf, code, 10, .lower, .{})] };
     n += 1;
     var date_buf: [span.http_date_len]u8 = undefined;
-    if (!r.has_date) if (span.httpDateOf(span.calendar(r.socket.io), &date_buf)) |date| {
+    if (!r.has_date) if (span.httpDateOf(span.calendar(st.io), &date_buf)) |date| {
         list[n] = .{ .name = "date", .value = date };
         n += 1;
     };
@@ -924,7 +936,7 @@ fn sendHeadH2(r: *Response, st: *Session.Stream, streamed: ?Encoder.Coding, name
     }
     n = wire.h2.message.appendLines(&list, n, r.fields_buffer[0..r.fields_len]) catch return error.HeadTooLarge;
     const end_stream = r.framing == .none or r.head_only or (r.framing == .length and r.declared.? == 0 and r.trailer_len == 0);
-    const written = st.respond(r.socket.io, list[0..n], end_stream, whole);
+    const written = st.respond(st.io, list[0..n], end_stream, whole);
     // The head may have gone where the body after it failed.
     if (st.responded) r.advance(.head);
     written catch |err| return r.failStream(err);
@@ -937,20 +949,20 @@ const max_h2_fields = 128;
 /// `class`. A body given whole has its own at work when its head goes out.
 fn startEncoder(r: *Response, c: Encoder.Coding, class: BufferPool.Class) Error!void {
     if (r.encoder != null) return;
-    const io = r.socket.io;
-    r.framed_buffer = try r.socket.context.buffers.acquire(io, class);
+    const io = r.carrier.ownIo();
+    r.framed_buffer = try r.carrier.context().buffers.acquire(io, class);
     r.framed.buffer = r.framed_buffer;
-    r.encoder = try r.socket.context.encoders.?.acquire(io, c, &r.framed);
+    r.encoder = try r.carrier.context().encoders.?.acquire(io, c, &r.framed);
 }
 
 fn dropEncoder(r: *Response, io: Io) void {
-    if (r.encoder) |e| r.socket.context.encoders.?.release(io, e);
+    if (r.encoder) |e| r.carrier.context().encoders.?.release(io, e);
     r.encoder = null;
 }
 
 /// Give back the framed writer's buffer, and what is in it.
 fn dropFramed(r: *Response, io: Io) void {
-    if (r.framed_buffer.len != 0) r.socket.context.buffers.release(io, r.framed_buffer);
+    if (r.framed_buffer.len != 0) r.carrier.context().buffers.release(io, r.framed_buffer);
     r.framed_buffer = &.{};
     r.framed.buffer = &.{};
     r.framed.end = 0;
@@ -983,12 +995,11 @@ fn bodyBytes(r: *Response, data: []const []const u8, splat: usize) Error!void {
 
 /// Bytes onto the connection as the framing says.
 fn frame(r: *Response, data: []const []const u8, splat: usize, total: u64) Error!void {
-    if (r.stream) |st| {
+    if (r.carrier.asStream()) |st| {
         if (r.cut != null) return r.failure();
-        const io = r.socket.io;
         var room: [1024]u8 = undefined;
         var pieces: Outbox.Pieces = .init(data, splat, &room);
-        while (pieces.next()) |piece| st.writeData(io, piece, false) catch |err| return r.failStream(err);
+        while (pieces.next()) |piece| st.writeData(st.io, piece, false) catch |err| return r.failStream(err);
         return;
     }
     const w = r.out();
@@ -1017,8 +1028,8 @@ fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!
 /// A taken-over stream's bytes, as DATA.
 fn drainTunnel(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
     const r: *Response = @alignCast(@fieldParentPtr("tunnel", w)); // safe: this vtable is installed only on a Response's `tunnel`
-    const st = r.stream.?;
-    const io = r.socket.io;
+    const st = r.carrier.stream;
+    const io = st.io;
     if (r.cut != null) return error.WriteFailed;
     st.writeData(io, w.buffered(), false) catch |err| return r.tunnelFailed(err);
     w.end = 0;

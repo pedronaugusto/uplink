@@ -262,7 +262,7 @@ fn list(f: *const Files, io: Io, request: *Request, response: *Response, relativ
         else => return f.missing(io, request, response),
     };
     defer dir.close(io);
-    var arena: std.heap.ArenaAllocator = .init(request.socket.context.gpa);
+    var arena: std.heap.ArenaAllocator = .init(request.carrier.context().gpa);
     defer arena.deinit();
     var names: std.ArrayList([]const u8) = .empty;
     var it = dir.iterate();

@@ -14,15 +14,17 @@ const Io = std.Io;
 const wire = @import("uplink.wire");
 const h2 = wire.h2;
 const hpack = wire.hpack;
-const Field = wire.fields.Field;
-const aegis = @import("aegis");
-const span = @import("../../span.zig");
 const Context = @import("../Context.zig");
 const Socket = @import("../Socket.zig");
+const Handler = @import("../Handler.zig");
+const Peer = @import("../Peer.zig");
+const Base = @import("../Stream.zig");
 const Request = @import("../Request.zig");
 const Response = @import("../Response.zig");
-const Handler = @import("../Handler.zig");
 const hosts = @import("../host.zig");
+const aegis = @import("aegis");
+const span = @import("../../span.zig");
+const Field = wire.fields.Field;
 const Session = @import("Session.zig");
 const Stream = Session.Stream;
 
@@ -179,44 +181,28 @@ fn readFrames(session: *Session, handler: *Handler, tasks: *Io.Group) void {
 /// them all.
 fn dispatch(session: *Session, handler: *Handler, tasks: *Io.Group, st: *Stream) void {
     const io = session.socket.io;
-    if (session.alone) return answer(session, handler, st);
-    tasks.concurrent(io, answer, .{ session, handler, st }) catch {
-        st.reset(io, .refused_stream);
+    if (session.alone) return answerStream(session, handler, st);
+    tasks.concurrent(io, answerStream, .{ session, handler, st }) catch {
+        st.refuse(io);
         finish(session, st);
     };
 }
 
-/// The answer to `st` ended with `err`: the stream is reset (RFC 9113 §8.1),
-/// with CANCEL for a cancel and INTERNAL_ERROR for any other failure.
-fn ended(st: *Stream, io: Io, err: anyerror) void {
-    if (err != error.Canceled) return st.reset(io, .internal_error);
-    st.reset(io, .cancel);
-    canceled(st, io);
-}
-
-/// The handler of `st` ended with a cancel. It may have been another task's,
-/// one the handler waited for, so nothing is asked of this one again. A
-/// stream's own task ends here anyway; the reading task, where it answers the
-/// streams itself, ends the connection, as HTTP/1.1's does: the cancel may
-/// have been its own.
-fn canceled(st: *Stream, io: Io) void {
-    const session = st.session;
-    if (!session.alone) return;
-    session.socket.noteCanceled();
-    var held = session.shared.acquireUncancelable(io);
-    defer held.deinit(io);
-    session.hangUp(held.value());
-}
-
 /// Answer the request on `st` with the handler, then forget the stream.
-fn answer(session: *Session, handler: *Handler, st: *Stream) void {
-    const context = session.context;
-    const io = session.socket.io;
+fn answerStream(session: *Session, handler: *Handler, st: *Stream) void {
     defer finish(session, st);
-    const head = h2.message.checkRequest(st.fields).?; // `startStream` refused a malformed head
+    answer(handler, &st.base, &session.socket.peer, .h2);
+}
+
+/// Answer the request on `st`, which `peer` sent in `version`, with `handler`:
+/// its head was checked as it came. The stream is the caller's still, to end.
+fn answer(handler: *Handler, st: *Base, peer: *const Peer, version: wire.Version) void {
+    const context = st.context;
+    const io = st.io;
+    const head = h2.message.checkRequest(st.fields).?; // a stream is made of a head that passed
     const target_text = if (head.method.eql(.connect) and head.protocol == null) head.authority.? else head.path;
     const parsed = if (head.protocol != null) Request.Target.parseExtended(target_text) else Request.Target.parse(head.method, target_text);
-    const target = parsed catch return st.reset(io, .protocol_error);
+    const target = parsed catch return st.reset(io, .malformed);
     // Whether the request's data is still to come, as the reading task left
     // it by now; the stream's state is read under the session's lock.
     const body_coming = !st.dataEnded();
@@ -226,17 +212,16 @@ fn answer(session: *Session, handler: *Handler, st: *Stream) void {
         .target = target_text,
         .path = target.path,
         .query = target.query,
-        .version = .h2,
+        .version = version,
         .protocol = head.protocol,
         .headers = .init(head.fields),
         .host = host orelse "",
-        .remote = session.socket.peer.remote,
-        .secure = session.socket.peer.secure,
-        .tls = session.socket.peer.tls,
-        .peer_certificate = session.socket.peer.certificate,
-        .socket = session.socket,
+        .remote = peer.remote,
+        .secure = peer.secure,
+        .tls = peer.tls,
+        .peer_certificate = peer.certificate,
+        .carrier = .{ .stream = st },
         .body = .init(Io.Reader.ending, .none, &.{}),
-        .stream = st,
         .expects_continue = std.ascii.eqlIgnoreCase(std.mem.trim(u8, requestExpect(head.fields), " \t"), "100-continue") and body_coming,
     };
     defer request.release(io);
@@ -246,16 +231,15 @@ fn answer(session: *Session, handler: *Handler, st: *Stream) void {
     // Also a body that has all come: it is coded as one still to come is.
     if (context.options.decompress and !st.bodiless and !too_large) request.readCodings(io) catch |err| return ended(st, io, err);
     var response: Response = .{
-        .socket = session.socket,
+        .carrier = .{ .stream = st },
         .head_only = head.method.eql(.head),
         .http1_0 = false,
         .accept_encoding = request.headers.getKnown(.@"accept-encoding"),
-        .stream = st,
     };
     defer response.release(io);
     sync.bump(&context.counters.requests);
-    if (host == null) return refuse(st, io, context, &response, .bad_request, "host");
-    if (too_large) return refuse(st, io, context, &response, .payload_too_large, "body too large");
+    if (host == null) return refuse(st, io, &response, .bad_request, "host");
+    if (too_large) return refuse(st, io, &response, .payload_too_large, "body too large");
     // For the observer and the request's own time alone.
     const limit = context.options.timeouts.request;
     const arrived: Io.Timestamp = if (context.options.observer != null or limit != null) Io.Clock.awake.now(io) else .zero;
@@ -274,8 +258,8 @@ fn answer(session: *Session, handler: *Handler, st: *Stream) void {
         if (failed) if (context.options.observer) |o| o.emit(.{ .failed = .{ .method = head.method.name, .path = target.path, .error_name = @errorName(err), .head_sent = response.headSent() } });
         if (response.keepsConnection()) {
             // The client has its answer whole, whatever failed after it.
-            st.refuseRest(io);
-            if (err == error.Canceled) canceled(st, io);
+            st.reset(io, .answered);
+            if (err == error.Canceled) st.noteCanceled(io);
             return;
         }
         if (response.headSent()) return ended(st, io, err);
@@ -285,20 +269,28 @@ fn answer(session: *Session, handler: *Handler, st: *Stream) void {
         response.status = request.bodyFault() orelse if (overdue) .service_unavailable else .internal_server_error;
         // A 500 that cannot be written ends the stream too: it does not stay open with no answer.
         response.send(io, "") catch |e| return ended(st, io, e);
-        return st.refuseRest(io);
+        return st.reset(io, .answered);
     };
     if (context.options.observer) |o| o.emit(.{ .answered = .{ .method = head.method.name, .path = target.path, .status = @backingInt(response.status), .took = span.since(io, arrived) } });
     // A request body the handler left: the client is told to stop sending.
-    st.refuseRest(io);
+    st.reset(io, .answered);
+}
+
+/// The answer to `st` ended with `err`: the stream is reset, as canceled for
+/// a cancel and as failed for anything else.
+fn ended(st: *Base, io: Io, err: anyerror) void {
+    if (err != error.Canceled) return st.reset(io, .failed);
+    st.reset(io, .canceled);
+    st.noteCanceled(io);
 }
 
 /// Answer a request the server refuses before any handler sees it with
 /// `status`, and tell its client to stop sending the body.
-fn refuse(st: *Stream, io: Io, context: *Context, response: *Response, status: std.http.Status, reason: []const u8) void {
-    if (context.options.observer) |o| o.emit(.{ .refused = .{ .status = @backingInt(status), .reason = reason } });
+fn refuse(st: *Base, io: Io, response: *Response, status: std.http.Status, reason: []const u8) void {
+    if (st.context.options.observer) |o| o.emit(.{ .refused = .{ .status = @backingInt(status), .reason = reason } });
     response.status = status;
     response.end(io) catch |err| return ended(st, io, err);
-    st.refuseRest(io);
+    st.reset(io, .answered);
 }
 
 fn requestExpect(fields: []const Field) []const u8 {
@@ -319,7 +311,7 @@ fn finish(session: *Session, st: *Stream) void {
             break;
         };
         if (shared.conn.stream(st.id)) |s| {
-            if (s.state == .closed) shared.conn.release(st.id) else if (st.recv_end or st.reset_code != null) shared.conn.release(st.id);
+            if (s.state == .closed) shared.conn.release(st.id) else if (st.base.recv_end or st.reset_code != null) shared.conn.release(st.id);
         }
         session.retire(shared, st);
         session.settle(shared);

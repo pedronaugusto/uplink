@@ -28,9 +28,9 @@ const Io = std.Io;
 const wire = @import("uplink.wire");
 const h2 = wire.h2;
 const hpack = wire.hpack;
-const Field = wire.fields.Field;
 const Context = @import("../Context.zig");
 const Socket = @import("../Socket.zig");
+const Base = @import("../Stream.zig");
 const span = @import("../../span.zig");
 const Timed = @import("../../net/Timed.zig");
 const Outbox = @import("../../transport/Outbox.zig");
@@ -202,7 +202,7 @@ pub fn find(shared: *Shared, id: u31) ?*Stream {
 fn hasRoom(s: *const Session, shared: *const Shared) bool {
     if (s.alone) return shared.streams.items.len == 0;
     var answering: usize = 0;
-    for (shared.streams.items) |st| if (!st.ended) {
+    for (shared.streams.items) |st| if (!st.base.ended) {
         answering += 1;
     };
     return answering < s.max_streams;
@@ -232,7 +232,7 @@ pub fn post(s: *Session, shared: *Shared) void {
 fn answersBy(s: *const Session, shared: *const Shared) span.Patience {
     if (!s.alone or shared.streams.items.len == 0) return .{};
     const st = shared.streams.items[0];
-    var time: span.Patience = if (st.unbound) st.write_patience else .{ .until = st.answer_by };
+    var time: span.Patience = if (st.base.unbound) st.base.write_patience else .{ .until = st.base.answer_by };
     const until = time.until orelse return time;
     const now = Io.Clock.awake.now(s.socket.io);
     if (!span.before(now, until)) time.until = span.after(now, Socket.last_word);
@@ -322,11 +322,6 @@ fn awaitChange(s: *Session, on: *aegis.Condition, io: Io, held: anytype, until: 
     };
 }
 
-/// A wait until `at` on the awake clock, or with no end.
-fn awake(at: ?Io.Timestamp) Io.Timeout {
-    return .{ .deadline = .{ .raw = at orelse return .none, .clock = .awake } };
-}
-
 /// Wait, under the lock, until the outbox has room for a stream's frames,
 /// the stream is reset or the connection ends. The wait has no limit but the
 /// request's own, or one a stream taken over was given: the outbox is every stream's, and the
@@ -334,7 +329,7 @@ fn awake(at: ?Io.Timestamp) Io.Timeout {
 /// connection. What the stream encoded before goes first.
 fn awaitRoom(s: *Session, st: *Stream, io: Io, held: anytype) WriteError!void {
     if (held.value().outbox.backlog() < Outbox.high_water) return;
-    const until: Io.Timeout = if (st.unbound) st.writeEnd(io) else awake(st.answer_by);
+    const until: Io.Timeout = if (st.base.unbound) st.base.writeEnd(io) else Base.awake(st.base.answer_by);
     while (held.value().outbox.backlog() >= Outbox.high_water and st.reset_code == null and !held.value().closed) {
         s.post(held.value());
         if (held.value().outbox.backlog() < Outbox.high_water) break;
@@ -515,8 +510,8 @@ fn handle(s: *Session, shared: *Shared, event: h2.Connection.Event) error{OutOfM
         .headers => |hd| {
             if (find(shared, hd.stream)) |st| {
                 // Trailers: kept for the request, which ends with them.
-                st.trailer_buffer = try s.context.buffers.acquire(s.socket.io, BufferPool.Class.fitting(h2.message.copySize(hd.fields)) orelse .large);
-                const kept = place.fields(st.trailer_buffer, hd.fields);
+                st.base.trailer_buffer = try s.context.buffers.acquire(s.socket.io, BufferPool.Class.fitting(h2.message.copySize(hd.fields)) orelse .large);
+                const kept = place.fields(st.base.trailer_buffer, hd.fields);
                 if (kept == null or !h2.message.checkTrailers(kept.?)) {
                     // A malformed trailer section is the stream's error (RFC 9113 §8.1.1):
                     // the reset is the answer, and one the outbox cannot take ends the connection.
@@ -524,8 +519,8 @@ fn handle(s: *Session, shared: *Shared, event: h2.Connection.Event) error{OutOfM
                     s.noteReset(st, .protocol_error);
                     return null;
                 }
-                st.trailers = kept;
-                st.recv_end = true;
+                st.base.trailers = kept;
+                st.base.recv_end = true;
                 st.changed.broadcast(s.socket.io);
                 return null;
             }
@@ -584,13 +579,22 @@ pub fn startStream(s: *Session, shared: *Shared, id: u31, fields: []const hpack.
     if (shared.conn.stream(id)) |slot| slot.content_length = head.content_length;
     const st = shared.spare.pop() orelse try gpa.create(Stream);
     errdefer gpa.destroy(st);
-    st.* = .{ .session = s, .id = id, .head_buffer = buffer, .fields = kept, .recv_end = end_stream, .bodiless = end_stream, .content_length = head.content_length, .interface = undefined };
     // The body reader has what the head left of its buffer, as an HTTP/1.1
     // request's has: a kilobyte or more, by the class asked for, and no
     // more than a taken-over stream's own buffer (`Response.hijack`).
     const used = h2.message.Layout.of(fields).len(fields.len);
-    st.initReader();
-    st.interface.buffer = buffer[used..][0..@min(buffer.len - used, BufferPool.Class.record.len())];
+    const rest = buffer[used..][0..@min(buffer.len - used, BufferPool.Class.record.len())];
+    st.* = .{ .session = s, .id = id, .base = .{
+        .vtable = &Stream.calls,
+        .context = s.context,
+        .io = io,
+        .head_buffer = buffer,
+        .fields = kept,
+        .recv_end = end_stream,
+        .bodiless = end_stream,
+        .content_length = head.content_length,
+        .interface = .{ .vtable = &.{ .stream = Stream.streamRead }, .buffer = rest, .seek = 0, .end = 0 },
+    } };
     try shared.streams.append(gpa, st);
     s.stir(shared);
     return st;
@@ -623,8 +627,8 @@ fn refuseHead(s: *Session, shared: *Shared, id: u31, end_stream: bool) void {
 pub fn retire(s: *Session, shared: *Shared, st: *Stream) void {
     const io = s.socket.io;
     const pool = &s.context.buffers;
-    pool.release(io, st.head_buffer);
-    if (st.trailer_buffer.len != 0) pool.release(io, st.trailer_buffer);
+    pool.release(io, st.base.head_buffer);
+    if (st.base.trailer_buffer.len != 0) pool.release(io, st.base.trailer_buffer);
     st.recv.deinit(pool, io);
     st.* = undefined;
     // One there is no room to keep is freed.
@@ -654,92 +658,46 @@ pub const SocketSink = struct {
     }
 };
 
-/// Why a stream's write failed.
-pub const WriteError = error{
-    /// The peer reset the stream, or the connection ended.
-    StreamClosed,
-    WriteFailed,
-    /// The client opened no window within the activity timeout, which resets
-    /// the stream, or within the time whoever took it over gave its writes
-    /// (`Stream.write_patience`).
-    TimedOut,
-    Canceled,
-};
+const WriteError = Base.WriteError;
+const ReadError = Base.ReadError;
 
-/// Why a stream's read failed.
-pub const ReadError = error{
-    /// The peer reset the stream, or the connection ended under it.
-    StreamClosed,
-    /// The data passed the most the stream may bring.
-    BodyTooLarge,
-    /// No data came within the activity timeout, which resets the stream, or
-    /// by the time its handler gave the reads (`Stream.read_until`).
-    TimedOut,
-    Canceled,
-};
-
-/// One stream being answered: its request's head, the data that came for
-/// it, and the writes of its response.
+/// One stream being answered: what every version knows of one, and what
+/// HTTP/2 does.
 pub const Stream = struct {
+    base: Base,
     session: *Session,
     id: u31,
     /// Private: the stream's tasks wait here for its data, its window, its
     /// reset or the connection's end.
     changed: aegis.Condition = .init(),
-    /// The request's fields, in a buffer of the server's pool, and past them
-    /// the body reader's own.
-    head_buffer: BufferPool.Buffer,
-    fields: []Field,
     /// Received data, no more of it than the stream's window.
     recv: Ring = .{},
-    recv_end: bool = false,
-    /// The request's head ended its stream: it has no body.
-    bodiless: bool = false,
-    /// The length the request's head declared, which the connection holds
-    /// its data to.
-    content_length: ?u64 = null,
-    /// What the stream's data may still bring a reader, `Options.max_body`
-    /// less what was read; null is no limit.
-    allowance: ?u64 = null,
     /// The peer's reset, or the connection's end.
     reset_code: ?h2.ErrorCode = null,
-    /// The request's trailer fields, in their own pooled buffer.
-    trailer_buffer: BufferPool.Buffer = &.{},
-    trailers: ?[]Field = null,
-    /// The response's headers have gone, an interim one's aside.
-    responded: bool = false,
-    /// The response ended.
-    ended: bool = false,
-    /// No activity timeout bounds the stream's waits: a handler took it
-    /// over, and its protocol keeps its own time.
-    unbound: bool = false,
-    /// When the request ends, on the awake clock; null for no end. The
-    /// answering task's own, and cleared when the stream is taken over.
-    answer_by: ?Io.Timestamp = null,
-    /// The reader of the request's data.
-    interface: Io.Reader,
-    read_io: Io = undefined,
-    read_failure: ?ReadError = null,
-    /// When the reads of a stream taken over end, on the awake clock; null
-    /// for none.
-    read_until: ?Io.Timestamp = null,
-    /// What bounds each wait of the writes of a stream taken over. The
-    /// writing task's own.
-    write_patience: span.Patience = .{},
 
-    /// The request's data, as it comes.
-    pub fn reader(st: *Stream, io: Io) *Io.Reader {
-        st.read_io = io;
-        return &st.interface;
+    const calls: Base.VTable = .{
+        .writeHeaders = writeHeaders,
+        .respond = respond,
+        .writeData = writeData,
+        .awaitReadable = awaitReadable,
+        .awaitGone = awaitGone,
+        .seen = seen,
+        .reset = reset,
+        .canceled = canceled,
+        .noteCanceled = noteCanceled,
+    };
+
+    fn of(base: *Base) *Stream {
+        return @alignCast(@fieldParentPtr("base", base)); // safe: these calls are installed only on a Stream's base
     }
 
     fn streamRead(r: *Io.Reader, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
-        const st: *Stream = @alignCast(@fieldParentPtr("interface", r)); // safe: this vtable is installed only on a Stream's interface
-        return st.take(w, limit) catch |err| switch (err) {
+        const base: *Base = @alignCast(@fieldParentPtr("interface", r)); // safe: this vtable is installed only on a Stream's interface
+        return Stream.of(base).take(w, limit) catch |err| switch (err) {
             error.EndOfStream => error.EndOfStream,
             error.WriteFailed => error.WriteFailed,
             error.StreamClosed, error.BodyTooLarge, error.TimedOut, error.Canceled => |e| {
-                st.read_failure = e;
+                base.read_failure = e;
                 return error.ReadFailed;
             },
         };
@@ -747,23 +705,23 @@ pub const Stream = struct {
 
     fn take(st: *Stream, w: *Io.Writer, limit: Io.Limit) (ReadError || error{ EndOfStream, WriteFailed })!usize {
         // A read that failed stays failed.
-        if (st.read_failure) |err| return err;
+        if (st.base.read_failure) |err| return err;
         const s = st.session;
-        const io = st.read_io;
+        const io = st.base.read_io;
         var held = s.shared.acquire(io) catch return error.Canceled;
         defer held.deinit(io);
-        const until: Io.Timeout = if (!st.unbound) st.activity(io) else awake(st.read_until);
-        if (st.overdue(io)) return st.expire(held.value());
+        const until = st.base.readEnd(io);
+        if (st.base.overdue(io)) return st.expire(held.value());
         while (st.recv.len == 0) {
-            if (st.recv_end) return error.EndOfStream;
+            if (st.base.recv_end) return error.EndOfStream;
             if (st.reset_code != null or held.value().closed) return error.StreamClosed;
             s.awaitChange(&st.changed, io, &held, until) catch |err| return switch (err) {
                 error.TimedOut => st.expire(held.value()),
                 error.Canceled, error.WaiterLimit => error.Canceled,
             };
         }
-        if (st.allowance == 0) return error.BodyTooLarge;
-        const allowed = if (st.allowance) |left| std.math.lossyCast(usize, left) else std.math.maxInt(usize);
+        if (st.base.allowance == 0) return error.BodyTooLarge;
+        const allowed = if (st.base.allowance) |left| std.math.lossyCast(usize, left) else std.math.maxInt(usize);
         // The writer may wait for a socket of its own, or be this stream's
         // response: the lock is let go while it takes the bytes.
         const bytes = st.recv.lend(@min(allowed, limit.toInt() orelse allowed));
@@ -773,7 +731,7 @@ pub const Stream = struct {
         const n = if (written) |_| bytes.len else |_| 0;
         st.recv.take(&s.context.buffers, io, n);
         try written;
-        if (st.allowance) |*left| left.* -= n;
+        if (st.base.allowance) |*left| left.* -= n;
         const shared = held.value();
         shared.conn.giveBack(out(shared), st.id, n) catch s.hangUp(shared);
         s.post(shared);
@@ -784,12 +742,12 @@ pub const Stream = struct {
     /// into its ring, which the window bounds.
     pub fn deliver(st: *Stream, bytes: []const u8, end: bool) Allocator.Error!void {
         const s = st.session;
-        try st.recv.append(&s.context.buffers, s.socket.io, bytes, st.content_length orelse 0, s.context.options.http2_settings.window.raw());
-        if (end) st.recv_end = true;
+        try st.recv.append(&s.context.buffers, s.socket.io, bytes, st.base.content_length orelse 0, s.context.options.http2_settings.window.raw());
+        if (end) st.base.recv_end = true;
     }
 
-    /// Write an interim response's headers, or a response's trailers.
-    pub fn writeHeaders(st: *Stream, io: Io, fields: []const hpack.Field, end_stream: bool) WriteError!void {
+    fn writeHeaders(base: *Base, io: Io, fields: []const hpack.Field, end_stream: bool) WriteError!void {
+        const st = Stream.of(base);
         const s = st.session;
         var held = s.shared.acquire(io) catch return error.Canceled;
         defer held.deinit(io);
@@ -797,16 +755,13 @@ pub const Stream = struct {
         s.post(held.value());
     }
 
-    /// Write the response's headers and, when its body is known whole and is
-    /// not empty, `body` after them, which ends the stream: what the windows
-    /// and the outbox have room for goes in one write with the headers.
-    /// `responded` says whether the headers went, also when this fails.
-    pub fn respond(st: *Stream, io: Io, fields: []const hpack.Field, end_stream: bool, body: []const u8) WriteError!void {
+    fn respond(base: *Base, io: Io, fields: []const hpack.Field, end_stream: bool, body: []const u8) WriteError!void {
+        const st = Stream.of(base);
         const s = st.session;
         var held = s.shared.acquire(io) catch return error.Canceled;
         defer held.deinit(io);
         try st.putHeaders(io, &held, fields, end_stream);
-        st.responded = true;
+        st.base.responded = true;
         if (!end_stream and body.len != 0) return st.sendData(io, &held, body, true);
         s.post(held.value());
     }
@@ -825,40 +780,18 @@ pub const Stream = struct {
             error.WriteFailed => s.cutShort(shared),
             else => error.StreamClosed,
         };
-        if (end_stream) st.ended = true;
-    }
-
-    /// When a wait of the stream's starting now ends for want of anything
-    /// from the client: after the activity timeout, or with the request.
-    fn activity(st: *const Stream, io: Io) Io.Timeout {
-        if (st.unbound) return .none;
-        const patience: span.Patience = .{ .until = st.answer_by, .silence = st.session.context.options.timeouts.activity };
-        return awake(patience.end(io));
-    }
-
-    /// Whether the request's time has run out.
-    fn overdue(st: *const Stream, io: Io) bool {
-        const at = st.answer_by orelse return false;
-        return !span.before(Io.Clock.awake.now(io), at);
+        if (end_stream) st.base.ended = true;
     }
 
     /// A wait of the stream's ran out: the stream is reset, under the lock,
     /// but for one taken over, which whoever took it ends.
     fn expire(st: *Stream, shared: *Shared) error{TimedOut} {
-        if (!st.unbound) st.resetHeld(shared, .cancel);
+        if (!st.base.unbound) st.resetHeld(shared, .cancel);
         return error.TimedOut;
     }
 
-    /// When a wait of the stream's writes starting now ends: after the
-    /// activity timeout, or as whoever took the stream over said.
-    fn writeEnd(st: *const Stream, io: Io) Io.Timeout {
-        if (!st.unbound) return st.activity(io);
-        return awake(st.write_patience.end(io));
-    }
-
-    /// Write `bytes` as DATA, waiting for the windows as they allow, and
-    /// end the stream after them when `end_stream`.
-    pub fn writeData(st: *Stream, io: Io, bytes: []const u8, end_stream: bool) WriteError!void {
+    fn writeData(base: *Base, io: Io, bytes: []const u8, end_stream: bool) WriteError!void {
+        const st = Stream.of(base);
         var held = st.session.shared.acquire(io) catch return error.Canceled;
         defer held.deinit(io);
         return st.sendData(io, &held, bytes, end_stream);
@@ -875,9 +808,9 @@ pub const Stream = struct {
             if (st.reset_code != null) return error.StreamClosed;
             // With one task the time that ran out may have ended the socket's
             // write, and the connection.
-            if (shared.closed) return if (s.alone and st.overdue(io)) error.TimedOut else error.StreamClosed;
+            if (shared.closed) return if (s.alone and st.base.overdue(io)) error.TimedOut else error.StreamClosed;
             // A client that takes all it is sent makes no wait to end.
-            if (st.overdue(io)) return st.expire(shared);
+            if (st.base.overdue(io)) return st.expire(shared);
             // A frame no larger than the room a stream waits for, whatever
             // size the client takes.
             const piece = rest[0..@min(rest.len, Outbox.high_water)];
@@ -887,7 +820,7 @@ pub const Stream = struct {
             };
             rest = rest[n..];
             if (rest.len == 0 and (n != 0 or !end_stream or bytes.len == 0)) {
-                if (end_stream) st.ended = true;
+                if (end_stream) st.base.ended = true;
                 s.post(shared);
                 return;
             }
@@ -896,7 +829,7 @@ pub const Stream = struct {
                 // what went goes out, and the reading task wakes this when a
                 // WINDOW_UPDATE opens it.
                 s.post(shared);
-                if (until == null) until = st.writeEnd(io);
+                if (until == null) until = st.base.writeEnd(io);
                 const shut = if (shared.conn.send_window <= 0) &s.opened else &st.changed;
                 s.awaitChange(shut, io, held, until.?) catch |err| return switch (err) {
                     error.TimedOut => st.expire(held.value()),
@@ -910,16 +843,14 @@ pub const Stream = struct {
         }
     }
 
-    /// Wait up to `timeout` for data, the stream's end or its reset; the
-    /// wait ends nothing when nothing comes, and data the reader holds
-    /// already is not waited for.
-    pub fn awaitReadable(st: *Stream, io: Io, timeout: Io.Timeout) Io.Cancelable!Timed.Readiness {
-        if (st.interface.bufferedLen() != 0) return .ready;
+    fn awaitReadable(base: *Base, io: Io, timeout: Io.Timeout) Io.Cancelable!Timed.Readiness {
+        const st = Stream.of(base);
+        if (st.base.interface.bufferedLen() != 0) return .ready;
         const s = st.session;
         var held = try s.shared.acquire(io);
         defer held.deinit(io);
         const until = aegis.units.clampTimeout(timeout).toDeadline(io);
-        while (st.recv.len == 0 and !st.recv_end and st.reset_code == null and !held.value().closed) {
+        while (st.recv.len == 0 and !st.base.recv_end and st.reset_code == null and !held.value().closed) {
             s.awaitChange(&st.changed, io, &held, until) catch |err| switch (err) {
                 error.TimedOut => return .timed_out,
                 error.Canceled => return error.Canceled,
@@ -929,10 +860,8 @@ pub const Stream = struct {
         return .ready;
     }
 
-    /// Wait up to `timeout` for the peer to reset the stream or for the
-    /// connection to end: whether one did. False too when the condition
-    /// takes no more waiters.
-    pub fn awaitGone(st: *Stream, io: Io, timeout: Io.Timeout) Io.Cancelable!bool {
+    fn awaitGone(base: *Base, io: Io, timeout: Io.Timeout) Io.Cancelable!bool {
+        const st = Stream.of(base);
         const s = st.session;
         var held = try s.shared.acquire(io);
         defer held.deinit(io);
@@ -946,51 +875,52 @@ pub const Stream = struct {
         return true;
     }
 
-    /// Whether the request's data has ended, all of it delivered (some
-    /// perhaps not yet read).
-    pub fn dataEnded(st: *Stream) bool {
-        const io = st.session.socket.io;
-        var held = st.session.shared.acquireUncancelable(io);
-        defer held.deinit(io);
-        return st.recv_end;
+    fn seen(base: *Base) Base.Seen {
+        const st = Stream.of(base);
+        var held = st.session.shared.acquireUncancelable(base.io);
+        defer held.deinit(base.io);
+        return .{ .ended = st.base.recv_end, .waits = st.recv.len != 0, .trailers = st.base.trailers };
     }
 
-    /// Whether the request's data has ended and been read to its end, by the
-    /// task that reads it.
-    pub fn drained(st: *Stream) bool {
-        const io = st.session.socket.io;
-        var held = st.session.shared.acquireUncancelable(io);
-        defer held.deinit(io);
-        return st.recv_end and st.recv.len == 0 and st.interface.bufferedLen() == 0;
+    /// What is malformed is a PROTOCOL_ERROR (RFC 9113 §8.1.1); what is
+    /// answered has the client told to stop sending, with a NO_ERROR (§8.1).
+    fn reset(base: *Base, io: Io, why: Base.Why) void {
+        const st = Stream.of(base);
+        switch (why) {
+            .malformed => st.resetWith(io, .protocol_error, false),
+            .failed => st.resetWith(io, .internal_error, false),
+            .canceled => st.resetWith(io, .cancel, false),
+            .answered => st.resetWith(io, .no_error, true),
+        }
     }
 
-    /// The request's trailer fields, once they came.
-    pub fn trailerFields(st: *Stream) ?[]Field {
-        const io = st.session.socket.io;
-        var held = st.session.shared.acquireUncancelable(io);
-        defer held.deinit(io);
-        return st.trailers;
+    /// Refuse the stream, which its client may ask again.
+    pub fn refuse(st: *Stream, io: Io) void {
+        st.resetWith(io, .refused_stream, false);
     }
 
-    /// Reset the stream with `code`.
-    pub fn reset(st: *Stream, io: Io, code: h2.ErrorCode) void {
-        st.resetIf(io, code, false);
-    }
-
-    /// The response ended with the request's data still coming: tell the
-    /// client to stop sending it (`NO_ERROR`, RFC 9113 §8.1).
-    pub fn refuseRest(st: *Stream, io: Io) void {
-        st.resetIf(io, .no_error, true);
-    }
-
-    fn resetIf(st: *Stream, io: Io, code: h2.ErrorCode, only_unended: bool) void {
+    fn resetWith(st: *Stream, io: Io, code: h2.ErrorCode, only_unended: bool) void {
         const s = st.session;
         var held = s.shared.acquireUncancelable(io);
         defer held.deinit(io);
         const shared = held.value();
         if (shared.closed or st.reset_code != null) return;
-        if (only_unended and st.recv_end) return;
+        if (only_unended and st.base.recv_end) return;
         st.resetHeld(shared, code);
+    }
+
+    fn canceled(base: *const Base) bool {
+        const st: *const Stream = @alignCast(@fieldParentPtr("base", base)); // safe: as in `of`
+        return st.session.socket.failed() == .canceled;
+    }
+
+    fn noteCanceled(base: *Base, io: Io) void {
+        const session = Stream.of(base).session;
+        if (!session.alone) return;
+        session.socket.noteCanceled();
+        var held = session.shared.acquireUncancelable(io);
+        defer held.deinit(io);
+        session.hangUp(held.value());
     }
 
     /// Reset the stream with `code`, under the lock.
@@ -999,9 +929,5 @@ pub const Stream = struct {
         shared.conn.reset(out(shared), st.id, code) catch st.session.hangUp(shared);
         st.session.noteReset(st, code);
         st.session.post(shared);
-    }
-
-    pub fn initReader(st: *Stream) void {
-        st.interface = .{ .vtable = &.{ .stream = streamRead }, .buffer = &.{}, .seek = 0, .end = 0 };
     }
 };

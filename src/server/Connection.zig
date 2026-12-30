@@ -212,7 +212,7 @@ fn serveOne(c: *Connection) bool {
         .secure = c.socket.peer.secure,
         .tls = c.socket.peer.tls,
         .peer_certificate = c.socket.peer.certificate,
-        .socket = &c.socket,
+        .carrier = .{ .socket = &c.socket },
         .body = .initStrict(c.socket.reader(), framing, head.bodyBuffer()),
         .expects_continue = expects_continue,
     };
@@ -224,7 +224,7 @@ fn serveOne(c: *Connection) bool {
     if (options.decompress and framing != .none) request.readCodings(io) catch return c.refuse(.service_unavailable, "out of memory");
 
     var response: Response = .{
-        .socket = &c.socket,
+        .carrier = .{ .socket = &c.socket },
         .request = &request,
         .head_only = rh.method.eql(.head),
         .http1_0 = rh.version == .http1_0,

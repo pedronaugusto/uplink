@@ -21,7 +21,8 @@ const collecting = @import("../transport/collect.zig");
 const Decoder = @import("../coding/Decoder.zig");
 const Borrowed = @import("Borrowed.zig");
 const Socket = @import("Socket.zig");
-const Session = @import("h2/Session.zig");
+const Stream = @import("Stream.zig");
+const Context = @import("Context.zig");
 const aegis = @import("aegis");
 
 const Request = @This();
@@ -60,12 +61,10 @@ params: Params = .{},
 /// carry, over HTTP/2: `websocket`, for one.
 protocol: ?[]const u8 = null,
 
-/// Private: the connection's I/O.
-socket: *Socket,
+/// Private: what the request came on.
+carrier: Carrier,
 /// Private: the body as its framing delimits it, on HTTP/1.1.
 body: Body,
-/// Private: the HTTP/2 stream the request came on, if it did.
-stream: ?*Session.Stream = null,
 /// Private: the body's codings undone, when the server decodes them, or why
 /// it cannot, which `reader` fails for; its failing reader.
 decoder: ?Decoder = null,
@@ -89,6 +88,53 @@ scratch: Borrowed = .{},
 captured: Borrowed = .{},
 /// Private: how much of the last of them the captures take.
 captured_len: usize = 0,
+
+/// What a request comes on, and its response goes on.
+pub const Carrier = union(enum) {
+    /// A connection in HTTP/1.1, which answers one request at a time.
+    socket: *Socket,
+    /// A stream of a connection that carries several.
+    stream: *Stream,
+
+    /// The stream, when it is one.
+    pub fn asStream(c: Carrier) ?*Stream {
+        return switch (c) {
+            .socket => null,
+            .stream => |st| st,
+        };
+    }
+
+    /// What the server's connections share.
+    pub fn context(c: Carrier) *Context {
+        return switch (c) {
+            inline else => |on| on.context,
+        };
+    }
+
+    /// The `Io` the connection's own work runs on.
+    pub fn ownIo(c: Carrier) Io {
+        return switch (c) {
+            inline else => |on| on.io,
+        };
+    }
+
+    /// Run a connection on `io` from here on, the handler's while it answers.
+    /// A stream's tasks share the `Io` its connection started on.
+    pub fn adopt(c: Carrier, io: Io) void {
+        switch (c) {
+            .socket => |socket| socket.adopt(io),
+            .stream => {},
+        }
+    }
+
+    /// Whether a cancel of the connection's task ended its reads or writes.
+    pub fn canceled(c: Carrier) bool {
+        return switch (c) {
+            .socket => |socket| socket.failed() == .canceled,
+            .stream => |st| st.canceled(),
+        };
+    }
+};
 
 /// Captures by name, at most `max` of them; a value is the path's segment
 /// with its escapes undone, or for a `{name...}` capture the rest of the
@@ -150,7 +196,7 @@ pub const CollectError = ReadError || error{ OutOfMemory, StreamTooLong };
 /// one out at each call, replaced by a larger one when asked for more (the
 /// old one's bytes then stay valid too, until the request is done).
 pub fn scratchBuffer(r: *Request, io: Io, len: usize) error{OutOfMemory}![]u8 {
-    return try r.scratch.holding(&r.socket.context.buffers, io, len);
+    return try r.scratch.holding(&r.carrier.context().buffers, io, len);
 }
 
 /// Private: room for `len` bytes of captures, for a router, or of a password:
@@ -158,7 +204,7 @@ pub fn scratchBuffer(r: *Request, io: Io, len: usize) error{OutOfMemory}![]u8 {
 /// router within this one captures.
 pub fn captureBuffer(r: *Request, io: Io, len: usize) error{OutOfMemory}![]u8 {
     const at = r.captured_len;
-    const buffer = try r.captured.holding(&r.socket.context.buffers, io, at + len);
+    const buffer = try r.captured.holding(&r.carrier.context().buffers, io, at + len);
     r.captured_len = at + len;
     return buffer[at..][0..len];
 }
@@ -167,7 +213,7 @@ pub fn captureBuffer(r: *Request, io: Io, len: usize) error{OutOfMemory}![]u8 {
 /// should `reader` be asked for. One the server cannot undo is not refused
 /// here: a handler that forwards the body reads it as it came.
 pub fn readCodings(r: *Request, io: Io) error{OutOfMemory}!void {
-    const context = r.socket.context;
+    const context = r.carrier.context();
     const codings = wire.coding.Codings.of(&r.headers) catch |err| {
         r.unreadable = err;
         return;
@@ -178,7 +224,7 @@ pub fn readCodings(r: *Request, io: Io) error{OutOfMemory}!void {
 
 /// Private: give back the request's buffers.
 pub fn release(r: *Request, io: Io) void {
-    const context = r.socket.context;
+    const context = r.carrier.context();
     if (r.decoder) |*d| d.deinit(io, context.gpa, &context.buffers, &context.windows);
     r.decoder = null;
     r.scratch.release(&context.buffers, io);
@@ -225,7 +271,9 @@ pub fn overdue(r: *const Request, io: Io) bool {
 }
 
 fn endsAt(r: *const Request) *?Io.Timestamp {
-    return if (r.stream) |st| &st.answer_by else &r.socket.answer_by;
+    return switch (r.carrier) {
+        inline else => |on| &on.answer_by,
+    };
 }
 
 /// The body as it came, its codings left on whatever the server's
@@ -236,30 +284,36 @@ pub fn rawReader(r: *Request, io: Io) *Io.Reader {
 }
 
 fn open(r: *Request, io: Io, decode: bool) *Io.Reader {
-    r.socket.adopt(io);
-    const raw = if (r.stream) |st| st.reader(io) else &r.body.interface;
+    r.carrier.adopt(io);
+    const raw = switch (r.carrier) {
+        .socket => &r.body.interface,
+        .stream => |st| st.reader(io),
+    };
     if (!r.started) {
         r.started = true;
         r.raw = !decode;
-        const responded = if (r.stream) |st| st.responded else r.socket.responded;
+        const responded = switch (r.carrier) {
+            inline else => |on| on.responded,
+        };
         if (r.unread()) {
             // The body is not asked for.
             r.refusing.buffer = raw.buffer;
             r.decoded = &r.refusing;
         } else if (r.expects_continue and !responded) {
             r.continued = true;
-            if (r.stream) |st| {
+            switch (r.carrier) {
+                .socket => |socket| socket.sendContinue(),
                 // A client that cannot hear the 100 sends its body after its
                 // own wait, or the read that follows names the failure; a
                 // canceled task's read fails at once.
-                st.writeHeaders(io, &.{.{ .name = ":status", .value = "100" }}, false) catch |err| switch (err) {
+                .stream => |st| st.writeHeaders(io, &.{.{ .name = ":status", .value = "100" }}, false) catch |err| switch (err) {
                     error.Canceled => st.read_failure = error.Canceled,
                     error.StreamClosed, error.WriteFailed, error.TimedOut => {},
-                };
-            } else r.socket.sendContinue();
+                },
+            }
         }
         if (decode) if (r.decoder) |*d| {
-            r.decoded = d.start(raw, &r.socket.context.windows);
+            r.decoded = d.start(raw, &r.carrier.context().windows);
         };
     }
     aegis.assert.invariant(r.raw == !decode, "r.raw == !decode");
@@ -287,7 +341,7 @@ pub fn collect(r: *Request, gpa: Allocator, io: Io, most: Io.Limit) CollectError
 /// Why the last read of the body failed.
 pub fn failure(r: *const Request) ReadError {
     if (r.unread()) return error.BadContentEncoding;
-    if (r.stream) |st| return if (st.read_failure) |e| switch (e) {
+    if (r.carrier.asStream()) |st| return if (st.read_failure) |e| switch (e) {
         error.StreamClosed => error.ConnectionFailed,
         error.BodyTooLarge => error.BodyTooLarge,
         error.TimedOut => error.TimedOut,
@@ -297,7 +351,7 @@ pub fn failure(r: *const Request) ReadError {
         .incomplete => error.BodyIncomplete,
         .malformed => error.HttpProtocolError,
         .too_large => error.BodyTooLarge,
-        .read_failed => r.socket.readError(),
+        .read_failed => r.carrier.socket.readError(),
         .reading, .done => error.BadContentEncoding,
     };
 }
@@ -331,7 +385,7 @@ pub fn basic(r: *Request, io: Io) error{OutOfMemory}!?wire.auth.Basic {
 /// not at fault.
 pub fn bodyFault(r: *const Request) ?std.http.Status {
     if (r.unread()) return .unsupported_media_type;
-    if (r.stream) |st| {
+    if (r.carrier.asStream()) |st| {
         if (st.read_failure) |err| if (err == error.BodyTooLarge) return .payload_too_large;
     } else switch (r.body.state.current()) {
         .malformed => return .bad_request,
@@ -346,7 +400,7 @@ pub fn bodyFault(r: *const Request) ?std.http.Status {
 /// `BadContentEncoding`.
 pub fn decodingFailure(r: *const Request) ?Decoder.Error {
     const d = &(r.decoder orelse return null);
-    return d.failure(&r.socket.context.windows);
+    return d.failure(&r.carrier.context().windows);
 }
 
 /// After the body's end: the fields of a chunked body's trailer section, or
@@ -354,7 +408,7 @@ pub fn decodingFailure(r: *const Request) ?Decoder.Error {
 /// end, whether or not they have come.
 pub fn trailers(r: *Request) ?fields.Headers {
     if (r.trailer_fields) |t| return t;
-    if (r.stream) |st| {
+    if (r.carrier.asStream()) |st| {
         if (!st.drained()) return null;
         const t = st.trailerFields() orelse return null;
         r.trailer_fields = .init(t);
@@ -383,8 +437,10 @@ pub const GoneError = Io.Cancelable || error{BodyUnread};
 /// before the handler returns.
 pub fn gone(r: *Request, io: Io, timeout: Io.Timeout) GoneError!bool {
     if (!r.bodyComplete()) return error.BodyUnread;
-    if (r.stream) |st| return st.awaitGone(io, timeout);
-    return r.socket.awaitEnd(io, timeout);
+    return switch (r.carrier) {
+        .socket => |socket| socket.awaitEnd(io, timeout),
+        .stream => |st| st.awaitGone(io, timeout),
+    };
 }
 
 /// The body's length as the head declared it, which the server holds the
@@ -392,7 +448,7 @@ pub fn gone(r: *Request, io: Io, timeout: Io.Timeout) GoneError!bool {
 /// with no body, null for a chunked one or HTTP/2's without a
 /// `content-length`.
 pub fn length(r: *const Request) ?u64 {
-    if (r.stream) |st| return st.content_length;
+    if (r.carrier.asStream()) |st| return st.content_length;
     return switch (r.body.framing) {
         .none => 0,
         .length => |n| n,
@@ -402,7 +458,7 @@ pub fn length(r: *const Request) ?u64 {
 
 /// Whether the body was read to its end.
 pub fn bodyComplete(r: *const Request) bool {
-    if (r.stream) |st| return st.drained();
+    if (r.carrier.asStream()) |st| return st.drained();
     return r.body.complete();
 }
 
@@ -411,7 +467,7 @@ pub fn bodyComplete(r: *const Request) bool {
 /// `drain`.
 pub fn finishBody(r: *Request) Io.Cancelable!bool {
     if (r.body.complete()) return true;
-    const socket = r.socket;
+    const socket = r.carrier.socket;
     const budget = socket.context.options.drain;
     socket.startDrain(socket.io, budget.time);
     const before = socket.failed();
