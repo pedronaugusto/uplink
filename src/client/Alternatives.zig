@@ -185,7 +185,8 @@ fn read(headers: *const wire.fields.Headers, now: Second) ?Said {
         if (!std.mem.eql(u8, way.protocol, "h3")) continue;
         const left = way.max_age -| wire.cache.age(headers);
         if (left == 0) continue;
-        const name = Place.Name.fromSlice(way.host) catch continue;
+        // A host longer than a name may be is nowhere.
+        const name = (Place.Name.fromSlice(way.host) catch null) orelse continue;
         found = .{ .place = .{ .name = name, .port = way.port }, .expires = now.saturatingAdd(.fromRaw(left)) };
     }
     return found;
