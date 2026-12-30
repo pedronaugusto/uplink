@@ -147,6 +147,15 @@ test "a WebSocket whose stream is reset by either side fails alone" {
                 try expect.failure(error.ConnectionFailed, opened.conn.readMessage(testing.allocator, io, room));
                 try expect.equal(error.AsAsked, at.failed.?);
             }
+            {
+                // Nothing goes to one that takes no more of it, whoever reads.
+                var opened: ws.Opened = undefined;
+                try ws.connect(&opened, client, testing.allocator, io, url ++ "/", .{});
+                defer opened.deinit(io);
+                try opened.conn.send(io, .text, "fail");
+                try io.sleep(second, .awake);
+                try expect.failure(error.ConnectionFailed, opened.conn.send(io, .text, "more"));
+            }
             try expectEcho(io, &beside, "after the server's");
             {
                 var opened: ws.Opened = undefined;

@@ -597,7 +597,9 @@ const Stream = struct {
     fn sendOn(st: *Stream, io: Io, out: *Exchange.Outgoing, bound: *Exchange.Bound, carries: Base.Carries) Error!Base.Sent {
         while (!out.isDone()) {
             const n = st.ex.push(io, out) catch |err| return switch (err) {
-                error.Stopped => st.stopped(io, bound),
+                // No answer is to come on a stream that carries bytes both ways,
+                // and what does come is its reader's.
+                error.Stopped => if (carries == .tunnel) error.ConnectionFailed else st.stopped(io, bound),
                 error.ConnectionClosed => st.conn.ended(io, st.id()),
                 error.OutOfMemory => error.OutOfMemory,
             };
