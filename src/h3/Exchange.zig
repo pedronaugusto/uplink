@@ -152,7 +152,11 @@ pub const Error = Incoming.Error || Session.Error;
 pub fn look(ex: *Exchange, io: Io) Error!Found {
     while (true) {
         if (ex.body != 0) return .body;
-        if (ex.section) |section| return .{ .section = section };
+        if (ex.section) |section| {
+            // One that waited is not waited for any more (`giveOver`).
+            if (ex.over) |over| if (over == .reset) return .{ .reset = over.reset };
+            return .{ .section = section };
+        }
         if (ex.in.state == .ended) return .end;
         const step = try ex.in.next(ex.buffer[ex.start..ex.end_at]);
         ex.start += step.used;
@@ -332,6 +336,14 @@ pub fn wait(ex: *Exchange, io: Io, on: On, tends: bool, bound: *Bound) Quic.Wait
         own[n] = .{ .readable = ex.quic.id };
         n += 1;
     }
+    if (blocked) switch (ex.giveOver(io)) {
+        .no => {},
+        .may_be => {
+            own[n] = .{ .delivered = ex.quic.id };
+            n += 1;
+        },
+        .yes => return,
+    };
     switch (on) {
         .readable => {},
         .writable, .either => {
@@ -349,6 +361,27 @@ pub fn wait(ex: *Exchange, io: Io, on: On, tends: bool, bound: *Bound) Quic.Wait
             if (err != error.Timeout or !ex.goesOn(io, bound)) return err;
             continue;
         };
+    }
+}
+
+/// Whether the message whose section waits for the peer's encoder was given up,
+/// which `over` says then. What is behind the section is not read meanwhile, so
+/// QUIC is asked; and at a server the answer's side tells of it too, for as long as
+/// that may still be given up.
+fn giveOver(ex: *Exchange, io: Io) enum { no, may_be, yes } {
+    if (ex.quic.resetCode(io)) |code| {
+        ex.over = .{ .reset = code };
+        return .yes;
+    }
+    // A server may want no more of a request that it answers.
+    if (ex.in.kind == .response) return .no;
+    switch (ex.sent(io)) {
+        .going => return .may_be,
+        .whole => return .no,
+        .given_up => {
+            ex.over = .{ .reset = @backingInt(ErrorCode.request_cancelled) };
+            return .yes;
+        },
     }
 }
 

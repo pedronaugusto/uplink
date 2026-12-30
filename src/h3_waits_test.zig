@@ -77,6 +77,51 @@ test "a request's section that waits for an entry is read once that is here, wit
     }
 }
 
+test "a request given up while its section waits for an entry is let go at once, and the client's encoder is told" {
+    for ([_]bool{ false, true }) |in_trailers| {
+        var late: Late = .{ .in_trailers = in_trailers };
+        try World.play(.{ .link = steady, .handler = &late.handler }, struct {
+            fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+                const at = Late.of(world);
+                var raw: Raw = undefined;
+                try raw.open(world, io, client);
+                defer raw.deinit(io);
+                const stream = try raw.ask(io, .{ .refers = !at.in_trailers, .ends = !at.in_trailers });
+                defer stream.deinit(io);
+                if (at.in_trailers) try stream.write(io, "\x01\x03" ++ Raw.late_section);
+                try io.sleep(second, .awake);
+                const before = Io.Clock.awake.now(io);
+                const cancelled = @backingInt(wire.h3.ErrorCode.request_cancelled);
+                if (at.in_trailers) try stream.reset(io, cancelled);
+                try stream.stop(io, cancelled);
+                // The first stream is given up (Stream Cancellation, RFC 9204 §4.4.2).
+                try expect.equal(@as(u8, 0x40), try decoderSays(&raw, io));
+                try testing.expect(since(io, before) < 100);
+                try expect.equal(@as(u32, 0), at.taken);
+            }
+        }.ask);
+    }
+}
+
+/// The first byte on the server's decoder stream behind its type. The others it
+/// opened are kept meanwhile, as the connection ends with any of them.
+fn decoderSays(raw: *Raw, io: Io) anyerror!u8 {
+    var theirs: [3]jumpgate.Stream = undefined;
+    var count: usize = 0;
+    defer for (theirs[0..count]) |stream| stream.deinit(io);
+    while (count < theirs.len) {
+        const stream = try raw.connection.accept(io, .unidirectional);
+        theirs[count] = stream;
+        count += 1;
+        var byte: [1]u8 = undefined;
+        if (try stream.read(io, &byte) == 0) return error.Ended;
+        if (byte[0] != 0x03) continue;
+        if (try stream.read(io, &byte) == 0) return error.Ended;
+        return byte[0];
+    }
+    return error.NoDecoder;
+}
+
 /// A server that speaks HTTP/3 by hand. It answers one request with a head that
 /// refers to an entry, and brings that a second later.
 const Slow = struct {
