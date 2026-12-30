@@ -1038,7 +1038,9 @@ client's connections, and `h3.serve` a server's.
 - **Datagrams go beside a stream, not on it.** RFC 9297 lets a request have
   datagrams in QUIC's own, and capsules that carry the same where there are none.
   `capsules.Conn` is one call for both: which it is depends on the version and on both
-  ends' settings, and a program sees it in `maxDatagram` alone. They go before what
+  ends' settings, and a program sees it in `maxDatagram` alone. A peer whose setting
+  says that it takes them and whose QUIC does not say so is sent capsules: RFC 9297
+  leaves that case open. They go before what
   any stream carries, but for an answer asked for as the most urgent, which takes
   turns with them. A receiver looks at them before the stream, and gives the stream a
   turn after 64, so a flood of them holds no capsule back for good.

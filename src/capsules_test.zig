@@ -184,9 +184,16 @@ test "a request for another protocol, or for none, is refused" {
                 const url = try peer.url(&buffer);
                 var opened: capsules.Opened = undefined;
                 try expect.failure(error.HandshakeRefused, capsules.connect(&opened, &client, testing.allocator, io, url, "another", &.{}));
+                // A stream of capsules has no content to describe.
+                try expect.failure(error.InvalidHeader, capsules.connect(&opened, &client, testing.allocator, io, url, "test", &.{.{ .name = "Content-Type", .value = "text/plain" }}));
                 var response = try client.send(io, .{ .url = url });
                 defer response.deinit(io);
                 try expect.equal(std.http.Status.bad_request, response.status);
+                var described = try client.send(io, .{ .url = url, .method = if (options.http2 == .off) .get else .connect, .protocol = if (options.http2 == .off) null else "test", .headers = &.{
+                    .{ .name = "Content-Type", .value = "text/plain" },
+                } });
+                defer described.deinit(io);
+                try expect.equal(std.http.Status.bad_request, described.status);
             }
         }
     }.inSim, .{});

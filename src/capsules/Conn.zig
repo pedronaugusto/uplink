@@ -29,6 +29,9 @@ beside: ?*Datagrams,
 capsules: capsule.Reader,
 passed: u64 = 0,
 given: u32 = 0,
+/// Private: the receiving task's: the other end ended the stream, and what comes
+/// beside it after that is dropped (RFC 9297 §2.1).
+is_ended: bool = false,
 
 /// The stream taken over, at either end.
 pub const Carrier = union(enum) {
@@ -75,6 +78,7 @@ pub const ReceiveError = error{
 /// Wait for the next datagram or capsule; null once the other end has ended the
 /// stream. Datagrams that came beside the stream go before what is on it.
 pub fn receive(c: *Conn, io: Io) ReceiveError!?Message {
+    if (c.is_ended) return null;
     const r = c.reader(io);
     while (true) {
         if (c.beside) |datagrams| if (c.given < max_given) if (datagrams.take(io)) |payload| {
@@ -93,10 +97,11 @@ pub fn receive(c: *Conn, io: Io) ReceiveError!?Message {
             },
             .more => {},
         }
-        // Whichever is first, also in the middle of a capsule.
+        // Whichever comes first, also in the middle of a capsule.
         if (c.beside) |datagrams| if (try datagrams.wait(io) == .again) continue;
         r.fillMore() catch |err| switch (err) {
             error.EndOfStream => {
+                c.is_ended = true;
                 try c.capsules.end(r.bufferedLen());
                 return null;
             },
