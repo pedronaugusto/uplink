@@ -4,11 +4,12 @@
 //!
 //! What an origin says replaces all it said before. A way that did not work is
 //! left alone for `first_rest`, and for twice as long each time it fails again;
-//! once it works that is forgotten. So it is where the machine is somewhere
-//! else by then: after it slept, or once the origin is reached from another
-//! address of the machine's than the one it was reached from when HTTP/3
-//! failed. No system is asked about its networks, so another network that gives
-//! the same address goes unnoticed until the rest is over.
+//! once it works that is forgotten. Another place the origin names meanwhile is
+//! tried at once, one in each rest. What failed is forgotten, too, where the
+//! machine is somewhere else by then: after it slept, or once the origin is
+//! reached from another address of the machine's than the one it was reached from
+//! when HTTP/3 failed. No system is asked about its networks, so another network
+//! that gives the same address goes unnoticed until the rest is over.
 
 const std = @import("std");
 const aegis = @import("aegis");
@@ -88,9 +89,17 @@ const Failure = struct {
     at: Moment,
     /// The machine's own address on the connection that worked instead.
     from: ?IpAddress,
+    elsewhere: Elsewhere = .untried,
+
+    /// What became of the first other place the origin named during the rest.
+    const Elsewhere = enum { untried, due, failed };
 
     /// Whether HTTP/3 is still left alone for it.
     fn holds(failure: *const Failure, now: Moment) bool {
+        return failure.elsewhere != .due and failure.lasts(now);
+    }
+
+    fn lasts(failure: *const Failure, now: Moment) bool {
         return !failure.at.sleptUntil(now) and span.shorter(failure.at.all.durationTo(now.all), failure.rest);
     }
 };
@@ -208,9 +217,12 @@ pub fn learn(a: *Alternatives, io: Io, host: []const u8, port: u16, headers: *co
     defer held.deinit(io);
     const origin = a.enter(held.value(), name) orelse return;
     said.place.may_be_near = if (peer) |address| near.contains(address) else if (origin.said) |before| before.place.may_be_near else false;
-    // Another place did not fail.
+    // Another place did not fail. An origin that names one after the other has one
+    // of them tried.
     if (origin.said) |before| if (before.place.port != said.place.port or !std.ascii.eqlIgnoreCase(before.place.host(), said.place.host())) {
-        origin.failure = null;
+        if (origin.failure) |*failure| if (failure.elsewhere == .untried) {
+            failure.elsewhere = .due;
+        };
     };
     origin.said = said;
 }
@@ -272,7 +284,8 @@ pub fn failed(a: *Alternatives, io: Io, host: []const u8, port: u16, from: ?IpAd
     const now: Moment = .now(io);
     if (origin.failure) |*before| if (before.holds(now)) return;
     const rest = if (origin.failure) |before| if (before.at.sleptUntil(now)) first_rest else longer(before.rest) else first_rest;
-    origin.failure = .{ .rest = rest, .at = now, .from = from };
+    const is_elsewhere = if (origin.failure) |*before| before.elsewhere == .due and before.lasts(now) else false;
+    origin.failure = .{ .rest = rest, .at = now, .from = from, .elsewhere = if (is_elsewhere) .failed else .untried };
 }
 
 fn longer(rest: Io.Duration) Io.Duration {
@@ -528,6 +541,35 @@ test "a way that failed is left alone, for twice as long each time, until it wor
             try expect.equal(true, t.rests());
             t.says("a.example", "h3=\":2\"");
             try expect.equal(false, t.rests());
+        }
+    }.inSim, .{});
+}
+
+test "an origin that names one place after the other has one more of them tried in each rest" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            var t: Try = undefined;
+            t.begin(testing.allocator);
+            defer t.store.deinit();
+            t.says("a.example", "h3=\":1\"");
+            t.fails();
+            for ([_]i64{ 10, 40, 160, 640 }) |minutes| {
+                errdefer std.debug.print("minutes: {d}\n", .{minutes});
+                try expect.equal(true, t.rests());
+                t.says("a.example", "h3=\":2\"");
+                try expect.equal(false, t.rests());
+                t.fails();
+                for (0..3) |_| for ([_][]const u8{ "h3=\":1\"", "h3=\":2\"" }) |place| {
+                    t.says("a.example", place);
+                    try expect.equal(true, t.rests());
+                };
+                t.clock.advance(.fromSeconds(minutes * 60 - 1));
+                try expect.equal(true, t.rests());
+                t.clock.advance(.fromSeconds(1));
+                try expect.equal(false, t.rests());
+                t.says("a.example", "h3=\":1\"");
+                t.fails();
+            }
         }
     }.inSim, .{});
 }

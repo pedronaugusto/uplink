@@ -1148,6 +1148,7 @@ carry no UDP, so TCP is there beside it. What is known of an origin is
 | QUIC failed for want of memory or a task, by the machine's own socket, or was canceled | Nothing is remembered: it says nothing of the path or of the server |
 | Both failed | Nothing is remembered, and the caller is told TCP's error |
 | An HTTP/3 connection dies of silence under a request | HTTP/3 rests, where nothing came of the server on any stream since the request went out, the machine did not sleep meanwhile, and TCP then reaches the origin. The request goes again as any does (`Retries`), over TCP |
+| The origin names another place while HTTP/3 rests | That one is tried at once. Where it fails too HTTP/3 rests for twice as long, whatever place is named by then |
 | The machine slept, or reaches the origin from another address of its own | What rests is tried again |
 | The certificate at the alternative is not the origin's | As any failure: TCP. It is checked against the origin's name, never the alternative's |
 | A 421 from an alternative | The alternative is forgotten, and the origin asked itself |
