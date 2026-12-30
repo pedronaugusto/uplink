@@ -69,8 +69,8 @@ pub const Limits = struct {
     window: u32 = 1000,
     /// How many of them a client may give up once they have begun: each costs
     /// a server its handler's start, and the client next to nothing (Rapid
-    /// Reset, CVE-2023-44487).
-    max_given_up: u32 = 500,
+    /// Reset, CVE-2023-44487). HTTP/2's figure.
+    max_given_up: u32 = 200,
 };
 
 /// A unidirectional stream the peer opened, for as long as it is read.
