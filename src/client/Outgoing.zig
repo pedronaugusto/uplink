@@ -44,11 +44,11 @@ pub const Writer = union(enum) {
     chunked: h1.ChunkedWriter,
     /// The server answered before the body: it goes nowhere.
     dropped: Io.Writer.Discarding,
-    /// Data on an HTTP/2 stream.
+    /// Data on a stream of a shared connection.
     data: DataWriter,
 };
 
-/// A body written as an HTTP/2 stream's data, held to a declared length.
+/// A body written as a stream's data, held to a declared length.
 pub const DataWriter = struct {
     stream: *Stream,
     io: Io,
@@ -213,20 +213,20 @@ pub fn finish(o: *Outgoing, io: Io) FinishError!Response {
     return o.run.complete(io, first);
 }
 
-/// `finish` over HTTP/2: the data ended, or the server answered without the
+/// `finish` on a stream: the data ended, or the server answered without the
 /// rest of it, and the response's head read.
 fn finishStream(o: *Outgoing, io: Io, h: *Multiplexed, st: *Stream) FinishError!Response {
     const dw = &o.body.data;
     dw.io = io;
     if (dw.overflowed) return error.BodyTooLong;
-    dw.interface.flush() catch return if (dw.overflowed) error.BodyTooLong else Run.noRefusal(o.run.h2Failure(io, dw.failure.?));
+    dw.interface.flush() catch return if (dw.overflowed) error.BodyTooLong else Run.noRefusal(o.run.streamFailure(io, dw.failure.?));
     // A send that failed left the body short: why it failed is the answer.
-    if (dw.failure) |failure| return Run.noRefusal(o.run.h2Failure(io, failure));
+    if (dw.failure) |failure| return Run.noRefusal(o.run.streamFailure(io, failure));
     if (!dw.answered) {
         if (dw.remaining) |n| if (n != 0) return error.BodyIncomplete;
-        if (!st.sent_end) o.run.endH2(io, st) catch |err| return Run.noRefusal(err);
+        if (!st.sent_end) o.run.endData(io, st) catch |err| return Run.noRefusal(err);
     }
-    const first = o.run.receiveH2(io, h, st) catch |err| return Run.noRefusal(err);
+    const first = o.run.receiveStream(io, h, st) catch |err| return Run.noRefusal(err);
     // The response holds the stream now, and the run the response.
     o.carrier = null;
     return o.run.complete(io, first);

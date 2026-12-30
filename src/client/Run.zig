@@ -368,11 +368,11 @@ pub const Lease = struct { kind: Pool.Kind, reused: bool };
 /// Whether the request may go on `lease`: an extended `CONNECT` on an
 /// HTTP/2 connection whose server's settings take one (RFC 8441 §3), and on
 /// no other. Asked before anything of it is sent.
-pub fn mayGoOn(run: *Run, io: Io, lease: Lease) H2Error!void {
+pub fn mayGoOn(run: *Run, io: Io, lease: Lease) StreamError!void {
     if (run.request.protocol == null) return;
     const takes = switch (lease.kind) {
         .h1 => return error.ExtendedConnectUnsupported,
-        .shared => |h| h.takesConnect(io, run.deadline) catch |err| return run.h2Failure(io, err),
+        .shared => |h| h.takesConnect(io, run.deadline) catch |err| return run.streamFailure(io, err),
     };
     if (!takes) return error.ExtendedConnectUnsupported;
 }
@@ -514,11 +514,11 @@ fn attempt(run: *Run, io: Io) Error!Response {
         run.progress = false;
         run.releaseEntry(io);
         var lease = try run.acquire(io, r);
-        const result: H2Error!Response = result: {
+        const result: StreamError!Response = result: {
             run.mayGoOn(io, lease) catch |err| break :result err;
             break :result switch (lease.kind) {
                 .h1 => run.exchange(io, &lease, r),
-                .shared => |h| run.exchangeH2(io, h),
+                .shared => |h| run.exchangeStream(io, h),
             };
         };
         const response = result catch |failure| {
@@ -582,7 +582,7 @@ fn closeBody(run: *Run, io: Io) void {
 }
 
 /// Write the request on `conn` and read its response's head.
-fn exchange(run: *Run, io: Io, lease: *Lease, r: Context.Route) H2Error!Response {
+fn exchange(run: *Run, io: Io, lease: *Lease, r: Context.Route) StreamError!Response {
     const conn = lease.kind.h1;
     // A body with a trailer goes in chunks: nothing else has a place for one.
     const framing: h1.Framing = if (run.sendsTrailers()) .chunked else switch (run.body) {
@@ -638,7 +638,7 @@ pub fn switches(r: Context.Route, response: *const Response) bool {
 /// HTTP/2, shared, and the request's response comes on stream 1. `lease`
 /// follows the connection: a share of the HTTP/2 one once it is made, the
 /// HTTP/1.1 one still while it is not.
-pub fn switchToH2(run: *Run, io: Io, switched: *Response, lease: *Lease) H2Error!Response {
+pub fn switchToH2(run: *Run, io: Io, switched: *Response, lease: *Lease) StreamError!Response {
     const c = run.shared;
     const conn = (switched.upgrade(io) catch aegis.assert.never("`switches` took a 101 whose body nobody read")).carrier.conn;
     switched.deinit(io);
@@ -657,16 +657,16 @@ pub fn switchToH2(run: *Run, io: Io, switched: *Response, lease: *Lease) H2Error
     lease.kind = .{ .shared = m };
     // Until the response holds it, the stream is the run's to finish.
     errdefer up.stream.finish(io);
-    return run.receiveH2(io, m, up.stream);
+    return run.receiveStream(io, m, up.stream);
 }
 
-/// Errors from an exchange over HTTP/2: `Refused` when the server took
+/// Errors from an exchange on a stream: `Refused` when the server took
 /// none of it, and it may go again.
-pub const H2Error = Error || error{Refused};
+pub const StreamError = Error || error{Refused};
 
 /// The exchange as a stream of `h`: the head as fields, the body as data,
 /// the response's head read.
-fn exchangeH2(run: *Run, io: Io, h: *Multiplexed) H2Error!Response {
+fn exchangeStream(run: *Run, io: Io, h: *Multiplexed) StreamError!Response {
     const length: ?u64 = switch (run.body) {
         .none => if (run.method.eql(.post) or run.method.eql(.put) or run.method.eql(.patch)) 0 else null,
         .bytes => |b| b.len,
@@ -692,23 +692,23 @@ fn exchangeH2(run: *Run, io: Io, h: *Multiplexed) H2Error!Response {
     errdefer st.finish(io);
     // As over HTTP/1.1, an answer that began is progress, a malformed one too.
     errdefer run.progress = run.progress or st.heard(io);
-    if (expect) if (try run.awaitContinueH2(io, h, st)) |refused| return refused;
+    if (expect) if (try run.awaitContinueStream(io, h, st)) |refused| return refused;
     if (has_body) {
         // Sent whole or answered before that: the response comes next.
         if (incoming) |in| {
-            try run.sendReaderH2(io, st, in.reader, in.length);
+            try run.sendReader(io, st, in.reader, in.length);
         } else {
             const more = run.sendsTrailers();
-            if (try run.sendH2(io, st, run.body.bytes, !more) == .whole and more) try run.endH2(io, st);
+            if (try run.sendData(io, st, run.body.bytes, !more) == .whole and more) try run.endData(io, st);
         }
     }
-    return run.receiveH2(io, h, st);
+    return run.receiveStream(io, h, st);
 }
 
-/// Open the request's stream on `h`: its head as HTTP/2 fields, the
+/// Open the request's stream on `h`: its head as fields, the
 /// pseudo-fields first, then the fields HTTP/1.1 would write, less those
 /// of a connection's own; `end_stream` when no body follows.
-pub fn openStream(run: *Run, io: Io, h: *Multiplexed, length: ?u64, end_stream: bool, expect: bool) H2Error!*Stream {
+pub fn openStream(run: *Run, io: Io, h: *Multiplexed, length: ?u64, end_stream: bool, expect: bool) StreamError!*Stream {
     const c = run.shared;
     const buffer = try c.context.buffers.acquire(io, .large);
     defer c.context.buffers.release(io, buffer);
@@ -735,24 +735,24 @@ pub fn openStream(run: *Run, io: Io, h: *Multiplexed, length: ?u64, end_stream: 
     for (list[pseudo..n]) |*f| f.never_index = isCredential(f.name);
     return h.open(io, list[0..n], .{ .end_stream = end_stream, .head = run.method.eql(.head), .hears = run.request.interim != null, .deadline = run.deadline }) catch |err| switch (err) {
         error.HeadTooLarge => error.InvalidHeader,
-        else => |e| run.h2Failure(io, e),
+        else => |e| run.streamFailure(io, e),
     };
 }
 
 /// A run's error where nothing can go again: a refusal is a failed
 /// connection, as a body the caller streamed cannot be sent twice.
-pub fn noRefusal(err: H2Error) Error {
+pub fn noRefusal(err: StreamError) Error {
     return switch (err) {
         error.Refused => error.ConnectionFailed,
         else => |e| e,
     };
 }
 
-/// The most fields a request sends over HTTP/2.
+/// The most fields a request sends on a stream.
 const max_fields = 256;
 
 /// What a stream's failure means for the run.
-pub fn h2Failure(run: *Run, io: Io, err: Stream.Error) H2Error {
+pub fn streamFailure(run: *Run, io: Io, err: Stream.Error) StreamError {
     return switch (err) {
         error.TimedOut => {
             if (run.diagnostics()) |d| d.timeout = if (run.deadline) |t| (if (!span.before(Io.Clock.awake.now(io), t)) .deadline else .activity) else .activity;
@@ -770,37 +770,37 @@ pub fn h2Failure(run: *Run, io: Io, err: Stream.Error) H2Error {
 
 /// Send `bytes` of the body on `st`, unless the server answered without
 /// them.
-pub fn sendH2(run: *Run, io: Io, st: *Stream, bytes: []const u8, end_stream: bool) H2Error!Stream.Sent {
-    return st.sendBody(io, bytes, end_stream, run.deadline) catch |err| return run.h2Failure(io, err);
+pub fn sendData(run: *Run, io: Io, st: *Stream, bytes: []const u8, end_stream: bool) StreamError!Stream.Sent {
+    return st.sendBody(io, bytes, end_stream, run.deadline) catch |err| return run.streamFailure(io, err);
 }
 
 /// A body from a reader, as data: exactly `length` bytes, or to its end;
 /// less when the server answers without the rest.
-fn sendReaderH2(run: *Run, io: Io, st: *Stream, source: *Io.Reader, length: ?u64) H2Error!void {
+fn sendReader(run: *Run, io: Io, st: *Stream, source: *Io.Reader, length: ?u64) StreamError!void {
     const pooled = try run.shared.context.buffers.acquire(io, .record);
     defer run.shared.context.buffers.release(io, pooled);
     const buffer = pooled[0..Stream.frame_data];
     var left = length;
     while (true) {
         const want: usize = if (left) |n| @min(n, buffer.len) else buffer.len;
-        if (want == 0) return run.endH2(io, st);
+        if (want == 0) return run.endData(io, st);
         const got = source.readSliceShort(buffer[0..want]) catch return error.BodyReadFailed;
         if (got == 0) {
             if (left != null) return error.BodyIncomplete;
-            return run.endH2(io, st);
+            return run.endData(io, st);
         }
         run.body_taken = true;
         if (left) |*n| n.* -= got;
-        if (try run.sendH2(io, st, buffer[0..got], false) == .answered) return;
+        if (try run.sendData(io, st, buffer[0..got], false) == .answered) return;
     }
 }
 
 /// End the body on `st`, unless the server answered before its end.
-pub fn endH2(run: *Run, io: Io, st: *Stream) H2Error!void {
+pub fn endData(run: *Run, io: Io, st: *Stream) StreamError!void {
     const trailers = if (run.sendsTrailers()) try run.trailerFields(io) else &.{};
     if (trailers.len == 0) {
         // Sent, or answered before the body's end: the response says which.
-        _ = try run.sendH2(io, st, "", true);
+        _ = try run.sendData(io, st, "", true);
         return;
     }
     const buffers = &run.shared.context.buffers;
@@ -812,22 +812,22 @@ pub fn endH2(run: *Run, io: Io, st: *Stream) H2Error!void {
     const n = h2_message.appendLines(&list, 0, w.buffered()) catch return error.InvalidHeader;
     st.sendTrailers(io, list[0..n]) catch |err| return switch (err) {
         error.HeadTooLarge => error.InvalidHeader,
-        else => |e| run.h2Failure(io, e),
+        else => |e| run.streamFailure(io, e),
     };
 }
 
 /// After a head that asked `Expect: 100-continue` on `st`: null to send
 /// the body — an interim head came, or nothing in time; else the server's
 /// final answer, and the body is never sent.
-pub fn awaitContinueH2(run: *Run, io: Io, h: *Multiplexed, st: *Stream) H2Error!?Response {
+pub fn awaitContinueStream(run: *Run, io: Io, h: *Multiplexed, st: *Stream) StreamError!?Response {
     const until = span.after(Io.Clock.awake.now(io), run.shared.options.expect_continue_timeout);
-    st.awaitInterim(io, until) catch |err| return run.h2Failure(io, err);
+    st.awaitInterim(io, until) catch |err| return run.streamFailure(io, err);
     if (st.status == null) return null;
-    return try run.receiveH2(io, h, st);
+    return try run.receiveStream(io, h, st);
 }
 
 /// Read the response's head on `st`, which the response then holds.
-pub fn receiveH2(run: *Run, io: Io, h: *Multiplexed, st: *Stream) H2Error!Response {
+pub fn receiveStream(run: *Run, io: Io, h: *Multiplexed, st: *Stream) StreamError!Response {
     const c = run.shared;
     if (c.context.observer) |o| {
         o.emit(.{ .sent = .{ .method = run.method.name, .url = run.url_text } });
@@ -835,7 +835,7 @@ pub fn receiveH2(run: *Run, io: Io, h: *Multiplexed, st: *Stream) H2Error!Respon
     }
     if (run.diagnostics()) |d| d.stage = .head;
     while (true) {
-        st.awaitHead(io, run.deadline) catch |err| return run.h2Failure(io, err);
+        st.awaitHead(io, run.deadline) catch |err| return run.streamFailure(io, err);
         run.progress = true;
         const early = st.takeInterim(io) orelse break;
         defer c.context.buffers.release(io, early.buffer);

@@ -138,7 +138,7 @@ pub fn begin(c: *Client, io: Io, request: Request) SendError!Outgoing {
         .shared => |h| {
             const st = run.openStream(io, h, length, length == 0, expect) catch |err| return Run.noRefusal(err);
             errdefer st.finish(io);
-            if (expect) if (run.awaitContinueH2(io, h, st) catch |err| return Run.noRefusal(err)) |refused| return refusedEarly(run, refused, buffer);
+            if (expect) if (run.awaitContinueStream(io, h, st) catch |err| return Run.noRefusal(err)) |refused| return refusedEarly(run, refused, buffer);
             var out: Outgoing = .{
                 .run = run,
                 .carrier = .{ .stream = .{ .shared = h, .stream = st } },
