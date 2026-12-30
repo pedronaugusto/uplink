@@ -36,6 +36,8 @@ tls: ?TlsInfo,
 answered: sync.Latch = .init(.clear),
 /// The exchanges using the connection now.
 users: sync.Gauge = .init(.fromRaw(0)),
+/// Who is told once the connection is closed and what it held is freed.
+gone: ?Gone = null,
 
 /// A place as `Alt-Used` names it.
 pub const Alternative = struct {
@@ -56,6 +58,12 @@ pub const Alternative = struct {
     pub fn slice(a: *const Alternative) []const u8 {
         return a.text.constItems();
     }
+};
+
+/// Who has the room that a connection took on its route: the pool.
+pub const Gone = struct {
+    context: *anyopaque,
+    toldFn: *const fn (context: *anyopaque, io: Io, route: *const Context.Route) void,
 };
 
 /// What a version gives, each the function of its name below.
@@ -127,10 +135,20 @@ pub fn takesConnect(m: *Multiplexed, io: Io, deadline: ?Io.Timestamp) Stream.Err
 }
 
 /// Close the connection, telling the peer when it can still hear, within
-/// `Connection.last_word`, and free what it held. No exchange may be using it.
+/// `Connection.last_word`, free what it held, and tell `gone`. No exchange may be
+/// using it.
 /// A cancel waits until all is closed, as in `Connection.close`. One whose
 /// transport is a program's own, as QUIC is, may see to what is on its way
 /// after this, on a task the client waits for at its end.
 pub fn close(m: *Multiplexed, io: Io) void {
     m.vtable.close(m, io);
+}
+
+/// For the version that has the connection: free it with `freeFn`, and tell
+/// `gone`.
+pub fn free(m: *Multiplexed, io: Io, comptime freeFn: fn (m: *Multiplexed, io: Io) void) void {
+    const gone = m.gone orelse return freeFn(m, io);
+    const route = m.route.*;
+    freeFn(m, io);
+    gone.toldFn(gone.context, io, &route);
 }

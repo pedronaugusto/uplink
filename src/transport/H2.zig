@@ -347,6 +347,11 @@ fn close(m: *Multiplexed, io: Io) void {
     }
     h.freeStreams(shared);
     shared.outbox.deinit();
+    m.free(io, free);
+}
+
+fn free(m: *Multiplexed, io: Io) void {
+    const h = of(m);
     h.sending.deinit(h.ctx.gpa);
     h.conn.close(io);
     h.ctx.gpa.free(h.memory);

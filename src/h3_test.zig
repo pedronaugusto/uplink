@@ -580,7 +580,7 @@ test "a request that is answered before all of it arrived still arrives whole, t
     }.ask);
 }
 
-test "a request on its way on a slow network arrives after its client was closed, however long it takes" {
+test "a request on its way on a slow network arrives after its client was closed, though it takes longer than a server may take nothing" {
     var eager: Eager = .{};
     try World.play(.{
         .link = .{ .latency = .{ .fixed = .fromMilliseconds(10) }, .bandwidth = 1600 },
@@ -603,10 +603,65 @@ test "a request on its way on a slow network arrives after its client was closed
                 try testing.expectEqualStrings(greeting, body);
                 before = Io.Clock.awake.now(io);
             }
-            // Longer than a server may take nothing.
             try testing.expect(before.durationTo(Io.Clock.awake.now(io)).toMilliseconds() > 30_000);
             try io.sleep(.fromSeconds(1), .awake);
             try expect.equal(@as(?usize, sent.len), Eager.of(world.setup.handler).taken);
+        }
+    }.ask);
+}
+
+test "a client that is closed waits two minutes at most for a server that takes a little at a time" {
+    var eager: Eager = .{};
+    try World.play(.{
+        .link = .{ .latency = .{ .fixed = .fromMilliseconds(10) }, .bandwidth = 400 },
+        .handler = &eager.handler,
+        .client = .{ .timeouts = .{ .connect = .fromSeconds(300), .handshake = .fromSeconds(300), .activity = .fromSeconds(60) } },
+        .server = .{ .timeouts = .{ .handshake = .fromSeconds(300) } },
+    }, struct {
+        fn ask(world: *World, io: Io, _: *Client) anyerror!void {
+            const sent = try testing.allocator.alloc(u8, 60_000);
+            defer testing.allocator.free(sent);
+            fill(sent, 0);
+            var before: Io.Timestamp = undefined;
+            {
+                var client: Client = .init(testing.allocator, world.clientOptions());
+                defer client.deinit(io);
+                var response = try client.send(io, .{ .method = .post, .url = World.url ++ "/", .body = .{ .bytes = sent } });
+                defer response.deinit(io);
+                try expect.equal(std.http.Status.ok, response.status);
+                before = Io.Clock.awake.now(io);
+            }
+            const seconds = before.durationTo(Io.Clock.awake.now(io)).toSeconds();
+            errdefer std.debug.print("took {d} s\n", .{seconds});
+            try testing.expect(seconds >= 119 and seconds <= 121);
+        }
+    }.ask);
+}
+
+test "a connection has its room on its route until what is on its way arrived" {
+    var eager: Eager = .{};
+    try World.play(.{
+        .link = .{ .latency = .{ .fixed = .fromMilliseconds(10) }, .bandwidth = 10_000 },
+        .handler = &eager.handler,
+        .client = .{ .pool = .{ .max_idle = 0, .max_per_route = 1 } },
+    }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            const sent = try testing.allocator.alloc(u8, 60_000);
+            defer testing.allocator.free(sent);
+            fill(sent, 0);
+            {
+                var response = try client.send(io, .{ .method = .post, .url = World.url ++ "/", .body = .{ .bytes = sent } });
+                defer response.deinit(io);
+                try expect.equal(std.http.Status.ok, response.status);
+            }
+            try expect.equal(@as(?usize, null), Eager.of(world.setup.handler).taken);
+            var asking = try io.concurrent(expectGreeting, .{ io, client, World.url ++ "/" });
+            // what it came to is the awaited result below
+            defer asking.cancel(io) catch {};
+            try io.sleep(.fromSeconds(1), .awake);
+            try expect.equal(@as(u64, 1), world.server.stats(io).accepted);
+            try asking.await(io);
+            try expect.equal(@as(u64, 2), world.server.stats(io).accepted);
         }
     }.ask);
 }

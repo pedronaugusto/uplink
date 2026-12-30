@@ -80,7 +80,8 @@ const Conn = struct {
         return if (conn.session.quic.certificateRequested(io) and tls.refusesCertificate(alert)) error.ClientCertificateRejected else error.TlsFailed;
     }
 
-    fn free(conn: *Conn, io: Io) void {
+    fn free(m: *Multiplexed, io: Io) void {
+        const conn = of(m);
         const gpa = conn.ctx.gpa;
         conn.session.deinit(io);
         conn.shaking.deinit();
@@ -106,6 +107,8 @@ const unbounded_last = aegis.units.Duration(.second, u32).literal("30s").toIoDur
 /// How long a server may take nothing of what is on its way to it at a
 /// connection's end, where the client has no activity timeout.
 const unbounded_silence = aegis.units.Duration(.second, u32).literal("30s").toIoDuration();
+/// How long a connection's end lasts in all, however much the server takes.
+const longest_end = aegis.units.Duration(.second, u32).literal("2m").toIoDuration();
 
 fn connect(kept: *Engine.Kept, ctx: *Context, io: Io, route: *const Context.Route, options: Engine.Options) OpenError!*Multiplexed {
     const diagnostics = options.diagnostics;
@@ -302,7 +305,7 @@ fn refused(answerer: *const shake.Answerer, failure: *const jumpgate.endpoint.Fa
 /// one that closes, which may be another request's, waits for nothing.
 fn close(m: *Multiplexed, io: Io) void {
     const conn = Conn.of(m);
-    if (conn.session.quic.isSettled(io) or conn.session.quic.ending(io) != null) return conn.free(io);
+    if (conn.session.quic.isSettled(io) or conn.session.quic.ending(io) != null) return m.free(io, Conn.free);
     if (!Sockets.beside(conn.kept, io, finishAndFree, .{ conn, io })) finishAndFree(conn, io);
 }
 
@@ -311,17 +314,21 @@ fn finishAndFree(conn: *Conn, io: Io) void {
         // The connection goes at once then.
         error.Canceled => io.recancel(),
     };
-    conn.free(io);
+    conn.base.free(io, Conn.free);
 }
 
-/// Wait until the server has what was sent, for as long as it takes some of it:
-/// one that takes nothing for the activity timeout is gone.
+/// Wait until the server has what was sent, for as long as it takes some of it,
+/// and no longer than `longest_end`: one that takes nothing for the activity
+/// timeout is gone.
 fn deliver(conn: *Conn, io: Io) Io.Cancelable!void {
     const quic = conn.session.quic;
     const silence = conn.ctx.timeouts.activity orelse unbounded_silence;
+    const until = span.after(Io.Clock.awake.now(io), longest_end);
     var lacked = conn.session.lacks(io);
     while (lacked != 0) {
-        _ = quic.wait(io, &.{.settled}, span.within(silence)) catch |err| switch (err) {
+        const left = Io.Clock.awake.now(io).durationTo(until);
+        if (span.spent(left)) return;
+        _ = quic.wait(io, &.{.settled}, span.within(shorter(silence, left))) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             error.ConnectionClosed => return,
             error.Timeout => {
@@ -334,7 +341,8 @@ fn deliver(conn: *Conn, io: Io) Io.Cancelable!void {
         break;
     }
     // Of a stream the end alone may be on its way.
-    return quic.finish(io, @backingInt(ErrorCode.no_error), "", tuning.spanOf(silence));
+    const left = Io.Clock.awake.now(io).durationTo(until);
+    return quic.finish(io, @backingInt(ErrorCode.no_error), "", tuning.spanOf(shorter(silence, left)));
 }
 
 fn canOpen(m: *Multiplexed, io: Io) bool {

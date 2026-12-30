@@ -620,7 +620,8 @@ pub fn unshare(p: *Pool, io: Io, h: *Multiplexed) void {
 }
 
 /// Close `k` and give its room on its route to the first exchange waiting
-/// for the route, whose copy is taken before the connection is freed.
+/// for the route, whose copy is taken before the connection is freed. A shared
+/// one that sees to what is on its way has its room until that is done.
 pub fn close(p: *Pool, io: Io, k: Kind) void {
     switch (k) {
         .h1 => |conn| {
@@ -629,11 +630,15 @@ pub fn close(p: *Pool, io: Io, k: Kind) void {
             p.closed(io, &route);
         },
         .shared => |h| {
-            const route = h.route.*;
+            h.gone = .{ .context = p, .toldFn = gone };
             h.close(io);
-            p.closed(io, &route);
         },
     }
+}
+
+fn gone(context: *anyopaque, io: Io, route: *const Route) void {
+    const p: *Pool = @ptrCast(@alignCast(context)); // safe: `close` installs this function with its pool
+    p.closed(io, route);
 }
 
 /// A connection of `route` was closed, or one the pool made room for could
