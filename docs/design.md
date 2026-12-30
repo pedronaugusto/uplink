@@ -953,11 +953,16 @@ the lock, and say so where they are declared.
 (RFC 9204) without a connection under them: no client or server here speaks it
 yet.
 
-- **A state for each stream, none for the connection.** HTTP/3 has no frames
-  of its own for streams, windows or resets, which are QUIC's, so there is no
-  counterpart of `h2.Connection`. `h3.Control` reads the peer's control
-  stream, `h3.Streams` tells its unidirectional streams apart, `h3.Incoming`
-  reads the message on a request stream, and a driver ties them together.
+- **The connection's state is what goes beside the requests.** HTTP/3 has no
+  frames of its own for streams, windows or resets, which are QUIC's, so
+  `h3.Connection` is not `h2.Connection` again: it knows of no request but
+  which have begun. It ties `h3.Control`, `h3.Streams` and both ends of QPACK
+  together, and says of GOAWAY which requests are taken and which may go again.
+  `h3.Incoming` reads the message on a request's own stream.
+- **The connection keeps what is cut short, both ways.** The driver moves bytes
+  between QUIC's streams and it, and knows no more of them. An instruction for
+  the peer's table goes only when nothing before it still waits for credit, and
+  a peer that takes none of the answers to its sections is stopped.
 - **The readers keep no bytes.** Each is given all that came on its stream and
   was not used, and says how much is done with. A body is lent as it came. A
   field section, a control frame and a QPACK instruction are read whole, each
