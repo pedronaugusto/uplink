@@ -96,6 +96,7 @@ because a module's tests run only from the build that has it as root.
 | Trusted authorities | cloak's `Trust.Snapshot`, immutable and shared between clients; the system's one is `transport.Context.SystemTrust`'s |
 | Cookies | `CookieJar`, the caller's, shareable between clients |
 | Hosts reached over TLS alone | `Hsts`, the caller's, shareable between clients |
+| Where an origin answers over HTTP/3, and where that failed | `client.Alternatives`, a client's own |
 | Name answers | `net.Resolver.Cache` (a client's own) around the caller's or the system's resolver |
 | Body framing state | the exchange's `transport.Body` |
 | Everything a request of one client shares | `client.Shared` |
@@ -1049,6 +1050,53 @@ client's connections, and `h3.serve` a server's.
 - **The addresses are tried one after another.** The handshake is one for
   transport and TLS, so what a try costs is a handshake, not a packet. A server
   that TLS refuses is refused at its other addresses too, and ends the attempt.
+
+### How a client comes to HTTP/3
+
+This is the design of an option between never and always, `Http3.negotiate`. Its
+parts are made one by one, and until the last is there no client goes by it: the
+option has `.off` and `.prior_knowledge`.
+
+A server answers over HTTP/3 on another transport, so somebody has to say that
+it does: its HTTPS record, or `Alt-Svc` in an answer (RFC 7838). And a network may
+carry no UDP, so TCP is there beside it.
+
+| Case | What the client does |
+|---|---|
+| Nothing known of the origin | TCP, with no guess |
+| Its HTTPS record names `h3` | QUIC to the record's target, port and hints: the record goes before `Alt-Svc` |
+| A response over checked TLS has `Alt-Svc: h3=…; ma=…` | Kept for the origin until `ma` is over, less the response's `Age`; `clear`, or a field without `h3`, takes it back |
+| `persist` | Nothing: what is known lives in memory, with the client |
+| An HTTP/3 connection is there | It is used |
+| Only a TCP connection is there, and HTTP/3 known | The request goes on it at once, and QUIC is dialed beside for those that follow |
+| Neither is there, and HTTP/3 known | QUIC first; TCP after 100 ms, or at once when QUIC fails. The first one done carries the request |
+| TCP is done first | QUIC goes on beside for up to 3 s: its connection is shared, or its failure remembered |
+| QUIC is done first | TCP's dial is canceled |
+| QUIC failed and TCP worked | HTTP/3 rests for 5 minutes, twice as long each time it fails again, 48 hours at most; once it works that is forgotten |
+| QUIC failed for want of memory or a task, or was canceled | Nothing is remembered: it says nothing of the path or of the server |
+| Both failed | Nothing is remembered, and the caller is told TCP's error |
+| An HTTP/3 connection dies of silence under a request | HTTP/3 rests, where nothing at all came since the request went out and the machine did not sleep meanwhile. The request goes again as any does (`Retries`) |
+| The machine slept, or reaches the origin from another address of its own | What rests is tried again |
+| The certificate at the alternative is not the origin's | As any failure: TCP. It is checked against the origin's name, never the alternative's |
+| A 421 from an alternative | The alternative is forgotten, and the origin asked itself |
+| The record publishes ECH, and the client uses it | HTTP/3 only with that config. `Alt-Svc` is not followed: it brings none, and the name would show |
+| A proxy, a Unix socket, a named pipe, a `CONNECT`, an `Upgrade`, no TLS 1.3 | TCP. Nothing is learned through a proxy |
+
+- **100 ms cost nobody who has UDP.** QUIC is ready after one round trip and TCP
+  with TLS 1.3 after two, so QUIC is done first at any distance; the head start
+  spares a connection that nobody would use. Without UDP it is waited for once for
+  each origin and rest.
+- **Only connections race.** A request is written on the one it goes on, so no
+  server is sent one twice.
+- **What failed, failed on one network.** No `Io` tells of the machine's networks,
+  so two signs stand for it: the clocks say that it slept, and TCP's connection
+  what its own address is. A network that gives the same address goes unnoticed
+  until the rest is over.
+- **What a server can have kept is bounded** (`client/Alternatives.zig`): 256
+  origins with one place each, the one longest not asked for going first.
+- **Left out**: a file of what was learned, which would outlive the network it was
+  learned on; and HTTP/3 at rest for all origins once several failed, which would
+  spare 100 ms for each new one.
 
 ### HTTPS records
 

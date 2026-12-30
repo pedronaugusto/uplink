@@ -9,6 +9,7 @@ pub const layers: []const gantry.rules.Layer = &.{
         "src/wire/cache.zig",
         "src/wire/sse.zig",
         "src/wire/range.zig",
+        "src/wire/directives.zig",
         "src/wire/hsts.zig",
         "src/wire/netrc.zig",
         "src/wire/proxy.zig",
@@ -43,6 +44,7 @@ pub const layers: []const gantry.rules.Layer = &.{
         "src/wire/multipart.zig",
         "src/wire/socks.zig",
         "src/wire/url.zig",
+        "src/wire/alt_svc.zig",
     } },
     .{ .name = "wire messages", .patterns = &.{
         "src/wire/h1.zig",
@@ -153,6 +155,7 @@ pub const layers: []const gantry.rules.Layer = &.{
         "src/client/Request.zig",
         "src/client/CookieJar.zig",
         "src/client/Hsts.zig",
+        "src/client/Alternatives.zig",
         "src/client/CacheStore.zig",
         "src/client/CacheDisk.zig",
         "src/client/Cache.zig",

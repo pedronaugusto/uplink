@@ -25,6 +25,8 @@ pub const url = @import("wire/url.zig");
 pub const uri = @import("wire/uri.zig");
 /// `Strict-Transport-Security` read: a host that asks for TLS alone.
 pub const hsts = @import("wire/hsts.zig");
+/// `Alt-Svc` read: where else an origin answers, and in which protocol.
+pub const alt_svc = @import("wire/alt_svc.zig");
 /// `Cache-Control` read, and how long a response stays fresh.
 pub const cache = @import("wire/cache.zig");
 /// `Set-Cookie` values, cookie dates, and the domain and path rules.
@@ -77,6 +79,7 @@ test {
     _ = sigv4;
     _ = socks;
     _ = hsts;
+    _ = alt_svc;
     _ = proxy;
     _ = Method;
     _ = url;

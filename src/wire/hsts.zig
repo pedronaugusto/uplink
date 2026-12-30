@@ -2,6 +2,7 @@
 //! TLS alone.
 
 const std = @import("std");
+const directives = @import("directives.zig");
 const fields = @import("fields.zig");
 
 /// What a host asks for.
@@ -20,13 +21,13 @@ pub fn parse(value: []const u8) ?Policy {
     var subdomains = false;
     var rest = value;
     while (true) {
-        const end = directiveEnd(rest) orelse return null;
+        const end = directives.end(rest) orelse return null;
         const text = std.mem.trim(u8, rest[0..end], " \t");
         if (text.len != 0) {
             const equals = std.mem.findScalar(u8, text, '=');
             const name = std.mem.trimEnd(u8, text[0 .. equals orelse text.len], " \t");
             if (!fields.isToken(name)) return null;
-            const given: ?[]const u8 = if (equals) |at| unquoted(std.mem.trimStart(u8, text[at + 1 ..], " \t")) orelse return null else null;
+            const given: ?[]const u8 = if (equals) |at| directives.unquoted(std.mem.trimStart(u8, text[at + 1 ..], " \t")) orelse return null else null;
             if (std.ascii.eqlIgnoreCase(name, "max-age")) {
                 if (max_age != null) return null;
                 max_age = seconds(given orelse return null) orelse return null;
@@ -39,29 +40,6 @@ pub fn parse(value: []const u8) ?Policy {
         rest = rest[end + 1 ..];
     }
     return .{ .max_age = max_age orelse return null, .subdomains = subdomains };
-}
-
-/// Where the first directive of `text` ends, a `;` in quotes being its own;
-/// null for a quote that is not closed.
-fn directiveEnd(text: []const u8) ?usize {
-    var quoted = false;
-    var i: usize = 0;
-    while (i < text.len) : (i += 1) switch (text[i]) {
-        '"' => quoted = !quoted,
-        '\\' => if (quoted) {
-            i += 1;
-        },
-        ';' => if (!quoted) return i,
-        else => {},
-    };
-    return if (quoted) null else text.len;
-}
-
-/// A token, or what is between a string's quotes, as it stands there.
-fn unquoted(text: []const u8) ?[]const u8 {
-    if (fields.isToken(text)) return text;
-    if (text.len < 2 or text[0] != '"' or text[text.len - 1] != '"') return null;
-    return text[1 .. text.len - 1];
 }
 
 /// A number of seconds; one past what a `u64` holds is the most it holds.

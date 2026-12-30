@@ -40,6 +40,7 @@ test {
     _ = Credentials;
     _ = Prepare;
     _ = Doh;
+    _ = @import("client/Alternatives.zig");
     _ = @import("client/OriginAuth.zig");
     _ = @import("client/Run.zig");
     _ = @import("client/Shared.zig");
