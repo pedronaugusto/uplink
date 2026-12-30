@@ -44,9 +44,7 @@ pub fn serveUpgraded(context: *Context, handler: *Handler, socket: *Socket, fiel
 fn run(context: *Context, handler: *Handler, socket: *Socket, upgrade: ?Upgrade) void {
     const io = socket.io;
     // A frame and its head must fit the read buffer.
-    if (socket.input.interface.buffer.len < h2.head_len + 16384 and !socket.secure) {
-        if (!grow(context, socket)) return;
-    }
+    socket.holdRecord() catch return;
     // Before any stream's task: from here on the streams write while this
     // task reads.
     socket.multiplex();
@@ -124,19 +122,6 @@ fn probeConcurrency(io: Io) bool {
         fn nothing() void {}
     }.nothing, .{}) catch return false;
     f.await(io);
-    return true;
-}
-
-/// A plain connection reads into a buffer that holds a whole frame.
-fn grow(context: *Context, socket: *Socket) bool {
-    const r = &socket.input.interface;
-    const larger = context.buffers.acquire(socket.io, .record) catch return false;
-    const buffered = r.buffered();
-    @memcpy(larger[0..buffered.len], buffered);
-    const len = buffered.len;
-    context.buffers.release(socket.io, socket.input.reclaim());
-    socket.input.give(larger);
-    r.end = len;
     return true;
 }
 

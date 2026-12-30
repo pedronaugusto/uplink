@@ -116,6 +116,37 @@ test "datagrams and capsules go both ways on the stream of every version, in the
     }.inSim, .{});
 }
 
+test "what is within 16 KiB is read whole, over every version alike" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            for (versions) |options| {
+                var peer: Peer = .{};
+                try peer.start(io);
+                {
+                    defer peer.stop(io);
+                    var client: Client = .init(testing.allocator, options);
+                    defer client.deinit(io);
+                    var buffer: [64]u8 = undefined;
+                    var opened: capsules.Opened = undefined;
+                    try capsules.connect(&opened, &client, testing.allocator, io, try peer.url(&buffer), "test", &.{});
+                    defer opened.deinit(io);
+                    const whole: [16 * 1024]u8 = @splat('w');
+                    // About a connection's first buffer, and as much as is promised.
+                    for ([_]usize{ 4070, 4080, 4096, 5000, whole.len }) |len| {
+                        try opened.conn.send(io, whole[0..len], .{});
+                        try expectMessage(&opened.conn, io, .datagram, whole[0..len]);
+                        try opened.conn.sendCapsule(io, own, whole[0..len]);
+                        try expectMessage(&opened.conn, io, own, whole[0..len]);
+                    }
+                }
+                try testing.expect(peer.ended == null);
+                try expect.equal(@as(u64, 0), peer.dropped);
+            }
+        }
+    }.inSim, .{});
+}
+
 test "what is larger than an end reads whole is passed over: a datagram is counted, another capsule is an error" {
     try test_io.simulated(struct {
         fn inSim() !void {

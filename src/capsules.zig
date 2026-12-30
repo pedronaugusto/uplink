@@ -65,6 +65,12 @@ pub fn accept(io: Io, request: *ServerRequest, response: *ServerResponse, protoc
         response.send(io, "") catch |err| return failed(err);
         return error.OtherProtocol;
     }
+    // As much as a stream's reader holds, so that a capsule read whole over one
+    // version is over every other.
+    switch (request.carrier) {
+        .socket => |socket| try socket.holdRecord(),
+        .stream => {},
+    }
     response.status = if (by_connect) .ok else .switching_protocols;
     if (!by_connect) {
         response.header("Upgrade", protocol) catch |err| return failed(err);

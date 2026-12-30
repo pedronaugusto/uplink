@@ -236,6 +236,21 @@ pub fn startIdle(c: *Socket, io: Io) void {
     c.until = if (c.context.options.timeouts.idle) |d| span.after(Io.Clock.awake.now(io), d) else null;
 }
 
+/// Read through a buffer of a whole record, more than 16 KiB, from here on. TLS
+/// has one from the start; a plain connection starts with 4 KiB, enough for a
+/// head. What came and was not read stays.
+pub fn holdRecord(c: *Socket) error{OutOfMemory}!void {
+    if (c.secure or c.offline != null or c.input.pooled.len >= BufferPool.Class.record.len()) return;
+    const pool = &c.context.buffers;
+    const larger = try pool.acquire(c.io, .record);
+    const r = &c.input.interface;
+    const held = r.buffered();
+    @memcpy(larger[0..held.len], held);
+    pool.release(c.io, c.input.reclaim());
+    c.input.give(larger);
+    r.end = held.len;
+}
+
 /// From here on the connection is HTTP/2: one task reads and others write.
 /// Called before any other task has the socket.
 pub fn multiplex(c: *Socket) void {
