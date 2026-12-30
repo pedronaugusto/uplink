@@ -106,6 +106,25 @@ pub fn resolve(ctx: *Context) Resolver {
     return if (ctx.dns_cache) |*cache| cache.resolver() else ctx.resolver;
 }
 
+/// The authorities a target's certificate is checked against; null where the
+/// client checks none.
+pub fn targetTrust(ctx: *Context, io: Io) TrustError!?cloak.Trust.Snapshot {
+    if (ctx.tls.verify == .none) return null;
+    return ctx.tls.trust orelse try ctx.systemTrust(io);
+}
+
+/// The system's own authorities, read once per client.
+pub fn systemTrust(ctx: *Context, io: Io) TrustError!cloak.Trust.Snapshot {
+    return ctx.system_trust.get(ctx.gpa, io) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Canceled => error.Canceled,
+        else => error.CertificateBundleUnreadable,
+    };
+}
+
+/// Why the system's authorities are not there.
+pub const TrustError = error{ CertificateBundleUnreadable, OutOfMemory, Canceled };
+
 /// Release what the connections shared. Every connection must be closed.
 pub fn deinit(ctx: *Context, io: Io) void {
     ctx.proxies.deinit(io);

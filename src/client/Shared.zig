@@ -147,7 +147,8 @@ pub const Http3 = union(enum) {
     /// To every `https` origin, without asking and with nothing to fall back
     /// on: for servers known to speak it. What HTTP/3 has no way for goes as
     /// without it: a request through a proxy or over a socket of
-    /// `Dial.unix_socket` or `Dial.named_pipe`, a `CONNECT`, an `Upgrade`.
+    /// `Dial.unix_socket` or `Dial.named_pipe`, a `CONNECT`, an `Upgrade`, and all
+    /// of a client whose TLS options leave out TLS 1.3.
     ///
     /// The windows, the requests at once and the question to a silent server
     /// are those of `http2_settings`; without a `ping` there a connection is

@@ -1613,18 +1613,9 @@ fn trustFor(conn: *Connection, slot: usize) OpenError!?cloak.Trust.Snapshot {
     const ctx = conn.ctx;
     if (slot == 0) switch (conn.route.proxy.?.proxy.tls.trust) {
         .as_target => {},
-        .own => |own| return own orelse try conn.systemTrust(),
+        .own => |own| return own orelse try ctx.systemTrust(conn.io),
     };
-    if (ctx.tls.verify == .none) return null;
-    return ctx.tls.trust orelse try conn.systemTrust();
-}
-
-fn systemTrust(conn: *Connection) OpenError!cloak.Trust.Snapshot {
-    return conn.ctx.system_trust.get(conn.ctx.gpa, conn.io) catch |err| switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.Canceled => error.Canceled,
-        else => error.CertificateBundleUnreadable,
-    };
+    return ctx.targetTrust(conn.io);
 }
 
 fn handshakeFailed(conn: *Connection, err: cloak.tls.Session.OpenError, report: cloak.tls.Session.Diagnostics) (OpenError || error{EchRejected}) {

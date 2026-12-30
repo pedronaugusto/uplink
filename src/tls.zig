@@ -99,6 +99,14 @@ pub const ClientOptions = struct {
     /// from the network.
     ech: Ech = .published,
 
+    /// Whether a handshake that is TLS 1.3's alone, as QUIC's is, has a version
+    /// and a suite here to go by.
+    pub fn allowsTls13(o: *const ClientOptions) bool {
+        if (o.max_version == .tls12) return false;
+        for (o.suites) |suite| if ((suite.version() orelse continue) == .tls13) return true;
+        return false;
+    }
+
     pub const Verify = enum { full, none };
 
     /// The bounds of the ticket cache, and how long a session lives.

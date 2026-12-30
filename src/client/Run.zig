@@ -357,8 +357,9 @@ fn protocolFor(run: *const Run, r: Context.Route) Context.Route.Protocol {
 }
 
 fn goesByHttp3(run: *const Run, r: Context.Route) bool {
-    if (run.shared.options.http3 == .off or !r.secure or r.proxy != null) return false;
-    const dial = run.shared.context.dial;
+    const context = &run.shared.context;
+    if (run.shared.options.http3 == .off or !r.secure or r.proxy != null or !context.tls.allowsTls13()) return false;
+    const dial = context.dial;
     if (dial.unix_socket != null or dial.named_pipe != null) return false;
     return !run.method.eql(.connect) and !named(run.headers, "upgrade");
 }
