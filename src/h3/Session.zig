@@ -79,10 +79,6 @@ const Shared = struct {
 const Theirs = struct {
     quic: QuicStream,
     uni: Protocol.Uni = .{},
-    /// The tasks that wait for it, before which it is not let go.
-    watchers: u32 = 0,
-    /// It is read no more.
-    done: bool = false,
 };
 
 /// A request whose section may have to wait for entries of the peer's table,
@@ -215,48 +211,47 @@ fn takeTheirs(s: *Session, io: Io, shared: *Shared) Protocol.Error!void {
         const free = for (&shared.theirs) |*slot| {
             if (slot.* == null) break slot;
         } else {
-            stream.deinit(io);
+            stream.deinitWith(io, @backingInt(ErrorCode.excessive_load));
             return error.ExcessiveLoad;
         };
         free.* = .{ .quic = stream };
     }
     for (&shared.theirs) |*slot| {
         const theirs = if (slot.*) |*theirs| theirs else continue;
-        if (!theirs.done) try s.takeFrom(io, shared, theirs);
-        letGo(io, slot);
+        if (try s.takeFrom(io, shared, theirs) == .open) continue;
+        // One that has not ended is of a kind not known here. A task that waits
+        // for it wakes, and looks again.
+        theirs.quic.deinitWith(io, @backingInt(ErrorCode.stream_creation_error));
+        slot.* = null;
     }
 }
 
-/// Let go of a stream that is read no more, once no task waits for it.
-fn letGo(io: Io, slot: *?Theirs) void {
-    const theirs = if (slot.*) |*theirs| theirs else return;
-    if (!theirs.done or theirs.watchers != 0) return;
-    theirs.quic.deinit(io);
-    slot.* = null;
-}
-
-fn takeFrom(s: *Session, io: Io, shared: *Shared, theirs: *Theirs) Protocol.Error!void {
+/// Take what came on `theirs`: whether more of it is read.
+fn takeFrom(s: *Session, io: Io, shared: *Shared, theirs: *Theirs) Protocol.Error!enum { open, over } {
     for (0..max_reads) |_| {
         const taken = theirs.quic.tryRead(io, shared.protocol.room(&theirs.uni)) catch |err| switch (err) {
-            error.ConnectionClosed => return,
-            error.WrongDirection, error.StreamEnded => aegis.assert.never("the peer sends on it, and it is not read once it is done"),
+            error.ConnectionClosed => return .open,
+            error.WrongDirection, error.StreamEnded => aegis.assert.never("the peer sends on it, and it is let go of under the lock this holds"),
         };
         switch (taken) {
-            .empty => return,
+            .empty => return .open,
             .end, .reset => {
-                theirs.done = true;
-                return shared.protocol.ended(&theirs.uni);
+                try shared.protocol.ended(&theirs.uni);
+                return .over;
             },
             .data => |n| {
                 shared.protocol.came(&theirs.uni, n);
-                while (try shared.protocol.next(&theirs.uni)) |event| s.heed(io, shared, theirs, event);
-                if (theirs.done) return;
+                while (try shared.protocol.next(&theirs.uni)) |event| {
+                    if (event == .unknown) return .over;
+                    s.heed(io, shared, event);
+                }
             },
         }
     }
+    return .open;
 }
 
-fn heed(s: *Session, io: Io, shared: *Shared, theirs: *Theirs, event: Protocol.Event) void {
+fn heed(s: *Session, io: Io, shared: *Shared, event: Protocol.Event) void {
     switch (event) {
         .settings, .goaway => s.raise(io),
         // A response goes as soon as it can, whatever its place.
@@ -272,14 +267,7 @@ fn heed(s: *Session, io: Io, shared: *Shared, theirs: *Theirs, event: Protocol.E
                 s.raise(io);
             }
         },
-        .unknown => {
-            theirs.done = true;
-            theirs.quic.stop(io, @backingInt(ErrorCode.stream_creation_error)) catch |err| switch (err) {
-                // It is over with the connection.
-                error.ConnectionClosed => {},
-                error.WrongDirection => aegis.assert.never("the peer sends on it"),
-            };
-        },
+        .unknown => aegis.assert.never("the stream is let go of instead"),
     }
 }
 
@@ -348,48 +336,30 @@ pub fn wait(s: *Session, io: Io, own: []const Quic.Wanted, heard: *u32, beside: 
         return;
     }
     const watched = s.watch(io, beside.blocked, wanted[alone..]);
-    defer s.unwatch(io, watched.slots);
-    if (try s.quic.wait(io, wanted[0 .. alone + watched.count], timeout) >= alone) s.tend(io);
+    if (try s.quic.wait(io, wanted[0 .. alone + watched], timeout) >= alone) s.tend(io);
 }
-
-const Slots = std.bit_set.Static(max_theirs);
 
 /// Put what a task that tends waits for into `out`: a stream the peer opens,
 /// those that have not said what they are, its control stream, and its
 /// encoder's for a task that waits for an entry. What the peer says on the
-/// others is read when something else is.
-fn watch(s: *Session, io: Io, blocked: bool, out: []Quic.Wanted) struct { count: usize, slots: Slots } {
+/// others is read when something else is. Returns how many.
+fn watch(s: *Session, io: Io, blocked: bool, out: []Quic.Wanted) usize {
     var held = s.guarded.acquireUncancelable(io);
     defer held.deinit(io);
     out[0] = .{ .opened = .unidirectional };
     var count: usize = 1;
-    var slots: Slots = .empty;
-    for (&held.value().theirs, 0..) |*slot, i| {
+    for (&held.value().theirs) |*slot| {
         const theirs = if (slot.*) |*theirs| theirs else continue;
-        if (theirs.done) continue;
         const wants = if (theirs.uni.kind) |kind| switch (kind) {
             .control => true,
             .encoder => blocked,
             .decoder, .unknown => false,
         } else true;
         if (!wants) continue;
-        theirs.watchers += 1;
-        slots.set(i);
         out[count] = .{ .readable = theirs.quic.id };
         count += 1;
     }
-    return .{ .count = count, .slots = slots };
-}
-
-fn unwatch(s: *Session, io: Io, slots: Slots) void {
-    if (slots.eql(.empty)) return;
-    var held = s.guarded.acquireUncancelable(io);
-    defer held.deinit(io);
-    for (&held.value().theirs, 0..) |*slot, i| {
-        if (!slots.isSet(i)) continue;
-        slot.*.?.watchers -= 1; // a stream is kept for as long as it is watched
-        letGo(io, slot);
-    }
+    return count;
 }
 
 /// What became of a section.
