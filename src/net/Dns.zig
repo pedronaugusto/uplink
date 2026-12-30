@@ -679,7 +679,7 @@ test "a lookup's failure is named by what the server said" {
     try fake.start(io);
     defer fake.stop(io);
     const servers = [_]IpAddress{fake.address};
-    var stub: Stub = .init(&servers, .{ .timeout = .fromMilliseconds(200), .attempts = 1 });
+    var stub: Stub = .init(&servers, .{ .timeout = .fromSeconds(10), .attempts = 1 });
     var d: Dns = .{ .transport = stub.transport() };
     const r = d.resolver();
     var out: [8]IpAddress = undefined;

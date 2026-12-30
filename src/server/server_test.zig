@@ -6339,8 +6339,9 @@ test "a stream there is no task left to answer is refused, and those that have o
     try test_io.simulated(struct {
         fn inSim() !void {
             const base = test_io.io();
-            // The sending task's and one stream's.
-            var sparing: Sparing = .init(base, .init(2));
+            // Tasks for all until the first stream has its own. How many that
+            // takes is the system's: a read's deadline may be kept by one.
+            var sparing: Sparing = .init(base, .init(std.math.maxInt(u32)));
             var seamed: test_io.Seamed = .{};
             var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(base, .{ .reuse_address = true });
             defer listener.deinit(base);
@@ -6353,6 +6354,8 @@ test "a stream there is no task left to answer is refused, and those that have o
             defer serving.await(base);
             defer client.close();
             const first = try client.request("POST", "/echo", &.{}, false);
+            while (server.stats(base).requests == 0) try base.sleep(.fromMilliseconds(1), .awake);
+            sparing.state.store(0, .monotonic);
             const second = try client.request("POST", "/echo", &.{}, false);
             try expect.equal(.refused_stream, (try client.answer(second)).reset.?);
             try client.data(first, "whole", true);
