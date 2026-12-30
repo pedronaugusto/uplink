@@ -217,6 +217,22 @@ test "an instruction not all there waits for the rest, and is within the bound g
     try expect.equal(215, r.decoder.table.size);
 }
 
+test "a name and a value that no entry holds together are refused before the value is here" {
+    // Of 220 bytes a name of 200 leaves 20: not 21 in plain text, nor the 81
+    // that no 20 take in Huffman's code.
+    const wide = [_]u8{ 0x5f, 0xa9, 0x01 } ++ @as([200]u8, @splat('n'));
+    for ([_][]const u8{ &(wide ++ [_]u8{21}), &(wide ++ [_]u8{0x80 | 81}) }) |bytes| {
+        var r: Receiving = .{};
+        r.start();
+        try r.instruct(&.{ 0x3f, 0xbd, 0x01 });
+        try expect.failure(error.EncoderStreamError, r.decoder.instructions(bytes));
+    }
+    var r: Receiving = .{};
+    r.start();
+    try r.instruct(&.{ 0x3f, 0xbd, 0x01 });
+    try expect.equal(0, try r.decoder.instructions(&(wide ++ [_]u8{20})));
+}
+
 test "a peer that fills the table over and over with nothing to read is stopped" {
     var r: Receiving = .{};
     r.start();

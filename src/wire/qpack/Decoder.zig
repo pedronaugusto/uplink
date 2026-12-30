@@ -122,12 +122,14 @@ fn instruction(d: *Decoder, bytes: []const u8, pos: *usize) Stop!void {
     if (first & 0x80 != 0) {
         const index = try number(bytes, pos, 6);
         const name = if (first & 0x40 != 0) static.get(index) orelse return error.EncoderStreamError else try d.newest(index);
-        const value = try d.string(bytes, pos, 7);
+        const value = try string(bytes, pos, 7, d.table.max_size -| name[0].len);
         return d.insert(.{ .bytes = name[0] }, value);
     }
     if (first & 0x40 != 0) {
-        const name = try d.string(bytes, pos, 5);
-        const value = try d.string(bytes, pos, 7);
+        const name = try string(bytes, pos, 5, d.table.max_size);
+        // A broken code is EncoderStreamError here as in `insert`.
+        const name_len = name.decodedLen() catch return error.EncoderStreamError;
+        const value = try string(bytes, pos, 7, d.table.max_size -| name_len);
         return d.insert(name, value);
     }
     const n = try number(bytes, pos, 5);
@@ -152,14 +154,15 @@ fn notRead(err: prefixed.Error) Stop {
     };
 }
 
-/// A string, refused by its length alone when no entry holds it, so that the
-/// caller never keeps one that cannot be used.
-fn string(d: *const Decoder, bytes: []const u8, pos: *usize, comptime n: u4) Stop!prefixed.Literal {
+/// A string of at most `room` bytes, what an entry has left for it: a longer
+/// one is refused by its length alone, so that the caller never keeps one that
+/// cannot be used.
+fn string(bytes: []const u8, pos: *usize, comptime n: u4, room: usize) Stop!prefixed.Literal {
     var at = pos.*;
     if (at >= bytes.len) return error.Incomplete;
     const coded = bytes[at] & (1 << n) != 0;
     const len = try number(bytes, &at, n);
-    const most = if (coded) longestCoded(d.table.max_size) else d.table.max_size;
+    const most = if (coded) longestCoded(room) else room;
     if (len > most) return error.EncoderStreamError;
     return prefixed.Literal.read(bytes, pos, n) catch |err| return notRead(err);
 }
