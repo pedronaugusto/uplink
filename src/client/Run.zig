@@ -342,7 +342,9 @@ fn learnWays(run: *Run, io: Io, response: *const Response) void {
         h.retire();
         return c.ways.known.forget(io, run.url.host, run.url.port);
     };
-    const r = switch (response.carrier) {
+    // One out of the cache came on no connection.
+    const carrier = response.carrier orelse return;
+    const r = switch (carrier) {
         .conn => |conn| &conn.route,
         .stream => |s| s.shared.route,
     };
@@ -352,8 +354,10 @@ fn learnWays(run: *Run, io: Io, response: *const Response) void {
 
 /// The connection `response` came on, where an `Alt-Svc` led to it.
 fn viaAlternative(response: *const Response) ?*Multiplexed {
-    if (response.carrier != .stream) return null;
-    const h = response.carrier.stream.shared;
+    const h = switch (response.carrier orelse return null) {
+        .conn => return null,
+        .stream => |stream| stream.shared,
+    };
     return if (h.alternative.slice().len == 0) null else h;
 }
 
