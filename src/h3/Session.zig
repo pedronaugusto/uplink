@@ -502,6 +502,9 @@ fn watch(s: *Session, io: Io, blocked: bool, out: []Quic.Wanted) Watched {
     var held = s.guarded.acquireUncancelable(io);
     defer held.deinit(io);
     const shared = held.value();
+    // Nothing is read there after a fault, so what came would hold for good: the
+    // wait is for the connection's end.
+    if (shared.failed) return .{ .count = 0, .silent_at = shared.silent_at };
     out[0] = .{ .opened = .unidirectional };
     var count: usize = 1;
     for (&shared.theirs) |*slot| {

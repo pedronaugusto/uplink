@@ -131,3 +131,24 @@ test "an answer's section that waits for an entry is read once that is here" {
         }
     }.ask);
 }
+
+/// Greets.
+fn hello(io: Io, _: *Request, response: *Response) anyerror!void {
+    try response.send(io, "hello");
+}
+
+test "a connection that is over for a fault is let go, whatever its client sent behind that" {
+    try World.play(.{ .link = steady, .handler = .of(hello) }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            var raw: Raw = undefined;
+            try raw.open(world, io, client);
+            defer raw.deinit(io);
+            // SETTINGS again, and more behind it than one read takes.
+            const behind: [8 << 10]u8 = @splat(0);
+            try raw.control.write(io, "\x04\x00" ++ behind);
+            try raw.connection.closed(io);
+            try io.sleep(second, .awake);
+            try expect.equal(@as(u32, 0), world.server.stats(io).open);
+        }
+    }.ask);
+}
