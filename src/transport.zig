@@ -25,6 +25,8 @@ pub const Head = @import("transport/Head.zig");
 pub const Stream = @import("transport/Stream.zig");
 /// A connection that carries several requests at once.
 pub const Multiplexed = @import("transport/Multiplexed.zig");
+/// What a caller may set of a connection that several requests share.
+pub const http2 = @import("transport/http2.zig");
 /// What makes connections for a version that goes over no `Connection`.
 pub const Engine = @import("transport/Engine.zig");
 /// One HTTP/2 connection, its requests multiplexed over it.

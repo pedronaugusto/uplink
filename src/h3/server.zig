@@ -1,0 +1,746 @@
+//! A server's HTTP/3: the connections that come on one UDP socket, and the
+//! requests on them, each answered by the server's handler on a task of its
+//! own, through the same `Request` and `Response` as every other version's.
+//!
+//! A connection has one task, which takes its requests and all that goes beside
+//! them (`Session`), and a request one more. There is no serving without tasks
+//! here: a connection there is none for is refused, and so is a request.
+
+const std = @import("std");
+const Io = std.Io;
+const aegis = @import("aegis");
+const jumpgate = @import("jumpgate");
+const wire = @import("uplink.wire");
+const core = @import("uplink.core");
+const Exchange = @import("Exchange.zig");
+const Session = @import("Session.zig");
+const shake = @import("shake.zig");
+const tuning = @import("tuning.zig");
+const span = core.span;
+const sync = core.sync;
+const tls = core.tls;
+const Timed = core.net.Timed;
+const Server = core.server.Server;
+const Handler = core.server.Handler;
+const Context = core.serving.Context;
+const Peer = core.serving.Peer;
+const Base = core.serving.Stream;
+const WriteError = Base.WriteError;
+const ReadError = Base.ReadError;
+const hpack = wire.hpack;
+const ErrorCode = wire.h3.ErrorCode;
+const QuicStream = jumpgate.endpoint.Stream;
+
+pub const ServeError = error{
+    /// The socket is no good any more.
+    AcceptFailed,
+    /// The `Io` has no task to spare, and HTTP/3 is not served without.
+    ConcurrencyUnavailable,
+    /// There is no randomness for the endpoint's keys.
+    EntropyUnavailable,
+    OutOfMemory,
+    Canceled,
+};
+
+/// Serve HTTP/3 on `socket`, a bound UDP one, until `server.shutdown`, with the
+/// server's handler and options, whose `tls` is set: QUIC has no connection
+/// without. It returns once its connections are over, and the socket is closed
+/// then, whatever it returns. Beside it `server.serve` serves the other
+/// versions over TCP, most often on the same port.
+///
+/// Of `Options.http2_settings` HTTP/3 has the windows, the requests at once and
+/// `ping`. `Options.socket` and `Options.proxy_protocol` are TCP's alone.
+pub fn serve(server: *Server, io: Io, socket: Io.net.Socket) ServeError!void {
+    const context = &server.context;
+    const options = &context.options;
+    aegis.assert.invariant(options.tls != null, "HTTP/3 goes by TLS alone");
+    var limits: jumpgate.endpoint.Options = .{ .is_serving = true };
+    // The server's own count is the one that holds.
+    if (options.max_connections) |max| limits.limits.connections = @max(limits.limits.connections, max);
+    const endpoint = jumpgate.Endpoint.take(context.gpa, io, socket, null, limits) catch |err| {
+        socket.close(io);
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Canceled => error.Canceled,
+            error.ConcurrencyUnavailable => error.ConcurrencyUnavailable,
+            error.EntropyUnavailable => error.EntropyUnavailable,
+            error.GroupFull, error.SecretOfGroup => aegis.assert.never("the endpoint is in no group"),
+        };
+    };
+    var serving: Serving = .{ .server = server, .io = io, .endpoint = endpoint, .entry = .{ .ends = .{ .told = Serving.told } } };
+    // The last to go: the connections are let go before it.
+    defer endpoint.deinit(io);
+    context.enter(io, &serving.entry);
+    defer context.leave(io, &serving.entry);
+    // Whatever is left ends with its task.
+    defer serving.connections.cancel(io);
+    // A stop from here on is told; one before it is seen.
+    if (context.isStopping()) return;
+    return serving.run();
+}
+
+/// One endpoint being served.
+const Serving = struct {
+    server: *Server,
+    io: Io,
+    endpoint: jumpgate.Endpoint,
+    /// What `Server.shutdown` finds it by.
+    entry: Context.Entry,
+    /// The connections' tasks, started by the accepting one alone.
+    connections: Io.Group = .init,
+    state: aegis.BlockingGuarded(State) = .init(.{}),
+    changed: aegis.Condition = .init(),
+
+    const State = struct {
+        /// What `shutdown` asked for.
+        stop: ?Context.Entry.Stop = null,
+        /// The connections that have a task.
+        open: u32 = 0,
+        /// The endpoint gives no more.
+        failed: bool = false,
+    };
+
+    fn told(entry: *Context.Entry, io: Io, stop: Context.Entry.Stop) void {
+        const serving: *Serving = @alignCast(@fieldParentPtr("entry", entry)); // safe: this function is installed only on a Serving's entry
+        {
+            var held = serving.state.acquireUncancelable(io);
+            defer held.deinit(io);
+            held.value().stop = stop;
+        }
+        serving.changed.broadcast(io);
+    }
+
+    fn run(serving: *Serving) ServeError!void {
+        const io = serving.io;
+        var acceptor: Io.Group = .init;
+        try acceptor.concurrent(io, acceptLoop, .{serving});
+        const waited = serving.awaitStop();
+        // No connection's task is started once it is over.
+        acceptor.cancel(io);
+        const failed = try waited;
+        if (failed) return error.AcceptFailed;
+        return serving.awaitConnections();
+    }
+
+    /// Wait for `shutdown`, or for the endpoint to fail: whether it did.
+    fn awaitStop(serving: *Serving) Io.Cancelable!bool {
+        const io = serving.io;
+        var held = try serving.state.acquire(io);
+        defer held.deinit(io);
+        while (held.value().stop == null and !held.value().failed) try waitFor(&held, &serving.changed, io);
+        return held.value().failed;
+    }
+
+    /// Wait for the connections to end, or for the time they have for it to.
+    fn awaitConnections(serving: *Serving) Io.Cancelable!void {
+        const io = serving.io;
+        var held = try serving.state.acquire(io);
+        defer held.deinit(io);
+        while (held.value().open != 0 and held.value().stop != .cut) try waitFor(&held, &serving.changed, io);
+    }
+
+    fn waitFor(held: *aegis.BlockingGuarded(State).Guard, changed: *aegis.Condition, io: Io) Io.Cancelable!void {
+        held.wait(changed, io, .none) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            error.Timeout, error.WaiterLimit => aegis.assert.never("no deadline, and one task waits"),
+        };
+    }
+
+    fn acceptLoop(serving: *Serving) void {
+        serving.accept() catch |err| switch (err) {
+            // Asked for by the task that serves, which knows why.
+            error.Canceled => return,
+            error.EndpointClosed, error.SocketFailed => {},
+        };
+        {
+            var held = serving.state.acquireUncancelable(serving.io);
+            defer held.deinit(serving.io);
+            held.value().failed = true;
+        }
+        serving.changed.broadcast(serving.io);
+    }
+
+    fn accept(serving: *Serving) (Io.Cancelable || error{ EndpointClosed, SocketFailed })!noreturn {
+        const io = serving.io;
+        const context = &serving.server.context;
+        while (true) {
+            if (context.options.max_connections) |max| try context.waitForRoom(io, max);
+            const incoming = try serving.endpoint.accept(io);
+            sync.bump(&context.counters.accepted);
+            // Counted open before its task starts, so the next turn's wait for
+            // room sees it.
+            serving.opened();
+            serving.connections.concurrent(io, serveConnection, .{ serving, incoming }) catch {
+                serving.ended();
+                sync.bump(&context.counters.dropped);
+                try incoming.refuse(io, "no room");
+            };
+        }
+    }
+
+    fn opened(serving: *Serving) void {
+        serving.server.context.opened(serving.io);
+        var held = serving.state.acquireUncancelable(serving.io);
+        defer held.deinit(serving.io);
+        held.value().open += 1;
+    }
+
+    fn ended(serving: *Serving) void {
+        serving.server.context.ended(serving.io);
+        {
+            var held = serving.state.acquireUncancelable(serving.io);
+            defer held.deinit(serving.io);
+            held.value().open -= 1;
+        }
+        serving.changed.broadcast(serving.io);
+    }
+
+    /// One connection, from its handshake to its end.
+    fn serveConnection(serving: *Serving, incoming: jumpgate.endpoint.Incoming) void {
+        defer serving.ended();
+        const io = serving.io;
+        const context = &serving.server.context;
+        if (context.options.observer) |o| o.emit(.{ .accepted = .{ .remote = incoming.address() } });
+        var shaking: shake.Server = undefined;
+        defer shaking.deinit();
+        const quic = handshake(context, io, incoming, &shaking) orelse return;
+        var conn: Conn = .{
+            .context = context,
+            .handler = serving.server.handler,
+            .io = io,
+            .entry = .{ .ends = .{ .told = Conn.told } },
+            .peer = .{
+                .remote = quic.address(io),
+                .secure = true,
+                .tls = .agreed(quic.info(io)),
+                .certificate = quic.peerLeaf(io),
+            },
+            .session = Session.init(context.gpa, &context.buffers, .server, quic, context.options.limits) catch {
+                quic.close(io, @backingInt(ErrorCode.internal_error), "");
+                quic.deinit(io);
+                return sync.bump(&context.counters.dropped);
+            },
+        };
+        defer conn.session.deinit(io);
+        context.enter(io, &conn.entry);
+        defer context.leave(io, &conn.entry);
+        conn.run();
+    }
+
+    /// Shake hands: null where no connection came of it, which the observer or
+    /// the counters were told.
+    fn handshake(context: *Context, io: Io, incoming: jumpgate.endpoint.Incoming, shaking: *shake.Server) ?jumpgate.endpoint.Connection {
+        const from = &context.options.tls.?; // `serve` holds its caller to it
+        const offered = shaking.options(context, io, from) catch |err| {
+            // Whatever it is, the client may come again.
+            incoming.ignore(io);
+            unmade(context, err);
+            return null;
+        };
+        return incoming.accept(io, .{
+            .tls = offered,
+            .shaking = .{
+                .tuning = tuning.server(&context.options.http2_settings),
+                .timeout = if (context.options.timeouts.handshake) |time| tuning.spanOf(time) else unlimited,
+                .answerer = shaking.answerer.calls(),
+            },
+        }) catch |err| {
+            unmade(context, if (shaking.answerer.is_short) error.OutOfMemory else shaking.answerer.refusal orelse err);
+            return null;
+        };
+    }
+
+    /// A handshake nothing bounds: a client that says nothing is gone long
+    /// before (`Tuning.idle`).
+    const unlimited: jumpgate.connection.Span = .literal("24h");
+
+    fn unmade(context: *Context, err: anyerror) void {
+        const observer = context.options.observer;
+        switch (err) {
+            error.Canceled => {},
+            error.OutOfMemory => sync.bump(&context.counters.dropped),
+            error.HandshakeTimedOut => if (observer) |o| o.emit(.{ .timed_out = .{ .phase = .handshake } }),
+            else => if (observer) |o| o.emit(.{ .handshake_failed = .{ .error_name = @errorName(err) } }),
+        }
+    }
+};
+
+/// One connection.
+const Conn = struct {
+    context: *Context,
+    handler: *Handler,
+    io: Io,
+    entry: Context.Entry,
+    peer: Peer,
+    session: Session,
+    /// The requests' tasks, and how many there are.
+    requests: Io.Group = .init,
+    open: sync.Gauge = .init(.fromRaw(0)),
+
+    /// `Server.shutdown` speaks. The connection's task looks at the server
+    /// itself.
+    fn told(entry: *Context.Entry, io: Io, stop: Context.Entry.Stop) void {
+        const conn: *Conn = @alignCast(@fieldParentPtr("entry", entry)); // safe: this function is installed only on a Conn's entry
+        switch (stop) {
+            .leave => conn.session.raise(io),
+            .cut => conn.session.close(io, .no_error),
+        }
+    }
+
+    /// Take requests until the connection ends, or nobody asks anything for too
+    /// long, or the server stops.
+    fn run(conn: *Conn) void {
+        const io = conn.io;
+        // They end with the connection.
+        defer conn.requests.cancel(io);
+        conn.session.begin(io) catch |err| {
+            if (err == error.OutOfMemory) sync.bump(&conn.context.counters.dropped);
+            return;
+        };
+        const quiet = conn.context.options.timeouts.idle;
+        var heard = conn.session.heardNow();
+        var idle_by: ?Io.Timestamp = null;
+        while (true) {
+            conn.session.tend(io);
+            while (conn.session.quic.tryAccept(io, .bidirectional) catch return) |stream| {
+                idle_by = null;
+                conn.start(stream);
+            }
+            const is_idle = conn.open.load(.acquire).raw() == 0;
+            if (conn.context.isStopping()) {
+                conn.session.leave(io);
+                if (is_idle) return conn.finish();
+            }
+            if (!is_idle) idle_by = null else if (idle_by == null) {
+                if (quiet) |time| idle_by = span.after(Io.Clock.awake.now(io), time);
+            }
+            conn.session.wait(io, &.{.{ .opened = .bidirectional }}, &heard, .{ .tends = true }, Base.awake(idle_by)) catch |err| switch (err) {
+                error.ConnectionClosed => return,
+                error.Canceled => return conn.session.close(io, .no_error),
+                error.Timeout => {
+                    if (conn.context.options.observer) |o| o.emit(.{ .timed_out = .{ .phase = .idle } });
+                    conn.session.leave(io);
+                    return conn.finish();
+                },
+            };
+        }
+    }
+
+    /// Every request has its answer: the client is given a moment to have all
+    /// of it.
+    fn finish(conn: *Conn) void {
+        const linger = conn.context.options.timeouts.linger orelse return;
+        conn.session.quic.finish(conn.io, @backingInt(ErrorCode.no_error), "", tuning.spanOf(linger)) catch |err| switch (err) {
+            // The connection's end is next, and nothing waits after it.
+            error.Canceled => {},
+        };
+    }
+
+    /// Answer the request on `stream` on a task of its own. Without one, or
+    /// where this end closes, the client is told that it may ask again.
+    fn start(conn: *Conn, stream: QuicStream) void {
+        const io = conn.io;
+        if (conn.session.takes(io, stream.id.int())) {
+            _ = conn.open.fetchAddWrapping(.fromRaw(1), .monotonic);
+            if (conn.requests.concurrent(io, serveRequest, .{ conn, stream })) |_| return else |_| {}
+            _ = conn.open.fetchSubWrapping(.fromRaw(1), .monotonic);
+        }
+        var ex = conn.exchange(stream);
+        ex.deinit(io, .request_rejected);
+    }
+
+    fn exchange(conn: *Conn, stream: QuicStream) Exchange {
+        return .init(&conn.session, stream, .{ .request = .{} }, conn.context.options.limits);
+    }
+
+    fn serveRequest(conn: *Conn, quic: QuicStream) void {
+        const io = conn.io;
+        // The last one tells the connection's task that it is idle.
+        defer if (conn.open.fetchSubWrapping(.fromRaw(1), .release).raw() == 1) conn.session.raise(io);
+        var st: Stream = .{ .base = undefined, .conn = conn, .ex = conn.exchange(quic) };
+        defer st.ex.deinit(io, st.code);
+        const asked = st.readHead() orelse return;
+        st.base = .init(&Stream.calls, &.{ .stream = Stream.streamRead }, conn.context, io, asked.kept, asked.end);
+        defer st.base.release();
+        core.serving.answer(conn.handler, &st.base, &conn.peer, .h3);
+        // One given up while it was answered cost its handler's work.
+        if (!st.base.ended and st.isGone()) conn.session.gaveUp(io);
+    }
+};
+
+/// One request's stream: what every version knows of one, and what HTTP/3
+/// does.
+const Stream = struct {
+    base: Base,
+    conn: *Conn,
+    ex: Exchange,
+    /// What the client is told of a side that is not over in the end.
+    code: ErrorCode = .internal_error,
+    /// How many bytes of the answer went.
+    moved: u64 = 0,
+
+    const calls: Base.VTable = .{
+        .writeHeaders = writeHeaders,
+        .respond = respond,
+        .writeData = writeData,
+        .awaitReadable = awaitReadable,
+        .awaitGone = awaitGone,
+        .seen = seen,
+        .reset = reset,
+        .canceled = canceled,
+        .noteCanceled = noteCanceled,
+    };
+
+    fn of(base: *Base) *Stream {
+        return @alignCast(@fieldParentPtr("base", base)); // safe: these calls are installed only on a Stream's base
+    }
+
+    /// Whether the client wants no answer any more.
+    fn isGone(st: *const Stream) bool {
+        const io = st.conn.io;
+        return st.ex.quic.stopCode(io) != null or st.conn.session.quic.ending(io) != null;
+    }
+
+    // The request's head, before there is a `base`.
+
+    const Asked = struct { kept: Base.Kept, end: bool };
+
+    /// Read the request's head, all of it within the time it has; and whether
+    /// the request ended with it. Null where there is nothing to answer, the
+    /// client told why.
+    fn readHead(st: *Stream) ?Asked {
+        const conn = st.conn;
+        const io = conn.io;
+        const timeouts = &conn.context.options.timeouts;
+        var bound: Exchange.Bound = .{ .patience = .{ .until = if (timeouts.head) |time| span.after(Io.Clock.awake.now(io), time) else null } };
+        while (true) {
+            const found = st.ex.look(io) catch |err| {
+                st.code = st.ex.blame(io, err);
+                return null;
+            };
+            switch (found) {
+                .nothing => {},
+                .section => |section| switch (st.takeHead(section)) {
+                    .kept => |kept| return st.endOf(kept),
+                    .blocked => {},
+                    .too_large => {
+                        st.refuseHead();
+                        return null;
+                    },
+                    .failed => return null,
+                },
+                .section_too_large => {
+                    st.refuseHead();
+                    return null;
+                },
+                .reset => {
+                    st.code = .request_cancelled;
+                    return null;
+                },
+                // A body before its head is a fault, and so is an end.
+                .body, .end => aegis.assert.never("a request begins with its head"),
+            }
+            st.ex.wait(io, .readable, false, bound.at(io)) catch |err| {
+                st.code = .request_cancelled;
+                if (err == error.Timeout) if (conn.context.options.observer) |o| o.emit(.{ .timed_out = .{ .phase = .head } });
+                return null;
+            };
+        }
+    }
+
+    fn takeHead(st: *Stream, section: []const u8) union(enum) { kept: Base.Kept, blocked, too_large, failed } {
+        const conn = st.conn;
+        const io = conn.io;
+        const decoded = conn.session.decode(io, &st.ex.waiting, section) catch |err| {
+            st.code = st.ex.blame(io, err);
+            return .failed;
+        };
+        var fields = switch (decoded) {
+            .blocked => return .blocked,
+            .too_large => return .too_large,
+            .fields => |lent| lent,
+        };
+        defer fields.deinit(io);
+        const what = Base.keepHead(conn.context, io, fields.items, false) catch return .failed; // out of memory, which `code` says
+        const kept = switch (what) {
+            .kept => |kept| kept,
+            .too_large => return .too_large,
+            .malformed => {
+                st.code = .message_error;
+                return .failed;
+            },
+        };
+        st.ex.in.asked(&kept.head) catch |err| switch (err) {
+            error.MessageError => {
+                conn.context.buffers.release(io, kept.buffer);
+                st.code = .message_error;
+                return .failed;
+            },
+        };
+        st.ex.took();
+        return .{ .kept = kept };
+    }
+
+    /// A request without a body most often ends in the packet of its head.
+    fn endOf(st: *Stream, kept: Base.Kept) ?Asked {
+        const io = st.conn.io;
+        const found = st.ex.look(io) catch |err| {
+            st.code = st.ex.blame(io, err);
+            st.conn.context.buffers.release(io, kept.buffer);
+            return null;
+        };
+        return .{ .kept = kept, .end = found == .end };
+    }
+
+    /// A head past the limits is answered as HTTP/1.1's is.
+    fn refuseHead(st: *Stream) void {
+        const conn = st.conn;
+        const io = conn.io;
+        if (conn.context.options.observer) |o| o.emit(Base.too_large);
+        var date: [span.http_date_len]u8 = undefined;
+        var fields: [3]hpack.Field = undefined;
+        const framed = st.ex.frameHead(io, Base.tooLarge(io, &date, &fields), "") catch return; // the stream is reset, as `code` says
+        defer conn.context.buffers.release(io, framed.buffer);
+        var bound: Exchange.Bound = .{ .patience = .{ .silence = conn.context.options.timeouts.activity } };
+        st.send(io, framed.bytes, &bound) catch return st.ex.cut();
+        st.ex.end(io) catch return; // it is given up, or the connection is over
+        st.code = .no_error;
+    }
+
+    // Reading.
+
+    const Next = enum { nothing, body, end };
+
+    /// What is next of the request, once its trailers were taken. A failure is
+    /// kept, and the stream done with.
+    fn step(st: *Stream, io: Io) ReadError!Next {
+        if (st.base.read_failure) |err| return err;
+        while (!st.base.recv_end) {
+            const found = st.ex.look(io) catch |err| return st.faulty(io, err);
+            switch (found) {
+                .nothing => return .nothing,
+                .body => return .body,
+                .end => st.base.recv_end = true,
+                .reset => return st.fails(error.StreamClosed),
+                .section_too_large => return st.giveUp(io, .excessive_load),
+                .section => |section| {
+                    const decoded = st.conn.session.decode(io, &st.ex.waiting, section) catch |err| return st.faulty(io, err);
+                    var fields = switch (decoded) {
+                        .blocked => return .nothing,
+                        .too_large => return st.giveUp(io, .excessive_load),
+                        .fields => |lent| lent,
+                    };
+                    const good = st.base.takeTrailers(fields.items);
+                    fields.deinit(io);
+                    st.ex.took();
+                    if (!(good catch return st.giveUp(io, .internal_error))) return st.giveUp(io, .message_error);
+                    // Read on from here, the trailers taken: the end is next,
+                    // or a fault.
+                    st.base.recv_end = false;
+                    st.ex.in.trailed() catch |err| return st.faulty(io, err);
+                },
+            }
+        }
+        return .end;
+    }
+
+    fn fails(st: *Stream, err: ReadError) ReadError {
+        st.base.read_failure = err;
+        return err;
+    }
+
+    fn faulty(st: *Stream, io: Io, err: Exchange.Error) ReadError {
+        return st.giveUp(io, st.ex.blame(io, err));
+    }
+
+    /// The request is none that can be read on: both sides end with `code`.
+    fn giveUp(st: *Stream, io: Io, code: ErrorCode) ReadError {
+        st.resetWith(io, code);
+        return st.fails(error.StreamClosed);
+    }
+
+    fn streamRead(r: *Io.Reader, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+        const base: *Base = @alignCast(@fieldParentPtr("interface", r)); // safe: this vtable is installed only on a Stream's interface
+        return Stream.of(base).take(w, limit) catch |err| switch (err) {
+            error.EndOfStream => error.EndOfStream,
+            error.WriteFailed => error.WriteFailed,
+            error.StreamClosed, error.BodyTooLarge, error.TimedOut, error.Canceled => |e| {
+                base.read_failure = e;
+                return error.ReadFailed;
+            },
+        };
+    }
+
+    fn take(st: *Stream, w: *Io.Writer, limit: Io.Limit) (ReadError || error{ EndOfStream, WriteFailed })!usize {
+        // A read that failed stays failed.
+        if (st.base.read_failure) |err| return err;
+        const io = st.base.read_io;
+        try io.checkCancel();
+        if (st.base.overdue(io)) return st.expire(io);
+        const allowed: Io.Limit = if (st.base.allowance) |left| limit.min(.limited64(left)) else limit;
+        var until: ?Io.Timeout = null;
+        while (true) {
+            if (st.base.recv_end) return error.EndOfStream;
+            if (st.base.allowance == 0) {
+                if (try st.step(io) == .body) return error.BodyTooLarge;
+            } else {
+                const given = st.ex.give(io, w, allowed) catch |err| return switch (err) {
+                    error.WriteFailed => |e| e,
+                    else => |e| st.faulty(io, e),
+                };
+                if (given == .bytes) {
+                    if (st.base.allowance) |*left| left.* -= given.bytes;
+                    return given.bytes;
+                }
+            }
+            if (try st.step(io) != .nothing) continue;
+            if (until == null) until = st.base.readEnd(io);
+            st.ex.wait(io, .readable, false, until.?) catch |err| return switch (err) {
+                error.Canceled => error.Canceled,
+                error.Timeout => st.expire(io),
+                error.ConnectionClosed => error.StreamClosed,
+            };
+        }
+    }
+
+    fn awaitReadable(base: *Base, io: Io, timeout: Io.Timeout) Io.Cancelable!Timed.Readiness {
+        const st = Stream.of(base);
+        try io.checkCancel();
+        if (base.interface.bufferedLen() != 0) return .ready;
+        var bound: Exchange.Bound = .{ .patience = .{ .until = span.ending(io, timeout) } };
+        while (true) {
+            // The next read says what a failure is.
+            if ((st.step(io) catch return .ready) != .nothing) return .ready;
+            st.ex.wait(io, .readable, false, bound.at(io)) catch |err| return switch (err) {
+                error.Canceled => error.Canceled,
+                error.Timeout => .timed_out,
+                error.ConnectionClosed => .ready,
+            };
+        }
+    }
+
+    fn awaitGone(base: *Base, io: Io, timeout: Io.Timeout) Io.Cancelable!bool {
+        const st = Stream.of(base);
+        const session = &st.conn.session;
+        // This end gave the stream up, and `delivered` would hold for good.
+        if (st.ex.out == .ended and !base.ended) return true;
+        var bound: Exchange.Bound = .{ .patience = .{ .until = span.ending(io, timeout) } };
+        // An answer that is whole holds from its end on, and says nothing.
+        const wanted: []const jumpgate.endpoint.Connection.Wanted = if (base.ended) &.{} else &.{.{ .delivered = st.ex.quic.id }};
+        while (!st.isGone()) session.wait(io, wanted, &st.ex.heard_in, .{ .tends = false }, bound.at(io)) catch |err| return switch (err) {
+            error.Canceled => error.Canceled,
+            error.Timeout => false,
+            error.ConnectionClosed => true,
+        };
+        return true;
+    }
+
+    fn seen(base: *Base) Base.Seen {
+        const next: Next = Stream.of(base).step(base.io) catch .nothing; // a read says what it is
+        return .{ .ended = base.recv_end, .waits = next == .body, .trailers = if (base.recv_end) base.trailers else null };
+    }
+
+    // Writing.
+
+    /// Have QUIC take all of `bytes`.
+    fn send(st: *Stream, io: Io, bytes: []const u8, bound: *Exchange.Bound) (Exchange.SendError || jumpgate.endpoint.Connection.WaitError)!void {
+        var rest = bytes;
+        while (rest.len != 0) {
+            const n = try st.ex.push(io, rest);
+            rest = rest[n..];
+            st.moved += n;
+            if (n != 0) bound.moved() else try st.ex.wait(io, .writable, false, bound.at(io));
+        }
+    }
+
+    /// Send what is framed: `bytes`, then `rest`, and the end where `end`.
+    fn put(st: *Stream, io: Io, bytes: []const u8, rest: []const u8, end: bool) WriteError!void {
+        const base = &st.base;
+        try io.checkCancel();
+        if (base.overdue(io)) return st.expire(io);
+        var bound: Exchange.Bound = .{ .patience = if (base.unbound) base.write_patience else .{
+            .until = base.answer_by,
+            .silence = base.context.options.timeouts.activity,
+        } };
+        for ([_][]const u8{ bytes, rest }) |part| st.send(io, part, &bound) catch |err| {
+            // The frame is short of its end, and nothing can follow it.
+            st.ex.cut();
+            return switch (err) {
+                error.Canceled => error.Canceled,
+                error.Timeout => st.expire(io),
+                error.ConnectionClosed, error.Stopped => error.StreamClosed,
+                error.OutOfMemory => error.WriteFailed,
+            };
+        };
+        if (!end) return;
+        st.ex.end(io) catch |err| return switch (err) {
+            error.ConnectionClosed, error.Stopped => error.StreamClosed,
+            error.OutOfMemory => error.WriteFailed,
+        };
+        base.ended = true;
+    }
+
+    fn putHead(st: *Stream, io: Io, fields: []const hpack.Field, body: []const u8, end: bool) WriteError!void {
+        // One past what the client takes fails its stream alone.
+        const framed = st.ex.frameHead(io, fields, body) catch |err| return switch (err) {
+            error.ConnectionClosed => error.StreamClosed,
+            error.OutOfMemory, error.HeadTooLarge => error.WriteFailed,
+        };
+        defer st.base.context.buffers.release(io, framed.buffer);
+        return st.put(io, framed.bytes, framed.rest, end);
+    }
+
+    fn writeHeaders(base: *Base, io: Io, fields: []const hpack.Field, end_stream: bool) WriteError!void {
+        return Stream.of(base).putHead(io, fields, "", end_stream);
+    }
+
+    fn respond(base: *Base, io: Io, fields: []const hpack.Field, end_stream: bool, body: []const u8) WriteError!void {
+        const st = Stream.of(base);
+        const before = st.moved;
+        defer if (st.moved != before) {
+            base.responded = true;
+        };
+        return st.putHead(io, fields, if (end_stream) "" else body, end_stream or body.len != 0);
+    }
+
+    fn writeData(base: *Base, io: Io, bytes: []const u8, end_stream: bool) WriteError!void {
+        const st = Stream.of(base);
+        if (bytes.len == 0) return st.put(io, "", "", end_stream);
+        var front: [wire.h3.Head.max_len + Exchange.together]u8 = undefined;
+        const framed = Exchange.frameData(&front, bytes);
+        return st.put(io, front[0..framed.len], framed.rest, end_stream);
+    }
+
+    // Ending.
+
+    /// A wait of the stream's ran out: the stream is reset, but for one taken
+    /// over, which whoever took it ends.
+    fn expire(st: *Stream, io: Io) error{TimedOut} {
+        if (!st.base.unbound) st.resetWith(io, .request_cancelled);
+        return error.TimedOut;
+    }
+
+    fn resetWith(st: *Stream, io: Io, code: ErrorCode) void {
+        st.code = code;
+        st.ex.reset(io, code);
+        st.ex.stop(io, code);
+    }
+
+    fn reset(base: *Base, io: Io, why: Base.Why) void {
+        const st = Stream.of(base);
+        switch (why) {
+            .malformed => st.resetWith(io, .message_error),
+            .failed => st.resetWith(io, .internal_error),
+            .canceled => st.resetWith(io, .request_cancelled),
+            // What the client still sends has no use (§4.1). The exchange's end
+            // says so, where the request has none.
+            .answered => st.code = .no_error,
+        }
+    }
+
+    fn canceled(_: *const Base) bool {
+        return false; // the connection's task reads and writes nothing of a request's
+    }
+
+    fn noteCanceled(_: *Base, _: Io) void {}
+};

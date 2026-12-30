@@ -1,0 +1,540 @@
+//! One HTTP/3 connection beside its requests, at either end (RFC 9114): the
+//! protocol state (`wire.h3.Connection`), the streams that go beside the
+//! requests, and what ties the requests' tasks to both.
+//!
+//! No task is the connection's alone. Whoever waits, waits for the peer's
+//! streams too, and takes what came on them before it goes on (`wait`, `tend`):
+//! at a client the tasks of its requests, at a server the one that takes the
+//! connection's requests. What one task learns that others may wait for is
+//! told to all of them (`raise`). A request's own stream is its task's alone,
+//! so one that is not read holds up nothing but itself.
+//!
+//! What a peer can have this end keep is bounded: a table of `table` bytes
+//! each way, `max_blocked` requests that wait for one, `max_theirs` streams
+//! beside the requests with a frame of each, and what `Exchange` says of a
+//! request.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const aegis = @import("aegis");
+const jumpgate = @import("jumpgate");
+const wire = @import("uplink.wire");
+const core = @import("uplink.core");
+const BufferPool = core.transport.BufferPool;
+const place = core.place;
+const hpack = wire.hpack;
+const qpack = wire.qpack;
+const Quic = jumpgate.endpoint.Connection;
+const QuicStream = jumpgate.endpoint.Stream;
+const Protocol = wire.h3.Connection;
+const Own = Protocol.Own;
+const ErrorCode = wire.h3.ErrorCode;
+
+const Session = @This();
+
+quic: Quic,
+gpa: Allocator,
+buffers: *BufferPool,
+/// What a message's head may take.
+max_head: usize,
+/// Private: the protocol state and the streams beside the requests.
+guarded: Guarded,
+/// Private: how often there was news for every task (`raise`).
+news: core.sync.Gauge = .init(.fromRaw(0)),
+/// Private: what `init` allocated.
+memory: []align(64) u8,
+
+const Guarded = aegis.BlockingGuarded(Shared);
+
+/// The table each end lets the other keep fields in.
+const table = 4096;
+/// The requests that may wait for an entry of the peer's.
+const max_blocked = 16;
+/// The heads sent whose fields the table keeps until the peer has read them.
+const max_sections = 64;
+/// The streams beside the requests a peer may have open: its three, and some
+/// of a kind not known here.
+pub const max_theirs = 8;
+/// A head's pseudo-fields stand beside its fields: a request's five at most.
+const max_pseudo = 5;
+/// How often one of the peer's streams is read before the task goes on: a peer
+/// that writes without end does not keep it.
+const max_reads = 64;
+
+const Shared = struct {
+    protocol: Protocol,
+    own: std.EnumArray(Own, ?QuicStream) = .initFill(null),
+    theirs: [max_theirs]?Theirs = @splat(null),
+    /// The fields of the section read last.
+    fields: []hpack.Field,
+    /// The requests whose section waits for the peer's encoder (`Waiting`).
+    waiting: std.DoublyLinkedList = .{},
+    /// The peer broke a rule, and the connection was closed for it: nothing
+    /// more is asked of the protocol state.
+    failed: bool = false,
+};
+
+/// A stream beside the requests that the peer opened.
+const Theirs = struct {
+    quic: QuicStream,
+    uni: Protocol.Uni = .{},
+    /// The tasks that wait for it, before which it is not let go.
+    watchers: u32 = 0,
+    /// It is read no more.
+    done: bool = false,
+};
+
+/// A request whose section may have to wait for entries of the peer's table,
+/// as its exchange keeps it. Under the session's lock.
+pub const Waiting = struct {
+    node: std.DoublyLinkedList.Node = .{},
+    stream: u62,
+    state: enum { no, waiting, ready } = .no,
+};
+
+pub const Error = error{ ConnectionClosed, OutOfMemory };
+
+/// The session of a connection whose handshake is done, which `begin` begins.
+/// `quic` is its own from here.
+pub fn init(gpa: Allocator, buffers: *BufferPool, role: wire.h3.Role, quic: Quic, limits: wire.h1.Limits) Allocator.Error!Session {
+    const max_fields = @as(usize, limits.max_fields) + max_pseudo;
+    const local: wire.h3.Settings = .{
+        .qpack_table = table,
+        .max_field_section = @as(u62, limits.max_head.raw()) + 32 * (@as(u62, limits.max_fields) + max_pseudo),
+        .blocked_streams = max_blocked,
+    };
+    const sizes = [_]usize{
+        partSize(u8, qpack.Table.bytesFor(table)),
+        partSize(qpack.Table.Entry, qpack.Table.entriesFor(table)),
+        partSize(u8, qpack.Table.bytesFor(table)),
+        partSize(qpack.Table.Entry, qpack.Table.entriesFor(table)),
+        partSize(qpack.Decoder.Blocked, max_blocked),
+        partSize(qpack.Encoder.Section, max_sections),
+        partSize(u8, Protocol.bytesFor(table)),
+        partSize(hpack.Field, max_fields),
+    };
+    var at: [sizes.len]usize = undefined;
+    var total: usize = 0;
+    for (sizes, &at) |size, *start| {
+        start.* = total;
+        total += size;
+    }
+    const memory = try gpa.alignedAlloc(u8, .@"64", total);
+    return .{
+        .quic = quic,
+        .gpa = gpa,
+        .buffers = buffers,
+        .max_head = limits.max_head.raw(),
+        .memory = memory,
+        .guarded = .init(.{
+            .protocol = .init(role, local, .{}, .{
+                .decoder_bytes = place.many(u8, memory, at[0], qpack.Table.bytesFor(table)),
+                .decoder_entries = place.many(qpack.Table.Entry, memory, at[1], qpack.Table.entriesFor(table)),
+                .encoder_table = table,
+                .encoder_bytes = place.many(u8, memory, at[2], qpack.Table.bytesFor(table)),
+                .encoder_entries = place.many(qpack.Table.Entry, memory, at[3], qpack.Table.entriesFor(table)),
+                .blocked = place.many(qpack.Decoder.Blocked, memory, at[4], max_blocked),
+                .sections = place.many(qpack.Encoder.Section, memory, at[5], max_sections),
+                .bytes = place.many(u8, memory, at[6], Protocol.bytesFor(table)),
+            }),
+            .fields = place.many(hpack.Field, memory, at[7], max_fields),
+        }),
+    };
+}
+
+fn partSize(comptime T: type, n: usize) usize {
+    return std.mem.alignForward(usize, n * @sizeOf(T), 64);
+}
+
+/// Let go of the connection, closed with `no_error` where it is not over. No
+/// exchange is on it any more.
+pub fn deinit(s: *Session, io: Io) void {
+    s.close(io, .no_error);
+    const shared = s.guarded.teardown();
+    for (&shared.own.values) |own| if (own) |stream| stream.deinit(io);
+    for (&shared.theirs) |*slot| if (slot.*) |theirs| theirs.quic.deinit(io);
+    s.quic.deinit(io);
+    s.gpa.free(s.memory);
+    s.* = undefined;
+}
+
+/// End the connection now, with `code`.
+pub fn close(s: *Session, io: Io, code: ErrorCode) void {
+    s.quic.close(io, @backingInt(code), "");
+}
+
+/// Open this end's three streams and send the settings.
+pub fn begin(s: *Session, io: Io) Error!void {
+    var held = s.guarded.acquireUncancelable(io);
+    defer held.deinit(io);
+    const shared = held.value();
+    for (std.enums.values(Own)) |own| {
+        const stream = try s.quic.tryOpen(io, .unidirectional) orelse {
+            // A peer allows three at least (§6.2).
+            s.close(io, .general_protocol_error);
+            return error.ConnectionClosed;
+        };
+        shared.own.set(own, stream);
+    }
+    s.flush(io, shared);
+}
+
+/// Take what came beside the requests, and send what this end has to say
+/// there. It waits for nothing.
+pub fn tend(s: *Session, io: Io) void {
+    var held = s.guarded.acquireUncancelable(io);
+    defer held.deinit(io);
+    s.tendHeld(io, held.value());
+}
+
+fn tendHeld(s: *Session, io: Io, shared: *Shared) void {
+    if (shared.failed) return;
+    s.takeTheirs(io, shared) catch |err| return s.fail(io, shared, err);
+    s.flush(io, shared);
+}
+
+/// The peer broke a rule the whole connection rests on.
+fn fail(s: *Session, io: Io, shared: *Shared, err: wire.h3.Error) void {
+    shared.failed = true;
+    s.quic.close(io, @backingInt(ErrorCode.of(err)), @errorName(err));
+}
+
+/// `fail`, for what a request's stream told.
+pub fn broken(s: *Session, io: Io, err: wire.h3.Error) void {
+    var held = s.guarded.acquireUncancelable(io);
+    defer held.deinit(io);
+    if (!held.value().failed) s.fail(io, held.value(), err);
+}
+
+fn takeTheirs(s: *Session, io: Io, shared: *Shared) Protocol.Error!void {
+    while (s.quic.tryAccept(io, .unidirectional) catch |err| switch (err) {
+        // Its tasks hear of it where they wait.
+        error.ConnectionClosed => null,
+    }) |stream| {
+        const free = for (&shared.theirs) |*slot| {
+            if (slot.* == null) break slot;
+        } else {
+            stream.deinit(io);
+            return error.ExcessiveLoad;
+        };
+        free.* = .{ .quic = stream };
+    }
+    for (&shared.theirs) |*slot| {
+        const theirs = if (slot.*) |*theirs| theirs else continue;
+        if (!theirs.done) try s.takeFrom(io, shared, theirs);
+        letGo(io, slot);
+    }
+}
+
+/// Let go of a stream that is read no more, once no task waits for it.
+fn letGo(io: Io, slot: *?Theirs) void {
+    const theirs = if (slot.*) |*theirs| theirs else return;
+    if (!theirs.done or theirs.watchers != 0) return;
+    theirs.quic.deinit(io);
+    slot.* = null;
+}
+
+fn takeFrom(s: *Session, io: Io, shared: *Shared, theirs: *Theirs) Protocol.Error!void {
+    for (0..max_reads) |_| {
+        const taken = theirs.quic.tryRead(io, shared.protocol.room(&theirs.uni)) catch |err| switch (err) {
+            error.ConnectionClosed => return,
+            error.WrongDirection, error.StreamEnded => aegis.assert.never("the peer sends on it, and it is not read once it is done"),
+        };
+        switch (taken) {
+            .empty => return,
+            .end, .reset => {
+                theirs.done = true;
+                return shared.protocol.ended(&theirs.uni);
+            },
+            .data => |n| {
+                shared.protocol.came(&theirs.uni, n);
+                while (try shared.protocol.next(&theirs.uni)) |event| s.heed(io, shared, theirs, event);
+                if (theirs.done) return;
+            },
+        }
+    }
+}
+
+fn heed(s: *Session, io: Io, shared: *Shared, theirs: *Theirs, event: Protocol.Event) void {
+    switch (event) {
+        .settings, .goaway => s.raise(io),
+        // A response goes as soon as it can, whatever its place.
+        .priority => {},
+        .unblocked => |id| {
+            var next = shared.waiting.first;
+            while (next) |node| {
+                next = node.next;
+                const waiting: *Waiting = @fieldParentPtr("node", node);
+                if (waiting.stream != id) continue;
+                shared.waiting.remove(node);
+                waiting.state = .ready;
+                s.raise(io);
+            }
+        },
+        .unknown => {
+            theirs.done = true;
+            theirs.quic.stop(io, @backingInt(ErrorCode.stream_creation_error)) catch |err| switch (err) {
+                // It is over with the connection.
+                error.ConnectionClosed => {},
+                error.WrongDirection => aegis.assert.never("the peer sends on it"),
+            };
+        },
+    }
+}
+
+/// Send what this end's three streams have to say, as far as the peer takes it
+/// now: the rest goes the next time.
+fn flush(s: *Session, io: Io, shared: *Shared) void {
+    for (std.enums.values(Own)) |own| {
+        const stream = shared.own.get(own) orelse continue;
+        while (!shared.failed) {
+            const bytes = shared.protocol.pending(own);
+            if (bytes.len == 0) break;
+            const n = stream.tryWrite(io, bytes) catch |err| switch (err) {
+                error.ConnectionClosed => return,
+                // The peer asks this end to stop one it may not do without (§6.2.1).
+                error.Stopped => return s.fail(io, shared, error.ClosedCriticalStream),
+                error.OutOfMemory => {
+                    shared.failed = true;
+                    return s.close(io, .internal_error);
+                },
+                error.WrongDirection, error.StreamEnded => aegis.assert.never("this end sends on it, and never ends it"),
+            };
+            if (n == 0) break;
+            shared.protocol.sent(own, n);
+        }
+    }
+}
+
+/// Tell every task that waits on the connection that there may be news for it.
+pub fn raise(s: *Session, io: Io) void {
+    _ = s.news.fetchAddWrapping(.fromRaw(1), .release);
+    s.quic.say(io);
+}
+
+/// The news so far, for a task that has yet to look.
+pub fn heardNow(s: *const Session) u32 {
+    return s.news.load(.acquire).raw();
+}
+
+/// What a task waits for beside its own.
+pub const Beside = struct {
+    /// The peer's streams beside the requests, which it then tends.
+    tends: bool,
+    /// Its section waits for the peer's encoder.
+    blocked: bool = false,
+};
+
+/// The most a task waits for of its own.
+pub const max_own = 2;
+
+/// Wait for one of `own`, no longer than `timeout`; or for news, or for what
+/// came beside the requests, which is taken. The caller looks again after it,
+/// whatever it was. `heard` is the news the caller knew when it looked last.
+pub fn wait(s: *Session, io: Io, own: []const Quic.Wanted, heard: *u32, beside: Beside, timeout: Io.Timeout) Quic.WaitError!void {
+    const seen = s.quic.word(io);
+    const now = s.heardNow();
+    if (now != heard.*) {
+        heard.* = now;
+        return;
+    }
+    var wanted: [max_own + 2 + max_theirs]Quic.Wanted = undefined;
+    @memcpy(wanted[0..own.len], own);
+    wanted[own.len] = .{ .said = seen };
+    const alone = own.len + 1;
+    if (!beside.tends) {
+        _ = try s.quic.wait(io, wanted[0..alone], timeout);
+        return;
+    }
+    const watched = s.watch(io, beside.blocked, wanted[alone..]);
+    defer s.unwatch(io, watched.slots);
+    if (try s.quic.wait(io, wanted[0 .. alone + watched.count], timeout) >= alone) s.tend(io);
+}
+
+const Slots = std.StaticBitSet(max_theirs);
+
+/// Put what a task that tends waits for into `out`: a stream the peer opens,
+/// those that have not said what they are, its control stream, and its
+/// encoder's for a task that waits for an entry. What the peer says on the
+/// others is read when something else is.
+fn watch(s: *Session, io: Io, blocked: bool, out: []Quic.Wanted) struct { count: usize, slots: Slots } {
+    var held = s.guarded.acquireUncancelable(io);
+    defer held.deinit(io);
+    out[0] = .{ .opened = .unidirectional };
+    var count: usize = 1;
+    var slots: Slots = .empty;
+    for (&held.value().theirs, 0..) |*slot, i| {
+        const theirs = if (slot.*) |*theirs| theirs else continue;
+        if (theirs.done) continue;
+        const wants = if (theirs.uni.kind) |kind| switch (kind) {
+            .control => true,
+            .encoder => blocked,
+            .decoder, .unknown => false,
+        } else true;
+        if (!wants) continue;
+        theirs.watchers += 1;
+        slots.set(i);
+        out[count] = .{ .readable = theirs.quic.id };
+        count += 1;
+    }
+    return .{ .count = count, .slots = slots };
+}
+
+fn unwatch(s: *Session, io: Io, slots: Slots) void {
+    if (slots.eql(.empty)) return;
+    var held = s.guarded.acquireUncancelable(io);
+    defer held.deinit(io);
+    for (&held.value().theirs, 0..) |*slot, i| {
+        if (!slots.isSet(i)) continue;
+        slot.*.?.watchers -= 1; // a stream is kept for as long as it is watched
+        letGo(io, slot);
+    }
+}
+
+/// What became of a section.
+pub const Decoded = union(enum) {
+    /// Its fields, lent until `deinit`, which lets the session's lock go.
+    fields: Fields,
+    /// It waits for the peer's encoder: it is kept, and given again after a
+    /// `wait` that says `blocked`.
+    blocked,
+    /// More than the limits take.
+    too_large,
+};
+
+pub const Fields = struct {
+    session: *Session,
+    held: Guarded.Guard,
+    text: BufferPool.Buffer,
+    items: []const hpack.Field,
+
+    pub fn deinit(f: *Fields, io: Io) void {
+        // That the section was read is to be said.
+        f.session.flush(io, f.held.value());
+        f.held.deinit(io);
+        f.session.buffers.release(io, f.text);
+        f.* = undefined;
+    }
+};
+
+/// Decode `section`, all of one, of the request `waiting` is of.
+pub fn decode(s: *Session, io: Io, waiting: *Waiting, section: []const u8) Error!Decoded {
+    const text = try s.buffers.atLeast(io, s.max_head);
+    errdefer s.buffers.release(io, text);
+    var held = s.guarded.acquireUncancelable(io);
+    errdefer held.deinit(io);
+    const shared = held.value();
+    while (true) {
+        if (shared.failed) return error.ConnectionClosed;
+        if (waiting.state != .waiting) {
+            waiting.state = .no;
+            const decoded = shared.protocol.section(waiting.stream, section, text[0..s.max_head], shared.fields) catch |err| switch (err) {
+                error.HeaderListTooLarge, error.TooManyFields => {
+                    s.flush(io, shared);
+                    held.deinit(io);
+                    s.buffers.release(io, text);
+                    return .too_large;
+                },
+                error.ExcessiveLoad, error.DecompressionFailed => |e| {
+                    s.fail(io, shared, e);
+                    return error.ConnectionClosed;
+                },
+            };
+            switch (decoded) {
+                .fields => |fields| return .{ .fields = .{ .session = s, .held = held, .text = text, .items = fields } },
+                .blocked => {
+                    waiting.state = .waiting;
+                    shared.waiting.append(&waiting.node);
+                },
+            }
+        }
+        // The entries may be here, and unread.
+        s.tendHeld(io, shared);
+        if (waiting.state == .waiting) break;
+    }
+    held.deinit(io);
+    s.buffers.release(io, text);
+    return .blocked;
+}
+
+/// Write `fields` as a HEADERS frame of the request `stream` to the front of
+/// `out`, which has `Protocol.mostBytes` of them. The frame is then sent, or
+/// the stream reset. `HeadTooLarge` is one larger than the peer takes.
+pub fn encode(s: *Session, io: Io, stream: u62, fields: []const hpack.Field, out: []u8) error{ ConnectionClosed, HeadTooLarge }![]const u8 {
+    var held = s.guarded.acquireUncancelable(io);
+    defer held.deinit(io);
+    const shared = held.value();
+    // The settings, and what the peer has read, which makes room in the table.
+    s.tendHeld(io, shared);
+    if (shared.failed) return error.ConnectionClosed;
+    const encoder = shared.own.get(.encoder) orelse aegis.assert.never("a session begins before its requests");
+    const credit = encoder.credit(io) catch |err| switch (err) {
+        error.ConnectionClosed => |e| return e,
+        error.WrongDirection => aegis.assert.never("this end sends on it"),
+    };
+    const frame = shared.protocol.head(stream, credit, fields, out) catch |err| switch (err) {
+        error.HeadTooLarge => |e| return e,
+        error.NoSpaceLeft => aegis.assert.never("the caller gives room for the fields"),
+    };
+    // The entries go before what refers to them.
+    s.flush(io, shared);
+    return frame;
+}
+
+/// A request begins on `stream`; false where this end, or its peer, takes no
+/// more (`Protocol.begin`).
+pub fn takes(s: *Session, io: Io, stream: u62) bool {
+    var held = s.guarded.acquireUncancelable(io);
+    defer held.deinit(io);
+    return held.value().protocol.begin(stream) == .taken;
+}
+
+/// Nothing more is read of the request `waiting` is of, which was not read to
+/// its end.
+pub fn cancel(s: *Session, io: Io, waiting: *Waiting) void {
+    var held = s.guarded.acquireUncancelable(io);
+    defer held.deinit(io);
+    const shared = held.value();
+    if (waiting.state == .waiting) shared.waiting.remove(&waiting.node);
+    waiting.state = .no;
+    if (shared.failed) return;
+    shared.protocol.cancel(waiting.stream) catch |err| return s.fail(io, shared, err);
+    s.flush(io, shared);
+}
+
+/// At a server: a client gave a request up before its answer was whole.
+pub fn gaveUp(s: *Session, io: Io) void {
+    var held = s.guarded.acquireUncancelable(io);
+    defer held.deinit(io);
+    const shared = held.value();
+    if (!shared.failed) shared.protocol.gaveUp() catch |err| s.fail(io, shared, err);
+}
+
+/// Whether requests may still begin: neither end closes, and the connection is
+/// not over, as far as is known here.
+pub fn opens(s: *Session, io: Io) bool {
+    if (s.quic.ending(io) != null) return false;
+    var held = s.guarded.acquireUncancelable(io);
+    defer held.deinit(io);
+    return !held.value().failed and held.value().protocol.opens();
+}
+
+/// At a client: whether the server said that it did nothing with the request
+/// `stream`.
+pub fn unprocessed(s: *Session, io: Io, stream: u62) bool {
+    var held = s.guarded.acquireUncancelable(io);
+    defer held.deinit(io);
+    return held.value().protocol.unprocessed(stream);
+}
+
+/// At a server: say that it closes. The requests that have begun are answered,
+/// and no other is taken.
+pub fn leave(s: *Session, io: Io) void {
+    var held = s.guarded.acquireUncancelable(io);
+    defer held.deinit(io);
+    const shared = held.value();
+    if (shared.failed) return;
+    shared.protocol.leave(.now);
+    s.flush(io, shared);
+}

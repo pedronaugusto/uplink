@@ -1,0 +1,657 @@
+//! A client's HTTP/3: the connections it opens over QUIC, and the requests on
+//! them, behind the same calls as HTTP/2's (`Multiplexed`, `Stream`), so what
+//! sends a request knows no difference.
+//!
+//! The addresses of a name are tried one after another, in a dial's order. The
+//! handshake is QUIC's and TLS's in one, so the client's `connect` timeout
+//! bounds the attempts together, and `handshake` each.
+
+const std = @import("std");
+const Io = std.Io;
+const IpAddress = Io.net.IpAddress;
+const aegis = @import("aegis");
+const cloak = @import("cloak");
+const jumpgate = @import("jumpgate");
+const wire = @import("uplink.wire");
+const core = @import("uplink.core");
+const Exchange = @import("Exchange.zig");
+const Session = @import("Session.zig");
+const Sockets = @import("Sockets.zig");
+const shake = @import("shake.zig");
+const tuning = @import("tuning.zig");
+const span = core.span;
+const sync = core.sync;
+const tls = core.tls;
+const dial = core.net.dial;
+const Timed = core.net.Timed;
+const transport = core.transport;
+const Context = transport.Context;
+const Connection = transport.Connection;
+const Diagnostics = transport.Diagnostics;
+const Engine = transport.Engine;
+const Multiplexed = transport.Multiplexed;
+const Base = transport.Stream;
+const Error = Base.Error;
+const OpenError = Connection.OpenError;
+const hpack = wire.hpack;
+const ErrorCode = wire.h3.ErrorCode;
+
+/// `Client.Options.http3` names it.
+pub const engine: Engine = .{ .connectFn = connect, .endFn = end };
+
+fn end(kept: *Engine.Kept, _: *Context, io: Io) void {
+    Sockets.end(kept, io);
+}
+
+/// One connection.
+const Conn = struct {
+    /// What the pool and an exchange know of it.
+    base: Multiplexed,
+    ctx: *Context,
+    kept: *Engine.Kept,
+    socket: *Sockets.Socket,
+    route: Context.Route,
+    /// What the handshake refers to, for as long as the connection is there.
+    shaking: shake.Client,
+    session: Session,
+    /// The requests it carries at once: as many as the client's options say,
+    /// and no more than the server allowed at first.
+    most: usize,
+
+    const calls: Multiplexed.VTable = .{
+        .canOpen = canOpen,
+        .usable = usable,
+        .alive = alive,
+        .open = open,
+        .takesConnect = takesConnect,
+        .close = close,
+    };
+
+    fn of(m: *Multiplexed) *Conn {
+        return @alignCast(@fieldParentPtr("base", m)); // safe: these calls are installed only on a Conn's base
+    }
+
+    /// Why the connection is over, as a request on `stream` is told.
+    fn ended(conn: *Conn, io: Io, stream: u62) Error {
+        if (conn.session.unprocessed(io, stream)) return error.Refused;
+        const ending = conn.session.quic.ending(io) orelse return error.ConnectionFailed;
+        // In TLS 1.3 a server says what it thinks of a client's certificate
+        // after the client's handshake is done.
+        const alert = received(ending) orelse return error.ConnectionFailed;
+        return if (conn.session.quic.certificateRequested(io) and tls.refusesCertificate(alert)) error.ClientCertificateRejected else error.TlsFailed;
+    }
+};
+
+/// The TLS alert the peer ended a connection with.
+fn received(ending: jumpgate.connection.Ending) ?cloak.tls.Alert {
+    const cause = if (ending == .peer) ending.peer else return null;
+    const said = if (cause == .transport) cause.transport.code else return null;
+    return @fromBackingInt(said.alert() orelse return null);
+}
+
+// Connecting.
+
+/// How long an attempt lasts that no timeout of the client's bounds: at an
+/// address there is another to try after, and at the last.
+const unbounded_attempt = aegis.units.Duration(.second, u32).literal("3s").toIoDuration();
+const unbounded_last = aegis.units.Duration(.second, u32).literal("30s").toIoDuration();
+
+fn connect(kept: *Engine.Kept, ctx: *Context, io: Io, route: *const Context.Route, options: Connection.OpenOptions) OpenError!*Multiplexed {
+    const diagnostics = options.diagnostics;
+    if (diagnostics) |d| d.stage = .connect;
+    const started = Io.Clock.awake.now(io);
+    // The connect timeout, or the exchange's own time, whichever ends first.
+    const connect_by: ?Io.Timestamp = if (ctx.timeouts.connect) |limit| span.after(started, limit) else null;
+    const by = span.nearer(connect_by, options.deadline);
+    const kind: Diagnostics.Timeout = if (connect_by != null and (options.deadline == null or span.before(connect_by.?, options.deadline.?))) .connect else .deadline;
+    // An endpoint goes by the system's routes, and by no interface.
+    if (ctx.dial.interface.index != Io.net.Interface.none.index) return error.OptionUnsupported;
+    var ordered: [dial.max_addresses]IpAddress = undefined;
+    const found = dial.candidates(io, route.host(), route.port, &.{}, .{
+        .local_address = ctx.dial.local_address,
+        .resolver = ctx.resolve(),
+    }, core.serving.Stream.awake(by), &ordered) catch |err| return if (err == error.TimedOut) ranOut(diagnostics, kind) else err;
+    var failure: OpenError = error.ConnectionFailed;
+    for (found.addresses, 0..) |*address, i| {
+        const now = Io.Clock.awake.now(io);
+        const more = found.addresses.len - i - 1;
+        const share: Io.Duration = if (by) |t| share: {
+            const left = now.durationTo(t);
+            if (span.spent(left)) return ranOut(diagnostics, kind);
+            break :share if (more == 0) left else shorter(unbounded_attempt, portion(left, more + 1));
+        } else if (more == 0) unbounded_last else unbounded_attempt;
+        const handshake = ctx.timeouts.handshake;
+        const bounded = handshake != null and span.shorter(handshake.?, share);
+        if (diagnostics) |d| d.peer = address.*;
+        const conn = attempt(kept, ctx, io, route, address, if (bounded) handshake.? else share, diagnostics) catch |err| {
+            failure = switch (err) {
+                error.TimedOut => ranOut(diagnostics, if (bounded) .handshake else if (more == 0 and by != null) kind else .connect),
+                // The next address may be another server's, or another way there.
+                error.ConnectionFailed, error.AccessDenied => |e| other: {
+                    if (diagnostics) |d| d.timeout = null;
+                    break :other e;
+                },
+                else => return err,
+            };
+            continue;
+        };
+        sync.bump(&ctx.counters.opened);
+        if (ctx.observer) |o| {
+            const agreed = conn.base.tls.?; // QUIC goes by TLS alone
+            o.emit(.{ .connected = .{ .host = route.host(), .port = route.port, .peer = address.*, .lookup = found.lookup, .took = span.since(io, started) } });
+            o.emit(.{ .tls = .{ .host = route.host(), .proxy = false, .took = span.since(io, now), .resumed = agreed.resumed, .ech = agreed.ech } });
+        }
+        return &conn.base;
+    }
+    return failure;
+}
+
+fn ranOut(diagnostics: ?*Diagnostics, kind: Diagnostics.Timeout) error{TimedOut} {
+    if (diagnostics) |d| d.timeout = kind;
+    return error.TimedOut;
+}
+
+fn shorter(a: Io.Duration, b: Io.Duration) Io.Duration {
+    return if (span.shorter(a, b)) a else b;
+}
+
+/// One of `among` parts of `whole`.
+fn portion(whole: Io.Duration, among: usize) Io.Duration {
+    return .fromNanoseconds(@divFloor(whole.toNanoseconds(), @as(i96, @intCast(among)))); // safe: of at most `dial.max_addresses`
+}
+
+/// A connection to one address: its handshake done, and its settings sent.
+fn attempt(kept: *Engine.Kept, ctx: *Context, io: Io, route: *const Context.Route, address: *const IpAddress, limit: Io.Duration, diagnostics: ?*Diagnostics) OpenError!*Conn {
+    const socket = try Sockets.acquire(kept, ctx, io, address);
+    var is_broken = false;
+    errdefer Sockets.release(kept, io, socket, if (is_broken) .broken else .sound);
+    const conn = try ctx.gpa.create(Conn);
+    errdefer ctx.gpa.destroy(conn);
+    errdefer conn.shaking.deinit();
+    const offered = try conn.shaking.options(ctx, io, route.host());
+    var failure: jumpgate.endpoint.Failure = .{};
+    defer failure.deinit(ctx.gpa);
+    const quic = socket.endpoint.connect(io, address, .{
+        .tls = offered,
+        .shaking = .{
+            .tuning = tuning.client(&ctx.http2),
+            .timeout = tuning.spanOf(limit),
+            .answerer = conn.shaking.answerer.calls(),
+            .failure = &failure,
+        },
+    }) catch |err| return switch (err) {
+        error.Canceled => error.Canceled,
+        error.OutOfMemory => error.OutOfMemory,
+        error.HandshakeTimedOut => error.TimedOut,
+        error.HandshakeFailed => refused(&conn.shaking.answerer, &failure, diagnostics),
+        error.EndpointClosed, error.SocketFailed => {
+            is_broken = true;
+            return error.ConnectionFailed;
+        },
+        error.InvalidAddress, error.HandshakeDisplaced => error.ConnectionFailed,
+        // The options are none a handshake can be made with, or there is no
+        // randomness for one.
+        else => |e| {
+            if (diagnostics) |d| {
+                d.stage = .tls;
+                d.tls_error = e;
+            }
+            return error.TlsFailed;
+        },
+    };
+    conn.session = Session.init(ctx.gpa, &ctx.buffers, .client, quic, ctx.limits) catch |err| {
+        quic.deinit(io);
+        return err;
+    };
+    errdefer conn.session.deinit(io);
+    conn.ctx = ctx;
+    conn.kept = kept;
+    conn.socket = socket;
+    conn.route = route.*;
+    conn.most = @intCast(std.math.clamp(quic.openable(io, .bidirectional), 1, ctx.http2.streams)); // safe: no more than the option, 250 at most
+    conn.base = .{
+        .vtable = &Conn.calls,
+        .version = .h3,
+        .route = &conn.route,
+        .opened = transport.awake.now(io),
+        .peer = address.*,
+        .tls = .agreed(quic.info(io)),
+    };
+    conn.session.begin(io) catch |err| return switch (err) {
+        error.ConnectionClosed => error.ConnectionFailed,
+        error.OutOfMemory => error.OutOfMemory,
+    };
+    return conn;
+}
+
+/// Why no connection came of a handshake, told as TLS over TCP tells it: the
+/// same server refuses at its other addresses what TLS refused here.
+fn refused(answerer: *const shake.Answerer, failure: *const jumpgate.endpoint.Failure, diagnostics: ?*Diagnostics) OpenError {
+    if (answerer.is_short) return error.OutOfMemory;
+    const came: ?cloak.tls.Alert = if (failure.ending) |ending| received(ending) else null;
+    const alert: ?cloak.tls.Alert = came orelse if (failure.alert) |sent| @as(cloak.tls.Alert, @fromBackingInt(sent)) else null;
+    if (alert == null and answerer.refusal == null) return error.ConnectionFailed;
+    if (diagnostics) |d| {
+        d.stage = .tls;
+        d.tls_error = if (answerer.refusal != null) error.VerificationRejected else if (came != null) error.PeerAlert else error.HandshakeFailed;
+        d.tls_alert = alert;
+        d.tls_verification = answerer.refusal;
+    }
+    if (came) |said| if (failure.is_certificate_requested and tls.refusesCertificate(said)) return error.ClientCertificateRejected;
+    return error.TlsFailed;
+}
+
+// The connection's calls.
+
+fn close(m: *Multiplexed, io: Io) void {
+    const conn = Conn.of(m);
+    const gpa = conn.ctx.gpa;
+    conn.session.deinit(io);
+    conn.shaking.deinit();
+    Sockets.release(conn.kept, io, conn.socket, .sound);
+    gpa.destroy(conn);
+}
+
+fn canOpen(m: *Multiplexed, io: Io) bool {
+    const conn = Conn.of(m);
+    return @as(usize, m.users.load(.acquire).raw()) < conn.most and conn.session.opens(io);
+}
+
+fn usable(m: *Multiplexed, io: Io) bool {
+    return Conn.of(m).session.opens(io);
+}
+
+/// QUIC's own questions find out a server that is gone: there is nothing to
+/// wait for here.
+fn alive(m: *Multiplexed, io: Io, _: ?Io.Timestamp) Io.Cancelable!bool {
+    const conn = Conn.of(m);
+    try io.checkCancel();
+    conn.session.tend(io);
+    return @as(usize, m.users.load(.acquire).raw()) <= conn.most and conn.session.opens(io);
+}
+
+/// An extended `CONNECT` does not go over HTTP/3 here.
+fn takesConnect(_: *Multiplexed, _: Io, _: ?Io.Timestamp) Error!bool {
+    return false;
+}
+
+fn open(m: *Multiplexed, io: Io, fields: []const hpack.Field, opens: Base.Opens) (Error || error{HeadTooLarge})!*Base {
+    const conn = Conn.of(m);
+    const ctx = conn.ctx;
+    try io.checkCancel();
+    const patience: span.Patience = .{ .until = opens.deadline, .silence = ctx.timeouts.activity };
+    if (isLate(io, patience)) return error.TimedOut;
+    var bound: Exchange.Bound = .{ .patience = patience };
+    const quic = try openStream(conn, io, &bound);
+    const st = ctx.gpa.create(Stream) catch |err| {
+        quic.deinit(io);
+        return err;
+    };
+    st.* = .{
+        .base = .init(&Stream.calls, &.{ .stream = Stream.streamRead }, opens),
+        .conn = conn,
+        .ex = .init(&conn.session, quic, .{ .response = .{ .head = opens.head } }, ctx.limits),
+    };
+    errdefer finish(&st.base, io);
+    if (!conn.session.takes(io, quic.id.int())) return error.Refused;
+    const framed = st.ex.frameHead(io, fields, "") catch |err| return switch (err) {
+        error.ConnectionClosed => conn.ended(io, quic.id.int()),
+        else => |e| e,
+    };
+    defer ctx.buffers.release(io, framed.buffer);
+    // One that is answered before its head went has its answer to give.
+    if (try st.send(io, framed.bytes, &bound, .body) == .whole and opens.end_stream) try st.endSide(io);
+    return &st.base;
+}
+
+/// A stream of the connection's, waited for where the server allows no more
+/// now.
+fn openStream(conn: *Conn, io: Io, bound: *Exchange.Bound) Error!jumpgate.endpoint.Stream {
+    const quic = conn.session.quic;
+    var news = conn.session.heardNow();
+    while (true) {
+        if (quic.tryOpen(io, .bidirectional)) |opened| {
+            if (opened) |stream| return stream;
+        } else |err| return switch (err) {
+            error.ConnectionClosed => error.ConnectionFailed,
+            error.OutOfMemory => error.OutOfMemory,
+        };
+        if (!conn.session.opens(io)) return error.Refused;
+        conn.session.wait(io, &.{.{ .more_streams = .bidirectional }}, &news, .{ .tends = true }, bound.at(io)) catch |err| return switch (err) {
+            error.Canceled => error.Canceled,
+            error.Timeout => error.TimedOut,
+            error.ConnectionClosed => error.ConnectionFailed,
+        };
+    }
+}
+
+/// Whether the time `patience` has is over: one with no end reads no clock.
+fn isLate(io: Io, patience: span.Patience) bool {
+    const until = patience.until orelse return false;
+    return !span.before(Io.Clock.awake.now(io), until);
+}
+
+/// One request's stream: what every version knows of one, and what HTTP/3
+/// does.
+const Stream = struct {
+    base: Base,
+    conn: *Conn,
+    ex: Exchange,
+    /// Why the response will not come to its end, once that is known.
+    failure: ?Error = null,
+    /// What the server is told where the stream ends before its time.
+    code: ErrorCode = .request_cancelled,
+
+    const calls: Base.VTable = .{
+        .write = write,
+        .sendTrailers = sendTrailers,
+        .awaitHead = awaitHead,
+        .awaitInterim = awaitInterim,
+        .takeInterim = takeInterim,
+        .heard = heard,
+        .arrived = arrived,
+        .waits = waits,
+        .awaitReadable = awaitReadable,
+        .endAndFinish = endAndFinish,
+        .finish = finish,
+    };
+
+    fn of(base: *Base) *Stream {
+        return @alignCast(@fieldParentPtr("base", base)); // safe: these calls are installed only on a Stream's base
+    }
+
+    fn id(st: *const Stream) u62 {
+        return st.ex.quic.id.int();
+    }
+
+    /// What is next of the response, once every head that is here was taken.
+    const Next = enum { nothing, body, end };
+
+    fn step(st: *Stream, io: Io) Error!Next {
+        if (st.failure) |err| return err;
+        return st.stepOn(io) catch |err| {
+            st.failure = err;
+            return err;
+        };
+    }
+
+    fn stepOn(st: *Stream, io: Io) Error!Next {
+        while (!st.base.recv_end) {
+            const found = st.ex.look(io) catch |err| return st.faulty(io, err);
+            switch (found) {
+                .nothing => return .nothing,
+                .body => return .body,
+                .end => st.base.recv_end = true,
+                .reset => |code| return if (code == @backingInt(ErrorCode.request_rejected)) error.Refused else error.ConnectionFailed,
+                .section_too_large => {
+                    st.base.began = true;
+                    return error.ConnectionFailed;
+                },
+                .section => |section| {
+                    st.base.began = true;
+                    const decoded = st.conn.session.decode(io, &st.ex.waiting, section) catch |err| return st.faulty(io, err);
+                    switch (decoded) {
+                        .blocked => return .nothing,
+                        .too_large => return error.ConnectionFailed,
+                        .fields => |lent| {
+                            var fields = lent;
+                            defer fields.deinit(io);
+                            st.takeHead(io, fields.items) catch |err| {
+                                st.ex.took();
+                                st.code = if (err == error.ExcessiveLoad) .excessive_load else .message_error;
+                                return if (err == error.OutOfMemory) error.OutOfMemory else error.ConnectionFailed;
+                            };
+                        },
+                    }
+                    st.ex.took();
+                },
+            }
+        }
+        return .end;
+    }
+
+    fn takeHead(st: *Stream, io: Io, fields: []const hpack.Field) error{ OutOfMemory, MessageError, ExcessiveLoad }!void {
+        const in = &st.ex.in;
+        switch (try st.base.takeHead(io, st.conn.ctx, fields, in.expects() == .trailers)) {
+            .malformed => return error.MessageError,
+            // Which of the 1xx it was makes no difference to what may follow.
+            .interim => try in.answered(100, null),
+            .final => try in.answered(st.base.status.?, st.base.content_length), // the head that came is the final one
+            .trailers => try in.trailed(),
+        }
+    }
+
+    /// What a fault in what came is to the request; one that is the
+    /// connection's ends that too.
+    fn faulty(st: *Stream, io: Io, err: Exchange.Error) Error {
+        st.code = st.ex.blame(io, err);
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.ConnectionClosed => st.conn.ended(io, st.id()),
+            else => error.ConnectionFailed,
+        };
+    }
+
+    /// Wait for `on`, and find out whether the server said meanwhile that it
+    /// does nothing with the request.
+    fn wait(st: *Stream, io: Io, on: Exchange.On, bound: *Exchange.Bound) Error!void {
+        st.ex.wait(io, on, true, bound.at(io)) catch |err| return switch (err) {
+            error.Canceled => error.Canceled,
+            error.Timeout => error.TimedOut,
+            error.ConnectionClosed => st.conn.ended(io, st.id()),
+        };
+        if (!st.base.began and st.conn.session.unprocessed(io, st.id())) return error.Refused;
+    }
+
+    /// How long a wait of the reads lasts.
+    fn readBound(st: *const Stream, deadline: ?Io.Timestamp) Exchange.Bound {
+        return .{ .patience = .{ .until = deadline, .silence = if (st.base.unbound) null else st.conn.ctx.timeouts.activity } };
+    }
+
+    fn streamRead(r: *Io.Reader, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+        const base: *Base = @alignCast(@fieldParentPtr("interface", r)); // safe: this vtable is installed only on a Stream's interface
+        return Stream.of(base).take(w, limit) catch |err| switch (err) {
+            error.EndOfStream => error.EndOfStream,
+            error.WriteFailed => error.WriteFailed,
+            else => |e| {
+                base.read_failure = e;
+                return error.ReadFailed;
+            },
+        };
+    }
+
+    fn take(st: *Stream, w: *Io.Writer, limit: Io.Limit) (Error || error{ EndOfStream, WriteFailed })!usize {
+        const io = st.base.read_io;
+        try io.checkCancel();
+        var bound = st.readBound(st.base.read_deadline);
+        while (true) {
+            // Trailers that are malformed end what they end with a failure.
+            if (st.failure) |err| return err;
+            if (st.base.recv_end) return error.EndOfStream;
+            const given = st.ex.give(io, w, limit) catch |err| switch (err) {
+                error.WriteFailed => |e| return e,
+                else => |e| {
+                    st.failure = st.faulty(io, e);
+                    return st.failure.?;
+                },
+            };
+            switch (given) {
+                .bytes => |n| return n,
+                .found => |found| if (found == .nothing or try st.step(io) == .nothing) try st.wait(io, .readable, &bound),
+            }
+        }
+    }
+
+    /// Send all of `bytes`, which end with a frame's end or are followed by
+    /// its rest, waiting for the server to take them. A body stops once the
+    /// server answered and wants no more of it; nothing follows what is cut
+    /// short.
+    fn send(st: *Stream, io: Io, bytes: []const u8, bound: *Exchange.Bound, carries: Base.Carries) Error!Base.Sent {
+        errdefer st.ex.cut();
+        const sent = try st.sendOn(io, bytes, bound, carries);
+        if (sent == .answered) st.ex.cut();
+        return sent;
+    }
+
+    fn sendOn(st: *Stream, io: Io, bytes: []const u8, bound: *Exchange.Bound, carries: Base.Carries) Error!Base.Sent {
+        var rest = bytes;
+        while (rest.len != 0) {
+            const n = st.ex.push(io, rest) catch |err| return switch (err) {
+                error.Stopped => st.stopped(io, bound),
+                error.ConnectionClosed => st.conn.ended(io, st.id()),
+                error.OutOfMemory => error.OutOfMemory,
+            };
+            rest = rest[n..];
+            if (n != 0) {
+                bound.moved();
+                continue;
+            }
+            var on: Exchange.On = .writable;
+            if (carries == .body) {
+                if (try st.step(io) == .nothing) on = .either;
+                if (st.base.answered()) return .answered;
+            }
+            try st.wait(io, on, bound);
+        }
+        return .whole;
+    }
+
+    /// The server asked this end to stop: its answer says why (§4.1).
+    fn stopped(st: *Stream, io: Io, bound: *Exchange.Bound) Error!Base.Sent {
+        while (true) {
+            const next = try st.step(io);
+            if (st.base.status != null) return .answered;
+            if (next == .nothing) try st.wait(io, .readable, bound);
+        }
+    }
+
+    /// End this end's side; one the server wants no more of is over already.
+    fn endSide(st: *Stream, io: Io) Error!void {
+        st.ex.end(io) catch |err| switch (err) {
+            error.Stopped => {},
+            error.ConnectionClosed => return st.conn.ended(io, st.id()),
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        st.base.sent_end = true;
+    }
+
+    fn sendData(st: *Stream, io: Io, bytes: []const u8, end_stream: bool, bound: *Exchange.Bound, carries: Base.Carries) Error!Base.Sent {
+        if (carries == .body) {
+            _ = try st.step(io);
+            if (st.base.answered()) return .answered;
+        }
+        if (bytes.len != 0) {
+            var front: [wire.h3.Head.max_len + Exchange.together]u8 = undefined;
+            const framed = Exchange.frameData(&front, bytes);
+            for ([_][]const u8{ front[0..framed.len], framed.rest }) |part| {
+                if (try st.send(io, part, bound, carries) == .answered) return .answered;
+            }
+        }
+        if (end_stream) try st.endSide(io);
+        return .whole;
+    }
+};
+
+fn write(base: *Base, io: Io, bytes: []const u8, end_stream: bool, deadline: ?Io.Timestamp, carries: Base.Carries) Error!Base.Sent {
+    const st = Stream.of(base);
+    try io.checkCancel();
+    var patience = base.writesBy(deadline);
+    if (isLate(io, patience)) return error.TimedOut;
+    if (!base.unbound) patience.silence = st.conn.ctx.timeouts.activity;
+    var bound: Exchange.Bound = .{ .patience = patience };
+    return st.sendData(io, bytes, end_stream, &bound, carries) catch |err| {
+        // The answer that came goes before what became of the rest; a time that
+        // ran out, or a cancel, is the writer's own.
+        if (carries == .tunnel or base.status == null) return err;
+        return switch (err) {
+            error.TimedOut, error.Canceled => err,
+            else => .answered,
+        };
+    };
+}
+
+fn sendTrailers(base: *Base, io: Io, fields: []const hpack.Field) (Error || error{HeadTooLarge})!void {
+    const st = Stream.of(base);
+    try io.checkCancel();
+    _ = try st.step(io);
+    if (base.answered()) return;
+    if (isLate(io, base.write_patience)) return error.TimedOut;
+    const framed = st.ex.frameHead(io, fields, "") catch |err| return switch (err) {
+        error.ConnectionClosed => st.conn.ended(io, st.id()),
+        else => |e| e,
+    };
+    defer st.conn.ctx.buffers.release(io, framed.buffer);
+    var bound: Exchange.Bound = .{ .patience = .{ .until = base.write_patience.until, .silence = st.conn.ctx.timeouts.activity } };
+    if (try st.send(io, framed.bytes, &bound, .body) == .whole) try st.endSide(io);
+}
+
+fn awaitHead(base: *Base, io: Io, deadline: ?Io.Timestamp) Error!void {
+    const st = Stream.of(base);
+    try io.checkCancel();
+    var bound = st.readBound(deadline);
+    while (base.status == null and base.interims.items.len == 0) {
+        // A head that is here goes before why the rest will not come.
+        const next = st.step(io) catch |err| if (base.status != null or base.interims.items.len != 0) return else return err;
+        if (next == .nothing and base.status == null and base.interims.items.len == 0) try st.wait(io, .readable, &bound);
+    }
+}
+
+fn awaitInterim(base: *Base, io: Io, until: Io.Timestamp) Error!void {
+    const st = Stream.of(base);
+    try io.checkCancel();
+    var bound: Exchange.Bound = .{ .patience = .{ .until = span.nearer(until, base.write_patience.until) } };
+    while (base.status == null and !base.go_ahead) {
+        if (try st.step(io) != .nothing or base.status != null or base.go_ahead) continue;
+        st.wait(io, .readable, &bound) catch |err| return if (err == error.TimedOut) {} else err;
+    }
+}
+
+fn takeInterim(base: *Base, _: Io) ?Base.Interim {
+    return if (base.interims.items.len == 0) null else base.interims.orderedRemove(0);
+}
+
+fn heard(base: *Base, io: Io) bool {
+    // What has come and was not looked at counts too.
+    if (base.began) return true;
+    return if (Stream.of(base).step(io)) |_| base.began else |_| base.began;
+}
+
+fn arrived(base: *Base, io: Io) Io.Cancelable!bool {
+    try io.checkCancel();
+    if (base.interface.bufferedLen() != 0) return true;
+    return if (Stream.of(base).step(io)) |next| next != .nothing else |_| true;
+}
+
+fn waits(base: *Base, io: Io) bool {
+    if (base.interface.bufferedLen() != 0) return true;
+    return if (Stream.of(base).step(io)) |next| next != .nothing else |_| false;
+}
+
+fn awaitReadable(base: *Base, io: Io, timeout: Io.Timeout) Io.Cancelable!Timed.Readiness {
+    const st = Stream.of(base);
+    var bound: Exchange.Bound = .{ .patience = .{ .until = span.ending(io, timeout) } };
+    while (!try arrived(base, io)) st.wait(io, .readable, &bound) catch |err| return switch (err) {
+        error.TimedOut => .timed_out,
+        error.Canceled => error.Canceled,
+        // The next read says what it is.
+        else => .ready,
+    };
+    return .ready;
+}
+
+fn endAndFinish(base: *Base, io: Io) void {
+    const st = Stream.of(base);
+    if (!base.sent_end) st.endSide(io) catch |err| switch (err) {
+        // Then the stream is given up, which `finish` says.
+        else => {},
+    };
+    finish(base, io);
+}
+
+fn finish(base: *Base, io: Io) void {
+    const st = Stream.of(base);
+    const ctx = st.conn.ctx;
+    st.ex.deinit(io, st.code);
+    base.release(io, ctx);
+    ctx.gpa.destroy(st);
+}
