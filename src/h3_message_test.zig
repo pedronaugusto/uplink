@@ -8,6 +8,7 @@ const testing = std.testing;
 const shakedown = @import("shakedown");
 const expect = shakedown.expect;
 const core = @import("uplink.core");
+const jumpgate = @import("jumpgate");
 const wire = @import("uplink.wire");
 const h3 = @import("h3.zig");
 const Raw = @import("testing/H3Raw.zig");
@@ -129,7 +130,7 @@ fn expectRefusedByServer(gpa: Allocator, comptime trailers: []const []const u8, 
                 try stream.write(io, section);
                 try stream.finish(io);
                 try expect.failure(error.Reset, stream.read(io, &some));
-                try expect.equal(@as(?u62, @backingInt(code)), stream.resetCode(io));
+                try expect.equal(jumpgate.Stream.Fate.Receiving{ .reset = @backingInt(code) }, stream.fate(io).receiving);
             }
             const whole = try raw.ask(io, .{});
             defer whole.deinit(io);
