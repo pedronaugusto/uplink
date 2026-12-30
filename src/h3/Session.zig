@@ -399,10 +399,32 @@ pub const Beside = struct {
 /// The most a task waits for of its own.
 pub const max_own = 2;
 
+/// Whether the connection was over when a cancel reached the caller. Then that is
+/// what it tells of, and the cancel is asked for again: its next wait that is none
+/// of the connection's meets it. At a server's end both come at once, the
+/// connection's end first, and which of them a task saw was a matter of who ran
+/// first.
+fn isOverAtCancel(s: *Session, io: Io) bool {
+    if (s.quic.ending(io) == null) return false;
+    io.recancel();
+    return true;
+}
+
+/// Whether the caller is canceled, but for one whose connection is over, which
+/// goes on and hears of that.
+pub fn checkCancel(s: *Session, io: Io) Io.Cancelable!void {
+    io.checkCancel() catch |err| if (!s.isOverAtCancel(io)) return err;
+}
+
 /// Wait for one of `own`, no longer than `timeout`; or for news, or for what
 /// came beside the requests, which is taken. The caller looks again after it,
 /// whatever it was. `heard` is the news the caller knew when it looked last.
+/// `Canceled` says that the connection goes on.
 pub fn wait(s: *Session, io: Io, own: []const Quic.Wanted, heard: *u32, beside: Beside, timeout: Io.Timeout) Quic.WaitError!void {
+    return s.waitForAny(io, own, heard, beside, timeout) catch |err| return if (err == error.Canceled and s.isOverAtCancel(io)) error.ConnectionClosed else err;
+}
+
+fn waitForAny(s: *Session, io: Io, own: []const Quic.Wanted, heard: *u32, beside: Beside, timeout: Io.Timeout) Quic.WaitError!void {
     const seen = s.quic.word(io);
     const now = s.heardNow();
     if (now != heard.*) {

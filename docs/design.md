@@ -1072,6 +1072,11 @@ client's connections, and `h3.serve` a server's.
   length but begins again with the first question, so it comes later, up to
   `after` more. It is the net below: for a client's connection nobody uses, and
   a server's with no request open, whose client is not asked.
+- **A connection's end goes before a cancel.** At its shutdown a server ends its
+  connections and then cancels what still runs, so both reach a handler at about
+  once. One that waits for its body, for room to write or for its client to leave
+  hears that the connection is over, whichever of the two woke it, and meets the
+  cancel at its next wait that is none of the connection's (`Session.wait`).
 - **A WebSocket is a request that goes on.** Its stream is open until both ends
   close, so its connection is never idle meanwhile, and no timeout of a request's
   ends it: how long it may say nothing is its `ping_interval`'s to say. QUIC's

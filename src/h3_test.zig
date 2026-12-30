@@ -690,6 +690,8 @@ const Waiting = struct {
     way: Way,
     end: End,
     told: ?anyerror = null,
+    /// At the server's end: whether the cancel reached it too, at a wait of its own.
+    is_canceled: bool = false,
     /// How many requests came.
     asked: u32 = 0,
     /// The connection is over, as the handler of a second request heard.
@@ -719,6 +721,10 @@ const Waiting = struct {
         }
         waiting.wait(io, request, response) catch |err| {
             waiting.told = err;
+            if (waiting.end == .shutdown and err != error.Canceled) io.sleep(.fromSeconds(60), .awake) catch |canceled| {
+                waiting.is_canceled = canceled == error.Canceled;
+                io.recancel();
+            };
             return err;
         };
     }
@@ -736,8 +742,9 @@ const Waiting = struct {
         }
     }
 
-    /// What it is told. A cancel comes to one that waits for nothing of the
-    /// connection's, and only from the server's own end.
+    /// What it is told. One that waits for something of the connection's hears that
+    /// it is over, though the server's own end cancels it at the same moment; one
+    /// that waits for nothing of it hears of the cancel alone.
     fn expected(waiting: *const Waiting) anyerror {
         return switch (waiting.way) {
             .read => error.ConnectionFailed,
@@ -782,6 +789,7 @@ test "a handler hears that its connection is over, whichever way it waits and wh
                 // after 15, and has 15 to answer.
                 try io.sleep(.fromSeconds(35), .awake);
                 try expect.equal(@as(?anyerror, at.expected()), at.told);
+                try expect.equal(at.end == .shutdown and at.way != .work, at.is_canceled);
                 try expect.equal(@as(u32, 0), world.server.stats(io).open);
             }
         }.ask);

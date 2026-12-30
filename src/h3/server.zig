@@ -688,7 +688,7 @@ const Stream = struct {
         // A read that failed stays failed.
         if (st.base.read_failure) |err| return err;
         const io = st.base.read_io;
-        try io.checkCancel();
+        try st.conn.session.checkCancel(io);
         if (st.base.overdue(io)) return st.expire(io);
         const allowed: Io.Limit = if (st.base.allowance) |left| limit.min(.limited64(left)) else limit;
         var bound: Exchange.Bound = .{ .patience = st.patience(.read) };
@@ -717,7 +717,7 @@ const Stream = struct {
 
     fn awaitReadable(base: *Base, io: Io, timeout: Io.Timeout) Io.Cancelable!Timed.Readiness {
         const st = Stream.of(base);
-        try io.checkCancel();
+        try st.conn.session.checkCancel(io);
         if (base.interface.bufferedLen() != 0) return .ready;
         var bound: Exchange.Bound = .{ .patience = .{ .until = span.ending(io, timeout) } };
         while (true) {
@@ -768,7 +768,7 @@ const Stream = struct {
     /// Send what is framed.
     fn put(st: *Stream, io: Io, out: *Exchange.Outgoing) WriteError!void {
         const base = &st.base;
-        try io.checkCancel();
+        try st.conn.session.checkCancel(io);
         if (base.overdue(io)) return st.expire(io);
         var bound: Exchange.Bound = .{ .patience = st.patience(.write) };
         st.send(io, out, &bound) catch |err| {
