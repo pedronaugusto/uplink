@@ -33,8 +33,9 @@ pub const Info = struct {
     /// Whether the name went hidden, in an Encrypted Client Hello.
     ech: bool,
 
-    /// Of a session whose handshake is done; null once it failed. Its text is
-    /// the session's.
+    /// Of a session whose handshake is done, null of any other: one that fails
+    /// after it leaves what was agreed. Its text is the session's, until its
+    /// `deinit`.
     pub fn of(session: *const cloak.tls.Session) ?Info {
         const i = session.info() orelse return null;
         return .{ .version = i.version, .suite = i.suite, .group = i.group, .protocol = i.alpn, .server_name = i.server_name, .resumed = i.resumed, .ech = i.ech_accepted };

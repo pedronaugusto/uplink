@@ -30,7 +30,7 @@
             .hash = "reactor-0.13.0-MjQ-WJ99IQBS4fphGNKjmxc92N9S9PzetHy8Obs9pFT_",
         },
 
-        .cloak = .{ .path = "../cloak-keys" },
+        .cloak = .{ .path = "../cloak-info" },
         // Fetched only by a program that asks for HTTP/3.
         .jumpgate = .{ .path = "../jumpgate-endpoint", .lazy = true },
 
