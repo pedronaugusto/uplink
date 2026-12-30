@@ -19,6 +19,7 @@ const jumpgate = @import("jumpgate");
 const wire = @import("uplink.wire");
 const core = @import("uplink.core");
 const Session = @import("Session.zig");
+const tuning = @import("tuning.zig");
 const BufferPool = core.transport.BufferPool;
 const span = core.span;
 const hpack = wire.hpack;
@@ -51,8 +52,6 @@ heard_in: u32,
 heard_out: u32,
 /// How far the message that goes is.
 out: Out = .open,
-/// How many bytes of it QUIC was given.
-given: u64 = 0,
 
 const Over = union(enum) { end, reset: u62 };
 
@@ -301,9 +300,10 @@ pub const On = enum { readable, writable, either };
 /// A silence is one of the stream both ways. QUIC keeps what was written until
 /// the peer has it, up to a whole window, which may take a slow network longer
 /// than the silence allows, with nothing to read and no room to write
-/// meanwhile. So a silence that ends while the peer took some of it begins
-/// anew. A peer that reads nothing takes no more than its window, and is found
-/// out before a second one is over.
+/// meanwhile, and longer still where answers wanted sooner go before it. So a
+/// silence that ends while the peer took some of it, or lacks some and is heard,
+/// begins anew. A peer that reads nothing takes no more than its window, lacks
+/// nothing from then on, and is found out before a second one is over.
 pub fn wait(ex: *Exchange, io: Io, on: On, tends: bool, bound: *Bound) Quic.WaitError!void {
     // A section found and not taken waits for the peer's encoder: that it may
     // be given again is told as news.
@@ -322,21 +322,29 @@ pub fn wait(ex: *Exchange, io: Io, on: On, tends: bool, bound: *Bound) Quic.Wait
     if (bound.patience.silence != null and bound.lacked == null) bound.lacked = ex.quic.held(io);
     while (true) {
         return ex.session.wait(io, own[0..n], if (reads) &ex.heard_in else &ex.heard_out, .{ .tends = tends, .blocked = blocked }, bound.at(io)) catch |err| {
-            if (err != error.Timeout or !ex.isTaken(io, bound)) return err;
+            if (err != error.Timeout or !ex.goesOn(io, bound)) return err;
             continue;
         };
     }
 }
 
-/// Whether the peer took some of what was sent since the silence began: then
-/// another begins, but for a wait whose time is over.
-fn isTaken(ex: *const Exchange, io: Io, bound: *Bound) bool {
+/// Whether what was sent is on its way still: the peer took some since the
+/// silence began, or some waits in this end's hands and the peer is there. Then
+/// another silence begins, but for a wait whose time is over.
+fn goesOn(ex: *const Exchange, io: Io, bound: *Bound) bool {
     const before = bound.lacked orelse return false;
+    if (isLate(bound.patience, io)) return false;
     const lacks = ex.quic.held(io);
-    if (lacks >= before or isLate(bound.patience, io)) return false;
+    if (lacks >= before and (lacks == 0 or !ex.isHeard(io, bound.patience.silence))) return false;
     bound.moved();
     bound.lacked = lacks;
     return true;
+}
+
+/// Whether anything came of the peer within `silence`, on whichever stream.
+fn isHeard(ex: *const Exchange, io: Io, silence: ?Io.Duration) bool {
+    const lasts = tuning.spanOf(silence orelse return false);
+    return ex.session.quic.heardAt(io).saturatingAdd(lasts).compare(jumpgate.Endpoint.now(io)) == .gt;
 }
 
 // What goes.
@@ -385,7 +393,6 @@ pub fn push(ex: *Exchange, io: Io, o: *Outgoing) SendError!usize {
         error.StreamEnded => error.Stopped,
         else => |e| e,
     };
-    ex.given += n;
     o.drop(n);
     if (o.end == .due and o.left() == 0) {
         o.end = .gone;

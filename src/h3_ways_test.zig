@@ -51,6 +51,14 @@ const Origin = struct {
             }
         }
         if (origin.alt_svc.len != 0) try response.header("alt-svc", origin.alt_svc);
+        if (std.mem.eql(u8, request.path, "/slow")) {
+            for (0..60) |_| {
+                try (try response.writer(io)).writeAll("a");
+                try response.flush(io);
+                try io.sleep(.fromSeconds(1), .awake);
+            }
+            return;
+        }
         try response.send(io, greeting);
     }
 };
@@ -347,6 +355,24 @@ test "a request under which HTTP/3 falls silent goes again over TCP, which count
         var origin: Origin = .{};
         try World.play(.{ .web = .{}, .http3 = negotiate, .handler = &origin.handler }, Silent(sleeps).ask);
     }
+}
+
+test "a request that does not get through while the server is still heard says nothing against HTTP/3" {
+    var origin: Origin = .{};
+    try World.play(.{ .web = .{}, .http3 = negotiate, .handler = &origin.handler }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            for (0..2) |_| _ = try took(io, client, .h2);
+            try io.sleep(.fromSeconds(1), .awake);
+            var slow = try client.send(io, .{ .url = World.url ++ "/slow" });
+            defer slow.deinit(io);
+            try expect.equal(wire.Version.h3, slow.version);
+            // The slow answer goes on coming for as long as its server waits to
+            // hear that it does.
+            world.mute();
+            try within(try took(io, client, .h2), 1_000, 90_000);
+            try expect.equal(false, rests(io, client));
+        }
+    }.ask);
 }
 
 test "a client that races asks an origin over HTTP/3 that said nothing of it" {

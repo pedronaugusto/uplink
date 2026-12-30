@@ -1027,9 +1027,13 @@ client's connections, and `h3.serve` a server's.
   sent stays, up to 8 MiB a connection, until the peer has it.
 - **A silence is judged by what the peer lacks.** QUIC takes a whole window of a
   body at once, and a slow network carries it for longer than the activity
-  timeout. A write that finds no room, or a read that finds nothing, is out of
-  time only when the peer took none of what the stream sent meanwhile
-  (`Exchange.wait`). One that reads nothing is found out within twice the timeout.
+  timeout; a less urgent answer waits longer still behind others. A write that
+  finds no room, or a read that finds nothing, is out of time only when the peer
+  took none of what the stream sent meanwhile, and either lacks nothing of it or
+  was not heard on any stream (`Exchange.wait`). One that reads nothing is found
+  out within twice the timeout. One that speaks and never says it has an answer
+  keeps that answer's handler, as one that reads a byte at a time does: of those
+  a connection has as many as `http2_settings.streams` allows.
 - **An idle connection is asked after.** QUIC forgets a connection that says
   nothing, and a network's translation of a UDP address goes sooner than TCP's.
   Without a `ping` of the program's, a silent peer is asked after 15 seconds: by a
@@ -1093,7 +1097,7 @@ carry no UDP, so TCP is there beside it. What is known of an origin is
 | QUIC failed and TCP worked | HTTP/3 rests for 5 minutes, twice as long each time it fails again, 48 hours at most; once it works that is forgotten |
 | QUIC failed for want of memory or a task, by the machine's own socket, or was canceled | Nothing is remembered: it says nothing of the path or of the server |
 | Both failed | Nothing is remembered, and the caller is told TCP's error |
-| An HTTP/3 connection dies of silence under a request | HTTP/3 rests, where the server acknowledged nothing of the request, the machine did not sleep meanwhile, and TCP then reaches the origin. The request goes again as any does (`Retries`), over TCP |
+| An HTTP/3 connection dies of silence under a request | HTTP/3 rests, where nothing came of the server on any stream since the request went out, the machine did not sleep meanwhile, and TCP then reaches the origin. The request goes again as any does (`Retries`), over TCP |
 | The machine slept, or reaches the origin from another address of its own | What rests is tried again |
 | The certificate at the alternative is not the origin's | As any failure: TCP. It is checked against the origin's name, never the alternative's |
 | A 421 from an alternative | The alternative is forgotten, and the origin asked itself |

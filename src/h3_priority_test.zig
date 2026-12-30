@@ -91,6 +91,26 @@ test "answers of use in parts share the network, as those nobody said anything o
     }
 }
 
+test "an answer that waits behind others for longer than a silence may last is no silence" {
+    // The least window there is, so that the server's handlers wait for it.
+    var options = uncoded;
+    options.http2_settings.window = .literal("64KiB");
+    try World.play(.{
+        .link = narrow,
+        .handler = .of(answer),
+        .client = options,
+        .server = .{ .timeouts = .{ .activity = .fromSeconds(1) } },
+    }, struct {
+        fn ask(_: *World, io: Io, client: *Client) anyerror!void {
+            // Eight seconds of answers that go first.
+            var asked: [5]Asked = @splat(.{ .says = .{ .urgency = 0 } });
+            asked[0].says = .{ .urgency = 7 };
+            try Asked.all(&asked, io, client);
+            for (asked[1..]) |*one| try testing.expect(one.isBefore(&asked[0]));
+        }
+    }.ask);
+}
+
 /// Hands the body of a test what it asks.
 const Pair = struct {
     observer: core.transport.Observer = .{ .eventFn = ignore },

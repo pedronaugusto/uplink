@@ -178,9 +178,9 @@ pub fn heard(st: *Stream, io: Io) bool {
     return st.vtable.heard(st, io);
 }
 
-/// Whether the connection ended because the server fell silent before it had any
-/// of the request: nothing of it was acknowledged, and nothing came of an answer.
-/// A version that has no acknowledgments of its own to go by says no.
+/// Whether the connection ended because the server fell silent before the request:
+/// nothing came of it since, on any stream. A version that does not say when the
+/// other end was last heard says no.
 pub fn unheard(st: *Stream, io: Io) bool {
     return st.vtable.unheard(st, io);
 }
