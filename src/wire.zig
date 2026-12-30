@@ -41,8 +41,13 @@ pub const dns = @import("wire/dns.zig");
 pub const netrc = @import("wire/netrc.zig");
 /// Byte ranges: `Range` read, `Content-Range` written.
 pub const range = @import("wire/range.zig");
+/// HTTP/2's and HTTP/3's messages as fields: blocks checked, built from
+/// lines, kept.
+pub const message = @import("wire/message.zig");
 /// HTTP/2's frames, settings and error codes.
 pub const h2 = @import("wire/h2.zig");
+/// The Huffman code HPACK and QPACK write strings in.
+pub const huffman = @import("wire/huffman.zig");
 /// HPACK, HTTP/2's header compression.
 pub const hpack = @import("wire/hpack.zig");
 /// The WebSocket protocol's frames, keys, close codes and extension.
@@ -75,6 +80,8 @@ test {
     _ = netrc;
     _ = dns;
     _ = ws;
+    _ = message;
+    _ = huffman;
     _ = hpack;
     _ = h2;
 }

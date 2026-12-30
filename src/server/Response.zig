@@ -227,7 +227,7 @@ pub fn interim(r: *Response, io: Io, status: std.http.Status, headers: []const s
     var list: [max_fields]hpack.Field = undefined;
     var digits: [3]u8 = undefined;
     list[0] = .{ .name = ":status", .value = digits[0..std.fmt.printInt(&digits, code, 10, .lower, .{})] };
-    const n = wire.h2.message.appendLines(&list, 1, lines.buffered()) catch return error.HeadTooLarge;
+    const n = wire.message.appendLines(&list, 1, lines.buffered()) catch return error.HeadTooLarge;
     st.writeHeaders(io, list[0..n], false) catch |err| return r.failStream(err);
 }
 
@@ -424,7 +424,7 @@ fn endFraming(r: *Response) Error!void {
 fn endStream(r: *Response, st: *Stream) Error!void {
     if (r.trailer_len != 0) {
         var list: [max_fields]hpack.Field = undefined;
-        const n = wire.h2.message.appendLines(&list, 0, r.trailer_buffer[0..r.trailer_len]) catch return error.HeadTooLarge;
+        const n = wire.message.appendLines(&list, 0, r.trailer_buffer[0..r.trailer_len]) catch return error.HeadTooLarge;
         st.writeHeaders(st.io, list[0..n], true) catch |err| return r.failStream(err);
         return;
     }
@@ -933,7 +933,7 @@ fn sendStreamHead(r: *Response, st: *Stream, streamed: ?Encoder.Coding, named: ?
         list[n] = .{ .name = "vary", .value = "accept-encoding" };
         n += 1;
     }
-    n = wire.h2.message.appendLines(&list, n, r.fields_buffer[0..r.fields_len]) catch return error.HeadTooLarge;
+    n = wire.message.appendLines(&list, n, r.fields_buffer[0..r.fields_len]) catch return error.HeadTooLarge;
     const end_stream = r.framing == .none or r.head_only or (r.framing == .length and r.declared.? == 0 and r.trailer_len == 0);
     const written = st.respond(st.io, list[0..n], end_stream, whole);
     // The head may have gone where the body after it failed.

@@ -19,7 +19,7 @@ const BufferPool = @import("BufferPool.zig");
 const Context = @import("Context.zig");
 const wire = @import("uplink.wire");
 const hpack = wire.hpack;
-const message = wire.h2.message;
+const message = wire.message;
 const Field = wire.fields.Field;
 
 const Stream = @This();

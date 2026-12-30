@@ -1,19 +1,22 @@
-//! HTTP/2 messages as fields (RFC 9113 §8): a header block checked as a
-//! request, a response or a trailer section; fields written as HTTP/1.1
-//! lines turned into a block; and a block kept in a buffer of its own.
+//! HTTP/2's and HTTP/3's messages as fields (RFC 9113 §8, RFC 9114 §4): a
+//! decoded block checked as a request, a response or a trailer section; a
+//! request's pseudo-fields put first; fields written as HTTP/1.1 lines
+//! turned into a block; and a block kept in a buffer of its own. The two
+//! versions refuse the same messages. Where a comment names one section it
+//! is RFC 9113's, and RFC 9114 §4.2 to §4.4 say the same.
 
 const std = @import("std");
-const hpack = @import("../hpack.zig");
-const fields_mod = @import("../fields.zig");
-const h1 = @import("../h1.zig");
-const Method = @import("../Method.zig");
+const hpack = @import("hpack.zig");
+const fields_mod = @import("fields.zig");
+const h1 = @import("h1.zig");
+const Method = @import("Method.zig");
 const Field = fields_mod.Field;
 
 /// The fields that belong to one HTTP/1.1 connection, never sent over
-/// HTTP/2 (§8.2.2); `te` is allowed with `trailers` alone.
+/// HTTP/2 or HTTP/3 (§8.2.2); `te` is allowed with `trailers` alone.
 const connection_own = [_][]const u8{ "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade" };
 
-/// Whether `name` (lower case) with `value` may not go over HTTP/2.
+/// Whether `name` (lower case) with `value` may not go over HTTP/2 or HTTP/3.
 pub fn connectionSpecific(name: []const u8, value: []const u8) bool {
     for (connection_own) |own| if (std.mem.eql(u8, name, own)) return true;
     return std.mem.eql(u8, name, "te") and !std.mem.eql(u8, value, "trailers");
@@ -26,7 +29,7 @@ pub const Request = struct {
     path: []const u8,
     authority: ?[]const u8,
     scheme: ?[]const u8,
-    /// RFC 8441's extended `CONNECT`.
+    /// The extended `CONNECT` of RFC 8441, and of RFC 9220 over HTTP/3.
     protocol: ?[]const u8,
     /// The regular fields, after the pseudo-fields.
     fields: []const Field,
@@ -121,6 +124,39 @@ pub fn checkTrailers(fields: []const Field) bool {
     var ignored: ?u64 = null;
     return checkRegular(fields, &ignored);
 }
+
+/// What a request's pseudo-fields say (§8.3.1), for one that is written.
+pub const Pseudo = struct {
+    method: []const u8,
+    /// Null for a `CONNECT` to a host, as `path` is.
+    scheme: ?[]const u8 = null,
+    authority: ?[]const u8 = null,
+    path: ?[]const u8 = null,
+    /// An extended `CONNECT`'s, which has a scheme and a path too: `websocket`
+    /// asks for a WebSocket (RFC 8441 §5, RFC 9220 §3). It may be sent only to
+    /// a server whose settings take one.
+    protocol: ?[]const u8 = null,
+
+    /// Put them at the front of `out`; how many they are.
+    pub fn put(p: Pseudo, out: []hpack.Field) error{TooManyFields}!usize {
+        const all = [_]struct { []const u8, ?[]const u8 }{
+            .{ ":method", p.method },
+            .{ ":scheme", p.scheme },
+            .{ ":authority", p.authority },
+            .{ ":path", p.path },
+            .{ ":protocol", p.protocol },
+        };
+        var count: usize = 0;
+        for (all) |field| {
+            const name, const given = field;
+            const value = given orelse continue;
+            if (count == out.len) return error.TooManyFields;
+            out[count] = .{ .name = name, .value = value };
+            count += 1;
+        }
+        return count;
+    }
+};
 
 /// Add the fields of `lines`, each `Name: value\r\n` as an HTTP/1.1 head
 /// is written, to `out` after its first `n`: names turned to lower case
@@ -254,7 +290,22 @@ test "a request's cookie fields are kept as one, where the first was" {
     try testing.expect(!checkTrailers(bad));
 }
 
-test "a request block is checked as RFC 9113 asks" {
+test "a request's pseudo-fields are put first, those it has, and read back" {
+    var out: [5]hpack.Field = undefined;
+    var strings: [128]u8 = undefined;
+    var kept: [5]Field = undefined;
+    const socket: Pseudo = .{ .method = "CONNECT", .scheme = "https", .authority = "example.com", .path = "/chat", .protocol = "websocket" };
+    const extended = checkRequest(try copy(&strings, &kept, out[0..try socket.put(&out)])).?;
+    try testing.expectEqualStrings("websocket", extended.protocol.?);
+    try testing.expectEqualStrings("/chat", extended.path);
+    const tunnel: Pseudo = .{ .method = "CONNECT", .authority = "example.com:443" };
+    try expect.equal(2, try tunnel.put(&out));
+    const plain = checkRequest(try copy(&strings, &kept, out[0..2])).?;
+    try testing.expectEqualStrings("example.com:443", plain.authority.?);
+    try expect.failure(error.TooManyFields, socket.put(out[0..4]));
+}
+
+test "a request block is checked as RFC 9113 and RFC 9114 ask" {
     const ok = [_]Field{
         .{ .name = ":method", .value = "GET" },
         .{ .name = ":scheme", .value = "https" },
@@ -362,7 +413,7 @@ test "a block is copied into room of its own" {
     try expect.failure(error.NoSpaceLeft, copy(&strings, out[0..1], block));
 }
 
-test "a field value HTTP/2 reads is one h1's writer sends, at either end and inside" {
+test "a field value a block may hold is one h1's writer sends, at either end and inside" {
     for (0..256) |i| {
         const c: u8 = @intCast(i);
         for ([_][3]u8{ .{ c, 'a', 'a' }, .{ 'a', c, 'a' }, .{ 'a', 'a', c } }) |value| {
@@ -373,7 +424,7 @@ test "a field value HTTP/2 reads is one h1's writer sends, at either end and ins
     }
 }
 
-test "a :path HTTP/2 reads is a target h1's request line holds" {
+test "a :path a block may hold is a target h1's request line holds" {
     for (0..256) |i| {
         const piece = [_]u8{ '/', @intCast(i) };
         const block = [_]Field{ .{ .name = ":method", .value = "GET" }, .{ .name = ":scheme", .value = "https" }, .{ .name = ":path", .value = &piece } };

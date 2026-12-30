@@ -12,7 +12,7 @@ const aegis = @import("aegis");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const wire = @import("uplink.wire");
-const h2_message = wire.h2.message;
+const message = wire.message;
 const hpack = wire.hpack;
 const h1 = wire.h1;
 const fields = wire.fields;
@@ -122,9 +122,8 @@ fn connect(ctx: *Context, io: Io, h: *Multiplexed, route: Context.Route, slot: *
         } else h1.writeField(&lw, line) catch return error.ProxyProtocolError;
     }
     var list: [32]hpack.Field = undefined;
-    list[0] = .{ .name = ":method", .value = "CONNECT" };
-    list[1] = .{ .name = ":authority", .value = authority };
-    const n = h2_message.appendLines(&list, 2, lines_buf[0..lw.end]) catch return error.ProxyProtocolError;
+    const pseudo = (message.Pseudo{ .method = "CONNECT", .authority = authority }).put(&list) catch return error.ProxyProtocolError;
+    const n = message.appendLines(&list, pseudo, lines_buf[0..lw.end]) catch return error.ProxyProtocolError;
 
     var until = options.deadline;
     var bound: Diagnostics.Timeout = .deadline;

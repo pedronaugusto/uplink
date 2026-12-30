@@ -10,7 +10,7 @@ const std = @import("std");
 const expect = @import("shakedown").expect;
 const aegis = @import("aegis");
 const wire = @import("uplink.wire");
-const message = wire.h2.message;
+const message = wire.message;
 const Field = wire.fields.Field;
 
 /// The `count` `T`s that start `offset` bytes into `bytes`, a slice of

@@ -25,7 +25,7 @@ const url_mod = wire.url;
 const auth = wire.auth;
 const Method = wire.Method;
 const hpack = wire.hpack;
-const h2_message = wire.h2.message;
+const message = wire.message;
 const Connection = @import("../transport/Connection.zig");
 const H2 = @import("../transport/H2.zig");
 const Multiplexed = @import("../transport/Multiplexed.zig");
@@ -719,19 +719,18 @@ pub fn openStream(run: *Run, io: Io, h: *Multiplexed, length: ?u64, end_stream: 
     const authority_end = w.end;
     run.url.writeTarget(&w) catch return error.InvalidHeader;
     const target = buffer[authority_end..w.end];
-    list[0] = .{ .name = ":method", .value = run.method.name };
-    list[1] = .{ .name = ":scheme", .value = if (r.secure) "https" else "http" };
-    list[2] = .{ .name = ":authority", .value = buffer[0..authority_end] };
-    list[3] = .{ .name = ":path", .value = if (target.len == 0) "/" else target };
-    var pseudo: usize = 4;
-    if (run.request.protocol) |p| {
-        list[pseudo] = .{ .name = ":protocol", .value = p };
-        pseudo += 1;
-    }
+    const opening: message.Pseudo = .{
+        .method = run.method.name,
+        .scheme = if (r.secure) "https" else "http",
+        .authority = buffer[0..authority_end],
+        .path = if (target.len == 0) "/" else target,
+        .protocol = run.request.protocol,
+    };
+    const pseudo = opening.put(&list) catch return error.InvalidHeader;
     const lines_start = w.end;
     const framing: h1.Framing = if (length) |n| .{ .length = n } else .none;
     run.writeFields(io, &w, r, false, framing, expect) catch return error.InvalidHeader;
-    const n = h2_message.appendLines(&list, pseudo, buffer[lines_start..w.end]) catch return error.InvalidHeader;
+    const n = message.appendLines(&list, pseudo, buffer[lines_start..w.end]) catch return error.InvalidHeader;
     for (list[pseudo..n]) |*f| f.never_index = isCredential(f.name);
     return h.open(io, list[0..n], .{ .end_stream = end_stream, .head = run.method.eql(.head), .hears = run.request.interim != null, .deadline = run.deadline }) catch |err| switch (err) {
         error.HeadTooLarge => error.InvalidHeader,
@@ -809,7 +808,7 @@ pub fn endData(run: *Run, io: Io, st: *Stream) StreamError!void {
     var w: Io.Writer = .fixed(buffer);
     for (trailers) |t| h1.writeField(&w, t) catch return error.InvalidHeader;
     var list: [max_fields]hpack.Field = undefined;
-    const n = h2_message.appendLines(&list, 0, w.buffered()) catch return error.InvalidHeader;
+    const n = message.appendLines(&list, 0, w.buffered()) catch return error.InvalidHeader;
     st.sendTrailers(io, list[0..n]) catch |err| return switch (err) {
         error.HeadTooLarge => error.InvalidHeader,
         else => |e| run.streamFailure(io, e),
