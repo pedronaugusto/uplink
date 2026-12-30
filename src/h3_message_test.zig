@@ -115,9 +115,15 @@ test "a request there is no memory for the trailers of is reset alone, and its c
 }
 
 /// A server with its memory from `gpa` reads a byte of a body and one of
-/// `trailers`, each in a request of its own, and then a request that is whole.
+/// `trailers`, each in a request of its own, and then a request that is whole. A
+/// head goes through a buffer as long as its limit, which is none of the middle
+/// size here.
 fn expectRefusedByServer(gpa: Allocator, comptime trailers: []const []const u8, comptime code: wire.h3.ErrorCode) !void {
-    try World.play(.{ .handler = .of(swallow), .server_gpa = gpa }, struct {
+    try World.play(.{
+        .handler = .of(swallow),
+        .server = .{ .limits = .{ .max_head = .literal("64KiB") } },
+        .server_gpa = gpa,
+    }, struct {
         fn ask(world: *World, io: Io, client: *Client) anyerror!void {
             var raw: Raw = undefined;
             try raw.open(world, io, client);
@@ -135,6 +141,8 @@ fn expectRefusedByServer(gpa: Allocator, comptime trailers: []const []const u8, 
             const whole = try raw.ask(io, .{});
             defer whole.deinit(io);
             try testing.expect(try whole.read(io, &some) != 0);
+            // The head of each was taken, and its handler began.
+            try expect.equal(@as(u64, trailers.len + 1), world.server.stats(io).requests);
         }
     }.ask);
 }
@@ -266,9 +274,11 @@ test "a program that only writes on a tunnel is told that its server wants no mo
     }.use);
 }
 
-/// Takes a tunnel over and gives it up.
+/// Takes a tunnel over, and gives it up once the client has it: over HTTP/3 a
+/// reset overtakes a head that is still on its way, and `Client.send` fails.
 fn giveUp(io: Io, _: *Request, response: *Response) anyerror!void {
     _ = try response.hijack(io);
+    try io.sleep(.fromMilliseconds(100), .awake);
     return error.AsAsked;
 }
 
