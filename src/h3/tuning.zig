@@ -77,10 +77,20 @@ pub fn server(from: *const settings.Server, datagrams: bool) Tuning {
     return tuning;
 }
 
+/// How long a peer that is asked after may say nothing until it is gone
+/// (`Session.wait`): it is asked after the first part of it at the latest, and has
+/// the second to answer. QUIC's idle time is as long, but begins again with the
+/// first question, so it ends a connection nobody waits on, or one whose peer is
+/// not asked.
+pub fn silence(ping: ?settings.Ping) Span {
+    const question: settings.Ping = ping orelse question_of_ours;
+    return spanOf(span.sum(question.after, question.timeout));
+}
+
 fn asked(ping: ?settings.Ping, datagrams: bool) Tuning {
     const question: settings.Ping = ping orelse question_of_ours;
     return .{
-        .idle = spanOf(span.sum(question.after, question.timeout)),
+        .idle = silence(ping),
         .keep_alive = spanOf(question.after),
         .datagrams = .{ .outgoing = Datagrams.max_waiting, .incoming = Datagrams.max_waiting },
         .max_datagram_frame_size = if (datagrams) Datagrams.max_len else 0,

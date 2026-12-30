@@ -15,7 +15,8 @@ pub const Ping = struct {
     /// After how long without a byte it is asked. Servers may end a connection
     /// that is asked often: gRPC's take one in five minutes by default.
     after: Io.Duration = .fromSeconds(30),
-    /// How long it has to say anything; then the connection is over.
+    /// How long it has to say anything; then the connection is over, so at the
+    /// latest `after` and `timeout` together since its last byte.
     timeout: Io.Duration = .fromSeconds(15),
 };
 
@@ -35,7 +36,8 @@ pub const Client = struct {
     /// long. A request on one that is over fails with `ConnectionFailed`, or
     /// goes again as `Options.retries` has it. Null asks nothing: a
     /// connection whose other end is gone without a word is then found out by
-    /// the timeouts alone.
+    /// the timeouts alone. Over HTTP/3 a server is asked after for as long as the
+    /// connection is kept, and null is 15 seconds for each of the two.
     ping: ?Ping = null,
 
     pub fn check(c: Client) void {
@@ -59,7 +61,8 @@ pub const Server = struct {
     /// Ask a silent client whether it is there while a request of its is
     /// open, a WebSocket's among them; one that says nothing has its
     /// connection closed, which is the observer's `timed_out` as `activity`.
-    /// Null asks nothing.
+    /// Null asks nothing, but over HTTP/3, where it is 15 seconds for each of the
+    /// two.
     ping: ?Ping = null,
 
     pub fn check(s: Server) void {

@@ -25,10 +25,13 @@ const jumpgate = @import("jumpgate");
 const wire = @import("uplink.wire");
 const core = @import("uplink.core");
 const Datagrams = @import("Datagrams.zig");
+const span = core.span;
 const BufferPool = core.transport.BufferPool;
 const place = core.place;
 const hpack = wire.hpack;
 const qpack = wire.qpack;
+const Span = jumpgate.connection.Span;
+const Instant = jumpgate.connection.Instant;
 const Quic = jumpgate.endpoint.Connection;
 const QuicStream = jumpgate.endpoint.Stream;
 const Protocol = wire.h3.Connection;
@@ -45,6 +48,8 @@ max_head: usize,
 /// Whether this end takes datagrams beside the streams (RFC 9297), as its
 /// settings say.
 has_datagrams: bool,
+/// How long a peer that is asked after may say nothing (`tuning.silence`).
+silence: Span,
 /// Private: the protocol state and the streams beside the requests.
 guarded: Guarded,
 /// Private: how often there was news for every task (`raise`).
@@ -87,6 +92,11 @@ const Shared = struct {
     /// The datagrams of requests nobody listens for, as they came: the first may
     /// overtake the head, or the answer, that has someone listen.
     early: Datagrams.Queue = .{},
+    /// When the peer will have said nothing for too long, by the word of its that
+    /// was the last when somebody looked: it is no sooner than this.
+    silent_at: Instant = .epoch,
+    /// The connection was ended for it.
+    is_silent: bool = false,
     /// The peer broke a rule, and the connection was closed for it: nothing
     /// more is asked of the protocol state.
     failed: bool = false,
@@ -142,8 +152,9 @@ pub const Waiting = struct {
 pub const Error = error{ ConnectionClosed, OutOfMemory };
 
 /// The session of a connection whose handshake is done, which `begin` begins.
-/// `quic` is its own from here, and made to take `datagrams` or not.
-pub fn init(gpa: Allocator, buffers: *BufferPool, role: wire.h3.Role, quic: Quic, limits: wire.h1.Limits, datagrams: bool) Allocator.Error!Session {
+/// `quic` is its own from here, and made to take `datagrams` or not, and to ask
+/// after a peer within `silence`.
+pub fn init(gpa: Allocator, buffers: *BufferPool, role: wire.h3.Role, quic: Quic, limits: wire.h1.Limits, datagrams: bool, silence: Span) Allocator.Error!Session {
     const max_fields = @as(usize, limits.max_fields) + max_pseudo;
     const local: wire.h3.Settings = .{
         .qpack_table = table,
@@ -176,6 +187,7 @@ pub fn init(gpa: Allocator, buffers: *BufferPool, role: wire.h3.Role, quic: Quic
         .buffers = buffers,
         .max_head = limits.max_head.raw(),
         .has_datagrams = datagrams,
+        .silence = silence,
         .memory = memory,
         .guarded = .init(.{
             .protocol = .init(role, local, .{}, .{
@@ -221,6 +233,7 @@ pub fn begin(s: *Session, io: Io) Error!void {
     var held = s.guarded.acquireUncancelable(io);
     defer held.deinit(io);
     const shared = held.value();
+    shared.silent_at = s.quic.heardAt(io).saturatingAdd(s.silence);
     for (std.enums.values(Own)) |own| {
         const stream = try s.quic.tryOpen(io, .unidirectional) orelse {
             // A peer allows three at least (§6.2).
@@ -376,6 +389,9 @@ pub fn heardNow(s: *const Session) u32 {
 pub const Beside = struct {
     /// The peer's streams beside the requests, which it then tends.
     tends: bool,
+    /// QUIC asks after the peer meanwhile (`tuning`): one that is silent all the
+    /// same is gone, and the task that tends ends the connection.
+    asks: bool = false,
     /// Its section waits for the peer's encoder.
     blocked: bool = false,
 };
@@ -401,15 +417,65 @@ pub fn wait(s: *Session, io: Io, own: []const Quic.Wanted, heard: *u32, beside: 
         _ = try s.quic.wait(io, wanted[0..alone], timeout);
         return;
     }
-    const watched = s.watch(io, beside.blocked, wanted[alone..]);
-    if (try s.quic.wait(io, wanted[0 .. alone + watched], timeout) >= alone) s.tend(io);
+    const until = span.ending(io, timeout);
+    while (true) {
+        const watched = s.watch(io, beside.blocked, wanted[alone..]);
+        const first = s.quic.wait(io, wanted[0 .. alone + watched.count], awake(if (beside.asks) span.nearer(until, watched.silent_at.toTimestamp()) else until)) catch |err| {
+            if (err != error.Timeout) return err;
+            if (until) |own_end| if (!span.before(Io.Clock.awake.now(io), own_end)) return error.Timeout;
+            if (s.endsSilent(io)) return error.ConnectionClosed;
+            continue;
+        };
+        if (first >= alone) s.tend(io);
+        return;
+    }
 }
+
+const awake = core.serving.Stream.awake;
+
+/// Whether the peer has said nothing for too long. Under the session's lock.
+fn isSilent(s: *Session, io: Io, shared: *Shared) bool {
+    const now = jumpgate.Endpoint.now(io);
+    if (shared.silent_at.compare(now) == .gt) return false;
+    shared.silent_at = s.quic.heardAt(io).saturatingAdd(s.silence);
+    return shared.silent_at.compare(now) != .gt;
+}
+
+/// End the connection whose peer has said nothing for too long: whether it is
+/// over.
+fn endsSilent(s: *Session, io: Io) bool {
+    var held = s.guarded.acquireUncancelable(io);
+    defer held.deinit(io);
+    const shared = held.value();
+    if (s.quic.ending(io) != null) return true;
+    if (!s.isSilent(io, shared)) return false;
+    shared.is_silent = true;
+    s.close(io, .no_error);
+    return true;
+}
+
+/// Whether the connection ended as the peer said nothing for too long: by
+/// `silence`, or by QUIC's idle time where nobody waited.
+pub fn fellSilent(s: *Session, io: Io) bool {
+    const ending = s.quic.ending(io) orelse return false;
+    if (ending == .idle) return true;
+    var held = s.guarded.acquireUncancelable(io);
+    defer held.deinit(io);
+    return held.value().is_silent;
+}
+
+/// What a task that tends waits for beside its own.
+const Watched = struct {
+    count: usize,
+    /// When the peer is to be looked after (`Shared.silent_at`).
+    silent_at: Instant,
+};
 
 /// Put what a task that tends waits for into `out`: a stream the peer opens,
 /// those that have not said what they are, its control stream, and its
 /// encoder's for a task that waits for an entry. What the peer says on the
-/// others is read when something else is. Returns how many.
-fn watch(s: *Session, io: Io, blocked: bool, out: []Quic.Wanted) usize {
+/// others is read when something else is.
+fn watch(s: *Session, io: Io, blocked: bool, out: []Quic.Wanted) Watched {
     var held = s.guarded.acquireUncancelable(io);
     defer held.deinit(io);
     out[0] = .{ .opened = .unidirectional };
@@ -425,7 +491,7 @@ fn watch(s: *Session, io: Io, blocked: bool, out: []Quic.Wanted) usize {
         out[count] = .{ .readable = theirs.quic.id };
         count += 1;
     }
-    return count;
+    return .{ .count = count, .silent_at = held.value().silent_at };
 }
 
 /// What became of a section.
@@ -560,13 +626,15 @@ pub fn gaveUp(s: *Session, io: Io) void {
     if (!shared.failed) shared.protocol.gaveUp() catch |err| s.fail(io, shared, err);
 }
 
-/// Whether requests may still begin: neither end closes, and the connection is
-/// not over, as far as is known here.
+/// At a client: whether requests may still begin: neither end closes, the
+/// connection is not over, as far as is known here, and its server was heard in
+/// time, whether or not anybody waited meanwhile.
 pub fn opens(s: *Session, io: Io) bool {
     if (s.quic.ending(io) != null) return false;
     var held = s.guarded.acquireUncancelable(io);
     defer held.deinit(io);
-    return !held.value().failed and held.value().protocol.opens();
+    const shared = held.value();
+    return !shared.failed and shared.protocol.opens() and !s.isSilent(io, shared);
 }
 
 /// At a client: whether the server's settings take an extended `CONNECT` (RFC

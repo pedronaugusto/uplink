@@ -1060,9 +1060,18 @@ client's connections, and `h3.serve` a server's.
   them.
 - **An idle connection is asked after.** QUIC forgets a connection that says
   nothing, and a network's translation of a UDP address goes sooner than TCP's.
-  Without a `ping` of the program's, a silent peer is asked after 15 seconds: by a
-  client for as long as it keeps the connection, by a server while a request is
-  open.
+  Without a `ping` of the program's, a silent peer is asked after 15 seconds and has
+  15 to answer: by a client for as long as it keeps the connection, by a server while
+  a request is open.
+- **What ends a silent connection is the ping's own time.** `after` and `timeout`
+  together since the peer's last word, as `Quic.heardAt` has it: QUIC's question goes
+  no later than `after`, and whatever else asks for an answer is one too, so the peer
+  has `timeout` at least. Whoever waits and tends ends it (`Session.wait`), the
+  server's task of the connection or a client's of a request; where none waits, the
+  next request finds it out before it goes there. QUIC's idle time has the same
+  length but begins again with the first question, so it comes later, up to
+  `after` more. It is the net below: for a client's connection nobody uses, and
+  a server's with no request open, whose client is not asked.
 - **A WebSocket is a request that goes on.** Its stream is open until both ends
   close, so its connection is never idle meanwhile, and no timeout of a request's
   ends it: how long it may say nothing is its `ping_interval`'s to say. QUIC's

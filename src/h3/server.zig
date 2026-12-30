@@ -222,7 +222,7 @@ const Serving = struct {
                 .tls = .agreed(quic.info(io)),
                 .certificate = quic.peerLeaf(io),
             },
-            .session = Session.init(context.gpa, &context.buffers, .server, quic, context.options.limits, context.options.http3_datagrams) catch {
+            .session = Session.init(context.gpa, &context.buffers, .server, quic, context.options.limits, context.options.http3_datagrams, tuning.silence(context.options.http2_settings.ping)) catch {
                 quic.deinitWith(io, @backingInt(ErrorCode.internal_error), "");
                 return sync.bump(&context.counters.dropped);
             },
@@ -318,8 +318,8 @@ const Conn = struct {
     }
 
     /// Take requests until the connection ends, or nobody asks anything for too
-    /// long, or a client does not take the last of its answers, or the server
-    /// stops.
+    /// long, or a client with a request open says nothing at all, or does not take
+    /// the last of its answers, or the server stops.
     fn run(conn: *Conn) void {
         const io = conn.io;
         // The connection is over by then, which whoever waits on it was told: a
@@ -370,8 +370,11 @@ const Conn = struct {
             }
             const until = span.nearer(rest.?.until, if (leaving == .soon) leaving.soon else null);
             const wanted = [_]jumpgate.endpoint.Connection.Wanted{ .{ .opened = .bidirectional }, .settled };
-            conn.session.wait(io, wanted[0..if (is_settled) 1 else 2], &heard, .{ .tends = true }, Base.awake(until)) catch |err| switch (err) {
-                error.ConnectionClosed => return,
+            conn.session.wait(io, wanted[0..if (is_settled) 1 else 2], &heard, .{ .tends = true, .asks = !is_settled }, Base.awake(until)) catch |err| switch (err) {
+                error.ConnectionClosed => {
+                    if (!is_settled and conn.session.fellSilent(io)) conn.ranOut(.activity);
+                    return;
+                },
                 error.Canceled => {
                     conn.session.close(io, .no_error);
                     return io.recancel();

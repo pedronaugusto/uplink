@@ -778,15 +778,67 @@ test "a handler hears that its connection is over, whichever way it waits and wh
                         stopping.await(world.server_node.io());
                     },
                 }
-                // QUIC finds a silence out within 45 seconds: it asks after 15,
-                // and gives the answer 30.
-                try io.sleep(.fromSeconds(60), .awake);
+                // A silence is found out within 30 seconds: the client is asked
+                // after 15, and has 15 to answer.
+                try io.sleep(.fromSeconds(35), .awake);
                 try expect.equal(@as(?anyerror, at.expected()), at.told);
                 try expect.equal(@as(u32, 0), world.server.stats(io).open);
             }
         }.ask);
     };
 }
+
+test "a peer that is silent is gone at the end of the ping's own time, at both ends" {
+    var seen: Seen = .{};
+    var waiting: Waiting = .{ .way = .gone, .end = .silence };
+    try World.play(.{
+        .handler = &waiting.handler,
+        .client = .{ .retries = .none, .http2_settings = .{ .ping = ping } },
+        .server = .{ .timeouts = .{ .activity = null }, .http2_settings = .{ .ping = ping }, .observer = &seen.observer },
+    }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            const at = Waiting.of(world);
+            var result: Result = .{};
+            var asking = try io.concurrent(Result.ask, .{ &result, io, client, .small });
+            defer asking.cancel(io);
+            try io.sleep(.fromSeconds(1), .awake);
+            world.part();
+            // The last word was a second old then, and 45 seconds end it.
+            try io.sleep(.fromSeconds(40), .awake);
+            try expect.equal(@as(u32, 1), world.server.stats(io).open);
+            try expect.equal(@as(?anyerror, null), at.told);
+            try expect.equal(@as(?anyerror, null), result.err);
+            try io.sleep(.fromSeconds(10), .awake);
+            try expect.equal(@as(u32, 0), world.server.stats(io).open);
+            try expect.equal(@as(?anyerror, error.ClientGone), at.told);
+            try expect.equal(@as(u32, 1), Seen.of(world).ran_out.get(.activity));
+            asking.await(io);
+            try expect.equal(@as(?anyerror, error.ConnectionFailed), result.err);
+            try testing.expect(result.took.toMilliseconds() < 50_000);
+        }
+    }.ask);
+}
+
+test "a request does not go on a connection whose server was silent for the ping's time while nobody waited" {
+    try World.play(.{
+        .handler = .of(hello),
+        .client = .{ .retries = .none, .http2_settings = .{ .ping = ping } },
+    }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            try expectGreeting(io, client, World.url ++ "/");
+            world.part();
+            // QUIC has not given it up by then: it asked after 30.
+            try io.sleep(.fromSeconds(50), .awake);
+            world.heal();
+            const before = Io.Clock.awake.now(io);
+            try expectGreeting(io, client, World.url ++ "/");
+            try testing.expect(before.durationTo(Io.Clock.awake.now(io)).toMilliseconds() < 1_000);
+            try expect.equal(@as(u64, 2), world.server.stats(io).accepted);
+        }
+    }.ask);
+}
+
+const ping: core.transport.http2.Ping = .{ .after = .fromSeconds(30), .timeout = .fromSeconds(15) };
 
 /// Every round trip of the handshake, the request and the answer takes 20 ms.
 const steady: shakedown.Sim.Net.Link = .{ .latency = .{ .fixed = .fromMilliseconds(10) } };

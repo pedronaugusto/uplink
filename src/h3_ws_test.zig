@@ -255,8 +255,8 @@ test "a WebSocket's pings are answered while nothing else is said, and find out 
 
                 reading = try io.concurrent(readOne, .{ &opened.conn, io });
                 world.part();
-                // Its own pings tell within seconds, QUIC's within a minute.
-                try io.sleep(.fromSeconds(if (every != null) 5 else 60), .awake);
+                // Its own pings tell within seconds, the connection's in half a minute.
+                try io.sleep(.fromSeconds(if (every != null) 5 else 35), .awake);
                 const want: anyerror = if (every != null) error.TimedOut else error.ConnectionFailed;
                 try expect.equal(want, at.failed.?);
                 try expect.equal(want, reading.await(io).?);

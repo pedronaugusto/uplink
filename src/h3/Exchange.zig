@@ -342,7 +342,7 @@ pub fn wait(ex: *Exchange, io: Io, on: On, tends: bool, bound: *Bound) Quic.Wait
     }
     if (bound.patience.silence != null and bound.lacked == null) bound.lacked = ex.quic.held(io);
     while (true) {
-        return ex.session.wait(io, own[0..n], if (reads) &ex.heard_in else &ex.heard_out, .{ .tends = tends, .blocked = blocked }, bound.at(io)) catch |err| {
+        return ex.session.wait(io, own[0..n], if (reads) &ex.heard_in else &ex.heard_out, .{ .tends = tends, .asks = tends, .blocked = blocked }, bound.at(io)) catch |err| {
             if (err != error.Timeout or !ex.goesOn(io, bound)) return err;
             continue;
         };

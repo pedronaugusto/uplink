@@ -252,7 +252,7 @@ fn attempt(kept: *Engine.Kept, ctx: *Context, io: Io, route: *const Context.Rout
             return error.TlsFailed;
         },
     };
-    conn.session = Session.init(ctx.gpa, &ctx.buffers, .client, quic, ctx.limits, ctx.http3_datagrams) catch |err| {
+    conn.session = Session.init(ctx.gpa, &ctx.buffers, .client, quic, ctx.limits, ctx.http3_datagrams, tuning.silence(ctx.http2.ping)) catch |err| {
         quic.deinitWith(io, @backingInt(ErrorCode.internal_error), "");
         return err;
     };
@@ -346,8 +346,8 @@ fn usable(m: *Multiplexed, io: Io) bool {
     return Conn.of(m).session.opens(io);
 }
 
-/// QUIC's own questions find out a server that is gone: there is nothing to
-/// wait for here.
+/// QUIC asks after a server that says nothing, and `opens` knows since when: there
+/// is nothing to wait for here.
 fn alive(m: *Multiplexed, io: Io, _: ?Io.Timestamp) Io.Cancelable!bool {
     const conn = Conn.of(m);
     try io.checkCancel();
@@ -421,7 +421,7 @@ fn openStream(conn: *Conn, io: Io, bound: *Exchange.Bound) Error!jumpgate.endpoi
 /// is a stream for one: with none of it sent, it may go on another connection.
 fn waitFor(conn: *Conn, io: Io, own: []const jumpgate.endpoint.Connection.Wanted, news: *u32, bound: *Exchange.Bound) Error!void {
     if (!conn.session.opens(io)) return error.Refused;
-    conn.session.wait(io, own, news, .{ .tends = true }, bound.at(io)) catch |err| return switch (err) {
+    conn.session.wait(io, own, news, .{ .tends = true, .asks = true }, bound.at(io)) catch |err| return switch (err) {
         error.Canceled => error.Canceled,
         error.Timeout => error.TimedOut,
         error.ConnectionClosed => error.ConnectionFailed,
@@ -719,9 +719,8 @@ fn heard(base: *Base, io: Io) bool {
 fn unheard(base: *Base, io: Io) bool {
     const st = Stream.of(base);
     if (base.began) return false;
-    const ending = st.conn.session.quic.ending(io) orelse return false;
     // What was heard at that very moment came before: an answer takes a while.
-    return ending == .idle and st.conn.session.quic.heardAt(io).compare(st.asked) != .gt;
+    return st.conn.session.fellSilent(io) and st.conn.session.quic.heardAt(io).compare(st.asked) != .gt;
 }
 
 fn arrived(base: *Base, io: Io) Io.Cancelable!bool {
