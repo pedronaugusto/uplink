@@ -1399,7 +1399,8 @@ point. The shape is in the README; what the design depends on is:
   package, with users that have no HTTP. `uplink.h3` stands on jumpgate's.
 - **NTLM, Negotiate and SOCKS5 GSSAPI** need the system's SSPI or GSSAPI. **PAC
   files** need a JavaScript engine. **OCSP** is gone from the ecosystem in favour of
-  short-lived certificates. **0-RTT** carries replay risk.
+  short-lived certificates. **0-RTT over TCP** carries the replay risk for less:
+  TCP's own round trip stays. HTTP/3 has it, where both ends say so.
 - **No client pipelining.** Head-of-line blocking and broken intermediaries.
 - **No JSON.** JSON belongs to the JSON library, and uplink hands over
   readers and bytes.

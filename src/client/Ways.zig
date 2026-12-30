@@ -262,14 +262,16 @@ pub fn takeOver(w: *Ways, io: Io, d: *Dial, h: *Multiplexed) bool {
 
 /// End the use of `h` that `goesAhead` gave.
 pub fn giveBack(w: *Ways, io: Io, pool: *Pool, d: *Dial, h: *Multiplexed) void {
-    const is_last = last: {
+    const is_last: ?bool = last: {
         var held = w.state.acquireUncancelable(io);
         defer held.deinit(io);
         if (d.outcome == .shared and d.outcome.shared == h) break :last null;
         break :last h.users.fetchSubWrapping(.fromRaw(1), .acq_rel).eql(.fromRaw(1));
-    } orelse return pool.unshare(io, h);
-    // Its dial is done with it, and told the pool.
-    if (is_last) h.close(io);
+    };
+    // One its dial is done with is the pool's no more.
+    if (is_last) |last| {
+        if (last) h.close(io);
+    } else pool.unshare(io, h);
 }
 
 /// The origin was reached without `d`, from the machine's address `from`, where
