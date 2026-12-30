@@ -8,6 +8,7 @@ const jumpgate = @import("jumpgate");
 const shakedown = @import("shakedown");
 const expect = shakedown.expect;
 const core = @import("uplink.core");
+const wire = @import("uplink.wire");
 const shake = @import("h3/shake.zig");
 const tuning = @import("h3/tuning.zig");
 const Raw = @import("testing/H3Raw.zig");
@@ -224,4 +225,78 @@ test "a wait for the client to leave goes on past an answer its client has, unti
             }
         }.ask);
     }
+}
+
+/// Reads the body on one task and answers on another, and keeps what each is told.
+const Both = struct {
+    handler: Server.Handler = .{ .handleFn = answer },
+    end: End,
+    read: ?anyerror = null,
+    wrote: ?anyerror = null,
+
+    /// Which of the two gives the request up: the one that writes, as nobody takes
+    /// the answer, or the one that reads, as the trailers are none.
+    const End = enum { of_writer, of_reader };
+
+    fn of(world: *const World) *Both {
+        return @alignCast(@fieldParentPtr("handler", world.setup.handler));
+    }
+
+    fn answer(handler: *Server.Handler, io: Io, request: *Request, response: *Response) anyerror!void {
+        const at: *Both = @alignCast(@fieldParentPtr("handler", handler));
+        var reading = try io.concurrent(readAll, .{ at, request.reader(io) });
+        defer reading.cancel(io);
+        response.send(io, &Beside.long) catch |err| {
+            at.wrote = err;
+        };
+        reading.await(io);
+    }
+
+    fn readAll(at: *Both, body: *Io.Reader) void {
+        _ = body.discardRemaining() catch |err| {
+            at.read = err;
+        };
+    }
+
+    /// Send a body without an end, or for half a second and trailers that name a
+    /// path, until the server wants no more; and take nothing.
+    fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+        const at = Both.of(world);
+        var raw: Raw = undefined;
+        try raw.open(world, io, client);
+        defer raw.deinit(io);
+        const stream = try raw.ask(io, .{ .ends = false });
+        defer stream.deinit(io);
+        const piece = "\x00\x40\xc8" ++ @as([200]u8, @splat('x'));
+        const before = Io.Clock.awake.now(io);
+        while (at.end == .of_writer or since(io, before) < 500) {
+            stream.write(io, piece) catch |err| if (err == error.Stopped) break else return err;
+            try io.sleep(.fromMilliseconds(5), .awake);
+        }
+        if (at.end == .of_reader) try stream.write(io, "\x01\x03\x00\x00\xc1");
+        try io.sleep(second, .awake);
+        try expect.equal(@as(?anyerror, error.ReadFailed), at.read);
+        try expect.equal(@as(?anyerror, error.WriteFailed), at.wrote);
+        const code: wire.h3.ErrorCode = if (at.end == .of_writer) .request_cancelled else .message_error;
+        try expect.equal(@as(?u62, @backingInt(code)), stream.stopCode(io));
+        try expect.equal(@as(u32, 1), world.server.stats(io).open);
+    }
+};
+
+test "a request read by one task and answered by another ends for both as either gives it up, and the connection stays" {
+    const lossy: shakedown.Sim.Net.Link = .{
+        .latency = .{ .uniform = .{ .min = .fromMilliseconds(5), .max = .fromMilliseconds(20) } },
+        .loss_per_million = 50_000,
+        .reorder_per_million = 50_000,
+    };
+    for (std.enums.values(Both.End)) |end| for (1..9) |seed| {
+        errdefer std.debug.print("{t}, seed {d}\n", .{ end, seed });
+        var both: Both = .{ .end = end };
+        try World.play(.{
+            .seed = seed,
+            .link = lossy,
+            .handler = &both.handler,
+            .server = .{ .timeouts = .{ .activity = second } },
+        }, Both.ask);
+    };
 }

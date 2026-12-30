@@ -464,7 +464,8 @@ const Stream = struct {
     base: Base,
     conn: *Conn,
     ex: Exchange,
-    /// What the client is told of a side that is not over in the end.
+    /// What the client is told of a side that is not over in the end. The
+    /// answering task's.
     code: ErrorCode = .internal_error,
     /// How many bytes of the answer went.
     moved: u64 = 0,
@@ -834,7 +835,6 @@ const Stream = struct {
     }
 
     fn resetWith(st: *Stream, io: Io, code: ErrorCode) void {
-        st.code = code;
         st.ex.reset(io, code);
         st.ex.stop(io, code);
     }

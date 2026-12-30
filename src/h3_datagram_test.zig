@@ -4,6 +4,7 @@
 const std = @import("std");
 const Io = std.Io;
 const testing = std.testing;
+const jumpgate = @import("jumpgate");
 const shakedown = @import("shakedown");
 const expect = shakedown.expect;
 const core = @import("uplink.core");
@@ -324,6 +325,30 @@ test "a datagram that overtakes its request is kept for it" {
             const second = try raw.ask(io, .{ .protocol = "test", .ends = false });
             defer second.deinit(io);
             try testing.expectEqualStrings("\x01two", (try raw.connection.receiveDatagram(io, &buffer)).bytes);
+        }
+    }.ask);
+}
+
+test "none goes to a client that wants no more of its answer" {
+    var peer: Peer = .{};
+    try World.play(setup(&peer, .{}), struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            var raw: Raw = undefined;
+            try raw.open(world, io, client);
+            defer raw.deinit(io);
+            const stream = try raw.ask(io, .{ .protocol = "test", .ends = false });
+            defer stream.deinit(io);
+            var buffer: [64]u8 = undefined;
+            _ = try raw.connection.sendDatagram(io, "\x00one", .{});
+            try testing.expectEqualStrings("\x00one", (try raw.connection.receiveDatagram(io, &buffer)).bytes);
+            try stream.stop(io, @backingInt(wire.h3.ErrorCode.request_cancelled));
+            try io.sleep(.fromMilliseconds(100), .awake);
+            _ = try raw.connection.sendDatagram(io, "\x00two", .{});
+            try io.sleep(.fromSeconds(1), .awake);
+            // The handler took it, and its own to the client did not go.
+            try expect.equal(@as(usize, 2), Peer.of(world).datagrams);
+            var into: [1]jumpgate.Connection.Received = undefined;
+            try expect.equal(@as(usize, 0), raw.connection.takeDatagrams(io, &into, &buffer).len);
         }
     }.ask);
 }

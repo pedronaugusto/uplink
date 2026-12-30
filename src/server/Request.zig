@@ -245,7 +245,8 @@ pub fn param(r: *const Request, name: []const u8) ?[]const u8 {
 /// were decoded. `rawReader` gives such a body, and so does this with the
 /// server's `decompress` off. The first call sends `100 Continue` to a client
 /// waiting for it, unless the response's head went first: an interim answer
-/// comes before the final one or not at all.
+/// comes before the final one or not at all. So a handler that answers from
+/// another task than the one that reads calls it before that begins.
 pub fn reader(r: *Request, io: Io) *Io.Reader {
     return r.open(io, true);
 }

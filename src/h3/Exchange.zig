@@ -9,8 +9,9 @@
 //! alone: `BufferPool.Class.small` for a body, whose rest is read straight to
 //! where it goes, and at most a whole section with its frame's head.
 //!
-//! One task reads at a time and one writes, which may be the same: `out` is the
-//! writer's, all else the reader's.
+//! One task reads at a time and one writes, which may be the same: what is kept of
+//! a side its own task alone writes, and the other gives that side up through QUIC,
+//! where its task hears of it. `out` is the writer's, all else the reader's.
 
 const std = @import("std");
 const Io = std.Io;
@@ -51,8 +52,8 @@ over: ?Over = null,
 /// (`Session.wait`).
 heard_in: u32,
 heard_out: u32,
-/// How far the message that goes is.
-out: Out = .open,
+/// How far the message that goes is, which the reader asks before it gives that up.
+out: aegis.Atomic(Out) = .init(.open),
 /// Private: the datagrams beside the request, the calls on them, and whether who
 /// waits for one tends the connection (`listen`).
 datagrams: Datagrams,
@@ -61,7 +62,7 @@ tends: bool = false,
 
 const Over = union(enum) { end, reset: u62 };
 
-const Out = enum {
+const Out = enum(u8) {
     open,
     /// Part of a frame went, and the rest did not: nothing can follow, and the
     /// stream is reset in the end.
@@ -101,15 +102,14 @@ pub fn deinit(ex: *Exchange, io: Io, code: ErrorCode) void {
     ex.* = undefined;
 }
 
-/// Give up what this end sends.
+/// Give up what this end sends, but for a message whose end went. From either task.
 pub fn reset(ex: *Exchange, io: Io, code: ErrorCode) void {
-    if (ex.out != .ended) ex.abandon(io, code);
+    if (ex.out.load(.monotonic) != .ended) ex.abandon(io, code);
 }
 
 /// Give up what this end sent, its end among it, as far as the peer does not
 /// have it: nobody has a use for the exchange any more.
 pub fn abandon(ex: *Exchange, io: Io, code: ErrorCode) void {
-    ex.out = .ended;
     ex.quic.reset(io, @backingInt(code)) catch |err| switch (err) {
         // It is over already.
         error.ConnectionClosed, error.Stopped, error.StreamEnded => {},
@@ -117,10 +117,8 @@ pub fn abandon(ex: *Exchange, io: Io, code: ErrorCode) void {
     };
 }
 
-/// Refuse what the peer still sends.
+/// Refuse what the peer still sends. From either task.
 pub fn stop(ex: *Exchange, io: Io, code: ErrorCode) void {
-    if (ex.over != null) return;
-    ex.over = .{ .reset = @backingInt(code) };
     ex.quic.stop(io, @backingInt(code)) catch |err| switch (err) {
         error.ConnectionClosed => {},
         error.WrongDirection, error.EarlyRejected => aegis.assert.never("a request's stream goes both ways"),
@@ -195,7 +193,12 @@ fn fill(ex: *Exchange, io: Io) Session.Error!bool {
 fn read(ex: *Exchange, io: Io, into: []u8) error{ConnectionClosed}!usize {
     const taken = ex.quic.tryRead(io, into) catch |err| switch (err) {
         error.ConnectionClosed => |e| return e,
-        error.WrongDirection, error.StreamEnded, error.EarlyRejected => aegis.assert.never("a request's stream goes both ways, and is not read once it is over"),
+        // This end refused the rest (`stop`).
+        error.StreamEnded => {
+            ex.over = .{ .reset = @backingInt(ErrorCode.request_cancelled) };
+            return 0;
+        },
+        error.WrongDirection, error.EarlyRejected => aegis.assert.never("a request's stream goes both ways"),
     };
     switch (taken) {
         .data => |n| return n,
@@ -400,8 +403,8 @@ fn isAgreed(ex: *Exchange, io: Io) bool {
 
 fn sendDatagram(beside: *core.transport.Datagrams, io: Io, payload: []const u8, lasts: ?Io.Duration) core.transport.Datagrams.SendError!core.transport.Datagrams.Way {
     const ex = ofBeside(beside);
-    // None goes for a side that is over (RFC 9297 §2.1).
-    if (ex.out != .open) return error.StreamClosed;
+    // None goes for a side that is over, whoever ended it (RFC 9297 §2.1).
+    if (ex.out.load(.monotonic) != .open or ex.session.quic.which(io, ex.quic.id) == .over) return error.StreamClosed;
     if (!ex.isAgreed(io)) return .by_stream;
     // What goes before the payload, which is copied once, to where it waits.
     var buffer: [8]u8 = undefined;
@@ -498,7 +501,7 @@ pub const Outgoing = struct {
 /// Give QUIC what it takes now of `o`, which goes in one packet where it fits:
 /// how many bytes. The end goes with the last of them.
 pub fn push(ex: *Exchange, io: Io, o: *Outgoing) SendError!usize {
-    if (ex.out != .open) return error.Stopped;
+    if (ex.out.load(.monotonic) != .open) return error.Stopped;
     const n = ex.quic.tryWriteParts(io, &o.parts, if (o.end == .due) .end else .more) catch |err| return switch (err) {
         error.WrongDirection, error.EarlyRejected => aegis.assert.never("a request's stream goes both ways"),
         error.StreamEnded => error.Stopped,
@@ -507,7 +510,7 @@ pub fn push(ex: *Exchange, io: Io, o: *Outgoing) SendError!usize {
     o.drop(n);
     if (o.end == .due and o.left() == 0) {
         o.end = .gone;
-        ex.out = .ended;
+        ex.out.store(.ended, .monotonic);
     }
     return n;
 }
@@ -559,5 +562,5 @@ pub fn dataHead(out: *[wire.h3.Head.max_len]u8, data: []const u8) []const u8 {
 
 /// Part of a frame went, and the rest will not.
 pub fn cut(ex: *Exchange) void {
-    if (ex.out == .open) ex.out = .cut;
+    if (ex.out.load(.monotonic) == .open) ex.out.store(.cut, .monotonic);
 }
