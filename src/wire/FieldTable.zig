@@ -184,11 +184,11 @@ test "entries keep their text however often the ring wraps" {
     var t: Table = .init(&bytes, &entries, 200);
     for (0..500) |round| {
         const text: [60]u8 = @splat(@intCast(round % 251)); // safe: under 251
-        t.add("name", text[0 .. round * 7 % 60]);
+        t.add("name", text[0 .. (round * 7) % 60]);
         for (0..t.count) |i| {
             const name, const value = t.get(i).?;
             try testing.expectEqualStrings("name", name);
-            try expect.equal((round - i) * 7 % 60, value.len);
+            try expect.equal(((round - i) * 7) % 60, value.len);
             for (value) |b| try expect.equal(@as(u8, @intCast((round - i) % 251)), b); // safe: under 251
         }
     }

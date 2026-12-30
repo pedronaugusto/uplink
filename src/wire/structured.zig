@@ -239,20 +239,20 @@ test "what RFC 9651 does not allow in a dictionary is refused" {
         "u=1;",  "u=1;A",     "u=@1.5",     "u=%\"%C3\"", "u=%a",    "u=\x01", "u=-",               "\tu=1",
         "u = 1", "u=1;q=(1)", "u=\"\x7f\"", "u=\x80",     "u=1, ,i", "=1",     "u=1234567890123.1", "u=%\"a",
     };
-    for (refused) |text| {
-        var d: Dictionary = .init(text);
-        const err: Error!void = while (d.next()) |member| {
-            if (member == null) break;
-        } else |err| err;
-        try expect.failure(error.Malformed, err);
-    }
+    for (refused) |text| try expect.failure(error.Malformed, readAll(text));
+    try readAll("u=2, i");
+}
+
+fn readAll(text: []const u8) Error!void {
+    var d: Dictionary = .init(text);
+    while (try d.next()) |_| {}
 }
 
 test "an item is one value with its parameters" {
     try expect.equal(Value{ .boolean = true }, try item("?1"));
     try expect.equal(Value{ .boolean = true }, try item(" ?1;a=b;c "));
     try expect.equal(Value{ .integer = 999_999_999_999_999 }, try item("999999999999999"));
-    try expect.equal(Value.other, try item("token"));
+    try expect.equal(@as(Value, .other), try item("token"));
     for ([_][]const u8{ "", "?1, ?1", "?1 a", "(1)", "?", "?true" }) |text| try expect.failure(error.Malformed, item(text));
 }
 
