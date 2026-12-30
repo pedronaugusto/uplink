@@ -47,6 +47,12 @@ expect_continue: bool = false,
 /// Credentials sent from the first attempt, for this origin only: no
 /// challenge needed, none answered.
 auth: ?Auth = null,
+/// How soon the answer is wanted beside the others on its connection, and
+/// whether it is of use in parts (RFC 9218): sent as `Priority`, unless
+/// `headers` names one. A server orders its answers by it, or does not; one that
+/// does may let this one wait for the others, and `Timeouts.activity` counts
+/// meanwhile. Null says nothing.
+priority: ?wire.Priority = null,
 /// Told of each 1xx answer that comes before the response, but for the
 /// `100 Continue` that `expect_continue` waits for.
 interim: ?*Interim = null,

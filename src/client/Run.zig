@@ -1367,6 +1367,11 @@ fn writeFields(run: *Run, io: Io, w: *Io.Writer, r: Context.Route, absolute_form
     if (c.options.user_agent) |ua| if (!named(run.headers, "user-agent")) try h1.writeField(w, .{ .name = "User-Agent", .value = ua });
     if (run.decodes()) try w.writeAll("Accept-Encoding: " ++ accepted_codings ++ "\r\n");
     try run.writeAuthorization(io, w);
+    if (run.saysPriority()) |p| {
+        try w.writeAll("Priority: ");
+        try writePriority(p, w);
+        try w.writeAll("\r\n");
+    }
     // The jar's cookies, unless the caller's own `Cookie` is still sent.
     if (run.jar_cookie) |line| try w.writeAll(line) else if (c.options.cookies) |jar| if (!named(run.headers, "cookie")) {
         _ = try jar.writeField(io, w, url);
@@ -1393,6 +1398,18 @@ fn writeFields(run: *Run, io: Io, w: *Io.Writer, r: Context.Route, absolute_form
         }
         try w.writeAll("\r\n");
     }
+}
+
+/// The priority sent as a field of its own: none where the caller wrote one.
+fn saysPriority(run: *const Run) ?wire.Priority {
+    return if (named(run.headers, "priority")) null else run.request.priority;
+}
+
+/// A priority that is all default has no words, but a request that says so is
+/// not one that says nothing.
+fn writePriority(p: wire.Priority, w: *Io.Writer) Io.Writer.Error!void {
+    if (std.meta.eql(p, .{})) return w.writeAll("u=3");
+    return p.write(w);
 }
 
 /// `Authorization`, from the request's own credentials while they apply,
@@ -1895,6 +1912,11 @@ fn asking(run: *Run, io: Io, arena: std.mem.Allocator, when: enum { asked, sent 
     var list: std.ArrayList(fields.Field) = .empty;
     if (c.options.user_agent) |ua| if (!named(run.headers, "user-agent")) try list.append(arena, .{ .name = "User-Agent", .value = ua });
     if (run.decodes()) try list.append(arena, .{ .name = "Accept-Encoding", .value = accepted_codings });
+    if (run.saysPriority()) |p| {
+        var w: Io.Writer = .fixed(try arena.alloc(u8, wire.Priority.max_len));
+        writePriority(p, &w) catch aegis.assert.never("the room is for the longest");
+        try list.append(arena, .{ .name = "Priority", .value = w.buffered() });
+    }
     const entry = switch (when) {
         .asked => c.origin_auth.hold(io, run.url),
         .sent => run.origin_entry,
