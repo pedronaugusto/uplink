@@ -17,7 +17,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - HTTP/3, as the module `uplink.h3`, which the function `h3` of build.zig makes for a program that asks: its QUIC is jumpgate, a lazy dependency nobody else fetches. `h3.engine` is given to a client in `Client.Options.http3` (`Client.Http3`), which then goes by HTTP/3 to every `https` origin; `h3.serve` serves a `Server` on a UDP socket, with the handler and options it has.
-- `net.dial.candidates`, `net.dial.Candidates` and `net.dial.max_addresses`: the addresses of a name in the order a dial tries them.
+- `net.dial.candidates`, `net.dial.Candidates`, `net.dial.Target` and `net.dial.max_addresses`: the addresses of a name, or of an HTTPS record's endpoint, in the order a dial tries them.
+- `net.dial.records` asks for an origin's HTTPS records, and `net.dial.Https.records` gives them to `net.dial.dialHttps`, for a caller who chooses by them first.
 - `tls.Info.agreed`, of cloak's own `Info`; `tls.http3_protocols`, the ALPN of HTTP/3; and `tls.ClientOptions.allowsTls13`.
 - `wire.h3`: HTTP/3 (RFC 9114) without I/O and without QUIC, which `uplink.h3` stands on. `h3.Head` and the frames written, `h3.Settings` with the form a client keeps for 0-RTT and the check of it, `h3.Control` for the control streams, `h3.Streams` for the unidirectional ones, `h3.Incoming` for the message on a request stream, `h3.Datagram` (RFC 9297), `h3.Connection` for what ties a connection's streams together (settings, QPACK both ways, GOAWAY, and what a client may give up), `h3.sectionSize`, and every error with its code (`h3.ErrorCode.of`, `h3.endsConnection`).
 - `wire.qpack`: HTTP/3's field compression (RFC 9204), `qpack.Decoder` and `qpack.Encoder`. The encoder refers only to what the peer has confirmed, so no stream waits for it.

@@ -375,6 +375,36 @@ test "an endpoint's hints are dialed when its name has no address" {
     }.inSim, .{});
 }
 
+test "records the caller asked for are dialed by, and none are asked for again" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const zone = @import("../testing/zone.zig");
+            const Dns = @import("Dns.zig");
+            const io = test_io.io();
+            const gpa = testing.allocator;
+            var listener = try (try IpAddress.parse("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
+            defer listener.deinit(io);
+            var port_value = zone.port(listener.socket.address.getPort());
+            const entries = [_]zone.Entry{.{ .name = "hinted.test", .https = &.{.{ .target = "nameless.test", .params = &.{
+                .{ .key = .port, .value = &port_value },
+                .{ .key = .ipv4hint, .value = "\x7f\x00\x00\x01" },
+            } }} }};
+            var z: zone.Zone = .{ .entries = &entries };
+            var d: Dns = .{ .transport = z.transport() };
+            const options: Options = .{ .resolver = d.resolver(), .timeout = .fromSeconds(5) };
+            const protocols: []const []const u8 = &.{"http/1.1"};
+            var binding = (try dialing.records(gpa, io, "hinted.test", 443, options)) orelse return error.NoRecords;
+            defer binding.deinit(gpa);
+            var got = try dialHttps(gpa, io, "hinted.test", 443, .{ .protocols = protocols, .ech = false, .records = .{ .given = &binding } }, options);
+            got.dialed.stream.deinit(io);
+            try expect.equal(null, got.binding);
+            try expect.equal(true, got.record == &binding.records[0]);
+            // Told that there are none, the dial does not find out otherwise.
+            try expect.failure(error.UnknownHostName, dialHttps(gpa, io, "hinted.test", 443, .{ .protocols = protocols, .ech = false, .records = .{ .given = null } }, options));
+        }
+    }.inSim, .{});
+}
+
 test "an endpoint whose connect the system gives up on is passed over for the next" {
     try test_io.simulated(struct {
         /// The first record's port; the system's own timeout ends a connect

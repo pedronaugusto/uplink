@@ -35,6 +35,7 @@ const ProxyAuth = @import("../transport/ProxyAuth.zig");
 const Pool = @import("../pool/Pool.zig");
 const Context = @import("../transport/Context.zig");
 const Diagnostics = @import("../transport/Diagnostics.zig");
+const Engine = @import("../transport/Engine.zig");
 const Head = @import("../transport/Head.zig");
 const Scratch = @import("../transport/Scratch.zig");
 const BufferPool = @import("../transport/BufferPool.zig");
@@ -455,7 +456,7 @@ pub fn acquire(run: *Run, io: Io, r: Context.Route) Error!Lease {
                 errdefer if (dial) c.pool.dialed(io, &r, .failed);
                 const options: Connection.OpenOptions = .{ .diagnostics = d, .deadline = run.deadline };
                 if (r.protocol == .h3) {
-                    const lease = try run.connectHttp3(io, &r, options);
+                    const lease = try run.connectHttp3(io, &r, .{ .diagnostics = d, .deadline = run.deadline });
                     if (dial) c.pool.dialed(io, &r, .shared);
                     return lease;
                 }
@@ -481,7 +482,7 @@ pub fn acquire(run: *Run, io: Io, r: Context.Route) Error!Lease {
 }
 
 /// A new connection to `r` over HTTP/3, shared as `share` does.
-fn connectHttp3(run: *Run, io: Io, r: *const Context.Route, options: Connection.OpenOptions) Error!Lease {
+fn connectHttp3(run: *Run, io: Io, r: *const Context.Route, options: Engine.Options) Error!Lease {
     const c = run.shared;
     const h = c.options.http3.prior_knowledge.connect(&c.engine_kept, &c.context, io, r, options) catch |err| {
         c.pool.closed(io, r);

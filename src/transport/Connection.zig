@@ -266,6 +266,8 @@ pub const OpenOptions = struct {
     /// The exchange's own deadline, on the awake clock: the connection and
     /// every layer must be done by then.
     deadline: ?Io.Timestamp = null,
+    /// The HTTPS records of an `https` origin that no proxy is between.
+    records: dial.Https.Records = .asked_for,
 };
 
 /// A connection to `route`, through its proxy, with every layer started.
@@ -353,7 +355,7 @@ fn openOnce(ctx: *Context, io: Io, route: Context.Route, options: OpenOptions, a
     else if (ctx.dial.unix_socket) |path|
         dial.dialUnix(io, path, dial_options)
     else if (route.secure and proxy == null) found: {
-        const d = try dial.dialHttps(ctx.gpa, io, first_host, first_port, .{ .protocols = protocols, .ech = ctx.tls.ech != .off and ech == .published }, dial_options);
+        const d = try dial.dialHttps(ctx.gpa, io, first_host, first_port, .{ .protocols = protocols, .ech = ctx.tls.ech != .off and ech == .published, .records = options.records }, dial_options);
         binding = d.binding;
         record = d.record;
         break :found d.dialed;

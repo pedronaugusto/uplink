@@ -6,21 +6,36 @@ const Io = @import("std").Io;
 const aegis = @import("aegis");
 const Connection = @import("Connection.zig");
 const Context = @import("Context.zig");
+const Diagnostics = @import("Diagnostics.zig");
 const Multiplexed = @import("Multiplexed.zig");
+const Target = @import("../net/dial.zig").Target;
 
 const Engine = @This();
 
-connectFn: *const fn (kept: *Kept, ctx: *Context, io: Io, route: *const Context.Route, options: Connection.OpenOptions) Connection.OpenError!*Multiplexed,
+connectFn: *const fn (kept: *Kept, ctx: *Context, io: Io, route: *const Context.Route, options: Options) Connection.OpenError!*Multiplexed,
 endFn: *const fn (kept: *Kept, ctx: *Context, io: Io) void,
 
 /// What an engine keeps for one client, from its first connection on: null
 /// until then. It says itself what it is.
 pub const Kept = aegis.BlockingGuarded(?*anyopaque);
 
+/// What `connect` needs besides the route.
+pub const Options = struct {
+    /// Where a failure's details go.
+    diagnostics: ?*Diagnostics = null,
+    /// The exchange's own deadline, on the awake clock: the connection must be
+    /// done by then.
+    deadline: ?Io.Timestamp = null,
+    /// Where the connection goes, where an HTTPS record or `Alt-Svc` names a place
+    /// of its own; null for the route's host and port. The certificate is asked
+    /// for the route's host all the same.
+    to: ?Target = null,
+};
+
 /// A connection to `route`, its handshake done, with no exchange on it yet:
 /// within the client's timeouts and `options.deadline`. What fails is told as
 /// `Connection.open` tells it.
-pub fn connect(engine: *const Engine, kept: *Kept, ctx: *Context, io: Io, route: *const Context.Route, options: Connection.OpenOptions) Connection.OpenError!*Multiplexed {
+pub fn connect(engine: *const Engine, kept: *Kept, ctx: *Context, io: Io, route: *const Context.Route, options: Options) Connection.OpenError!*Multiplexed {
     return engine.connectFn(kept, ctx, io, route, options);
 }
 

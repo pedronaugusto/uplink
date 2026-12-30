@@ -91,14 +91,13 @@ pub const DialError = Resolver.LookupError || error{
 
 /// Connect to `host` on `port`.
 pub fn dial(io: Io, host: []const u8, port: u16, options: Options) DialError!Dialed {
-    return dialBy(io, host, port, &.{}, options, endOf(options.timeout, Io.Clock.awake.now(io)));
+    return dialBy(io, .{ .host = host, .port = port }, options, endOf(options.timeout, Io.Clock.awake.now(io)));
 }
 
-/// Connect to `host` on `port`, the lookup and every attempt ending at
-/// `deadline`; `hints` are tried when the name has no address.
-fn dialBy(io: Io, host: []const u8, port: u16, hints: []const IpAddress, options: Options, deadline: Io.Timeout) DialError!Dialed {
+/// Connect to `target`, the lookup and every attempt ending at `deadline`.
+fn dialBy(io: Io, target: Target, options: Options, deadline: Io.Timeout) DialError!Dialed {
     var ordered: [max_addresses]IpAddress = undefined;
-    const found = try candidates(io, host, port, hints, options, deadline, &ordered);
+    const found = try candidates(io, target, options, deadline, &ordered);
     var connected = try connectAny(io, found.addresses, aegis.units.clampSpan(options.attempt_delay), deadline, .of(options));
     return .{
         .stream = connected.stream.move(),
@@ -119,18 +118,32 @@ pub const Candidates = struct {
     lookup: Io.Duration,
 };
 
-/// Look `host` up and put what to connect to on `port` into `out`, no later
-/// than `deadline`: the first half of a dial, for whatever is connected then.
-/// `hints` stand in for the addresses of a name that has none.
-pub fn candidates(io: Io, host: []const u8, port: u16, hints: []const IpAddress, options: Options, deadline: Io.Timeout, out: *[max_addresses]IpAddress) DialError!Candidates {
+/// Where a connection goes.
+pub const Target = struct {
+    /// A name or an address, without IPv6 brackets.
+    host: []const u8,
+    port: u16,
+    /// What stands in for the addresses of a name that has none.
+    hints: []const IpAddress = &.{},
+
+    /// The endpoint of `record`, of an origin on `port`: its hints in `room`.
+    pub fn of(record: *const Resolver.Binding.Record, port: u16, room: *[max_addresses]IpAddress) Target {
+        const on = record.service.port() orelse port;
+        return .{ .host = record.target, .port = on, .hints = hintsOf(record.service, on, room) };
+    }
+};
+
+/// Look `target`'s host up and put what to connect to into `out`, no later than
+/// `deadline`: the first half of a dial, for whatever is connected then.
+pub fn candidates(io: Io, target: Target, options: Options, deadline: Io.Timeout, out: *[max_addresses]IpAddress) DialError!Candidates {
     var storage: [max_addresses]IpAddress = undefined;
-    const literal = reactor.net.literal(host, port) != null;
+    const literal = reactor.net.literal(target.host, target.port) != null;
     const looking = Io.Clock.awake.now(io);
     // Resolver.lookup's contract returns the part of `out` it wrote; a resolver is any implementor's, behind a function pointer
-    const addresses = options.resolver.lookup(io, host, port, null, &storage, deadline) catch |err| switch (err) {
+    const addresses = options.resolver.lookup(io, target.host, target.port, null, &storage, deadline) catch |err| switch (err) {
         // The name has no address: the service's hints stand in. Every
         // other failure, a cancel first, is the dial's.
-        error.UnknownHostName, error.NoAddressReturned => if (hints.len != 0) hints else return err,
+        error.UnknownHostName, error.NoAddressReturned => if (target.hints.len != 0) target.hints else return err,
         else => |e| return e,
     };
     const lookup: Io.Duration = if (literal) .zero else span.since(io, looking);
@@ -170,15 +183,33 @@ pub const Https = struct {
     /// origin is not dialed bare in its place, which would show the name
     /// ECH hides.
     ech: bool,
+    records: Records = .asked_for,
+
+    /// Where the origin's records come from.
+    pub const Records = union(enum) {
+        /// The dial asks the resolver for them.
+        asked_for,
+        /// The caller did (`records`), and this is the answer: null where the
+        /// origin has none.
+        given: ?*const Resolver.Binding,
+    };
 };
+
+/// The HTTPS records of the `https` origin `host` on `port`, which the caller
+/// frees: null when it has none, or the resolver reads none. For one that chooses
+/// by them before it dials.
+pub fn records(gpa: Allocator, io: Io, host: []const u8, port: u16, options: Options) HttpsError!?Resolver.Binding {
+    return serviceWithin(options.resolver, gpa, io, host, port, endOf(options.timeout, Io.Clock.awake.now(io)));
+}
 
 /// A connection to an `https` origin, and the endpoint it reached.
 pub const DialedHttps = struct {
     dialed: Dialed,
-    /// The origin's records, which the caller frees; null when it has none.
+    /// The origin's records, which the caller frees; null when it has none, and
+    /// where the caller gave them.
     binding: ?Resolver.Binding,
-    /// The record whose endpoint was reached, in `binding`; null when the
-    /// origin was dialed as it is.
+    /// The record whose endpoint was reached, in `binding` or in those given;
+    /// null when the origin was dialed as it is.
     record: ?*const Resolver.Binding.Record,
 };
 
@@ -186,13 +217,20 @@ pub const DialedHttps = struct {
 /// when the resolver reads them (RFC 9460 §3, §7): each record in turn that
 /// speaks one of `https.protocols`, at its target and port, the target's
 /// addresses or else its hints; then, when every one failed and none of
-/// them publishes ECH, the origin as it is. The records' lookup and every
-/// attempt share `options.timeout`.
+/// them publishes ECH, the origin as it is. The records' lookup, where they are
+/// not given, and every attempt share `options.timeout`.
 pub fn dialHttps(gpa: Allocator, io: Io, host: []const u8, port: u16, https: Https, options: Options) HttpsError!DialedHttps {
     const started = Io.Clock.awake.now(io);
     const deadline = endOf(options.timeout, started);
-    var binding = try serviceWithin(options.resolver, gpa, io, host, port, deadline);
-    errdefer if (binding) |*b| b.deinit(gpa);
+    var found: ?Resolver.Binding = null;
+    errdefer if (found) |*b| b.deinit(gpa);
+    const binding: ?*const Resolver.Binding = switch (https.records) {
+        .given => |given| given,
+        .asked_for => asked: {
+            found = try serviceWithin(options.resolver, gpa, io, host, port, deadline);
+            break :asked if (found) |*b| b else null;
+        },
+    };
     const looked: Io.Duration = span.since(io, started);
     var reliant = false;
     var last: HttpsError = error.ConnectionFailed;
@@ -200,8 +238,7 @@ pub fn dialHttps(gpa: Allocator, io: Io, host: []const u8, port: u16, https: Htt
         if (!speaksAny(record.service, https.protocols)) continue;
         if (https.ech and record.service.ech() != null) reliant = true;
         var hints: [max_addresses]IpAddress = undefined;
-        const target_port = record.service.port() orelse port;
-        var dialed = dialBy(io, record.target, target_port, hintsOf(record.service, target_port, &hints), options, deadline) catch |err| switch (err) {
+        var dialed = dialBy(io, .of(record, port, &hints), options, deadline) catch |err| switch (err) {
             error.Canceled => return err,
             else => {
                 // The deadline is every record's; a connect the system gave
@@ -212,12 +249,12 @@ pub fn dialHttps(gpa: Allocator, io: Io, host: []const u8, port: u16, https: Htt
             },
         };
         dialed.lookup = span.sum(looked, dialed.lookup);
-        return .{ .dialed = dialed, .binding = binding, .record = record };
+        return .{ .dialed = dialed, .binding = found, .record = record };
     };
     if (reliant) return last;
-    var dialed = try dialBy(io, host, port, &.{}, options, deadline);
+    var dialed = try dialBy(io, .{ .host = host, .port = port }, options, deadline);
     dialed.lookup = span.sum(looked, dialed.lookup);
-    if (binding) |*b| b.deinit(gpa);
+    if (found) |*b| b.deinit(gpa);
     return .{ .dialed = dialed, .binding = null, .record = null };
 }
 

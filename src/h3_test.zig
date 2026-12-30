@@ -970,6 +970,24 @@ const Both = struct {
     }
 };
 
+test "a connection goes where it is told to, and the certificate is asked for the origin's name" {
+    try World.play(.{ .link = steady, .handler = .of(hello) }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            const ctx = &client.shared.context;
+            var kept: core.transport.Engine.Kept = .init(null);
+            defer h3.engine.end(&kept, ctx, io);
+            // Nobody is at the origin's own port, and nothing answers to the
+            // other place's name.
+            const there: core.net.dial.Target = .{ .host = "nowhere.test", .port = 8443, .hints = &.{world.address} };
+            const origin: core.transport.Context.Route = try .init(true, "server.test", 443, null);
+            const connection = try h3.engine.connect(&kept, ctx, io, &origin, .{ .to = there });
+            connection.close(io);
+            const other: core.transport.Context.Route = try .init(true, "other.test", 443, null);
+            try expect.failure(error.TlsFailed, h3.engine.connect(&kept, ctx, io, &other, .{ .to = there }));
+        }
+    }.ask);
+}
+
 test "a CONNECT's stream that a handler takes over carries a large body each way at once" {
     var both: Both = .{};
     try World.play(.{ .link = bad, .handler = &both.handler }, struct {

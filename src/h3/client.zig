@@ -108,7 +108,7 @@ const unbounded_last = aegis.units.Duration(.second, u32).literal("30s").toIoDur
 /// connection's end, where the client has no activity timeout.
 const unbounded_silence = aegis.units.Duration(.second, u32).literal("30s").toIoDuration();
 
-fn connect(kept: *Engine.Kept, ctx: *Context, io: Io, route: *const Context.Route, options: Connection.OpenOptions) OpenError!*Multiplexed {
+fn connect(kept: *Engine.Kept, ctx: *Context, io: Io, route: *const Context.Route, options: Engine.Options) OpenError!*Multiplexed {
     const diagnostics = options.diagnostics;
     if (diagnostics) |d| d.stage = .connect;
     const started = Io.Clock.awake.now(io);
@@ -117,7 +117,7 @@ fn connect(kept: *Engine.Kept, ctx: *Context, io: Io, route: *const Context.Rout
     const by = span.nearer(connect_by, options.deadline);
     const kind: Diagnostics.Timeout = if (connect_by != null and (options.deadline == null or span.before(connect_by.?, options.deadline.?))) .connect else .deadline;
     var ordered: [dial.max_addresses]IpAddress = undefined;
-    const found = dial.candidates(io, route.host(), route.port, &.{}, .{
+    const found = dial.candidates(io, options.to orelse .{ .host = route.host(), .port = route.port }, .{
         .local_address = ctx.dial.local_address,
         .resolver = ctx.resolve(),
     }, core.serving.Stream.awake(by), &ordered) catch |err| return if (err == error.TimedOut) ranOut(diagnostics, kind) else err;
