@@ -1181,8 +1181,13 @@ carry no UDP, so TCP is there beside it. What is known of an origin is
 - **What a server can have kept is bounded** (`client/Alternatives.zig`): 256
   origins with one place each, the one longest not asked for going first.
 - **Left out**: a file of what was learned, which would outlive the network it was
-  learned on; and HTTP/3 at rest for all origins once several failed, which would
-  spare 100 ms for each new one.
+  learned on; HTTP/3 at rest for all origins once several failed, which would
+  spare 100 ms for each new one; the HTTPS records of the place an `Alt-Svc` names
+  (RFC 9460 §9.3), which could say more of the way there, at a lookup more for each
+  place, where a place that does not answer as named costs what any failed QUIC
+  does; and dropping what came without `persist` once the network changes (RFC 7838
+  §2.2), as no `Io` says when it does: a place that is no use on the new network
+  fails there, and TCP carries the request.
 
 ### HTTPS records
 
