@@ -408,6 +408,47 @@ test "a field that came never to be put in a table goes on so, both ways, in the
     }.inSim, .{});
 }
 
+/// Would not do early what is asked for at `/once`, and says what it was told.
+fn wary(io: Io, request: *Request, response: *Response) anyerror!void {
+    const said = request.headers.get("early-data") orelse "";
+    if (said.len != 0 and std.mem.eql(u8, request.path, "/once")) response.status = .too_early;
+    try response.send(io, said);
+}
+
+test "a request an earlier proxy took early goes on where the upstream knows of it, and its 425 comes back" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            const upstream = try Running.start(gpa, .{}, .of(wary));
+            defer upstream.stop();
+            var client: Client = .init(gpa, .{});
+            defer client.deinit(io);
+            var url_buf: [64]u8 = undefined;
+            const Case = struct { early: bool, trusted: Networks = .none, headers: []const std.http.Header, target: []const u8 = "/", status: std.http.Status = .ok, said: []const u8 };
+            const came: []const std.http.Header = &.{.{ .name = "Early-Data", .value = "1" }};
+            for ([_]Case{
+                .{ .early = true, .headers = &.{}, .said = "" },
+                .{ .early = true, .headers = came, .said = "1" },
+                // As it is from the proxy that is named for its word.
+                .{ .early = true, .headers = came, .trusted = near, .said = "1" },
+                // Named as the connection's own it counts none the less.
+                .{ .early = true, .headers = &.{ came[0], .{ .name = "Connection", .value = "early-data" } }, .said = "1" },
+                .{ .early = true, .headers = came, .target = "/once", .status = .too_early, .said = "1" },
+                // Answered here, and the upstream not asked.
+                .{ .early = false, .headers = came, .status = .too_early, .said = "" },
+            }, 0..) |case, i| {
+                errdefer std.debug.print("case: {d}\n", .{i});
+                var proxy: ReverseProxy = try .init(gpa, &client, .{ .upstream = upstream.url(&url_buf, ""), .early = case.early, .trusted = case.trusted });
+                var got = try Trial.run(gpa, io, &proxy.handler, .{ .target = case.target, .headers = case.headers, .remote = try Io.net.IpAddress.parse("127.0.0.1", 5000) });
+                defer got.deinit();
+                try expect.equal(case.status, got.status);
+                try testing.expectEqualStrings(case.said, got.body);
+            }
+        }
+    }.inSim, .{});
+}
+
 fn hinting(io: Io, _: *Request, response: *Response) anyerror!void {
     try response.interim(io, .early_hints, &.{ .{ .name = "Link", .value = "</a.css>" }, .{ .name = "Keep-Alive", .value = "timeout=1" } });
     try response.send(io, "done");

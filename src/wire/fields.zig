@@ -53,6 +53,7 @@ pub fn mayTrail(name: []const u8) bool {
         "authorization",    "proxy-authorization", "www-authenticate", "proxy-authenticate",
         "cookie",           "set-cookie",          "cache-control",    "vary",
         "content-encoding", "content-type",        "content-range",    "range",
+        "early-data",
     };
     for (needed_before) |n| if (std.ascii.eqlIgnoreCase(name, n)) return false;
     return !std.ascii.startsWithIgnoreCase(name, "if-");

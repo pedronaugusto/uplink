@@ -34,7 +34,7 @@ const Response = @import("server/Response.zig");
 const ReverseProxy = @This();
 
 /// What a server calls: the proxy finds itself from it.
-handler: Handler = .{ .handleFn = handle },
+handler: Handler = .{ .handleFn = handle, .takesEarlyFn = takesEarly },
 /// Private: where each request's outbound URL and fields are made.
 gpa: Allocator,
 client: *Client,
@@ -68,6 +68,18 @@ pub const Options = struct {
     /// the body. Past it, or past the request's own (`Request.deadline`), a
     /// 504, or the connection ended when the head has gone out.
     timeout: Io.Timeout = .none,
+    /// Whether a request that came ahead of its client's handshake goes on at once,
+    /// with `Early-Data: 1` (RFC 8470): for an upstream that knows the field, and
+    /// answers with a 425 what must not be done twice. That goes back to the
+    /// client, which asks again. Without it such a request waits here for the
+    /// handshake, and one that a proxy in front of this one passed on is answered
+    /// with the 425.
+    ///
+    /// Who asked is not proven for one that goes on: the address `Forwarded` and
+    /// `X-Forwarded-For` name may be one that somebody else wrote on it. One that
+    /// seems to come from a `trusted` proxy itself waits therefore. A route of a
+    /// `Router` has to say that it takes such requests too (`Router.takeEarly`).
+    early: bool = false,
 };
 
 /// Which fields say who asked: the client's address, the host it asked for
@@ -214,6 +226,12 @@ fn handle(h: *Handler, io: Io, request: *Request, response: *Response) anyerror!
     return p.forward(io, request, response);
 }
 
+fn takesEarly(h: *Handler, request: *const Request) bool {
+    const p: *const ReverseProxy = @alignCast(@fieldParentPtr("handler", h));
+    // Of a client that is not proven its address says nothing yet.
+    return p.options.early and (request.early == .passed_on or !p.options.trusted.contains(request.remote));
+}
+
 /// Send `request` upstream and answer it with what came back.
 pub fn forward(p: *const ReverseProxy, io: Io, request: *Request, response: *Response) Error!void {
     const asked: ?Switch = .of(request);
@@ -298,6 +316,10 @@ const Exchange = struct {
         for (out.headers.items) |f| {
             if (std.ascii.eqlIgnoreCase(f.name, "accept-encoding")) break;
         } else try out.headers.append(x.arena, .{ .name = "Accept-Encoding", .value = "identity" });
+        // Whatever a rewrite left: the upstream has to know (RFC 8470 §5.1).
+        if (request.early != .no) for (out.headers.items) |f| {
+            if (std.ascii.eqlIgnoreCase(f.name, "early-data")) break;
+        } else try out.headers.append(x.arena, .{ .name = "Early-Data", .value = "1" });
         var upstream = x.send(io, &out) catch |err| return x.failedUpstream(io, err);
         defer upstream.deinit(io);
         if (x.trailers_lost) return error.OutOfMemory;
@@ -436,9 +458,9 @@ const Exchange = struct {
     /// which the client writes, and those of a switch; then who asked.
     fn outboundFields(x: *Exchange, out: *std.ArrayList(std.http.Header)) error{OutOfMemory}!void {
         const h = &x.request.headers;
-        const trusted = x.proxy.options.trusted.contains(x.request.remote);
-        // Who asked, and the coding `run` may add.
-        try out.ensureTotalCapacity(x.arena, h.count() + 5);
+        const trusted = x.request.early != .ahead and x.proxy.options.trusted.contains(x.request.remote);
+        // Who asked, and the coding and the word of an early one `run` may add.
+        try out.ensureTotalCapacity(x.arena, h.count() + 6);
         for (h.fields) |f| {
             if (std.ascii.eqlIgnoreCase(f.name, "te")) {
                 // `trailers` is the one element that reaches past a hop: it
