@@ -143,9 +143,12 @@ pub fn sendBody(st: *Stream, io: Io, bytes: []const u8, end_stream: bool, deadli
 
 /// Send `bytes` on a stream that carries bytes both ways, waiting for the
 /// windows, whatever the peer sent; this side ends after them when
-/// `end_stream`.
+/// `end_stream`. Bytes the peer takes no more of are a failure.
 pub fn send(st: *Stream, io: Io, bytes: []const u8, end_stream: bool, deadline: ?Io.Timestamp) Error!void {
-    _ = try st.vtable.write(st, io, bytes, end_stream, deadline, .tunnel);
+    return switch (try st.vtable.write(st, io, bytes, end_stream, deadline, .tunnel)) {
+        .whole => {},
+        .answered => error.ConnectionFailed,
+    };
 }
 
 /// Send the trailer `fields` of a request, which end its body; nothing once

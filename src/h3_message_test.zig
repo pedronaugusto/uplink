@@ -9,6 +9,7 @@ const shakedown = @import("shakedown");
 const expect = shakedown.expect;
 const core = @import("uplink.core");
 const wire = @import("uplink.wire");
+const h3 = @import("h3.zig");
 const Raw = @import("testing/H3Raw.zig");
 const RawServer = @import("testing/H3RawServer.zig");
 const World = @import("testing/H3World.zig");
@@ -241,4 +242,52 @@ test "a tunnel's reader gets every byte in its order while another task writes t
             }
         }
     }.use);
+}
+
+/// Whether what a program writes on `tunnel`, whose server takes no more, says so
+/// at the first flush and at each after it.
+fn expectNothingTaken(io: Io, tunnel: *core.client.Upgraded) anyerror!void {
+    for (0..2) |_| {
+        // The buffer may take it, or say already what the flush says.
+        tunnel.writer(io).writeAll("x") catch |err| switch (err) {
+            error.WriteFailed => {},
+        };
+        try expect.failure(error.ConnectionFailed, tunnel.flush(io));
+    }
+}
+
+test "a program that only writes on a tunnel is told that its server wants no more" {
+    try withTunnel(0, struct {
+        fn use(io: Io, tunnel: *core.client.Upgraded) anyerror!void {
+            try io.sleep(.fromSeconds(1), .awake);
+            try expectNothingTaken(io, tunnel);
+        }
+    }.use);
+}
+
+/// Takes a tunnel over and gives it up.
+fn giveUp(io: Io, _: *Request, response: *Response) anyerror!void {
+    _ = try response.hijack(io);
+    return error.AsAsked;
+}
+
+test "a tunnel over HTTP/2 whose server gave it up takes no more, as one over HTTP/3" {
+    for ([_]bool{ false, true }) |by_tcp| {
+        const setup: World.Setup = if (by_tcp)
+            .{ .handler = .of(giveUp), .serves = false, .web = .{}, .http3 = .{ .negotiate = &h3.engine } }
+        else
+            .{ .handler = .of(giveUp) };
+        try World.play(setup, struct {
+            fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+                var response = try client.send(io, .{ .method = .connect, .url = World.url ++ "/", .protocol = "test" });
+                defer response.deinit(io);
+                try expect.equal(if (world.setup.web == null) wire.Version.h3 else wire.Version.h2, response.version);
+                var tunnel = try response.upgrade(io);
+                defer tunnel.close(io);
+                // Over HTTP/2 it is the reader that hears of it.
+                try expect.failure(error.ReadFailed, tunnel.reader(io).discardRemaining());
+                try expectNothingTaken(io, &tunnel);
+            }
+        }.ask);
+    }
 }
