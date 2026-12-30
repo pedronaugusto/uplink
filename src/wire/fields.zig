@@ -315,7 +315,7 @@ test "tokens, values and control characters are told apart as RFC 9110 says" {
 }
 
 test "a trailer holds no field that is needed before the body" {
-    for ([_][]const u8{ "Content-Length", "transfer-encoding", "Host", "Authorization", "Cookie", "Set-Cookie", "Trailer", "Connection", "Content-Type", "Cache-Control", "If-Match", "if-range", "Range" }) |name| {
+    for ([_][]const u8{ "Content-Length", "transfer-encoding", "Host", "Authorization", "Cookie", "Set-Cookie", "Trailer", "Connection", "Content-Type", "Cache-Control", "If-Match", "if-range", "Range", "Early-Data" }) |name| {
         try testing.expect(!mayTrail(name));
     }
     for ([_][]const u8{ "X-Checksum", "ETag", "Digest", "Server-Timing", "Grpc-Status", "Iffy" }) |name| try testing.expect(mayTrail(name));

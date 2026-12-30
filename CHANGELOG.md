@@ -51,6 +51,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A request that an HTTP/2 server resets with `HTTP_1_1_REQUIRED` goes again over HTTP/1.1, whatever its method, while its body is whole.
 - A request whose HTTP/2 connection is over before any of it was sent goes on another connection, whatever its method and `Retries`, as one the server says it did not process does.
 - A request's body of no declared length, from a reader or a source, goes to the server as it comes. 16 KiB of it were gathered first, or it waited in the connection's buffer over HTTP/1.1. So `ReverseProxy` passes on each piece of a body that its client streams.
+- `Early-Data` is refused in a trailer (`wire.fields.mayTrail`), as it has to be known before the body.
 
 ## [0.16.0] - 2026-12-30
 
