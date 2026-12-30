@@ -32,6 +32,9 @@ pub const max_origins = 256;
 /// that doubling makes of it.
 const first_rest = aegis.units.Duration(.second, u32).fromRaw(5 * 60).toIoDuration();
 const longest_rest = aegis.units.Duration(.second, u32).fromRaw(48 * 60 * 60).toIoDuration();
+/// How long it is where a dial came to nothing for no reason of the origin's or
+/// of the way there.
+const short_rest = aegis.units.Duration(.second, u32).literal("1m").toIoDuration();
 /// How much longer one clock may have run than the other for the machine not to
 /// have slept: they are read one after the other.
 const least_sleep = aegis.units.Duration(.second, u32).literal("10s").toIoDuration();
@@ -73,6 +76,9 @@ const Origin = struct {
     failure: ?Failure = null,
     /// When a connection over HTTP/3 came to nothing under a request (`doubt`).
     doubted: ?Moment = null,
+    /// When a dial over HTTP/3 came to nothing for a reason of this machine's
+    /// (`cameToNothing`).
+    came_to_nothing: ?Moment = null,
     /// `Known.next_turn` when it was asked for last.
     turn: u64,
 };
@@ -100,7 +106,7 @@ const Failure = struct {
     }
 
     fn lasts(failure: *const Failure, now: Moment) bool {
-        return !failure.at.sleptUntil(now) and span.shorter(failure.at.all.durationTo(now.all), failure.rest);
+        return failure.at.isWithin(failure.rest, now);
     }
 };
 
@@ -113,6 +119,11 @@ pub const Moment = struct {
 
     pub fn now(io: Io) Moment {
         return .{ .all = Io.Clock.boot.now(io), .up = Io.Clock.awake.now(io) };
+    }
+
+    /// Whether `long` is not over, on a machine that did not sleep since.
+    fn isWithin(then: Moment, long: Io.Duration, later: Moment) bool {
+        return !then.sleptUntil(later) and span.shorter(then.all.durationTo(later.all), long);
     }
 
     /// Whether the machine slept between the two.
@@ -149,6 +160,9 @@ pub const Answer = struct {
     /// A connection over HTTP/3 came to nothing under a request, and the origin
     /// was not asked since.
     is_doubted: bool = false,
+    /// A dial over HTTP/3 came to nothing a moment ago, which says nothing of the
+    /// origin: another would too.
+    came_to_nothing: bool = false,
 };
 
 /// An origin's name in the store: its host lower-cased, and its port.
@@ -197,8 +211,12 @@ pub fn of(a: *Alternatives, io: Io, host: []const u8, port: u16) Answer {
     }
     if (origin.doubted) |at| {
         const now: Moment = .now(io);
-        answer.is_doubted = !at.sleptUntil(now) and span.shorter(at.all.durationTo(now.all), first_rest);
+        answer.is_doubted = at.isWithin(first_rest, now);
         if (!answer.is_doubted) origin.doubted = null;
+    }
+    if (origin.came_to_nothing) |at| {
+        answer.came_to_nothing = at.isWithin(short_rest, .now(io));
+        if (!answer.came_to_nothing) origin.came_to_nothing = null;
     }
     return answer;
 }
@@ -256,6 +274,18 @@ pub fn doubt(a: *Alternatives, io: Io, host: []const u8, port: u16) void {
     // Without memory for it, HTTP/3 is tried again.
     const origin = a.enter(held.value(), name) orelse return;
     origin.doubted = .now(io);
+}
+
+/// A dial to the origin over HTTP/3 came to nothing for a reason of this
+/// machine's, or found nowhere to go: the next is left for a moment.
+pub fn cameToNothing(a: *Alternatives, io: Io, host: []const u8, port: u16) void {
+    var key: Key = .{};
+    const name = key.of(host, port) orelse return;
+    var held = a.known.acquireUncancelable(io);
+    defer held.deinit(io);
+    // Without memory for it, it is tried again.
+    const origin = a.enter(held.value(), name) orelse return;
+    origin.came_to_nothing = .now(io);
 }
 
 /// The origin was not reached without HTTP/3 either.
@@ -317,7 +347,10 @@ fn forgive(a: *Alternatives, io: Io, host: []const u8, port: u16, from: ?IpAddre
     if (from) |here| {
         const failure = origin.failure orelse return;
         if (!isElsewhere(failure.from orelse return, here)) return;
-    } else origin.doubted = null;
+    } else {
+        origin.doubted = null;
+        origin.came_to_nothing = null;
+    }
     origin.failure = null;
     a.tidy(held.value(), name);
 }
@@ -372,7 +405,7 @@ fn enter(a: *Alternatives, known: *Known, name: []const u8) ?*Origin {
 /// Let go of an origin nothing is known of any more.
 fn tidy(a: *Alternatives, known: *Known, name: []const u8) void {
     const origin = known.origins.getPtr(name) orelse return;
-    if (origin.said == null and origin.failure == null and origin.doubted == null) a.drop(known, name);
+    if (origin.said == null and origin.failure == null and origin.doubted == null and origin.came_to_nothing == null) a.drop(known, name);
 }
 
 fn dropOldest(a: *Alternatives, known: *Known) void {

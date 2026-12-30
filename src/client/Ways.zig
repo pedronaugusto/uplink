@@ -270,7 +270,8 @@ fn settle(w: *Ways, io: Io, d: *Dial, outcome: Outcome) void {
     };
     switch (outcome) {
         // That it works a response says, and no handshake.
-        .shared, .under_way, .nothing => {},
+        .shared, .under_way => {},
+        .nothing => w.known.cameToNothing(io, d.route.host(), d.route.port),
         .failed => if (without) |it| w.known.failed(io, d.route.host(), d.route.port, it.from),
     }
 }
@@ -403,6 +404,7 @@ test "only what tells of the server or of the way there counts against HTTP/3, a
                 try expect.equal(false, t.known().rests);
                 t.ways.wentWithout(t.io, d, null);
                 try expect.equal(case.counts, t.known().rests);
+                try expect.equal(!case.counts, t.known().came_to_nothing);
             }
         }
     }.inSim, .{});

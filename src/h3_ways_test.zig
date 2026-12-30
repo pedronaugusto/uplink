@@ -6,6 +6,7 @@ const std = @import("std");
 const Io = std.Io;
 const testing = std.testing;
 const shakedown = @import("shakedown");
+const reactor_testing = @import("reactor.testing");
 const expect = shakedown.expect;
 const core = @import("uplink.core");
 const wire = @import("uplink.wire");
@@ -277,6 +278,44 @@ test "an origin at a public address leads its client to no private one" {
         fn ask(world: *World, io: Io, client: *Client) anyerror!void {
             for (0..4) |_| try within(try took(io, client, .h2), 0, 50);
             try expect.equal(@as(u64, 0), world.server.stats(io).accepted);
+        }
+    }.ask);
+}
+
+/// A machine that gives no socket for datagrams, and counts who asks for one.
+const Socketless = struct {
+    asked: u32 = 0,
+
+    const L = shakedown.Layer(Socketless, .{ .netBindIp = refuse });
+
+    fn refuse(userdata: ?*anyopaque, _: *const Io.net.IpAddress, _: Io.net.IpAddress.BindOptions) Io.net.IpAddress.BindError!Io.net.Socket {
+        L.of(userdata).state.asked += 1;
+        return error.SystemResources;
+    }
+};
+
+test "a client whose machine has no socket for HTTP/3 asks for one once in a minute, and nothing counts against the origin" {
+    var origin: Origin = .{};
+    try World.play(.{ .web = .{}, .http3 = negotiate, .handler = &origin.handler }, struct {
+        fn ask(world: *World, _: Io, _: *Client) anyerror!void {
+            var socketless: Socketless.L = .init(world.client_node.io(), .{});
+            var seam: reactor_testing.Seam = undefined;
+            seam.init(socketless.io());
+            const io = seam.io();
+            for ([_]Client.Options{ .{}, cold }) |options| {
+                errdefer std.debug.print("asked {d} times\n", .{socketless.state.asked});
+                socketless.state.asked = 0;
+                var own = world.clientOptions();
+                own.pool = options.pool;
+                var client: Client = .init(testing.allocator, own);
+                defer client.deinit(io);
+                for (0..100) |_| _ = try took(io, &client, .h2);
+                try expect.equal(@as(u32, 1), socketless.state.asked);
+                try testing.expect(!rests(io, &client));
+                try io.sleep(.fromSeconds(60), .awake);
+                for (0..10) |_| _ = try took(io, &client, .h2);
+                try expect.equal(@as(u32, 2), socketless.state.asked);
+            }
         }
     }.ask);
 }

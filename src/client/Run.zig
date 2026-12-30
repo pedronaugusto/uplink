@@ -557,6 +557,7 @@ fn acquireEither(run: *Run, io: Io, r: *const Context.Route) Error!Lease {
         } else if (!lease.reused) if (lease.from()) |from| ways.known.reached(io, r.host(), r.port, from);
         return lease;
     }
+    if (known.came_to_nothing) return run.acquireOn(io, r, .asked_for);
     const means: Ways.Means = .{ .engine = c.options.http3.engine().?, .kept = &c.engine_kept, .context = &c.context, .pool = &c.pool }; // one that finds has one
     const is_guessed = c.options.http3 == .race;
     // TCP is there: the request goes at once, and HTTP/3 is for those to come.
