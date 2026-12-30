@@ -9,7 +9,6 @@ const expect = shakedown.expect;
 const core = @import("uplink.core");
 const World = @import("testing/H3World.zig");
 const Client = core.client.Client;
-const Handler = core.server.Handler;
 const Request = core.server.Request;
 const Response = core.server.Response;
 
