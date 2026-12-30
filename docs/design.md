@@ -46,13 +46,15 @@ allocator in the call.
 
 ## Modules
 
-Two modules are published. `uplink.wire` is `src/wire.zig` and what it
+Three modules are published. `uplink.wire` is `src/wire.zig` and what it
 reaches, on `std`, aegis and almanac. `uplink` is everything else on top of it, and
 re-exports it as `wire`. It is `src/uplink.zig` alone, a list of names over a third
 module, `uplink.core` (`src/core.zig` and what it reaches), which the build makes and
 does not publish: no program can name it. So another public module can stand on the
 same connections and bodies, with the same types, and hold what only some programs
-should compile. The client imports the codecs through the module, never
+should compile. `uplink.h3` is the one there is: HTTP/3, which alone needs QUIC. Its
+package is a lazy dependency, asked for by the function `h3` of build.zig, so a
+program that does not call it fetches nothing of it. The client imports the codecs through the module, never
 by path, so a type is one declaration whichever name a program reaches it by,
 and the compiler holds `wire` to its three imports.
 
@@ -950,8 +952,7 @@ the lock, and say so where they are declared.
 ### HTTP/3's wire
 
 `wire.h3` and `wire.qpack` are HTTP/3 (RFC 9114) and its field compression
-(RFC 9204) without a connection under them: no client or server here speaks it
-yet.
+(RFC 9204) without a connection under them.
 
 - **The connection's state is what goes beside the requests.** HTTP/3 has no
   frames of its own for streams, windows or resets, which are QUIC's, so
@@ -992,6 +993,35 @@ yet.
   and `wire.Priority` serve HTTP/2 and HTTP/1.1 as well. Extended `CONNECT` is
   one set of pseudo-fields (`message.Pseudo`), so `ws` needs nothing of its own
   for HTTP/3.
+
+### HTTP/3's connections
+
+`uplink.h3` puts the client and the server on QUIC: `h3.engine` makes a
+client's connections, and `h3.serve` a server's.
+
+- **The rest of uplink knows no version by name.** A client's request is sent on
+  a `transport.Stream`, and a handler answers on the server's `Stream`; HTTP/2 and
+  HTTP/3 each fill in the calls. `Client.Options.http3` holds a pointer to the
+  engine, so a client that is given none compiles none.
+- **No task is the connection's alone.** What goes beside the requests (the
+  control stream, QPACK's two) is taken by whoever waits (`h3/Session.zig`): at a
+  client the tasks of its requests, at a server the one that takes the
+  connection's requests. A client with a request under way starts no task of
+  uplink's own, over HTTP/3 as over HTTP/2.
+- **A request's stream is its task's.** What came stays in QUIC's hands until it
+  is read, and its window holds the sender back, so a body nobody reads holds up
+  nothing. The connection's window is whole from the start for the same reason.
+  A body is read from QUIC straight to where it goes; what `h3/Exchange.zig` keeps
+  is the front of the message, 4 KiB, or one field section.
+- **What a peer can have kept is bounded.** 4 KiB of table each way, 16 requests
+  that wait for an entry, 8 streams beside the requests, and for each request one
+  field section within the limits.
+- **An idle connection is asked after.** QUIC forgets a connection that says
+  nothing, and a network's translation of a UDP address goes sooner than TCP's.
+  Without a `ping` of the program's, a silent peer is asked every 15 seconds.
+- **The addresses are tried one after another.** The handshake is one for
+  transport and TLS, so what a try costs is a handshake, not a packet. A server
+  that TLS refuses is refused at its other addresses too, and ends the attempt.
 
 ### HTTPS records
 
@@ -1144,8 +1174,9 @@ point. The shape is in the README; what the design depends on is:
 - **A TLS engine of uplink's own** never will be: the `Session` layer
   assumes no one TLS engine.
 - **QUIC** belongs to a package of its own: it is a transport, as large as this
-  package, with users that have no HTTP. HTTP/3's wire is here, and its client and
-  server wait for one.
+  package, with users that have no HTTP. `uplink.h3` stands on jumpgate's.
+- **HTTP/3 chosen by itself** is still to come: by an HTTPS record or `Alt-Svc`,
+  with TCP tried beside it.
 - **NTLM, Negotiate and SOCKS5 GSSAPI** need the system's SSPI or GSSAPI. **PAC
   files** need a JavaScript engine. **OCSP** is gone from the ecosystem in favour of
   short-lived certificates. **0-RTT** carries replay risk.
