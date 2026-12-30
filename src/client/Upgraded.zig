@@ -15,6 +15,7 @@ const Io = std.Io;
 const BufferPool = @import("../transport/BufferPool.zig");
 const Connection = @import("../transport/Connection.zig");
 const Context = @import("../transport/Context.zig");
+const Datagrams = @import("../transport/Datagrams.zig");
 const Multiplexed = @import("../transport/Multiplexed.zig");
 const Stream = @import("../transport/Stream.zig");
 const Outbox = @import("../transport/Outbox.zig");
@@ -122,6 +123,15 @@ pub fn awaitReadable(u: *Upgraded, io: Io, timeout: Io.Timeout) Io.Cancelable!Ti
     return switch (u.carrier) {
         .conn => |conn| conn.awaitReadable(io, timeout),
         .stream => |s| s.stream.awaitReadable(io, timeout),
+    };
+}
+
+/// Private: the datagrams beside the stream, which `capsules` takes from here on;
+/// null where the connection has none.
+pub fn datagrams(u: *Upgraded, io: Io) error{OutOfMemory}!?*Datagrams {
+    return switch (u.carrier) {
+        .conn => null,
+        .stream => |s| s.stream.datagrams(io),
     };
 }
 

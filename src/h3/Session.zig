@@ -12,7 +12,10 @@
 //! What a peer can have this end keep is bounded: a table of `table` bytes
 //! each way, `max_blocked` requests that wait for one, `max_theirs` streams
 //! beside the requests with a frame of each, `max_told` priorities of answers
-//! whose requests are to come, and what `Exchange` says of a request.
+//! whose requests are to come, what `Exchange` says of a request, and where this
+//! end takes datagrams, `Datagrams.max_waiting` in QUIC's hands, a buffer of the
+//! pool of them for requests nobody listens for yet, and one for each that is
+//! listened for.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -21,6 +24,7 @@ const aegis = @import("aegis");
 const jumpgate = @import("jumpgate");
 const wire = @import("uplink.wire");
 const core = @import("uplink.core");
+const Datagrams = @import("Datagrams.zig");
 const BufferPool = core.transport.BufferPool;
 const place = core.place;
 const hpack = wire.hpack;
@@ -38,6 +42,9 @@ gpa: Allocator,
 buffers: *BufferPool,
 /// What a message's head may take.
 max_head: usize,
+/// Whether this end takes datagrams beside the streams (RFC 9297), as its
+/// settings say.
+has_datagrams: bool,
 /// Private: the protocol state and the streams beside the requests.
 guarded: Guarded,
 /// Private: how often there was news for every task (`raise`).
@@ -75,6 +82,11 @@ const Shared = struct {
     /// At a server: what the client said beside a request of how soon its answer
     /// goes, where that may have come before the request's head.
     told: [max_told]?Told = @splat(null),
+    /// The datagrams of the requests that are listened for (`Datagrams`).
+    listening: std.DoublyLinkedList = .{},
+    /// The datagrams of requests nobody listens for, as they came: the first may
+    /// overtake the head, or the answer, that has someone listen.
+    early: Datagrams.Queue = .{},
     /// The peer broke a rule, and the connection was closed for it: nothing
     /// more is asked of the protocol state.
     failed: bool = false,
@@ -130,8 +142,8 @@ pub const Waiting = struct {
 pub const Error = error{ ConnectionClosed, OutOfMemory };
 
 /// The session of a connection whose handshake is done, which `begin` begins.
-/// `quic` is its own from here.
-pub fn init(gpa: Allocator, buffers: *BufferPool, role: wire.h3.Role, quic: Quic, limits: wire.h1.Limits) Allocator.Error!Session {
+/// `quic` is its own from here, and made to take `datagrams` or not.
+pub fn init(gpa: Allocator, buffers: *BufferPool, role: wire.h3.Role, quic: Quic, limits: wire.h1.Limits, datagrams: bool) Allocator.Error!Session {
     const max_fields = @as(usize, limits.max_fields) + max_pseudo;
     const local: wire.h3.Settings = .{
         .qpack_table = table,
@@ -139,6 +151,7 @@ pub fn init(gpa: Allocator, buffers: *BufferPool, role: wire.h3.Role, quic: Quic
         .blocked_streams = max_blocked,
         // Of a client's settings it says nothing (RFC 9220 §3).
         .connect_protocol = role == .server,
+        .datagrams = datagrams,
     };
     const sizes = [_]usize{
         partSize(u8, qpack.Table.bytesFor(table)),
@@ -162,6 +175,7 @@ pub fn init(gpa: Allocator, buffers: *BufferPool, role: wire.h3.Role, quic: Quic
         .gpa = gpa,
         .buffers = buffers,
         .max_head = limits.max_head.raw(),
+        .has_datagrams = datagrams,
         .memory = memory,
         .guarded = .init(.{
             .protocol = .init(role, local, .{}, .{
@@ -190,6 +204,8 @@ pub fn deinit(s: *Session, io: Io) void {
     const shared = s.guarded.teardown();
     for (&shared.own.values) |own| if (own) |stream| stream.deinit(io);
     for (&shared.theirs) |*slot| if (slot.*) |theirs| theirs.quic.deinit(io);
+    aegis.assert.invariant(shared.listening.first == null, "no exchange is left");
+    if (shared.early.buffer.len != 0) s.buffers.release(io, shared.early.buffer);
     s.quic.deinit(io);
     s.gpa.free(s.memory);
     s.* = undefined;
@@ -560,6 +576,115 @@ pub fn takesConnect(s: *Session, io: Io) ?bool {
     defer held.deinit(io);
     const settings = held.value().protocol.control.settings orelse return null;
     return settings.connect_protocol;
+}
+
+// Datagrams.
+
+/// Take the datagrams `mine` is for from here on, those among them that came
+/// before. False where this end takes none.
+pub fn listen(s: *Session, io: Io, mine: *Datagrams) error{OutOfMemory}!bool {
+    if (!s.has_datagrams) return false;
+    aegis.assert.invariant(mine.landing.len == 0, "a request is listened for once");
+    mine.landing = try s.buffers.acquire(io, .small);
+    var held = s.guarded.acquireUncancelable(io);
+    defer held.deinit(io);
+    const shared = held.value();
+    shared.listening.append(&mine.node);
+    const early = &shared.early;
+    for (0..early.count) |_| {
+        const data = early.pop(mine.landing) orelse break;
+        const datagram = wire.h3.Datagram.read(data) catch aegis.assert.never("it was read before it was kept");
+        if (datagram.stream == mine.stream) s.keep(io, mine, datagram.payload) else _ = early.push(data);
+    }
+    if (early.count == 0 and early.buffer.len != 0) {
+        s.buffers.release(io, early.buffer);
+        early.* = .{};
+    }
+    return true;
+}
+
+/// `mine` is done with, and gives back what it holds; nothing where nobody
+/// listened.
+pub fn unlisten(s: *Session, io: Io, mine: *Datagrams) void {
+    if (mine.landing.len == 0) return;
+    {
+        var held = s.guarded.acquireUncancelable(io);
+        defer held.deinit(io);
+        held.value().listening.remove(&mine.node);
+    }
+    s.buffers.release(io, mine.landing);
+    if (mine.queue.buffer.len != 0) s.buffers.release(io, mine.queue.buffer);
+}
+
+/// The payload of the oldest datagram of `mine` that is here, lent until the next
+/// call. What came for others before it goes to them.
+pub fn takeDatagram(s: *Session, io: Io, mine: *Datagrams) ?[]const u8 {
+    var held = s.guarded.acquireUncancelable(io);
+    defer held.deinit(io);
+    const shared = held.value();
+    if (mine.queue.pop(mine.landing)) |payload| return payload;
+    if (shared.failed) return null;
+    for (0..max_reads) |_| {
+        var one: [1]Quic.Received = undefined;
+        const came = s.quic.takeDatagrams(io, &one, mine.landing);
+        if (came.len == 0) return null;
+        const datagram = wire.h3.Datagram.read(came[0].bytes) catch |err| {
+            s.fail(io, shared, err);
+            return null;
+        };
+        if (datagram.stream == mine.stream) return datagram.payload;
+        s.handOn(io, shared, came[0].bytes, &datagram);
+    }
+    return null;
+}
+
+/// Give `data`, which is `datagram`, to whoever listens for it, or keep it for
+/// who will. One of a request that is over stays until newer ones take its room.
+fn handOn(s: *Session, io: Io, shared: *Shared, data: []const u8, datagram: *const wire.h3.Datagram) void {
+    var next = shared.listening.first;
+    while (next) |node| : (next = node.next) {
+        const other: *Datagrams = @fieldParentPtr("node", node);
+        if (other.stream != datagram.stream) continue;
+        s.keep(io, other, datagram.payload);
+        return s.raise(io);
+    }
+    if (shared.early.buffer.len == 0) shared.early.buffer = (s.buffers.acquire(io, .record) catch null) orelse return; // it is lost, as any may be
+    _ = shared.early.push(data);
+}
+
+fn keep(s: *Session, io: Io, other: *Datagrams, payload: []const u8) void {
+    if (other.queue.buffer.len == 0) other.queue.buffer = s.buffers.acquire(io, .large) catch {
+        other.dropped += 1;
+        return;
+    };
+    other.dropped += other.queue.push(payload);
+}
+
+/// Whether another's task has handed `mine` a datagram.
+pub fn hasDatagram(s: *Session, io: Io, mine: *const Datagrams) bool {
+    var held = s.guarded.acquireUncancelable(io);
+    defer held.deinit(io);
+    return mine.queue.count != 0;
+}
+
+/// How many datagrams of `mine` gave way before they were read.
+pub fn droppedOf(s: *Session, io: Io, mine: *const Datagrams) u64 {
+    var held = s.guarded.acquireUncancelable(io);
+    defer held.deinit(io);
+    return mine.dropped;
+}
+
+/// Whether datagrams may go beside the streams: both ends' settings say so
+/// (§2.1.1), and the peer's QUIC takes them. Once true it stays so.
+pub fn sendsDatagrams(s: *Session, io: Io) bool {
+    if (!s.has_datagrams) return false;
+    {
+        var held = s.guarded.acquireUncancelable(io);
+        defer held.deinit(io);
+        const settings = held.value().protocol.control.settings orelse return false;
+        if (!settings.datagrams) return false;
+    }
+    return s.quic.maxDatagram(io) != 0;
 }
 
 /// How much the peer lacks of what the requests' streams carried, those that

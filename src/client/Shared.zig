@@ -108,6 +108,11 @@ pub const Options = struct {
     /// Whether requests go in HTTP/3, whose code is a module of its own that
     /// a program adds in its build: `.{ .negotiate = &h3.engine }`.
     http3: Http3 = .off,
+    /// Whether datagrams of `capsules` go beside their stream over HTTP/3 (RFC
+    /// 9297), where the server takes them so too. Off, they go on the stream, as
+    /// over the other versions. On, a server may have 128 of them kept for each
+    /// connection, 1.5 KB each at most, until someone takes them.
+    http3_datagrams: bool = false,
 
     /// Whether requests may go as streams of a shared connection, which alone
     /// takes an extended `CONNECT`.

@@ -38,6 +38,8 @@ timeouts: Timeouts,
 /// The largest response head, and the most fields in one.
 limits: wire.h1.Limits,
 http2: http2_settings.Client,
+/// Whether HTTP/3's connections take datagrams beside their streams.
+http3_datagrams: bool,
 dial: Dial,
 /// What looks names up: the cache when there is one, around the caller's
 /// resolver or the system's.
@@ -57,6 +59,7 @@ pub const Options = struct {
     timeouts: Timeouts = .{},
     limits: wire.h1.Limits = .{},
     http2: http2_settings.Client = .{},
+    http3_datagrams: bool = false,
     dial: Dial = .{},
     resolver: ?Resolver = null,
     dns_cache: ?Resolver.Cache.Options = .{},
@@ -87,6 +90,7 @@ pub fn init(gpa: Allocator, options: Options) Context {
         .timeouts = options.timeouts,
         .limits = options.limits,
         .http2 = options.http2,
+        .http3_datagrams = options.http3_datagrams,
         .dial = options.dial,
         .resolver = options.resolver orelse .system,
         .dns_cache = if (options.dns_cache) |o| .init(gpa, options.resolver orelse .system, o) else null,

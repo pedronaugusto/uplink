@@ -104,6 +104,7 @@ pub const layers: []const gantry.rules.Layer = &.{
         "src/transport/Proxy.zig",
         "src/transport/Diagnostics.zig",
         "src/transport/BufferPool.zig",
+        "src/transport/Datagrams.zig",
         "src/transport/Ring.zig",
         "src/transport/http2.zig",
         "src/transport/Scratch.zig",
@@ -270,6 +271,7 @@ pub const layers: []const gantry.rules.Layer = &.{
     .{ .name = "h3 session", .patterns = &.{
         "src/h3/shake.zig",
         "src/h3/Sockets.zig",
+        "src/h3/Datagrams.zig",
         "src/h3/Session.zig",
     } },
     .{ .name = "h3 exchange", .patterns = &.{

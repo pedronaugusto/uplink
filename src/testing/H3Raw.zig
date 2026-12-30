@@ -29,7 +29,7 @@ pub fn open(raw: *Raw, world: *World, io: Io, client: *Client) anyerror!void {
     const offered = try raw.shaking.options(context, io, "server.test", .unpublished);
     raw.connection = try raw.endpoint.connect(io, &world.address, .{
         .tls = offered,
-        .shaking = .{ .tuning = tuning.client(&context.http2), .timeout = .literal("10s"), .answerer = raw.shaking.answerer.calls() },
+        .shaking = .{ .tuning = tuning.client(&context.http2, context.http3_datagrams), .timeout = .literal("10s"), .answerer = raw.shaking.answerer.calls() },
     });
     errdefer raw.connection.deinit(io);
     raw.control = try raw.connection.open(io, .unidirectional);

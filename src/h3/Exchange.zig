@@ -18,6 +18,7 @@ const aegis = @import("aegis");
 const jumpgate = @import("jumpgate");
 const wire = @import("uplink.wire");
 const core = @import("uplink.core");
+const Datagrams = @import("Datagrams.zig");
 const Session = @import("Session.zig");
 const tuning = @import("tuning.zig");
 const BufferPool = core.transport.BufferPool;
@@ -52,6 +53,11 @@ heard_in: u32,
 heard_out: u32,
 /// How far the message that goes is.
 out: Out = .open,
+/// Private: the datagrams beside the request, the calls on them, and whether who
+/// waits for one tends the connection (`listen`).
+datagrams: Datagrams,
+beside: core.transport.Datagrams = .{ .vtable = &datagram_calls },
+tends: bool = false,
 
 const Over = union(enum) { end, reset: u62 };
 
@@ -74,12 +80,14 @@ pub fn init(session: *Session, quic: QuicStream, kind: Incoming.Kind, limits: wi
         .waiting = .{ .stream = quic.id.int() },
         .heard_in = news,
         .heard_out = news,
+        .datagrams = .{ .stream = quic.id.int() },
     };
 }
 
 /// The stream is done with: a side that is not over is given up with `code`,
 /// and all that is held of it goes back.
 pub fn deinit(ex: *Exchange, io: Io, code: ErrorCode) void {
+    ex.session.unlisten(io, &ex.datagrams);
     // The end behind the last of the body may be here, and nobody asked for it.
     if (ex.section == null and ex.body == 0 and (ex.in.state == .body or ex.in.state == .trailed)) {
         _ = ex.look(io) catch |err| switch (err) {
@@ -291,7 +299,13 @@ pub fn isLate(patience: span.Patience, io: Io) bool {
     return !span.before(Io.Clock.awake.now(io), until);
 }
 
-pub const On = enum { readable, writable, either };
+pub const On = enum {
+    readable,
+    writable,
+    either,
+    /// Something to read, or a datagram.
+    any_came,
+};
 
 /// Wait for something to read, once `look` found nothing, or for room to write;
 /// or for news of the connection. The caller looks again. `tends` as
@@ -315,9 +329,16 @@ pub fn wait(ex: *Exchange, io: Io, on: On, tends: bool, bound: *Bound) Quic.Wait
         own[n] = .{ .readable = ex.quic.id };
         n += 1;
     }
-    if (on != .readable) {
-        own[n] = .{ .writable = ex.quic.id };
-        n += 1;
+    switch (on) {
+        .readable => {},
+        .writable, .either => {
+            own[n] = .{ .writable = ex.quic.id };
+            n += 1;
+        },
+        .any_came => {
+            own[n] = .datagrams;
+            n += 1;
+        },
     }
     if (bound.patience.silence != null and bound.lacked == null) bound.lacked = ex.quic.held(io);
     while (true) {
@@ -345,6 +366,87 @@ fn goesOn(ex: *const Exchange, io: Io, bound: *Bound) bool {
 fn isHeard(ex: *const Exchange, io: Io, silence: ?Io.Duration) bool {
     const lasts = tuning.spanOf(silence orelse return false);
     return ex.session.quic.heardAt(io).saturatingAdd(lasts).compare(jumpgate.Endpoint.now(io)) == .gt;
+}
+
+// Datagrams.
+
+/// Take the request's datagrams from here on, on a stream that carries bytes both
+/// ways; null where this end takes none. `tends` as `Session.Beside` has it.
+pub fn listen(ex: *Exchange, io: Io, tends: bool) error{OutOfMemory}!?*core.transport.Datagrams {
+    if (!try ex.session.listen(io, &ex.datagrams)) return null;
+    ex.tends = tends;
+    return &ex.beside;
+}
+
+const datagram_calls: core.transport.Datagrams.VTable = .{
+    .send = sendDatagram,
+    .most = mostDatagram,
+    .take = takeDatagram,
+    .wait = awaitAny,
+    .dropped = droppedDatagrams,
+};
+
+fn ofBeside(beside: *core.transport.Datagrams) *Exchange {
+    return @alignCast(@fieldParentPtr("beside", beside)); // safe: these calls are installed only on an Exchange's `beside`
+}
+
+/// Whether the peer takes datagrams beside the streams, as far as it said.
+fn isAgreed(ex: *Exchange, io: Io) bool {
+    if (!ex.datagrams.is_agreed) ex.datagrams.is_agreed = ex.session.sendsDatagrams(io);
+    return ex.datagrams.is_agreed;
+}
+
+fn sendDatagram(beside: *core.transport.Datagrams, io: Io, payload: []const u8, lasts: ?Io.Duration) core.transport.Datagrams.SendError!core.transport.Datagrams.Way {
+    const ex = ofBeside(beside);
+    // None goes for a side that is over (RFC 9297 §2.1).
+    if (ex.out != .open) return error.StreamClosed;
+    if (!ex.isAgreed(io)) return .by_stream;
+    const datagram: wire.h3.Datagram = .{ .stream = ex.datagrams.stream, .payload = payload };
+    var buffer: [Datagrams.max_len]u8 = undefined;
+    if (payload.len > buffer.len - wire.h3.Datagram.headLen(datagram.stream)) return error.TooLarge;
+    var w: Io.Writer = .fixed(&buffer);
+    datagram.write(&w) catch aegis.assert.never("its length was looked at");
+    ex.session.quic.sendDatagram(io, w.buffered(), .{
+        .expires = if (lasts) |time| jumpgate.Endpoint.now(io).saturatingAdd(tuning.spanOf(time)) else null,
+        // Before what any stream carries: it is of use now, or not at all.
+        .urgency = .highest,
+    }) catch |err| return switch (err) {
+        error.TooLarge, error.OutOfMemory => |e| e,
+        error.ConnectionClosed => error.StreamClosed,
+        error.TooManyReports => aegis.assert.never("no report is asked for"),
+    };
+    return .beside;
+}
+
+fn mostDatagram(beside: *core.transport.Datagrams, io: Io) ?usize {
+    const ex = ofBeside(beside);
+    // Not `isAgreed`, whose answer is the writer's to keep.
+    if (!ex.session.sendsDatagrams(io)) return null;
+    return @min(ex.session.quic.maxDatagram(io), Datagrams.max_len) - wire.h3.Datagram.headLen(ex.datagrams.stream);
+}
+
+fn takeDatagram(beside: *core.transport.Datagrams, io: Io) ?[]const u8 {
+    const ex = ofBeside(beside);
+    return ex.session.takeDatagram(io, &ex.datagrams);
+}
+
+fn awaitAny(beside: *core.transport.Datagrams, io: Io) Io.Cancelable!core.transport.Datagrams.Found {
+    const ex = ofBeside(beside);
+    // The next read says what a fault is.
+    if ((ex.look(io) catch return .stream) != .nothing) return .stream;
+    if (ex.session.hasDatagram(io, &ex.datagrams)) return .again;
+    var bound: Bound = .{ .patience = .{} };
+    ex.wait(io, .any_came, ex.tends, &bound) catch |err| return switch (err) {
+        error.Canceled => error.Canceled,
+        error.ConnectionClosed => .stream,
+        error.Timeout => aegis.assert.never("the wait has no end"),
+    };
+    return .again;
+}
+
+fn droppedDatagrams(beside: *core.transport.Datagrams, io: Io) u64 {
+    const ex = ofBeside(beside);
+    return ex.session.droppedOf(io, &ex.datagrams);
 }
 
 // What goes.

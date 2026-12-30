@@ -34,6 +34,7 @@ const fields = wire.fields;
 const BufferPool = @import("../transport/BufferPool.zig");
 const Encoder = @import("../coding/Encoder.zig");
 const Timed = @import("../net/Timed.zig");
+const Datagrams = @import("../transport/Datagrams.zig");
 const Outbox = @import("../transport/Outbox.zig");
 const Request = @import("Request.zig");
 const Stream = @import("Stream.zig");
@@ -540,6 +541,13 @@ pub const Hijacked = struct {
         return switch (h.carrier) {
             inline else => |on| on.awaitReadable(io, timeout),
         };
+    }
+
+    /// Private: the datagrams beside the stream, which `capsules` takes from
+    /// here on; null where the connection has none.
+    pub fn datagrams(h: Hijacked, io: Io) error{OutOfMemory}!?*Datagrams {
+        const st = h.carrier.asStream() orelse return null;
+        return st.datagrams(io);
     }
 
     /// End every read from here on at `until`, on the awake clock; null, as

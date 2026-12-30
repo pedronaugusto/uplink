@@ -17,6 +17,7 @@ const span = @import("../span.zig");
 const Timed = @import("../net/Timed.zig");
 const BufferPool = @import("BufferPool.zig");
 const Context = @import("Context.zig");
+const Datagrams = @import("Datagrams.zig");
 const wire = @import("uplink.wire");
 const hpack = wire.hpack;
 const message = wire.message;
@@ -74,6 +75,8 @@ pub const VTable = struct {
     awaitReadable: *const fn (st: *Stream, io: Io, timeout: Io.Timeout) Io.Cancelable!Timed.Readiness,
     endAndFinish: *const fn (st: *Stream, io: Io) void,
     finish: *const fn (st: *Stream, io: Io) void,
+    /// Null for a version whose streams have none.
+    datagrams: ?*const fn (st: *Stream, io: Io) error{OutOfMemory}!?*Datagrams = null,
 };
 
 /// Why an exchange's stream failed.
@@ -209,6 +212,14 @@ pub fn waits(st: *Stream, io: Io) bool {
 /// the frames that come ask to be written: that is the reads'.
 pub fn awaitReadable(st: *Stream, io: Io, timeout: Io.Timeout) Io.Cancelable!Timed.Readiness {
     return st.vtable.awaitReadable(st, io, timeout);
+}
+
+/// The datagrams beside a stream that carries bytes both ways, which from here on
+/// are to be taken; null where the version, or the client, has none. They are
+/// there until `finish`.
+pub fn datagrams(st: *Stream, io: Io) error{OutOfMemory}!?*Datagrams {
+    const listen = st.vtable.datagrams orelse return null;
+    return listen(st, io);
 }
 
 /// End this end's side when it has not ended; then `finish`.

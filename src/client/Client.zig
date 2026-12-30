@@ -36,6 +36,7 @@ pub fn init(gpa: Allocator, options: Options) Client {
             .timeouts = options.timeouts,
             .limits = o.limits,
             .http2 = options.http2_settings,
+            .http3_datagrams = options.http3_datagrams,
             .dial = options.dial,
             .resolver = options.resolver,
             .dns_cache = options.dns_cache,

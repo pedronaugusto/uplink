@@ -11,6 +11,8 @@ pub const Proxy = @import("transport/Proxy.zig");
 pub const ProxyAuth = @import("transport/ProxyAuth.zig");
 /// The I/O buffers connections and exchanges borrow.
 pub const BufferPool = @import("transport/BufferPool.zig");
+/// Datagrams beside a stream, where its connection has them.
+pub const Datagrams = @import("transport/Datagrams.zig");
 /// The awake clock as a checked number.
 pub const awake = @import("transport/awake.zig");
 /// Why an exchange failed, in detail.
@@ -41,6 +43,7 @@ test {
     _ = Proxy;
     _ = ProxyAuth;
     _ = BufferPool;
+    _ = Datagrams;
     _ = awake;
     _ = Diagnostics;
     _ = Observer;

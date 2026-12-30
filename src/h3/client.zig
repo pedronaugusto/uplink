@@ -227,7 +227,7 @@ fn attempt(kept: *Engine.Kept, ctx: *Context, io: Io, route: *const Context.Rout
     const quic = socket.endpoint.connect(io, address, .{
         .tls = offered,
         .shaking = .{
-            .tuning = tuning.client(&ctx.http2),
+            .tuning = tuning.client(&ctx.http2, ctx.http3_datagrams),
             .timeout = tuning.spanOf(limit),
             .answerer = conn.shaking.answerer.calls(),
             .failure = &failure,
@@ -252,7 +252,7 @@ fn attempt(kept: *Engine.Kept, ctx: *Context, io: Io, route: *const Context.Rout
             return error.TlsFailed;
         },
     };
-    conn.session = Session.init(ctx.gpa, &ctx.buffers, .client, quic, ctx.limits) catch |err| {
+    conn.session = Session.init(ctx.gpa, &ctx.buffers, .client, quic, ctx.limits, ctx.http3_datagrams) catch |err| {
         quic.deinitWith(io, @backingInt(ErrorCode.internal_error), "");
         return err;
     };
@@ -454,6 +454,7 @@ const Stream = struct {
         .awaitReadable = awaitReadable,
         .endAndFinish = endAndFinish,
         .finish = finish,
+        .datagrams = datagrams,
     };
 
     fn of(base: *Base) *Stream {
@@ -743,6 +744,10 @@ fn awaitReadable(base: *Base, io: Io, timeout: Io.Timeout) Io.Cancelable!Timed.R
         else => .ready,
     };
     return .ready;
+}
+
+fn datagrams(base: *Base, io: Io) error{OutOfMemory}!?*transport.Datagrams {
+    return Stream.of(base).ex.listen(io, true);
 }
 
 fn endAndFinish(base: *Base, io: Io) void {

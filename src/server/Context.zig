@@ -92,6 +92,13 @@ pub const Options = struct {
     /// The windows and the requests at once of an HTTP/2 connection, and
     /// whether a silent client is asked if it is there.
     http2_settings: Http2Settings = .{},
+    /// Whether datagrams of `capsules` go beside their stream over HTTP/3 (RFC
+    /// 9297), where the client takes them so too. Off, they go on the stream, as
+    /// over the other versions. On, a client may have 128 of them kept for each
+    /// connection, 1.5 KB each at most, until a handler takes them; and a handler
+    /// that takes a stream over without `capsules`, as `ReverseProxy` does, is
+    /// not told of them.
+    http3_datagrams: bool = false,
     /// Decode a request body under gzip, deflate, zstd or Brotli, as the client
     /// decodes a response's, its checksums verified. Reading a body under any
     /// other coding fails, and its client is told 415; `Request.rawReader`

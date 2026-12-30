@@ -5,6 +5,7 @@ const Io = @import("std").Io;
 const aegis = @import("aegis");
 const jumpgate = @import("jumpgate");
 const core = @import("uplink.core");
+const Datagrams = @import("Datagrams.zig");
 const Session = @import("Session.zig");
 const settings = core.transport.http2;
 const span = core.span;
@@ -37,9 +38,10 @@ const unread_at_first = 16;
 /// a round trip, and it is the client that chose its server.
 ///
 /// One that is kept for the next request is asked after too, so that it is there
-/// for as long as the pool keeps it.
-pub fn client(from: *const settings.Client) Tuning {
-    var tuning = asked(from.ping);
+/// for as long as the pool keeps it. `datagrams` are taken beside the streams, or
+/// not.
+pub fn client(from: *const settings.Client, datagrams: bool) Tuning {
+    var tuning = asked(from.ping, datagrams);
     tuning.keep_alive_for = .connection;
     tuning.streams = .{
         .bidirectional = 0,
@@ -54,14 +56,15 @@ pub fn client(from: *const settings.Client) Tuning {
 
 /// A server's. Both windows grow to what the settings say as the handlers read.
 /// It asks after a client while a request of its is open, and no longer: a
-/// client that wants to keep its connection says so itself.
-pub fn server(from: *const settings.Server) Tuning {
+/// client that wants to keep its connection says so itself. `datagrams` as for a
+/// client.
+pub fn server(from: *const settings.Server, datagrams: bool) Tuning {
     const window = from.window.raw();
     const connection_window = from.connection_window.raw();
     // Named types: `@min` gives the narrowest there is, which has no room for their product.
     const first: u32 = @min(first_window, window);
     const unread: u32 = @min(from.streams, unread_at_first);
-    var tuning = asked(from.ping);
+    var tuning = asked(from.ping, datagrams);
     tuning.keep_alive_for = .streams;
     tuning.streams = .{
         .bidirectional = from.streams,
@@ -74,12 +77,13 @@ pub fn server(from: *const settings.Server) Tuning {
     return tuning;
 }
 
-fn asked(ping: ?settings.Ping) Tuning {
+fn asked(ping: ?settings.Ping, datagrams: bool) Tuning {
     const question: settings.Ping = ping orelse question_of_ours;
     return .{
         .idle = spanOf(span.sum(question.after, question.timeout)),
         .keep_alive = spanOf(question.after),
-        .max_datagram_frame_size = 0,
+        .datagrams = .{ .outgoing = Datagrams.max_waiting, .incoming = Datagrams.max_waiting },
+        .max_datagram_frame_size = if (datagrams) Datagrams.max_len else 0,
     };
 }
 

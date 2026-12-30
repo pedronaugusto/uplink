@@ -15,6 +15,7 @@ const place = @import("../place.zig");
 const span = @import("../span.zig");
 const Timed = @import("../net/Timed.zig");
 const BufferPool = @import("../transport/BufferPool.zig");
+const Datagrams = @import("../transport/Datagrams.zig");
 const Head = @import("../transport/Head.zig");
 const Context = @import("Context.zig");
 const wire = @import("uplink.wire");
@@ -79,6 +80,8 @@ pub const VTable = struct {
     reset: *const fn (st: *Stream, io: Io, why: Why) void,
     canceled: *const fn (st: *const Stream) bool,
     noteCanceled: *const fn (st: *Stream, io: Io) void,
+    /// Null for a version whose streams have none.
+    datagrams: ?*const fn (st: *Stream, io: Io) error{OutOfMemory}!?*Datagrams = null,
 };
 
 /// What has come of a request.
@@ -164,6 +167,14 @@ pub fn awaitReadable(st: *Stream, io: Io, timeout: Io.Timeout) Io.Cancelable!Tim
 /// takes no more waiters.
 pub fn awaitGone(st: *Stream, io: Io, timeout: Io.Timeout) Io.Cancelable!bool {
     return st.vtable.awaitGone(st, io, timeout);
+}
+
+/// The datagrams beside a stream that was taken over, which from here on are to be
+/// taken; null where the version, or the server, has none. They are there until
+/// the handler returns.
+pub fn datagrams(st: *Stream, io: Io) error{OutOfMemory}!?*Datagrams {
+    const listen = st.vtable.datagrams orelse return null;
+    return listen(st, io);
 }
 
 /// Whether the request's data has ended, all of it delivered (some

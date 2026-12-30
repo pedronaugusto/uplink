@@ -295,7 +295,7 @@ const Plain = struct {
         const offered = try shaking.options(context, io, &context.options.tls.?);
         const connection = try incoming.accept(io, .{
             .tls = offered,
-            .shaking = .{ .tuning = tuning.server(&context.options.http2_settings), .timeout = .literal("10s"), .answerer = shaking.answerer.calls() },
+            .shaking = .{ .tuning = tuning.server(&context.options.http2_settings, false), .timeout = .literal("10s"), .answerer = shaking.answerer.calls() },
         });
         defer connection.deinit(io);
         plain.accepted += 1;

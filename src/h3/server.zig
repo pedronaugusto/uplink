@@ -222,7 +222,7 @@ const Serving = struct {
                 .tls = .agreed(quic.info(io)),
                 .certificate = quic.peerLeaf(io),
             },
-            .session = Session.init(context.gpa, &context.buffers, .server, quic, context.options.limits) catch {
+            .session = Session.init(context.gpa, &context.buffers, .server, quic, context.options.limits, context.options.http3_datagrams) catch {
                 quic.deinitWith(io, @backingInt(ErrorCode.internal_error), "");
                 return sync.bump(&context.counters.dropped);
             },
@@ -246,7 +246,7 @@ const Serving = struct {
         return incoming.accept(io, .{
             .tls = offered,
             .shaking = .{
-                .tuning = tuning.server(&context.options.http2_settings),
+                .tuning = tuning.server(&context.options.http2_settings, context.options.http3_datagrams),
                 .timeout = if (context.options.timeouts.handshake) |time| tuning.spanOf(time) else unlimited,
                 .answerer = shaking.answerer.calls(),
             },
@@ -477,6 +477,7 @@ const Stream = struct {
         .reset = reset,
         .canceled = canceled,
         .noteCanceled = noteCanceled,
+        .datagrams = datagrams,
     };
 
     fn of(base: *Base) *Stream {
@@ -843,4 +844,8 @@ const Stream = struct {
     }
 
     fn noteCanceled(_: *Base, _: Io) void {}
+
+    fn datagrams(base: *Base, io: Io) error{OutOfMemory}!?*core.transport.Datagrams {
+        return Stream.of(base).ex.listen(io, false);
+    }
 };
