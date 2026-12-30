@@ -28,6 +28,7 @@ const hpack = wire.hpack;
 const h2_message = wire.h2.message;
 const Connection = @import("../transport/Connection.zig");
 const H2 = @import("../transport/H2.zig");
+const Stream = @import("../transport/Stream.zig");
 const H2Tunnel = @import("../transport/H2Tunnel.zig");
 const ProxyAuth = @import("../transport/ProxyAuth.zig");
 const Pool = @import("../pool/Pool.zig");
@@ -653,7 +654,7 @@ pub fn switchToH2(run: *Run, io: Io, switched: *Response, lease: *Lease) H2Error
     };
     lease.kind = .{ .h2 = up.h2 };
     // Until the response holds it, the stream is the run's to finish.
-    errdefer up.h2.finish(io, up.stream);
+    errdefer up.stream.finish(io);
     return run.receiveH2(io, up.h2, up.stream);
 }
 
@@ -686,17 +687,17 @@ fn exchangeH2(run: *Run, io: Io, h: *H2) H2Error!Response {
     run.sent = true;
     // A tunnel's stream stays open for what it carries.
     const st = try run.openStream(io, h, length, !has_body and run.request.protocol == null, expect);
-    errdefer h.finish(io, st);
+    errdefer st.finish(io);
     // As over HTTP/1.1, an answer that began is progress, a malformed one too.
-    errdefer run.progress = run.progress or h.heard(io, st);
+    errdefer run.progress = run.progress or st.heard(io);
     if (expect) if (try run.awaitContinueH2(io, h, st)) |refused| return refused;
     if (has_body) {
         // Sent whole or answered before that: the response comes next.
         if (incoming) |in| {
-            try run.sendReaderH2(io, h, st, in.reader, in.length);
+            try run.sendReaderH2(io, st, in.reader, in.length);
         } else {
             const more = run.sendsTrailers();
-            if (try run.sendH2(io, h, st, run.body.bytes, !more) == .whole and more) try run.endH2(io, h, st);
+            if (try run.sendH2(io, st, run.body.bytes, !more) == .whole and more) try run.endH2(io, st);
         }
     }
     return run.receiveH2(io, h, st);
@@ -705,7 +706,7 @@ fn exchangeH2(run: *Run, io: Io, h: *H2) H2Error!Response {
 /// Open the request's stream on `h`: its head as HTTP/2 fields, the
 /// pseudo-fields first, then the fields HTTP/1.1 would write, less those
 /// of a connection's own; `end_stream` when no body follows.
-pub fn openStream(run: *Run, io: Io, h: *H2, length: ?u64, end_stream: bool, expect: bool) H2Error!*H2.Stream {
+pub fn openStream(run: *Run, io: Io, h: *H2, length: ?u64, end_stream: bool, expect: bool) H2Error!*Stream {
     const c = run.shared;
     const buffer = try c.context.buffers.acquire(io, .large);
     defer c.context.buffers.release(io, buffer);
@@ -749,7 +750,7 @@ pub fn noRefusal(err: H2Error) Error {
 const max_fields = 256;
 
 /// What a stream's failure means for the run.
-pub fn h2Failure(run: *Run, io: Io, err: H2.Error) H2Error {
+pub fn h2Failure(run: *Run, io: Io, err: Stream.Error) H2Error {
     return switch (err) {
         error.TimedOut => {
             if (run.diagnostics()) |d| d.timeout = if (run.deadline) |t| (if (!span.before(Io.Clock.awake.now(io), t)) .deadline else .activity) else .activity;
@@ -767,37 +768,37 @@ pub fn h2Failure(run: *Run, io: Io, err: H2.Error) H2Error {
 
 /// Send `bytes` of the body on `st`, unless the server answered without
 /// them.
-pub fn sendH2(run: *Run, io: Io, h: *H2, st: *H2.Stream, bytes: []const u8, end_stream: bool) H2Error!H2.Sent {
-    return h.sendBody(io, st, bytes, end_stream, run.deadline) catch |err| return run.h2Failure(io, err);
+pub fn sendH2(run: *Run, io: Io, st: *Stream, bytes: []const u8, end_stream: bool) H2Error!Stream.Sent {
+    return st.sendBody(io, bytes, end_stream, run.deadline) catch |err| return run.h2Failure(io, err);
 }
 
 /// A body from a reader, as data: exactly `length` bytes, or to its end;
 /// less when the server answers without the rest.
-fn sendReaderH2(run: *Run, io: Io, h: *H2, st: *H2.Stream, source: *Io.Reader, length: ?u64) H2Error!void {
+fn sendReaderH2(run: *Run, io: Io, st: *Stream, source: *Io.Reader, length: ?u64) H2Error!void {
     const pooled = try run.shared.context.buffers.acquire(io, .record);
     defer run.shared.context.buffers.release(io, pooled);
-    const buffer = pooled[0..H2.frame_data];
+    const buffer = pooled[0..Stream.frame_data];
     var left = length;
     while (true) {
         const want: usize = if (left) |n| @min(n, buffer.len) else buffer.len;
-        if (want == 0) return run.endH2(io, h, st);
+        if (want == 0) return run.endH2(io, st);
         const got = source.readSliceShort(buffer[0..want]) catch return error.BodyReadFailed;
         if (got == 0) {
             if (left != null) return error.BodyIncomplete;
-            return run.endH2(io, h, st);
+            return run.endH2(io, st);
         }
         run.body_taken = true;
         if (left) |*n| n.* -= got;
-        if (try run.sendH2(io, h, st, buffer[0..got], false) == .answered) return;
+        if (try run.sendH2(io, st, buffer[0..got], false) == .answered) return;
     }
 }
 
 /// End the body on `st`, unless the server answered before its end.
-pub fn endH2(run: *Run, io: Io, h: *H2, st: *H2.Stream) H2Error!void {
+pub fn endH2(run: *Run, io: Io, st: *Stream) H2Error!void {
     const trailers = if (run.sendsTrailers()) try run.trailerFields(io) else &.{};
     if (trailers.len == 0) {
         // Sent, or answered before the body's end: the response says which.
-        _ = try run.sendH2(io, h, st, "", true);
+        _ = try run.sendH2(io, st, "", true);
         return;
     }
     const buffers = &run.shared.context.buffers;
@@ -807,7 +808,7 @@ pub fn endH2(run: *Run, io: Io, h: *H2, st: *H2.Stream) H2Error!void {
     for (trailers) |t| h1.writeField(&w, t) catch return error.InvalidHeader;
     var list: [max_fields]hpack.Field = undefined;
     const n = h2_message.appendLines(&list, 0, w.buffered()) catch return error.InvalidHeader;
-    h.sendTrailers(io, st, list[0..n]) catch |err| return switch (err) {
+    st.sendTrailers(io, list[0..n]) catch |err| return switch (err) {
         error.HeadTooLarge => error.InvalidHeader,
         else => |e| run.h2Failure(io, e),
     };
@@ -816,15 +817,15 @@ pub fn endH2(run: *Run, io: Io, h: *H2, st: *H2.Stream) H2Error!void {
 /// After a head that asked `Expect: 100-continue` on `st`: null to send
 /// the body — an interim head came, or nothing in time; else the server's
 /// final answer, and the body is never sent.
-pub fn awaitContinueH2(run: *Run, io: Io, h: *H2, st: *H2.Stream) H2Error!?Response {
+pub fn awaitContinueH2(run: *Run, io: Io, h: *H2, st: *Stream) H2Error!?Response {
     const until = span.after(Io.Clock.awake.now(io), run.shared.options.expect_continue_timeout);
-    h.awaitInterim(io, st, until) catch |err| return run.h2Failure(io, err);
+    st.awaitInterim(io, until) catch |err| return run.h2Failure(io, err);
     if (st.status == null) return null;
     return try run.receiveH2(io, h, st);
 }
 
 /// Read the response's head on `st`, which the response then holds.
-pub fn receiveH2(run: *Run, io: Io, h: *H2, st: *H2.Stream) H2Error!Response {
+pub fn receiveH2(run: *Run, io: Io, h: *H2, st: *Stream) H2Error!Response {
     const c = run.shared;
     if (c.context.observer) |o| {
         o.emit(.{ .sent = .{ .method = run.method.name, .url = run.url_text } });
@@ -832,9 +833,9 @@ pub fn receiveH2(run: *Run, io: Io, h: *H2, st: *H2.Stream) H2Error!Response {
     }
     if (run.diagnostics()) |d| d.stage = .head;
     while (true) {
-        h.awaitHead(io, st, run.deadline) catch |err| return run.h2Failure(io, err);
+        st.awaitHead(io, run.deadline) catch |err| return run.h2Failure(io, err);
         run.progress = true;
-        const early = h.takeInterim(io, st) orelse break;
+        const early = st.takeInterim(io) orelse break;
         defer c.context.buffers.release(io, early.buffer);
         const headers: fields.Headers = .init(early.fields);
         run.hear(io, @fromBackingInt(early.status), &headers);
@@ -854,7 +855,7 @@ fn hear(run: *const Run, io: Io, status: std.http.Status, headers: *const fields
 
 /// The response whose head came on `st`, which it then holds; its body is
 /// the stream's data, its reads kept to the run's deadline.
-fn fromStream(run: *const Run, io: Io, h: *H2, st: *H2.Stream) error{OutOfMemory}!Response {
+fn fromStream(run: *const Run, io: Io, h: *H2, st: *Stream) error{OutOfMemory}!Response {
     const ctx = &run.shared.context;
     const buffer = try ctx.buffers.acquire(io, .small);
     errdefer ctx.buffers.release(io, buffer);

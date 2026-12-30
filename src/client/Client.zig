@@ -15,7 +15,7 @@ const Response = @import("Response.zig");
 const Outgoing = @import("Outgoing.zig");
 const Run = @import("Run.zig");
 const BufferPool = @import("../transport/BufferPool.zig");
-const H2 = @import("../transport/H2.zig");
+const Stream = @import("../transport/Stream.zig");
 const Head = @import("../transport/Head.zig");
 const Shared = @import("Shared.zig");
 
@@ -137,7 +137,7 @@ pub fn begin(c: *Client, io: Io, request: Request) SendError!Outgoing {
         },
         .h2 => |h| {
             const st = run.openStream(io, h, length, length == 0, expect) catch |err| return Run.noRefusal(err);
-            errdefer h.finish(io, st);
+            errdefer st.finish(io);
             if (expect) if (run.awaitContinueH2(io, h, st) catch |err| return Run.noRefusal(err)) |refused| return refusedEarly(run, refused, buffer);
             var out: Outgoing = .{
                 .run = run,
@@ -145,9 +145,9 @@ pub fn begin(c: *Client, io: Io, request: Request) SendError!Outgoing {
                 .h2 = h,
                 .stream = st,
                 .buffer = buffer,
-                .body = .{ .data = .{ .h2 = h, .stream = st, .io = io, .deadline = run.deadline, .remaining = length } },
+                .body = .{ .data = .{ .stream = st, .io = io, .deadline = run.deadline, .remaining = length } },
             };
-            out.body.data.interface.buffer = buffer[0..H2.frame_data];
+            out.body.data.interface.buffer = buffer[0..Stream.frame_data];
             return out;
         },
     }

@@ -22,6 +22,7 @@ const Version = wire.Version;
 const BufferPool = @import("../transport/BufferPool.zig");
 const Connection = @import("../transport/Connection.zig");
 const H2 = @import("../transport/H2.zig");
+const Stream = @import("../transport/Stream.zig");
 const Context = @import("../transport/Context.zig");
 const Observer = @import("../transport/Observer.zig");
 const Pool = @import("../pool/Pool.zig");
@@ -58,7 +59,7 @@ ctx: *Context,
 pool: *Pool,
 conn: ?*Connection,
 h2: ?*H2 = null,
-stream: ?*H2.Stream = null,
+stream: ?*Stream = null,
 /// Private: the head, its fields and the body reader's buffer.
 head_buffer: BufferPool.Buffer,
 body_buffer: []u8,
@@ -390,7 +391,7 @@ pub fn failure(r: *const Response) ReadError {
     };
 }
 
-fn streamError(st: *const H2.Stream) ReadError {
+fn streamError(st: *const Stream) ReadError {
     return switch (st.read_failure orelse return error.ConnectionFailed) {
         error.TimedOut => error.TimedOut,
         error.ConcurrencyUnavailable => error.ConcurrencyUnavailable,
@@ -437,7 +438,7 @@ pub fn deinit(r: *Response, io: Io) void {
     }
     if (r.stream) |st| {
         const h = r.h2.?;
-        h.finish(io, st);
+        st.finish(io);
         receiving.releaseShared(io, r.ctx, r.pool, h);
     }
     if (r.decoder) |*d| d.deinit(io, r.ctx.gpa, &r.ctx.buffers, &r.ctx.windows);

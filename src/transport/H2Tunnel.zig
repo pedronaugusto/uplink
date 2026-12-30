@@ -23,13 +23,14 @@ const Diagnostics = @import("Diagnostics.zig");
 const H2 = @import("H2.zig");
 const Outbox = @import("Outbox.zig");
 const ProxyAuth = @import("ProxyAuth.zig");
+const Stream = @import("Stream.zig");
 const Timed = @import("../net/Timed.zig");
 
 const H2Tunnel = @This();
 
 gpa: Allocator,
 h2: *H2,
-stream: *H2.Stream,
+stream: *Stream,
 carrier: Connection.Carrier = .{ .vtable = &.{
     .read = read,
     .write = write,
@@ -85,7 +86,7 @@ fn openOnce(ctx: *Context, io: Io, route: Context.Route, options: Connection.Ope
     if (ctx.observer) |o| o.emit(.{ .tunnel = .{ .took = span.since(io, started.?) } });
 
     const tunnel = ctx.gpa.create(H2Tunnel) catch {
-        h.finish(io, st);
+        st.finish(io);
         h.close(io);
         return error.OutOfMemory;
     };
@@ -98,7 +99,7 @@ fn openOnce(ctx: *Context, io: Io, route: Context.Route, options: Connection.Ope
 
 /// Ask the proxy for the route with `CONNECT`, and wait for its answer: the
 /// stream, once a 2xx opened it.
-fn connect(ctx: *Context, io: Io, h: *H2, route: Context.Route, slot: *Context.Proxies.Slot, options: Connection.OpenOptions, again: *bool) Connection.OpenError!*H2.Stream {
+fn connect(ctx: *Context, io: Io, h: *H2, route: Context.Route, slot: *Context.Proxies.Slot, options: Connection.OpenOptions, again: *bool) Connection.OpenError!*Stream {
     const proxy = slot.proxy;
     var authority_buf: [Io.net.HostName.max_len + 8]u8 = undefined;
     var aw: Io.Writer = .fixed(&authority_buf);
@@ -140,8 +141,8 @@ fn connect(ctx: *Context, io: Io, h: *H2, route: Context.Route, slot: *Context.P
             return streamError(e);
         },
     };
-    errdefer h.finish(io, st);
-    h.awaitHead(io, st, until) catch |err| {
+    errdefer st.finish(io);
+    st.awaitHead(io, until) catch |err| {
         if (err == error.TimedOut) nameLimit(io, options.diagnostics, until, bound);
         return streamError(err);
     };
@@ -176,7 +177,7 @@ fn nameLimit(io: Io, diagnostics: ?*Diagnostics, until: ?Io.Timestamp, bound: Di
     d.timeout = if (spent) bound else .activity;
 }
 
-fn streamError(err: H2.Error) Connection.OpenError {
+fn streamError(err: Stream.Error) Connection.OpenError {
     return switch (err) {
         error.ConnectionFailed => error.ConnectionFailed,
         error.TlsFailed => error.TlsFailed,
@@ -194,7 +195,7 @@ fn of(carrier: *Connection.Carrier) *H2Tunnel {
     return @alignCast(@fieldParentPtr("carrier", carrier));
 }
 
-fn carried(err: H2.Error) Connection.Carrier.Error {
+fn carried(err: Stream.Error) Connection.Carrier.Error {
     return switch (err) {
         error.TimedOut => error.TimedOut,
         error.Canceled => error.Canceled,
@@ -216,10 +217,10 @@ fn read(carrier: *Connection.Carrier, io: Io, dest: []u8, deadline: ?Io.Timestam
 
 fn write(carrier: *Connection.Carrier, io: Io, header: []const u8, data: []const []const u8, splat: usize, deadline: ?Io.Timestamp) Connection.Carrier.Error!usize {
     const t = of(carrier);
-    t.h2.send(io, t.stream, header, false, deadline) catch |err| return carried(err);
+    t.stream.send(io, header, false, deadline) catch |err| return carried(err);
     var room: [1024]u8 = undefined;
     var pieces: Outbox.Pieces = .init(data, splat, &room);
-    while (pieces.next()) |piece| t.h2.send(io, t.stream, piece, false, deadline) catch |err| return carried(err);
+    while (pieces.next()) |piece| t.stream.send(io, piece, false, deadline) catch |err| return carried(err);
     return header.len + Io.Writer.countSplat(data, splat);
 }
 
@@ -246,7 +247,7 @@ fn close(carrier: *Connection.Carrier, io: Io) void {
     const gpa = t.gpa;
     // The reset is a courtesy: the proxy's connection closes next.
     t.stream.write_patience = .{ .until = span.after(Io.Clock.awake.now(io), Connection.last_word) };
-    t.h2.finish(io, t.stream);
+    t.stream.finish(io);
     t.h2.close(io);
     gpa.destroy(t);
 }

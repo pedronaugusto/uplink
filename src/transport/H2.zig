@@ -32,10 +32,9 @@ const Io = std.Io;
 const wire = @import("uplink.wire");
 const h2 = wire.h2;
 const hpack = wire.hpack;
-const Field = wire.fields.Field;
 const Connection = @import("Connection.zig");
 const Context = @import("Context.zig");
-const BufferPool = @import("BufferPool.zig");
+const Base = @import("Stream.zig");
 const span = @import("../span.zig");
 const TlsInfo = @import("../tls.zig").Info;
 const Outbox = @import("Outbox.zig");
@@ -186,7 +185,7 @@ pub fn create(ctx: *Context, io: Io, conn: *Connection) Connection.IoError!*H2 {
 
 /// What `upgraded` gives: the connection, and the stream the upgraded
 /// request's response comes on.
-pub const Upgraded = struct { h2: *H2, stream: *Stream };
+pub const Upgraded = struct { h2: *H2, stream: *Base };
 
 /// Speak HTTP/2 on `conn`, whose server answered its HTTP/1.1 request's
 /// `Upgrade: h2c` with a 101 (RFC 7540 §3.2): the preface and settings go
@@ -196,7 +195,7 @@ pub fn upgraded(ctx: *Context, io: Io, conn: *Connection, head: bool) Connection
     const h = try allocate(ctx, conn);
     errdefer h.abandon();
     const st = try ctx.gpa.create(Stream);
-    st.* = .{ .h2 = h, .id = 1, .sent_end = true, .expects_body = !head, .write_patience = .{ .until = conn.deadline }, .interface = .{ .vtable = &.{ .stream = Stream.streamRead }, .buffer = &.{}, .seek = 0, .end = 0 } };
+    st.* = .init(h, 1, .{ .end_stream = true, .head = head, .deadline = conn.deadline });
     {
         var held = h.shared.acquireUncancelable(io);
         defer held.deinit(io);
@@ -209,7 +208,7 @@ pub fn upgraded(ctx: *Context, io: Io, conn: *Connection, head: bool) Connection
         };
     }
     try h.begin(io);
-    return .{ .h2 = h, .stream = st };
+    return .{ .h2 = h, .stream = &st.base };
 }
 
 /// The connection's memory and state, nothing sent yet.
@@ -480,112 +479,54 @@ pub fn usable(h: *H2, io: Io) bool {
     return !shared.over() and shared.proto.opens();
 }
 
-/// Why an exchange's stream failed.
-pub const Error = error{
-    /// The connection failed, or the peer reset the stream.
-    ConnectionFailed,
-    TlsFailed,
-    ClientCertificateRejected,
-    /// The peer went away before it processed the stream: it may go again.
-    Refused,
-    TimedOut,
-    /// No task and no bound of the `Io`'s own could keep an operation's
-    /// deadline: it did not run.
-    ConcurrencyUnavailable,
-    Canceled,
-    OutOfMemory,
-};
+const Error = Base.Error;
 
-/// A head before the response's, its fields in a pooled buffer.
-pub const Interim = struct { status: u10, buffer: BufferPool.Buffer, fields: []const Field };
-
-/// The most interim heads kept for a request that does not take them; those
-/// past it are dropped, as a client may drop any.
-const max_interims = 16;
-
-/// One exchange's stream.
-pub const Stream = struct {
+/// One exchange's stream: what every version knows of one, and what HTTP/2
+/// does.
+const Stream = struct {
+    base: Base,
     h2: *H2,
     id: u31,
-    /// The response's head, its fields in a pooled buffer, once it came.
-    status: ?u10 = null,
-    head_buffer: BufferPool.Buffer = &.{},
-    fields: []const Field = &.{},
-    /// A 100 came: the server waits for the body.
-    go_ahead: bool = false,
-    /// Whether the other interim heads are kept for the request, and those
-    /// that came and it has not taken, oldest first.
-    hears: bool = false,
-    interims: std.ArrayList(Interim) = .empty,
-    /// A frame of the response came, taken or refused.
-    heard: bool = false,
     /// Received data, no more of it than the window.
     recv: Ring = .{},
-    recv_end: bool = false,
-    /// The length the response's head declared.
-    content_length: ?u64 = null,
     reset_code: ?h2.ErrorCode = null,
     refused: bool = false,
-    trailer_buffer: BufferPool.Buffer = &.{},
-    trailers: ?[]Field = null,
-    /// The request's end went.
-    sent_end: bool = false,
-    /// A response with a body may come: not to a `HEAD`.
-    expects_body: bool = true,
-    /// The reader of the response's data.
-    interface: Io.Reader,
-    read_io: Io = undefined,
-    read_deadline: ?Io.Timestamp = null,
-    read_failure: ?Error = null,
     /// The reader's time ended a write it made after a read that gave it data:
     /// the next read with nothing to give says so.
     overran: bool = false,
-    /// No activity timeout bounds the reads and writes: a tunnel's protocol
-    /// keeps its own time.
-    unbound: bool = false,
-    /// What bounds this end's writes, its end or its reset among them: the
-    /// exchange's deadline, or on an unbound stream what its protocol gave. The
-    /// writing task's own.
-    write_patience: span.Patience = .{},
     /// The tasks listed as waiting for this stream: its reader, and the
     /// writer of its request's body.
     waiters: u8 = 0,
 
-    /// `write_patience`, and no longer than `deadline`.
-    fn writesBy(st: *const Stream, deadline: ?Io.Timestamp) span.Patience {
-        return .{ .until = span.nearer(st.write_patience.until, deadline), .silence = st.write_patience.silence };
+    const calls: Base.VTable = .{
+        .write = write,
+        .sendTrailers = sendTrailers,
+        .awaitHead = awaitHead,
+        .awaitInterim = awaitInterim,
+        .takeInterim = takeInterim,
+        .heard = heard,
+        .arrived = arrived,
+        .waits = waits,
+        .awaitReadable = awaitReadable,
+        .endAndFinish = endAndFinish,
+        .finish = finish,
+    };
+
+    fn init(h: *H2, id: u31, opens: Base.Opens) Stream {
+        return .{ .base = .init(&calls, &.{ .stream = streamRead }, opens), .h2 = h, .id = id };
     }
 
-    /// Whether the server answered and has no use for the rest of the
-    /// request's body: its whole response came, or a head that is no
-    /// success. A success still coming may be made of the body as it goes.
-    fn answered(st: *const Stream) bool {
-        const status = st.status orelse return false;
-        return st.recv_end or status >= 300;
-    }
-
-    /// Whether `interim` is kept, with its buffer, for the request to hear of:
-    /// one past `max_interims`, or that there is no memory for, is not, as a
-    /// client may drop any.
-    fn keep(st: *Stream, gpa: Allocator, interim: Interim) bool {
-        if (st.interims.items.len == max_interims) return false;
-        st.interims.append(gpa, interim) catch return false;
-        return true;
-    }
-
-    /// The response's data, as it comes.
-    pub fn reader(st: *Stream, io: Io) *Io.Reader {
-        st.read_io = io;
-        return &st.interface;
+    fn of(base: *Base) *Stream {
+        return @alignCast(@fieldParentPtr("base", base)); // safe: these calls are installed only on a Stream's base
     }
 
     fn streamRead(r: *Io.Reader, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
-        const st: *Stream = @alignCast(@fieldParentPtr("interface", r)); // safe: this vtable is installed only on a Stream's interface
-        return st.take(w, limit) catch |err| switch (err) {
+        const base: *Base = @alignCast(@fieldParentPtr("interface", r)); // safe: this vtable is installed only on a Stream's interface
+        return Stream.of(base).take(w, limit) catch |err| switch (err) {
             error.EndOfStream => error.EndOfStream,
             error.WriteFailed => error.WriteFailed,
             else => |e| {
-                st.read_failure = e;
+                base.read_failure = e;
                 return error.ReadFailed;
             },
         };
@@ -593,12 +534,12 @@ pub const Stream = struct {
 
     fn take(st: *Stream, w: *Io.Writer, limit: Io.Limit) (Error || error{ EndOfStream, WriteFailed })!usize {
         const h = st.h2;
-        const io = st.read_io;
+        const io = st.base.read_io;
         var held = h.shared.acquire(io) catch return error.Canceled;
         defer letGo(io, &held);
-        const until: Wait = if (st.unbound) .by(st.read_deadline) else h.waitUntil(io, st.read_deadline);
+        const until: Wait = if (st.base.unbound) .by(st.base.read_deadline) else h.waitUntil(io, st.base.read_deadline);
         while (st.recv.len == 0) {
-            if (st.recv_end) return error.EndOfStream;
+            if (st.base.recv_end) return error.EndOfStream;
             if (st.overran) return error.TimedOut;
             try h.failed(st, held.value());
             try h.pump(io, &held, .frame, st, until);
@@ -625,9 +566,8 @@ pub const Stream = struct {
         return n;
     }
 
-    /// Whether the next read has something to find: data, the stream's end
-    /// or its failure.
-    pub fn arrived(st: *Stream, io: Io) Io.Cancelable!bool {
+    fn arrived(base: *Base, io: Io) Io.Cancelable!bool {
+        const st = Stream.of(base);
         var held = try st.h2.shared.acquire(io);
         defer held.deinit(io);
         if (st.holds()) return true;
@@ -639,27 +579,23 @@ pub const Stream = struct {
     /// it: data, in its reader's buffer or still in the stream's, or the
     /// data's end. Under the connection's lock, by the reading task.
     fn holds(st: *const Stream) bool {
-        return st.interface.bufferedLen() != 0 or st.recv.len != 0 or st.recv_end;
+        return st.base.interface.bufferedLen() != 0 or st.recv.len != 0 or st.base.recv_end;
     }
 
-    /// Whether data waits to be read, or the data's end; no frame is read for
-    /// it.
-    pub fn waits(st: *Stream, io: Io) bool {
+    fn waits(base: *Base, io: Io) bool {
+        const st = Stream.of(base);
         var held = st.h2.shared.acquireUncancelable(io);
         defer letGo(io, &held);
         return st.holds();
     }
 
-    /// Wait up to `timeout` for data, the stream's end or its failure,
-    /// which the next read finds; a wait that times out leaves the stream
-    /// and the connection as they were. So `timeout` is not the time of what
-    /// the frames that come ask to be written: that is the reads'.
-    pub fn awaitReadable(st: *Stream, io: Io, timeout: Io.Timeout) Io.Cancelable!Timed.Readiness {
+    fn awaitReadable(base: *Base, io: Io, timeout: Io.Timeout) Io.Cancelable!Timed.Readiness {
+        const st = Stream.of(base);
         const h = st.h2;
         var held = h.shared.acquire(io) catch return error.Canceled;
         defer letGo(io, &held);
         var until: Wait = .by(span.ending(io, timeout));
-        until.writes = .{ .until = st.read_deadline };
+        until.writes = .{ .until = st.base.read_deadline };
         while (!st.holds()) {
             h.failed(st, held.value()) catch return .ready;
             h.pump(io, &held, .frame, st, until) catch |err| switch (err) {
@@ -860,25 +796,12 @@ pub fn awaitSettings(h: *H2, io: Io, deadline: ?Io.Timestamp) Error!h2.Settings 
     return held.value().proto.remote;
 }
 
-/// What a stream opens with.
-pub const Opens = struct {
-    /// No body follows the head.
-    end_stream: bool = false,
-    /// A `HEAD`, whose response has no body.
-    head: bool = false,
-    /// The request takes the interim heads that come (`takeInterim`).
-    hears: bool = false,
-    /// When the exchange ends, on the awake clock: what bounds this end's
-    /// writes for it, its reset among them (`Stream.write_patience`).
-    deadline: ?Io.Timestamp = null,
-};
-
 /// Open a stream with the request's head `fields`. One that
 /// cannot open leaves nothing on the connection, and the other streams as
 /// they were unless the connection failed, as it does when `opens.deadline`
 /// comes in the middle of the write; `HeadTooLarge` is a head past
 /// what one block may take.
-pub fn open(h: *H2, io: Io, fields: []const hpack.Field, opens: Opens) (Error || error{HeadTooLarge})!*Stream {
+pub fn open(h: *H2, io: Io, fields: []const hpack.Field, opens: Base.Opens) (Error || error{HeadTooLarge})!*Base {
     var held = h.shared.acquire(io) catch return error.Canceled;
     defer letGo(io, &held);
     const shared = held.value();
@@ -889,7 +812,7 @@ pub fn open(h: *H2, io: Io, fields: []const hpack.Field, opens: Opens) (Error ||
     const id = shared.proto.open() catch return error.Refused;
     errdefer shared.proto.release(id);
     const st = shared.spare.pop() orelse try h.ctx.gpa.create(Stream);
-    st.* = .{ .h2 = h, .id = id, .sent_end = opens.end_stream, .expects_body = !opens.head, .hears = opens.hears, .write_patience = writes, .interface = .{ .vtable = &.{ .stream = Stream.streamRead }, .buffer = &.{}, .seek = 0, .end = 0 } };
+    st.* = .init(h, id, opens);
     // The task that reads may hand it frames while the head is written.
     errdefer h.retire(io, shared, st);
     try shared.streams.append(h.ctx.gpa, st);
@@ -899,69 +822,38 @@ pub fn open(h: *H2, io: Io, fields: []const hpack.Field, opens: Opens) (Error ||
         return error.OutOfMemory;
     };
     try h.post(io, &held, writes);
-    return st;
+    return &st.base;
 }
 
-/// The data every server takes in one frame (RFC 9113 §4.2). A body gathered
-/// in a buffer goes in pieces of it, so that no frame is a small rest.
-pub const frame_data = 16 << 10;
-
-/// What became of the bytes `sendBody` was given.
-pub const Sent = enum {
-    /// All of them went.
-    whole,
-    /// The server answered without them: the body stops here, its end not
-    /// sent, and the response is there to read.
-    answered,
-};
-
-/// Send `bytes` of a request's body, waiting for the windows; the body ends
-/// after them when `end_stream`. It stops once the server answered and
-/// wants no more of it. A `deadline` that comes in the middle of a write ends
-/// the connection; one that comes between two leaves that whole.
-pub fn sendBody(h: *H2, io: Io, st: *Stream, bytes: []const u8, end_stream: bool, deadline: ?Io.Timestamp) Error!Sent {
-    return h.write(io, st, bytes, end_stream, deadline, .body);
-}
-
-/// Send `bytes` on a stream that carries bytes both ways, waiting for the
-/// windows, whatever the peer sent; this side ends after them when
-/// `end_stream`.
-pub fn send(h: *H2, io: Io, st: *Stream, bytes: []const u8, end_stream: bool, deadline: ?Io.Timestamp) Error!void {
-    _ = try h.write(io, st, bytes, end_stream, deadline, .tunnel);
-}
-
-/// Send the trailer `fields` of a request, which end its body; nothing once
-/// the server answered without the rest. `HeadTooLarge` and the exchange's
-/// deadline as for `open`.
-pub fn sendTrailers(h: *H2, io: Io, st: *Stream, fields: []const hpack.Field) (Error || error{HeadTooLarge})!void {
+fn sendTrailers(base: *Base, io: Io, fields: []const hpack.Field) (Error || error{HeadTooLarge})!void {
+    const st = Stream.of(base);
+    const h = st.h2;
     var held = h.shared.acquire(io) catch return error.Canceled;
     defer letGo(io, &held);
-    if (st.answered()) return;
+    if (st.base.answered()) return;
     const shared = held.value();
     try h.failed(st, shared);
-    if (late(io, st.write_patience)) return error.TimedOut;
+    if (late(io, st.base.write_patience)) return error.TimedOut;
     if (!shared.proto.encoder.fitsIn(fields, shared.scratch.len)) return error.HeadTooLarge;
     shared.proto.writeHeaders(shared.outbox.writer(), st.id, fields, true, shared.scratch) catch |err| {
         if (err != error.WriteFailed) return error.ConnectionFailed;
         shared.failure = .out_of_memory;
         return error.OutOfMemory;
     };
-    st.sent_end = true;
-    try h.post(io, &held, st.write_patience);
+    st.base.sent_end = true;
+    try h.post(io, &held, st.base.write_patience);
 }
 
-/// What the bytes of a write are: a request's body, which an answer ends, or
-/// those of a stream that carries bytes both ways.
-const Carries = enum { body, tunnel };
-
-fn write(h: *H2, io: Io, st: *Stream, bytes: []const u8, end_stream: bool, deadline: ?Io.Timestamp, carries: Carries) Error!Sent {
+fn write(base: *Base, io: Io, bytes: []const u8, end_stream: bool, deadline: ?Io.Timestamp, carries: Base.Carries) Error!Base.Sent {
+    const st = Stream.of(base);
+    const h = st.h2;
     var held = h.shared.acquire(io) catch return error.Canceled;
     defer letGo(io, &held);
-    const writes = st.writesBy(deadline);
+    const writes = st.base.writesBy(deadline);
     var until = h.writeWait(io, st, writes);
     var rest = bytes;
     while (true) {
-        if (carries == .body and st.answered()) return .answered;
+        if (carries == .body and st.base.answered()) return .answered;
         h.failed(st, held.value()) catch |err| return cutShort(st, carries, err);
         if (late(io, writes)) return error.TimedOut;
         if (held.value().outbox.backlog() >= Outbox.high_water) {
@@ -987,7 +879,7 @@ fn write(h: *H2, io: Io, st: *Stream, bytes: []const u8, end_stream: bool, deadl
             };
             rest = rest[n..];
             if (rest.len == 0 and (n != 0 or !end_stream or bytes.len == 0)) {
-                if (end_stream) st.sent_end = true;
+                if (end_stream) st.base.sent_end = true;
                 try h.post(io, &held, writes);
                 return .whole;
             }
@@ -1012,53 +904,51 @@ fn write(h: *H2, io: Io, st: *Stream, bytes: []const u8, end_stream: bool, deadl
 /// What a write on `st` that nothing more goes on came to: the answer where a
 /// final head came, as for a body sent whole, else the failure. A time that ran
 /// out, or a cancel, is the writer's own.
-fn cutShort(st: *const Stream, carries: Carries, err: Error) Error!Sent {
-    if (carries == .tunnel or st.status == null) return err;
+fn cutShort(st: *const Stream, carries: Base.Carries, err: Error) Error!Base.Sent {
+    if (carries == .tunnel or st.base.status == null) return err;
     return switch (err) {
         error.TimedOut, error.Canceled => err,
         else => .answered,
     };
 }
 
-/// The oldest interim head `st` has kept, its buffer the caller's to give
-/// back; null with none.
-pub fn takeInterim(h: *H2, io: Io, st: *Stream) ?Interim {
+fn takeInterim(base: *Base, io: Io) ?Base.Interim {
+    const st = Stream.of(base);
+    const h = st.h2;
     var held = h.shared.acquireUncancelable(io);
     defer held.deinit(io);
-    return if (st.interims.items.len == 0) null else st.interims.orderedRemove(0);
+    return if (st.base.interims.items.len == 0) null else st.base.interims.orderedRemove(0);
 }
 
-/// Wait for the response's head on `st`, or for an interim one it keeps,
-/// reading frames for every stream when this task holds the token, no longer
-/// than `deadline` or the activity timeout.
-pub fn awaitHead(h: *H2, io: Io, st: *Stream, deadline: ?Io.Timestamp) Error!void {
+/// Reading frames for every stream when this task holds the token.
+fn awaitHead(base: *Base, io: Io, deadline: ?Io.Timestamp) Error!void {
+    const st = Stream.of(base);
+    const h = st.h2;
     var held = h.shared.acquire(io) catch return error.Canceled;
     defer letGo(io, &held);
     const until = h.waitUntil(io, deadline);
-    while (st.status == null and st.interims.items.len == 0) {
+    while (st.base.status == null and st.base.interims.items.len == 0) {
         try h.failed(st, held.value());
         try h.pump(io, &held, .frame, st, until);
     }
 }
 
-/// Whether any of the response to `st` came, one the client refused
-/// included: the server has then acted on the request.
-pub fn heard(h: *H2, io: Io, st: *const Stream) bool {
+fn heard(base: *Base, io: Io) bool {
+    const st = Stream.of(base);
+    const h = st.h2;
     var held = h.shared.acquireUncancelable(io);
     defer held.deinit(io);
-    return st.heard;
+    return st.base.began;
 }
 
-/// Wait until `until`, or the exchange's deadline, for a word on a request
-/// that asked `Expect: 100-continue`: a 100, or the final head, which then is
-/// the answer. Nothing coming in time, or no more than another interim head,
-/// is no error.
-pub fn awaitInterim(h: *H2, io: Io, st: *Stream, until: Io.Timestamp) Error!void {
+fn awaitInterim(base: *Base, io: Io, until: Io.Timestamp) Error!void {
+    const st = Stream.of(base);
+    const h = st.h2;
     var held = h.shared.acquire(io) catch return error.Canceled;
     defer letGo(io, &held);
-    var wait: Wait = .by(span.nearer(until, st.write_patience.until));
-    wait.writes = st.write_patience;
-    while (st.status == null and !st.go_ahead) {
+    var wait: Wait = .by(span.nearer(until, st.base.write_patience.until));
+    wait.writes = st.base.write_patience;
+    while (st.base.status == null and !st.base.go_ahead) {
         try h.failed(st, held.value());
         h.pump(io, &held, .frame, st, wait) catch |err| switch (err) {
             error.TimedOut => return,
@@ -1098,7 +988,7 @@ fn waitUntil(h: *const H2, io: Io, deadline: ?Io.Timestamp) Wait {
 /// The wait of a write on `st` that starts now: as `writes` says, and but for
 /// an unbound stream to the activity timeout.
 fn writeWait(h: *const H2, io: Io, st: *const Stream, writes: span.Patience) Wait {
-    if (!st.unbound) return h.waitUntil(io, writes.until);
+    if (!st.base.unbound) return h.waitUntil(io, writes.until);
     var wait: Wait = .by(writes.end(io));
     wait.writes = writes;
     return wait;
@@ -1169,7 +1059,7 @@ fn handleFrame(h: *H2, io: Io, shared: *Shared, read: struct { h2.Head, []const 
     defer h.conn.reader().toss(h2.head_len + payload.len);
     switch (head.type) {
         .headers, .continuation, .data => if (find(shared, head.stream)) |st| {
-            st.heard = true;
+            st.base.began = true;
         },
         else => {},
     }
@@ -1255,51 +1145,13 @@ fn dispatch(h: *H2, io: Io, shared: *Shared, event: h2.Connection.Event) Allocat
         .headers => |hd| {
             const st = find(shared, hd.stream) orelse return;
             defer wakeStream(io, shared, st);
-            const class = BufferPool.Class.fitting(h2.message.copySize(hd.fields)) orelse return malformed(shared, st);
-            const buffer = h.ctx.buffers.acquire(io, class) catch return error.OutOfMemory;
-            const kept = place.fields(buffer, hd.fields) orelse aegis.assert.never("the class fits the fields");
-            if (st.status == null) {
-                const head = h2.message.checkResponse(kept) orelse {
-                    h.ctx.buffers.release(io, buffer);
-                    return malformed(shared, st);
-                };
-                // No upgrade over HTTP/2 (RFC 9113 §8.6).
-                if (head.status == 101) {
-                    h.ctx.buffers.release(io, buffer);
-                    return malformed(shared, st);
-                }
-                if (head.status / 100 == 1) {
-                    if (hd.end_stream) {
-                        h.ctx.buffers.release(io, buffer);
-                        return malformed(shared, st);
-                    }
-                    st.go_ahead = st.go_ahead or head.status == 100;
-                    const for_request = st.hears and head.status != 100 and st.keep(h.ctx.gpa, .{ .status = head.status, .buffer = buffer, .fields = head.fields });
-                    if (!for_request) h.ctx.buffers.release(io, buffer);
-                    return;
-                }
-                const has_body = st.expects_body and head.status != 204 and head.status != 304;
-                // A length declared for a body that has already ended (RFC 9113 §8.1.1).
-                if (has_body and hd.end_stream and (head.content_length orelse 0) != 0) {
-                    h.ctx.buffers.release(io, buffer);
-                    return malformed(shared, st);
-                }
-                st.head_buffer = buffer;
-                st.fields = head.fields;
-                st.status = head.status;
-                if (has_body) {
-                    st.content_length = head.content_length;
-                    if (shared.proto.stream(st.id)) |s| s.content_length = head.content_length;
-                }
-            } else {
-                if (!hd.end_stream or !h2.message.checkTrailers(kept)) {
-                    h.ctx.buffers.release(io, buffer);
-                    return malformed(shared, st);
-                }
-                st.trailer_buffer = buffer;
-                st.trailers = kept;
+            switch (try st.base.takeHead(io, h.ctx, hd.fields, hd.end_stream)) {
+                .malformed => return malformed(shared, st),
+                .final => if (shared.proto.stream(st.id)) |s| {
+                    s.content_length = st.base.content_length;
+                },
+                .interim, .trailers => {},
             }
-            if (hd.end_stream) st.recv_end = true;
         },
         // A server opens no stream here: this one is of no request's.
         .headers_too_large => |hd| {
@@ -1316,8 +1168,8 @@ fn dispatch(h: *H2, io: Io, shared: *Shared, event: h2.Connection.Event) Allocat
                 };
                 return;
             };
-            try st.recv.append(&h.ctx.buffers, io, d.bytes, st.content_length orelse 0, h.ctx.http2.window.raw());
-            if (d.end_stream) st.recv_end = true;
+            try st.recv.append(&h.ctx.buffers, io, d.bytes, st.base.content_length orelse 0, h.ctx.http2.window.raw());
+            if (d.end_stream) st.base.recv_end = true;
             wakeStream(io, shared, st);
         },
         .reset => |rs| if (find(shared, rs.stream)) |st| {
@@ -1370,39 +1222,40 @@ fn forget(shared: *Shared, st: *const Stream) void {
     };
 }
 
-/// End this end's side of `st` when it has not, with an empty DATA frame,
-/// which no window holds back; then `finish` it. A stream this end may no
-/// longer write on is left to `finish`, which resets it; an end the outbox
-/// cannot take fails the connection, as any frame does.
-pub fn endAndFinish(h: *H2, io: Io, st: *Stream) void {
+/// The end goes in an empty DATA frame, which no window holds back. A stream
+/// this end may no longer write on is left to `finish`, which resets it; an end
+/// the outbox cannot take fails the connection, as any frame does.
+fn endAndFinish(base: *Base, io: Io) void {
+    const st = Stream.of(base);
+    const h = st.h2;
     {
         var held = h.shared.acquireUncancelable(io);
         defer letGo(io, &held);
         const shared = held.value();
-        if (!shared.over() and st.reset_code == null and !st.sent_end) {
+        if (!shared.over() and st.reset_code == null and !st.base.sent_end) {
             if (shared.proto.writeData(shared.outbox.writer(), st.id, "", true)) |_| {
-                st.sent_end = true;
+                st.base.sent_end = true;
             } else |err| switch (err) {
                 error.StreamClosed => {},
                 error.WriteFailed => shared.failure = .out_of_memory,
                 error.TooManyStreams, error.GoingAway => unreachable, // unreachable: only opening a stream is refused these
             }
-            h.postLast(io, &held, st.write_patience);
+            h.postLast(io, &held, st.base.write_patience);
         }
     }
-    h.finish(io, st);
+    finish(base, io);
 }
 
-/// The exchange on `st` is done: a stream still open is reset (CANCEL),
-/// within the time its writes have, and the stream's memory goes back, the
-/// data no one read with it.
-pub fn finish(h: *H2, io: Io, st: *Stream) void {
+/// The reset is a CANCEL.
+fn finish(base: *Base, io: Io) void {
+    const st = Stream.of(base);
+    const h = st.h2;
     {
-        const writes = st.write_patience;
+        const writes = st.base.write_patience;
         var held = h.shared.acquireUncancelable(io);
         defer letGo(io, &held);
         const shared = held.value();
-        if (!shared.over() and st.reset_code == null and !(st.recv_end and st.sent_end)) {
+        if (!shared.over() and st.reset_code == null and !(st.base.recv_end and st.base.sent_end)) {
             // A reset the outbox cannot take fails the connection, which ends
             // the stream too.
             shared.proto.reset(shared.outbox.writer(), st.id, .cancel) catch {
@@ -1422,12 +1275,8 @@ pub fn finish(h: *H2, io: Io, st: *Stream) void {
 /// buffers go back, and it is kept for the next stream; one there is no room
 /// to keep is freed.
 fn retire(h: *H2, io: Io, shared: *Shared, st: *Stream) void {
-    const buffers = &h.ctx.buffers;
-    if (st.head_buffer.len != 0) buffers.release(io, st.head_buffer);
-    if (st.trailer_buffer.len != 0) buffers.release(io, st.trailer_buffer);
-    for (st.interims.items) |kept| buffers.release(io, kept.buffer);
-    st.interims.deinit(h.ctx.gpa);
-    st.recv.deinit(buffers, io);
+    st.base.release(io, h.ctx);
+    st.recv.deinit(&h.ctx.buffers, io);
     st.* = undefined;
     shared.spare.append(h.ctx.gpa, st) catch h.ctx.gpa.destroy(st);
 }

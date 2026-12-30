@@ -16,6 +16,7 @@ const BufferPool = @import("../transport/BufferPool.zig");
 const Connection = @import("../transport/Connection.zig");
 const Context = @import("../transport/Context.zig");
 const H2 = @import("../transport/H2.zig");
+const Stream = @import("../transport/Stream.zig");
 const Outbox = @import("../transport/Outbox.zig");
 const Pool = @import("../pool/Pool.zig");
 const Timed = @import("../net/Timed.zig");
@@ -38,14 +39,14 @@ tunnel_in: BufferPool.Buffer = &.{},
 /// Private: the task writing, and why a write failed: part of it may have
 /// gone, and nothing more does.
 write_io: Io = undefined,
-write_failure: ?H2.Error = null,
+write_failure: ?Stream.Error = null,
 
 /// What a switched exchange goes on.
 pub const Carrier = union(enum) {
     /// A connection of its own.
     conn: *Connection,
     /// One stream of a shared HTTP/2 connection.
-    stream: struct { h2: *H2, stream: *H2.Stream },
+    stream: struct { h2: *H2, stream: *Stream },
 };
 
 /// What the peer sends, starting with any bytes that came with the
@@ -110,7 +111,7 @@ pub fn canceled(u: *const Upgraded) bool {
     };
 }
 
-fn isCancel(failure: ?H2.Error) bool {
+fn isCancel(failure: ?Stream.Error) bool {
     const err = failure orelse return false;
     return err == error.Canceled;
 }
@@ -173,7 +174,7 @@ pub fn close(u: *Upgraded, io: Io) void {
     switch (u.carrier) {
         .conn => |conn| u.pool.close(io, .{ .h1 = conn }),
         .stream => |s| {
-            if (u.write_failure == null) s.h2.endAndFinish(io, s.stream) else s.h2.finish(io, s.stream);
+            if (u.write_failure == null) s.stream.endAndFinish(io) else s.stream.finish(io);
             u.pool.unshare(io, s.h2);
             for ([_]BufferPool.Buffer{ u.tunnel_buffer, u.tunnel_in }) |b| if (b.len != 0) u.ctx.buffers.release(io, b);
         },
@@ -182,7 +183,7 @@ pub fn close(u: *Upgraded, io: Io) void {
 }
 
 /// A stream's failure, as a connection's would read.
-fn ioError(err: H2.Error) Error {
+fn ioError(err: Stream.Error) Error {
     return switch (err) {
         error.TimedOut => error.TimedOut,
         error.ConcurrencyUnavailable => error.ConcurrencyUnavailable,
@@ -200,18 +201,18 @@ fn drainTunnel(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.
     const io = u.write_io;
     if (u.write_failure != null) return error.WriteFailed;
     if (w.end != 0) {
-        s.h2.send(io, s.stream, w.buffered(), false, null) catch |err| return u.tunnelFailed(err);
+        s.stream.send(io, w.buffered(), false, null) catch |err| return u.tunnelFailed(err);
         w.end = 0;
         // What has room in the buffer now waits there for more or a flush.
         if (Io.Writer.countSplat(data, splat) <= w.buffer.len) return 0;
     }
     // The buffer holds nothing now.
     var pieces: Outbox.Pieces = .init(data, splat, w.buffer);
-    while (pieces.next()) |piece| s.h2.send(io, s.stream, piece, false, null) catch |err| return u.tunnelFailed(err);
+    while (pieces.next()) |piece| s.stream.send(io, piece, false, null) catch |err| return u.tunnelFailed(err);
     return Io.Writer.countSplat(data, splat);
 }
 
-fn tunnelFailed(u: *Upgraded, err: H2.Error) error{WriteFailed} {
+fn tunnelFailed(u: *Upgraded, err: Stream.Error) error{WriteFailed} {
     u.write_failure = err;
     return error.WriteFailed;
 }

@@ -21,6 +21,7 @@ const Connection = @import("../transport/Connection.zig");
 const Outbox = @import("../transport/Outbox.zig");
 const Resolver = @import("../net/Resolver.zig");
 const H2 = @import("../transport/H2.zig");
+const Stream = @import("../transport/Stream.zig");
 const Response = @import("Response.zig");
 const Run = @import("Run.zig");
 const receiving = @import("receiving.zig");
@@ -32,7 +33,7 @@ const Outgoing = @This();
 run: Run,
 conn: ?*Connection,
 h2: ?*H2 = null,
-stream: ?*H2.Stream = null,
+stream: ?*Stream = null,
 /// Private: the body writer's buffer, from the pool.
 buffer: BufferPool.Buffer,
 body: Writer,
@@ -50,15 +51,14 @@ pub const Writer = union(enum) {
 
 /// A body written as an HTTP/2 stream's data, held to a declared length.
 pub const DataWriter = struct {
-    h2: *H2,
-    stream: *H2.Stream,
+    stream: *Stream,
     io: Io,
     deadline: ?Io.Timestamp,
     remaining: ?u64,
     overflowed: bool = false,
     /// The server answered without the rest of the body: it goes nowhere.
     answered: bool = false,
-    failure: ?H2.Error = null,
+    failure: ?Stream.Error = null,
     /// Given the buffer the frames are written from.
     interface: Io.Writer = .{ .vtable = &.{ .drain = drain }, .buffer = &.{} },
 
@@ -89,7 +89,7 @@ pub const DataWriter = struct {
             left.* -= bytes.len;
         }
         if (dw.answered) return;
-        const sent = dw.h2.sendBody(dw.io, dw.stream, bytes, false, dw.deadline) catch |err| {
+        const sent = dw.stream.sendBody(dw.io, bytes, false, dw.deadline) catch |err| {
             dw.failure = err;
             return error.WriteFailed;
         };
@@ -225,7 +225,7 @@ fn finishStream(o: *Outgoing, io: Io) FinishError!Response {
     if (dw.failure) |failure| return Run.noRefusal(o.run.h2Failure(io, failure));
     if (!dw.answered) {
         if (dw.remaining) |n| if (n != 0) return error.BodyIncomplete;
-        if (!st.sent_end) o.run.endH2(io, h, st) catch |err| return Run.noRefusal(err);
+        if (!st.sent_end) o.run.endH2(io, st) catch |err| return Run.noRefusal(err);
     }
     const first = o.run.receiveH2(io, h, st) catch |err| return Run.noRefusal(err);
     // The response holds the stream now, and the run the response.
@@ -246,7 +246,7 @@ pub fn deinit(o: *Outgoing, io: Io) void {
     if (o.conn) |conn| receiving.release(io, &c.context, &c.pool, conn, false);
     if (o.stream) |st| {
         const h = o.h2.?;
-        h.finish(io, st);
+        st.finish(io);
         receiving.releaseShared(io, &c.context, &c.pool, h);
     }
     if (o.early) |*answer| answer.deinit(io);
