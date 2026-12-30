@@ -690,10 +690,14 @@ const Waiting = struct {
     way: Way,
     end: End,
     told: ?anyerror = null,
+    /// How many requests came.
+    asked: u32 = 0,
+    /// The connection is over, as the handler of a second request heard.
+    over: Io.Event = .unset,
 
     /// It reads the request's body; writes its answer; gives an answer whole;
-    /// waits for its client to leave; or does work of its own for 40 seconds, and
-    /// answers after it.
+    /// waits for its client to leave; or does work of its own until after the
+    /// connection's end, and answers then.
     const Way = enum { read, write, send, gone, work };
 
     /// How the connection ends under it.
@@ -707,20 +711,26 @@ const Waiting = struct {
 
     fn answer(handler: *Server.Handler, io: Io, request: *Request, response: *Response) anyerror!void {
         const waiting: *Waiting = @alignCast(@fieldParentPtr("handler", handler));
+        waiting.asked += 1;
+        if (waiting.asked == 2) {
+            // At the server's own end the first is to be canceled at its work.
+            if (try request.gone(io, .none) and waiting.end != .shutdown) waiting.over.set(io);
+            return;
+        }
         waiting.wait(io, request, response) catch |err| {
             waiting.told = err;
             return err;
         };
     }
 
-    fn wait(waiting: *const Waiting, io: Io, request: *Request, response: *Response) anyerror!void {
+    fn wait(waiting: *Waiting, io: Io, request: *Request, response: *Response) anyerror!void {
         switch (waiting.way) {
             .read => _ = request.reader(io).discardRemaining() catch return request.failure(),
             .write => writeLarge(try response.writer(io)) catch return response.failure(),
             .send => try response.send(io, &whole),
             .gone => return if (try request.gone(io, .none)) error.ClientGone else error.ClientStays,
             .work => {
-                try io.sleep(.fromSeconds(40), .awake);
+                try waiting.over.wait(io);
                 try response.send(io, greeting);
             },
         }
@@ -755,6 +765,11 @@ test "a handler hears that its connection is over, whichever way it waits and wh
                 defer stream.deinit(io);
                 try io.sleep(.fromSeconds(1), .awake);
                 try expect.equal(@as(?anyerror, null), at.told);
+                // One that waits on the connection, and tells the one at work of
+                // its end.
+                const beside = if (at.way == .work) try raw.ask(io, .{}) else null;
+                defer if (beside) |other| other.deinit(io);
+                if (beside != null) try io.sleep(.fromSeconds(1), .awake);
                 switch (at.end) {
                     .silence => world.part(),
                     .close => raw.connection.close(io, @backingInt(wire.h3.ErrorCode.no_error), ""),
@@ -763,7 +778,8 @@ test "a handler hears that its connection is over, whichever way it waits and wh
                         stopping.await(world.server_node.io());
                     },
                 }
-                // QUIC finds a silence out within 30 seconds.
+                // QUIC finds a silence out within 45 seconds: it asks after 15,
+                // and gives the answer 30.
                 try io.sleep(.fromSeconds(60), .awake);
                 try expect.equal(@as(?anyerror, at.expected()), at.told);
                 try expect.equal(@as(u32, 0), world.server.stats(io).open);
