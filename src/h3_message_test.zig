@@ -136,3 +136,109 @@ fn expectRefusedByServer(gpa: Allocator, comptime trailers: []const []const u8, 
         }
     }.ask);
 }
+
+// A tunnel whose server wants nothing of it.
+
+/// How much of a tunnel goes in one DATA frame, below 64 bytes.
+const piece = 50;
+
+/// The bytes a tunnel has at `offset`.
+fn fill(bytes: []u8, offset: usize) void {
+    for (bytes, 0..) |*byte, i| byte.* = @truncate((offset + i) % 251); // safe: below 251
+}
+
+/// Take a tunnel, stop what its client sends, and send `len` bytes on it and the
+/// end.
+fn speakOnly(world: *World, io: Io, len: usize) anyerror!void {
+    var raw: RawServer = undefined;
+    try raw.open(world, io, RawServer.takes_connect);
+    defer raw.deinit(io);
+    const stream = try raw.connection.accept(io, .bidirectional);
+    defer stream.deinit(io);
+    try stream.write(io, RawServer.ok);
+    // What follows comes once the client has the tunnel.
+    try io.sleep(.fromMilliseconds(100), .awake);
+    try stream.stop(io, @backingInt(wire.h3.ErrorCode.no_error));
+    var frame: [2 + piece]u8 = undefined;
+    frame[0] = 0x00;
+    frame[1] = piece;
+    var sent: usize = 0;
+    while (sent < len) : (sent += piece) {
+        fill(frame[2..], sent);
+        try stream.write(io, &frame);
+    }
+    try stream.finish(io);
+    try raw.connection.closed(io);
+}
+
+/// Run `body` on a tunnel to a server that does `speakOnly` with `len`.
+fn withTunnel(comptime len: usize, comptime body: fn (io: Io, tunnel: *core.client.Upgraded) anyerror!void) !void {
+    const link: shakedown.Sim.Net.Link = .{ .latency = .{ .fixed = .fromMilliseconds(5) }, .bandwidth = 1_000_000 };
+    try World.play(.{ .link = link, .handler = .of(swallow), .serves = false }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            const server_io = world.server_node.io();
+            var serving = try server_io.concurrent(speakOnly, .{ world, server_io, len });
+            // it stays until it is canceled here
+            defer serving.cancel(server_io) catch {};
+            var response = try client.send(io, .{ .method = .connect, .url = World.url ++ "/", .protocol = "test" });
+            defer response.deinit(io);
+            var tunnel = try response.upgrade(io);
+            defer tunnel.close(io);
+            try body(io, &tunnel);
+        }
+    }.ask);
+}
+
+test "a write on a tunnel whose server wants no more leaves what came to the reader" {
+    try withTunnel(0, struct {
+        fn use(io: Io, tunnel: *core.client.Upgraded) anyerror!void {
+            const stream = tunnel.carrier.stream.stream;
+            try io.sleep(.fromSeconds(1), .awake);
+            for (0..2) |_| {
+                try expect.failure(error.ConnectionFailed, stream.send(io, "x", false, null));
+                // The end is here, and nobody has read it.
+                try testing.expect(!stream.recv_end);
+            }
+            try expect.equal(@as(usize, 0), try tunnel.reader(io).discardRemaining());
+            try testing.expect(stream.recv_end);
+        }
+    }.use);
+}
+
+test "a tunnel's reader gets every byte in its order while another task writes to a server that wants no more" {
+    try withTunnel(5000 * piece, struct {
+        fn use(io: Io, tunnel: *core.client.Upgraded) anyerror!void {
+            var writing = try io.concurrent(writeOn, .{ tunnel.carrier.stream.stream, io });
+            // what the writes came to is the awaited result below
+            defer writing.cancel(io) catch {};
+            const reader = tunnel.reader(io);
+            var got: usize = 0;
+            var chunk: [1000]u8 = undefined;
+            var wanted: [1000]u8 = undefined;
+            while (true) {
+                const n = try reader.readSliceShort(&chunk);
+                fill(wanted[0..n], got);
+                try expect.equalSlices(u8, wanted[0..n], chunk[0..n]);
+                got += n;
+                if (n < chunk.len) break;
+            }
+            try expect.equal(@as(usize, 5000 * piece), got);
+            try writing.await(io);
+        }
+
+        /// Write every millisecond until a hundred writes have failed, as every one
+        /// after the first that does must.
+        fn writeOn(stream: *core.transport.Stream, io: Io) anyerror!void {
+            var failed: u32 = 0;
+            while (failed < 100) {
+                if (stream.send(io, "x", false, null)) |_| {
+                    if (failed != 0) return error.WrittenAfterAll;
+                } else |err| {
+                    if (err != error.ConnectionFailed) return err;
+                    failed += 1;
+                }
+                try io.sleep(.fromMilliseconds(1), .awake);
+            }
+        }
+    }.use);
+}

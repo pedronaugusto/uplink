@@ -618,7 +618,7 @@ const Stream = struct {
         return .whole;
     }
 
-    /// The server asked this end to stop: its answer says why (§4.1).
+    /// The server asked this end to stop a body: its answer says why (§4.1).
     fn stopped(st: *Stream, io: Io, bound: *Exchange.Bound) Error!Base.Sent {
         while (true) {
             const next = try st.step(io);
