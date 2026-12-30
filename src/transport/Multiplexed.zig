@@ -3,7 +3,9 @@
 //! one beside its protocol state, and gives the calls; it is made, begun and
 //! handed over by that struct, and closed here.
 
-const Io = @import("std").Io;
+const std = @import("std");
+const aegis = @import("aegis");
+const Io = std.Io;
 const sync = @import("../sync.zig");
 const awake = @import("awake.zig");
 const Context = @import("Context.zig");
@@ -21,10 +23,38 @@ route: *const Context.Route,
 opened: awake.Instant,
 /// The address it reached, for its responses.
 peer: ?Io.net.IpAddress,
+/// The machine's own address on it, where that is known.
+from: ?Io.net.IpAddress = null,
+/// The place an `Alt-Svc` of the origin's named, where that led here: what the
+/// requests on it say in `Alt-Used` (RFC 7838 §5). Empty otherwise.
+alternative: Alternative = .{},
+/// Private: nothing new goes on it, whatever it could carry (`retire`).
+retired: sync.Latch = .init(.clear),
 /// What TLS agreed on it, for its responses; null without it.
 tls: ?TlsInfo,
 /// The exchanges using the connection now.
 users: sync.Gauge = .init(.fromRaw(0)),
+
+/// A place as `Alt-Used` names it.
+pub const Alternative = struct {
+    /// Private: `slice` reads it.
+    text: Text = .init,
+
+    const Text = aegis.bounded.Array(u8, Io.net.HostName.max_len + "[]:65535".len);
+
+    /// `host`, without IPv6 brackets, on `port`.
+    pub fn of(host: []const u8, port: u16) Alternative {
+        const is_address = std.mem.findScalar(u8, host, ':') != null;
+        var room: [Io.net.HostName.max_len + "[]:65535".len]u8 = undefined;
+        const text = (if (is_address) std.mem.print(&room, "[{s}]:{d}", .{ host, port }) else std.mem.print(&room, "{s}:{d}", .{ host, port })) catch aegis.assert.never("a host that was connected to is no longer than a name can be");
+        return .{ .text = Text.fromSlice(text) catch aegis.assert.never("the room is the array's own") };
+    }
+
+    /// Empty for none.
+    pub fn slice(a: *const Alternative) []const u8 {
+        return a.text.constItems();
+    }
+};
 
 /// What a version gives, each the function of its name below.
 pub const VTable = struct {
@@ -40,12 +70,12 @@ pub const VTable = struct {
 /// has a stream or is about to open one, so its users are what is counted
 /// against the streams the server allows.
 pub fn canOpen(m: *Multiplexed, io: Io) bool {
-    return m.vtable.canOpen(m, io);
+    return !m.isRetired() and m.vtable.canOpen(m, io);
 }
 
 /// Whether the connection can carry exchanges still.
 pub fn usable(m: *Multiplexed, io: Io) bool {
-    return m.vtable.usable(m, io);
+    return !m.isRetired() and m.vtable.usable(m, io);
 }
 
 /// Whether the exchange just given the connection, one of its users already,
@@ -55,7 +85,17 @@ pub fn usable(m: *Multiplexed, io: Io) bool {
 /// nothing more, but where a silent server is asked after: one silent for that
 /// long answers first, no longer than `deadline`.
 pub fn alive(m: *Multiplexed, io: Io, deadline: ?Io.Timestamp) Io.Cancelable!bool {
-    return m.vtable.alive(m, io, deadline);
+    return !m.isRetired() and try m.vtable.alive(m, io, deadline);
+}
+
+/// Let no new exchange on the connection: those under way go on, and the last
+/// closes it.
+pub fn retire(m: *Multiplexed) void {
+    m.retired.store(.set, .release);
+}
+
+fn isRetired(m: *const Multiplexed) bool {
+    return m.retired.load(.acquire) == .set;
 }
 
 /// Open a stream with the request's head `fields`. One that

@@ -429,6 +429,15 @@ pub fn endpoint(conn: *Connection) stream_owner.Endpoint {
     return conn.bottom.endpoint.borrow().*;
 }
 
+/// The machine's own address on the connection; null for one over no TCP socket
+/// of its own.
+pub fn ownAddress(conn: *Connection) ?Io.net.IpAddress {
+    // Only a socket made to an address has two.
+    if (conn.peer == null or conn.bottom != .endpoint) return null;
+    const stream = conn.endpoint().socketStream() orelse return null;
+    return stream.socket.address;
+}
+
 /// Whether a connection opened to its proxy may speak HTTP/2 there: TLS agreed
 /// `h2`, or there is no TLS and the proxy is spoken to by prior knowledge.
 pub fn proxySpeaksH2(conn: *const Connection) bool {

@@ -1,7 +1,8 @@
 //! What a client does for a request, step by step, with how long each step
-//! took, told as it happens, in one callback. An observer is called on the task sending the request; it
-//! must be quick, and may be called from several tasks at once when the
-//! client is shared. Every slice in an event is valid only during the call.
+//! took, told as it happens, in one callback. An observer is called on the task
+//! sending the request, and for an HTTP/3 connection made beside requests on a
+//! task of the client's own; it must be quick, and may be called from several
+//! tasks at once, by a client that makes such connections or is shared. Every slice in an event is valid only during the call.
 //!
 //! Nothing is measured unless a client has an observer, so one that has
 //! none pays for no clock reads.
@@ -42,6 +43,9 @@ pub const Event = union(enum) {
     /// A TLS handshake finished, with the proxy or with the server:
     /// `resumed` from a ticket, `ech` with the server's name hidden.
     tls: struct { host: []const u8, proxy: bool, took: Io.Duration, resumed: bool = false, ech: bool = false },
+    /// An HTTP/3 connection made beside the requests came to nothing, and they go
+    /// over TCP: `error_name` says why.
+    http3_failed: struct { host: []const u8, port: u16, error_name: []const u8 },
     /// The request's head and body were written.
     sent: struct { method: []const u8, url: []const u8 },
     /// The response's head arrived, `wait` after the request was written.

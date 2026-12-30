@@ -51,6 +51,8 @@ heard_in: u32,
 heard_out: u32,
 /// How far the message that goes is.
 out: Out = .open,
+/// How many bytes of it QUIC was given.
+given: u64 = 0,
 
 const Over = union(enum) { end, reset: u62 };
 
@@ -383,6 +385,7 @@ pub fn push(ex: *Exchange, io: Io, o: *Outgoing) SendError!usize {
         error.StreamEnded => error.Stopped,
         else => |e| e,
     };
+    ex.given += n;
     o.drop(n);
     if (o.end == .due and o.left() == 0) {
         o.end = .gone;

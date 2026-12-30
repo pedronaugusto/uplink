@@ -432,6 +432,7 @@ const Stream = struct {
         .awaitInterim = awaitInterim,
         .takeInterim = takeInterim,
         .heard = heard,
+        .unheard = unheard,
         .arrived = arrived,
         .waits = waits,
         .awaitReadable = awaitReadable,
@@ -696,6 +697,13 @@ fn heard(base: *Base, io: Io) bool {
     // What has come and was not looked at counts too.
     if (base.began) return true;
     return if (Stream.of(base).step(io)) |_| base.began else |_| base.began;
+}
+
+fn unheard(base: *Base, io: Io) bool {
+    const st = Stream.of(base);
+    if (base.began) return false;
+    const ending = st.conn.session.quic.ending(io) orelse return false;
+    return ending == .idle and st.ex.given != 0 and st.ex.quic.held(io) == st.ex.given;
 }
 
 fn arrived(base: *Base, io: Io) Io.Cancelable!bool {

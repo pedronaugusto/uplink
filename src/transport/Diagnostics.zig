@@ -74,6 +74,11 @@ pub fn reset(d: *Diagnostics) void {
     d.* = .{};
 }
 
+/// Drop why a connection failed: another carries the exchange.
+pub fn forgive(d: *Diagnostics) void {
+    d.* = .{ .stage = d.stage, .redirects = d.redirects, .retries = d.retries };
+}
+
 test "offered schemes are cut to the buffer and say so" {
     var d: Diagnostics = .{};
     d.proxy_offered.set("Negotiate, NTLM", false);

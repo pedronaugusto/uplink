@@ -272,6 +272,7 @@ fn allocate(ctx: *Context, conn: *Connection) Allocator.Error!*H2 {
             .route = &conn.route,
             .opened = conn.opened,
             .peer = conn.peer,
+            .from = conn.ownAddress(),
             .tls = conn.tlsInfo(),
         },
         .conn = conn,
@@ -515,6 +516,7 @@ const Stream = struct {
         .awaitInterim = awaitInterim,
         .takeInterim = takeInterim,
         .heard = heard,
+        .unheard = unheard,
         .arrived = arrived,
         .waits = waits,
         .awaitReadable = awaitReadable,
@@ -944,6 +946,11 @@ fn heard(base: *Base, io: Io) bool {
     var held = h.shared.acquireUncancelable(io);
     defer held.deinit(io);
     return st.base.began;
+}
+
+/// TCP keeps its acknowledgments to itself.
+fn unheard(_: *Base, _: Io) bool {
+    return false;
 }
 
 fn awaitInterim(base: *Base, io: Io, until: Io.Timestamp) Error!void {

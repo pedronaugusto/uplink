@@ -68,6 +68,7 @@ pub const VTable = struct {
     awaitInterim: *const fn (st: *Stream, io: Io, until: Io.Timestamp) Error!void,
     takeInterim: *const fn (st: *Stream, io: Io) ?Interim,
     heard: *const fn (st: *Stream, io: Io) bool,
+    unheard: *const fn (st: *Stream, io: Io) bool,
     arrived: *const fn (st: *Stream, io: Io) Io.Cancelable!bool,
     waits: *const fn (st: *Stream, io: Io) bool,
     awaitReadable: *const fn (st: *Stream, io: Io, timeout: Io.Timeout) Io.Cancelable!Timed.Readiness,
@@ -175,6 +176,13 @@ pub fn takeInterim(st: *Stream, io: Io) ?Interim {
 /// server has then acted on the request.
 pub fn heard(st: *Stream, io: Io) bool {
     return st.vtable.heard(st, io);
+}
+
+/// Whether the connection ended because the server fell silent before it had any
+/// of the request: nothing of it was acknowledged, and nothing came of an answer.
+/// A version that has no acknowledgments of its own to go by says no.
+pub fn unheard(st: *Stream, io: Io) bool {
+    return st.vtable.unheard(st, io);
 }
 
 /// The response's data, as it comes.
