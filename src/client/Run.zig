@@ -490,9 +490,10 @@ fn acquireEither(run: *Run, io: Io, r: *const Context.Route) Error!Lease {
         return lease;
     }
     const means: Ways.Means = .{ .engine = c.options.http3.engine().?, .kept = &c.engine_kept, .context = &c.context, .pool = &c.pool }; // one that finds has one
+    const is_guessed = c.options.http3 == .race;
     // TCP is there: the request goes at once, and HTTP/3 is for those to come.
     if (try run.takeOpen(io, r, .kept)) |lease| {
-        if (known.said != null) if (ways.begin(io, means, &quic, .{ .said = known.said })) |d| {
+        if (known.said != null or is_guessed) if (ways.begin(io, means, &quic, .{ .said = known.said, .is_guessed = is_guessed })) |d| {
             ways.wentWithout(io, d, lease.from());
             ways.leave(io, &c.pool, d);
         };
@@ -503,7 +504,7 @@ fn acquireEither(run: *Run, io: Io, r: *const Context.Route) Error!Lease {
     var binding = try run.serviceRecords(io, r);
     defer if (binding) |*b| b.deinit(c.context.gpa);
     const records: dial.Https.Records = .{ .given = if (binding) |*b| b else null };
-    const d = ways.begin(io, means, &quic, .{ .said = known.said, .records = records }) orelse return run.acquireOn(io, r, records);
+    const d = ways.begin(io, means, &quic, .{ .said = known.said, .records = records, .is_guessed = is_guessed }) orelse return run.acquireOn(io, r, records);
     return run.acquireBeside(io, r, &quic, d, records);
 }
 

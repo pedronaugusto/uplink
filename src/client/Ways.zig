@@ -54,6 +54,8 @@ pub const Leads = struct {
     said: ?Alternatives.Place = null,
     /// Its HTTPS records, which go before that.
     records: dial.Https.Records = .asked_for,
+    /// Where neither names a place, the origin itself is tried.
+    is_guessed: bool = false,
 };
 
 /// How a dial went.
@@ -103,9 +105,9 @@ const Goal = struct {
     /// It is the place the origin named in `Alt-Svc`.
     is_alternative: bool = false,
 
-    /// Where the origin's `records` lead, or else the place it `said`; null for
-    /// nowhere.
-    fn of(context: *const Context, route: *const Route, said: ?Alternatives.Place, records: ?*const Resolver.Binding) Allocator.Error!?Goal {
+    /// Where the origin's `records` lead, or else the place it `said`, or the
+    /// origin itself where it `is_guessed`; null for nowhere.
+    fn of(context: *const Context, route: *const Route, said: ?Alternatives.Place, is_guessed: bool, records: ?*const Resolver.Binding) Allocator.Error!?Goal {
         const hides = context.tls.ech != .off;
         var shows = false;
         if (records) |binding| for (binding.records) |*record| {
@@ -121,7 +123,7 @@ const Goal = struct {
         };
         // `Alt-Svc` brings no config, so the name the record hides would show.
         if (shows) return null;
-        const place = if (said) |*named| named else return null;
+        const place = if (said) |*named| named else return if (is_guessed) .{ .host = route.host_name, .port = route.port } else null;
         const host = Route.Host.fromSlice(if (place.host().len == 0) route.host() else place.host()) catch return null;
         return .{ .host = host, .port = place.port, .is_alternative = true };
     }
@@ -174,14 +176,14 @@ pub fn begin(w: *Ways, io: Io, means: Means, route: *const Route, leads: Leads) 
     const context = means.context;
     var goal: ?Goal = switch (leads.records) {
         .asked_for => null,
-        .given => |records| (Goal.of(context, route, leads.said, records) catch return null) orelse return null,
+        .given => |records| (Goal.of(context, route, leads.said, leads.is_guessed, records) catch return null) orelse return null,
     };
     const d = context.gpa.create(Dial) catch {
         if (goal) |*g| g.deinit(context.gpa);
         return null;
     };
     d.* = .{ .route = route.*, .goal = goal, .tcp_at = span.after(Io.Clock.awake.now(io), head_start), .holders = 2 };
-    if (w.enlist(io, means, d, leads.said)) |under_way| {
+    if (w.enlist(io, means, d, leads)) |under_way| {
         if (under_way != d) d.destroy(context.gpa);
         return under_way;
     }
@@ -191,13 +193,13 @@ pub fn begin(w: *Ways, io: Io, means: Means, route: *const Route, leads: Leads) 
 
 /// Put `d` on the list and give it its task; or the dial that got there first.
 /// Null without room or a task for it.
-fn enlist(w: *Ways, io: Io, means: Means, d: *Dial, said: ?Alternatives.Place) ?*Dial {
+fn enlist(w: *Ways, io: Io, means: Means, d: *Dial, leads: Leads) ?*Dial {
     var held = w.state.acquireUncancelable(io);
     defer held.deinit(io);
     const s = held.value();
     if (joinLocked(s, &d.route)) |first| return first;
     s.dials.append(w.known.gpa, d) catch return null;
-    w.tasks.concurrent(io, run, .{ w, io, means, d, said }) catch |err| switch (err) {
+    w.tasks.concurrent(io, run, .{ w, io, means, d, leads.said, leads.is_guessed }) catch |err| switch (err) {
         error.ConcurrencyUnavailable => {
             _ = s.dials.pop();
             return null;
@@ -248,8 +250,8 @@ pub fn leave(w: *Ways, io: Io, pool: *Pool, d: *Dial) void {
 }
 
 /// The task of a dial.
-fn run(w: *Ways, io: Io, means: Means, d: *Dial, said: ?Alternatives.Place) void {
-    w.settle(io, d, connect(io, means, d, said));
+fn run(w: *Ways, io: Io, means: Means, d: *Dial, said: ?Alternatives.Place, is_guessed: bool) void {
+    w.settle(io, d, connect(io, means, d, said, is_guessed));
     w.leave(io, means.pool, d);
 }
 
@@ -270,7 +272,7 @@ fn settle(w: *Ways, io: Io, d: *Dial, outcome: Outcome) void {
     }
 }
 
-fn connect(io: Io, means: Means, d: *Dial, said: ?Alternatives.Place) Outcome {
+fn connect(io: Io, means: Means, d: *Dial, said: ?Alternatives.Place, is_guessed: bool) Outcome {
     const context = means.context;
     const by = span.after(Io.Clock.awake.now(io), longest);
     if (d.goal == null) {
@@ -280,7 +282,7 @@ fn connect(io: Io, means: Means, d: *Dial, said: ?Alternatives.Place) Outcome {
             return .nothing;
         };
         defer if (records) |*binding| binding.deinit(context.gpa);
-        d.goal = Goal.of(context, &d.route, said, if (records) |*binding| binding else null) catch return .nothing;
+        d.goal = Goal.of(context, &d.route, said, is_guessed, if (records) |*binding| binding else null) catch return .nothing;
     }
     const goal = if (d.goal) |*g| g else return .nothing;
     if (!(means.pool.reserve(io, &d.route) catch false)) return .nothing;
@@ -451,7 +453,7 @@ test "a record goes before Alt-Svc, and a hidden name is shown to no place witho
             defer t.stop();
             const ech = "\x00\x05\x00\x02hi";
             const h3 = "\x00\x01\x00\x03\x02h3";
-            const Case = struct { params: ?[]const u8, hides: bool = true, host: ?[]const u8, port: u16 = 0, ech: ?[]const u8 = null };
+            const Case = struct { params: ?[]const u8, hides: bool = true, is_guessed: bool = false, host: ?[]const u8, port: u16 = 0, ech: ?[]const u8 = null };
             for ([_]Case{
                 .{ .params = null, .host = "a.example", .port = 1 },
                 .{ .params = h3, .host = "b.example", .port = 443 },
@@ -460,12 +462,16 @@ test "a record goes before Alt-Svc, and a hidden name is shown to no place witho
                 .{ .params = h3 ++ ech, .hides = false, .host = "b.example", .port = 443 },
                 .{ .params = ech, .host = null },
                 .{ .params = ech, .hides = false, .host = "a.example", .port = 1 },
+                // What the origin said goes before a guess, and a guess shows no
+                // hidden name either.
+                .{ .params = null, .is_guessed = true, .host = "a.example", .port = 1 },
+                .{ .params = ech, .is_guessed = true, .host = null },
             }) |case| {
                 errdefer std.debug.print("{any}\n", .{case});
                 t.context.tls.ech = if (case.hides) .published else .off;
                 var binding: ?Resolver.Binding = if (case.params) |params| try Resolver.Binding.init(testing.allocator, &.{.{ .target = "b.example", .service = .{ .priority = 1, .target = "b.example", .params = params } }}) else null;
                 defer if (binding) |*b| b.deinit(testing.allocator);
-                var found = try Goal.of(&t.context, &t.route, t.known().said, if (binding) |*b| b else null);
+                var found = try Goal.of(&t.context, &t.route, t.known().said, case.is_guessed, if (binding) |*b| b else null);
                 defer if (found) |*goal| goal.deinit(testing.allocator);
                 const goal = if (found) |*g| g else {
                     try testing.expect(case.host == null);

@@ -174,12 +174,17 @@ pub const Http3 = union(enum) {
     /// does a request to an origin whose HTTPS record hides its name (ECH) and
     /// names no HTTP/3.
     negotiate: *const Engine,
+    /// As `negotiate`, and to an `https` origin that says nothing of HTTP/3 too, at
+    /// its own port. Where one answers there, the first request is over HTTP/3
+    /// already; where none does, it waits 100 ms for nothing, once in 5 minutes at
+    /// first and once in 48 hours at last.
+    race: *const Engine,
 
     /// What makes the connections; null where none are made.
     pub fn engine(h: Http3) ?*const Engine {
         return switch (h) {
             .off => null,
-            .prior_knowledge, .negotiate => |e| e,
+            .prior_knowledge, .negotiate, .race => |e| e,
         };
     }
 
@@ -187,7 +192,7 @@ pub const Http3 = union(enum) {
     pub fn finds(h: Http3) bool {
         return switch (h) {
             .off, .prior_knowledge => false,
-            .negotiate => true,
+            .negotiate, .race => true,
         };
     }
 };

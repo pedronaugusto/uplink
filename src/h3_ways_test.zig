@@ -348,3 +348,42 @@ test "a request under which HTTP/3 falls silent goes again over TCP, which count
         try World.play(.{ .web = .{}, .http3 = negotiate, .handler = &origin.handler }, Silent(sleeps).ask);
     }
 }
+
+test "a client that races asks an origin over HTTP/3 that said nothing of it" {
+    var origin: Origin = .{ .alt_svc = "" };
+    // One machine that speaks HTTP/3 alone.
+    try World.play(.{ .http3 = .{ .race = &h3.engine }, .handler = &origin.handler }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            for (0..2) |_| try within(try took(io, client, .h3), 0, 50);
+            try expect.equal(@as(u64, 1), world.server.stats(io).accepted);
+            try expect.equal(@as(usize, 0), Origin.of(world).used_len);
+        }
+    }.ask);
+    var told: Told = .{};
+    var options = cold;
+    options.observer = &told.observer;
+    // And one that speaks TCP alone.
+    try World.play(.{ .web = .{}, .http3 = .{ .race = &h3.engine }, .handler = &origin.handler, .client = options }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            try within(try took(io, client, .h2), 100, 150);
+            try within(try took(io, client, .h2), 0, 50);
+            try io.sleep(.fromSeconds(4), .awake);
+            try within(try took(io, client, .h2), 0, 50);
+            try expect.equal(@as(u32, 1), Told.of(world).failed);
+        }
+    }.ask);
+}
+
+test "a client that only goes by what an origin says sends nothing over UDP to one that says nothing" {
+    var origin: Origin = .{ .alt_svc = "" };
+    var told: Told = .{};
+    var options = cold;
+    options.observer = &told.observer;
+    try World.play(.{ .web = .{}, .http3 = negotiate, .handler = &origin.handler, .client = options }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            for (0..3) |_| try within(try took(io, client, .h2), 0, 50);
+            try io.sleep(.fromSeconds(4), .awake);
+            try expect.equal(@as(u32, 0), Told.of(world).failed);
+        }
+    }.ask);
+}
