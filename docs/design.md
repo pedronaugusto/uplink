@@ -1150,7 +1150,11 @@ goes or is taken early until the program has written the word, at both ends.
 - **The attempt behind an early one is an ordinary one.** Where a connection with
   requests on it fails, the client makes the next as if there had been none, in the
   time that is left. ECH that was refused, an address that does not answer and the
-  time-outs are met in one place so.
+  time-outs are met in one place so. Of a name with several addresses requests go
+  ahead to the first alone, so that no two servers have them at once.
+- **What is refused says nothing against HTTP/3.** A connection whose early requests
+  the server did not take works, and one that was given up for another before its
+  handshake was done was never there. HTTP/3 rests for neither.
 - **What a client goes by ahead of the handshake is HTTP/3's defaults**
   (RFC 9114 §7.2.4.2): no table for the fields, no extended `CONNECT`, no datagram.
 - **A server takes none under other settings than it gave.** Its own settings are

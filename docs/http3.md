@@ -10,8 +10,6 @@ Some things uplink never does, and their rules are met by that:
 
 - **Push.** A client allows none and a server makes none. What a peer sends of it
   is refused, each with the code its rule names.
-- **Early data (0-RTT).** Neither end sends or takes any. `wire.h3.Settings` has
-  the check a client needs that does.
 - **Other schemes than `https`.** A client goes to no other origin over HTTP/3.
 - **Tunnels to TCP.** A server gives a `CONNECT` to its handler, and what the
   handler connects to is the handler's to close. `ReverseProxy` answers a plain
@@ -85,7 +83,9 @@ Some things uplink never does, and their rules are met by that:
 | 7.2.4, 7.2.4.1 | a setting twice, or one of HTTP/2's, is H3_SETTINGS_ERROR; unknown ones are passed over | `wire/h3/Settings.zig`: "settings HTTP/3 does not have, twice given or out of range are refused, and unknown ones passed over" |
 | 7.2.4.2 | nothing is sent that the peer's settings refuse | `wire/h3/Connection.zig`: "a head larger than the peer takes is not written, nor one there is no room for"; `h3_test.zig`: "a client sends no head larger than the server says it takes, and the connection stays"; `h3_ws_test.zig`: "an extended CONNECT to a server whose settings take none is refused with nothing sent" |
 | 7.2.4.2 | SETTINGS wait for nothing from the peer | no test of its own |
-| 7.2.4.2 | settings that take back what early data relied on are H3_SETTINGS_ERROR | `wire/h3/Settings.zig`: "settings that take back what early data relied on are refused" |
+| 7.2.4.2 | early data (0-RTT) goes by the settings the client remembers, or by the defaults: a client goes by the defaults, whatever it was told the last time | `h3_early_test.zig`: "a request that goes ahead of the handshake is answered a round trip sooner, and its handler knows" |
+| 7.2.4.2 | a server takes early data only under settings that take back nothing of what it said before: this one under the same alone | `h3_early_test.zig`: "a server whose settings are others since takes nothing early" |
+| 7.2.4.2 | settings that take back what early data relied on are H3_SETTINGS_ERROR | nothing takes back a default; for a client that remembers more, `wire/h3/Settings.zig`: "settings that take back what early data relied on are refused" |
 | 7.2.5 | PUSH_PROMISE is H3_ID_ERROR at a client that allowed none, H3_FRAME_UNEXPECTED at a server | `wire/h3/Incoming.zig`: "a frame out of its place is refused" |
 | 7.2.7 | MAX_PUSH_ID is a client's, and never shrinks | `wire/h3/Control.zig`: "a frame that may not stand on a control stream, or not from this peer, is refused", "a GOAWAY never grows and a MAX_PUSH_ID never shrinks" |
 | 7.2.8 | HTTP/2's frames are H3_FRAME_UNEXPECTED | `wire/h3/Control.zig`: "a frame that may not stand on a control stream, or not from this peer, is refused"; `wire/h3/Incoming.zig`: "a frame out of its place is refused" |
@@ -97,6 +97,9 @@ Some things uplink never does, and their rules are met by that:
 |---|---|---|
 | 8 | an unknown code counts as H3_NO_ERROR | no test |
 | 10.6 | what is secret is not compressed beside what others choose | `reverse_proxy_test.zig`: "a field that came never to be put in a table goes on so, both ways, in the head and in the trailer" |
+| 10.9 | what RFC 8470 asks against early data sent twice: a client sends early only what may be repeated, and what is answered with a 425 goes again after the handshake | `h3_early_test.zig`: "nothing goes ahead but what the caller said may, and all of which can go again", "a 425 to a request that went ahead has it go once more, and any other is handed over" |
+| 10.9 | and a server refuses a copy, waits for the handshake or answers with a 425 | `h3_early_test.zig`: "a request waits for its client's handshake, but where its handler takes early ones or waits by itself", "a request of a client that never proves to be there reaches no handler but one that takes such"; a copy is refused by jumpgate, whose tests hold it |
+| 10.9 | an intermediary says of a request that it was early | `h3_proxy_test.zig`: "a request that came ahead of its client's handshake goes on as one, and what the upstream refuses comes again"; `reverse_proxy_test.zig`: "a request an earlier proxy took early goes on where the upstream knows of it, and its 425 comes back" |
 
 A client puts `authorization`, `cookie` and `proxy-authorization` in no table. Other
 fields are named by the program (`never_index`), and a server compresses bodies only
@@ -118,6 +121,7 @@ All in `wire/qpack.zig` where no other file is named.
 | 2.2.3, 3.1, 3.2.2, 4.3.1 | an instruction for no entry, an entry larger than the table and a capacity past the limit are QPACK_ENCODER_STREAM_ERROR | "an encoder stream that breaks the RFC is refused" |
 | 3.2 | an entry may be there twice | "RFC 9204 appendix B: the examples read, with the table and the answers the RFC gives" |
 | 3.2.3 | the table is within the peer's limit | "a decoder stream that breaks the RFC is refused, and a limit that changes" |
+| 3.2.3 | ahead of the handshake (0-RTT) the limit is the one remembered, or 0 as it is here, and the server's is the same as before | `h3_early_test.zig`: "a request that goes ahead of the handshake is answered a round trip sooner, and its handler knows", "a server whose settings are others since takes nothing early" |
 | 3.2.3 | with a limit of 0 no instruction is sent | "an encoder whose peer allows no table sends no instruction, and its fields as they are" |
 | 4.1.1 | integers of 62 bits are read | `wire/prefixed.zig`: "every integer of 62 bits is written and read, whatever its prefix" |
 | 4.2 | one encoder and one decoder stream each way, that stay open | `wire/h3/Streams.zig`: "each of the three streams comes once, and an unknown one any number of times"; `wire/h3/Connection.zig`: "the three streams of a peer may not end, and one that said nothing may"; `h3_rules_test.zig`: "a client that wants no more of a server's own streams ends the connection" |
@@ -163,6 +167,8 @@ RFC 9220 takes its rules from RFC 8441, whose sections these are.
 | 2.1 | one that comes before its stream is kept for it or dropped | `h3_datagram_test.zig`: "a datagram that overtakes its request is kept for it" |
 | 2.1.1 | SETTINGS_H3_DATAGRAM is 0 or 1, else H3_SETTINGS_ERROR | `wire/h3/Settings.zig`: "settings HTTP/3 does not have, twice given or out of range are refused, and unknown ones passed over" |
 | 2.1.1 | none is sent in QUIC until both ends said 1 | `h3_datagram_test.zig`: "where one end takes no datagrams beside the stream they go on it" |
+| 2.1.1 | a server that takes early data (0-RTT) says no less than when it gave the ticket | `h3_early_test.zig`: "a server whose settings are others since takes nothing early" |
+| 2.1.1 | a client that remembers the setting checks that | a client remembers none, and sends no datagram ahead of the handshake |
 | 3.2 | a capsule of an unknown type is passed over | see below |
 | 3.2 | no Content-Length, Content-Type or Transfer-Encoding, and no 204, 205 or 206, else the message is malformed | `capsules_test.zig`: "a request for another protocol, or for none, is refused", "an answer that describes content, or has a status of content, opens no stream of capsules" |
 | 3.3 | a stream that ends within a capsule is incomplete | `capsules_test.zig`: "a stream that ends within a capsule is told from one that ends between two" |

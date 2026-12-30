@@ -2,10 +2,10 @@
 //! frame of its control stream. The defaults are those of a peer that says
 //! nothing.
 //!
-//! A client that comes back with 0-RTT data sends it under the settings the
-//! server had the last time (§7.2.4.2), so it keeps them beside the session's
-//! ticket: `store` writes them and `read` reads them back, as it does a
-//! frame's payload.
+//! 0-RTT data goes by the settings the server had the last time, or by the
+//! defaults (§7.2.4.2). A client that goes by the former keeps them beside the
+//! session's ticket, and a server has them in it: `store` writes them and `read`
+//! reads them back, as it does a frame's payload.
 
 const std = @import("std");
 const varint = @import("../varint.zig");
