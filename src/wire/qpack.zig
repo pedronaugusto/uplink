@@ -429,6 +429,19 @@ test "a field never indexed stays so, and leaves nothing in either table" {
     try expect.equal(0, p.decoder.inserted);
 }
 
+test "an encoder whose peer allows no table sends no instruction, and its fields as they are" {
+    var p: Pair = .{};
+    try p.start(0, 512);
+    const fields = [_]Field{ .{ .name = ":method", .value = "GET" }, .{ .name = "x-app", .value = "one" } };
+    var out: [128]u8 = undefined;
+    for (0..3) |i| {
+        const stream = request(i);
+        try p.read(stream, try p.encode(200, stream, &fields, &out), &fields);
+    }
+    try expect.equal(0, p.ew.end);
+    try expect.equal(0, p.encoder.inserted);
+}
+
 test "an instruction goes whole within the credit or not at all" {
     const fields = [_]Field{ .{ .name = "x-app", .value = "one of some length" }, .{ .name = "server-timing", .value = "another" } };
     var most: usize = 0;

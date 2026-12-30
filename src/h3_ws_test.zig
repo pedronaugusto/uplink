@@ -39,6 +39,8 @@ const Echo = struct {
     closed: ?u16 = null,
     /// Why the last that failed did.
     failed: ?anyerror = null,
+    /// Of the fields that ask for an `Upgrade`, how many came over HTTP/3.
+    upgrades: u32 = 0,
 
     fn of(world: *const World) *Echo {
         return @alignCast(@fieldParentPtr("handler", world.setup.handler));
@@ -51,6 +53,9 @@ const Echo = struct {
             return response.send(io, "no WebSocket");
         }
         at.version = request.version;
+        if (request.version == .h3) for ([_][]const u8{ "connection", "upgrade", "host", "sec-websocket-key" }) |name| {
+            if (request.headers.get(name) != null) at.upgrades += 1;
+        };
         var accepted: ws.Accepted = undefined;
         try ws.accept(&accepted, testing.allocator, io, request, response, at.options);
         defer accepted.deinit();
@@ -110,6 +115,7 @@ test "WebSockets over HTTP/3 converse as streams of one connection, and either s
             try expect.equal(wire.Version.h3, versionOf(&first));
             try expect.equal(wire.Version.h3, at.version.?);
             try expect.equal(first.stream.carrier.stream.shared, other.stream.carrier.stream.shared);
+            try expect.equal(@as(u32, 0), at.upgrades);
             try testing.expectEqualStrings("echo", first.protocol.?);
             const payload = try filled(300_000);
             defer testing.allocator.free(payload);
