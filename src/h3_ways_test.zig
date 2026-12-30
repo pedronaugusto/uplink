@@ -407,6 +407,55 @@ test "HTTP/3 that shakes hands and answers nothing rests, for twice as long each
     }.ask);
 }
 
+/// Has the server end its connection once a request has it, before anything of
+/// the request is on it.
+const Parting = struct {
+    prepare: core.client.Prepare = .{ .prepareFn = part },
+    is_due: bool = false,
+    has_connection: Io.Event = .unset,
+
+    fn of(world: *const World) *Parting {
+        return @alignCast(@fieldParentPtr("prepare", world.setup.client.prepare.?));
+    }
+
+    fn part(io: Io, p: *core.client.Prepare, _: *core.client.Prepare.Attempt) core.client.Prepare.Error!void {
+        const parting: *Parting = @alignCast(@fieldParentPtr("prepare", p));
+        if (!parting.is_due or parting.has_connection.isSet()) return;
+        parting.has_connection.set(io);
+        // The server's word is here by then.
+        try io.sleep(.fromMilliseconds(200), .awake);
+    }
+
+    fn serve(world: *World, io: Io) anyerror!void {
+        var raw: RawServer = undefined;
+        try raw.open(world, io, RawServer.plain);
+        defer raw.deinit(io);
+        try Parting.of(world).has_connection.wait(io);
+        raw.connection.close(io, @backingInt(wire.h3.ErrorCode.no_error), "");
+        // Its last packet goes before the socket does.
+        try io.sleep(.fromMilliseconds(100), .awake);
+    }
+};
+
+test "a request whose connection ends before anything of it was sent goes on another, whatever its method" {
+    var origin: Origin = .{};
+    var parting: Parting = .{};
+    try World.play(.{ .web = .{}, .http3 = negotiate, .handler = &origin.handler, .serves = false, .client = .{ .retries = .none, .prepare = &parting.prepare } }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            const server_io = world.server_node.io();
+            var serving = try server_io.concurrent(Parting.serve, .{ world, server_io });
+            // it is over by then, or the test has failed
+            defer serving.cancel(server_io) catch {};
+            for (0..2) |_| _ = try took(io, client, .h2);
+            try io.sleep(.fromSeconds(1), .awake);
+            Parting.of(world).is_due = true;
+            try post(io, client, .h2);
+            try testing.expect(Parting.of(world).has_connection.isSet());
+            try expect.equal(@as(u64, 3), world.web.stats(io).requests);
+        }
+    }.ask);
+}
+
 /// Take one connection, and refuse each of its requests: how many, in `refused`.
 fn refuseEach(world: *World, io: Io, refused: *u32) anyerror!void {
     var raw: RawServer = undefined;

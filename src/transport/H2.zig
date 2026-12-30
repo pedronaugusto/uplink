@@ -812,12 +812,25 @@ fn takesConnect(m: *Multiplexed, io: Io, deadline: ?Io.Timestamp) Error!bool {
     return held.value().proto.remote.enable_connect_protocol;
 }
 
+/// Why a connection that is over opens no stream: with none of the request sent
+/// it may go on another connection, unless TLS would end that as it did this.
+fn overBefore(shared: *const Shared) Error {
+    const failure = shared.failure orelse return error.Refused;
+    return switch (failure) {
+        .io => |err| switch (err) {
+            error.TlsFailed, error.ClientCertificateRejected => |e| e,
+            else => error.Refused,
+        },
+        .going_away, .protocol, .out_of_memory => error.Refused,
+    };
+}
+
 fn open(m: *Multiplexed, io: Io, fields: []const hpack.Field, opens: Base.Opens) (Error || error{HeadTooLarge})!*Base {
     const h = of(m);
     var held = h.shared.acquire(io) catch return error.Canceled;
     defer letGo(io, &held);
     const shared = held.value();
-    if (shared.over()) return error.ConnectionFailed;
+    if (shared.over()) return overBefore(shared);
     const writes: span.Patience = .{ .until = opens.deadline };
     if (late(io, writes)) return error.TimedOut;
     if (!shared.proto.encoder.fitsIn(fields, shared.scratch.len)) return error.HeadTooLarge;

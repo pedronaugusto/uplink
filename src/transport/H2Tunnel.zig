@@ -136,6 +136,8 @@ fn connect(ctx: *Context, io: Io, h: *Multiplexed, route: Context.Route, slot: *
     }
     const st = h.open(io, list[0..n], .{ .deadline = until }) catch |err| switch (err) {
         error.HeadTooLarge => return error.ProxyProtocolError,
+        // Its connection was over before the proxy was asked.
+        error.Refused => return error.ConnectionFailed,
         else => |e| {
             if (e == error.TimedOut) nameLimit(io, options.diagnostics, until, bound);
             return streamError(e);

@@ -73,7 +73,17 @@ const Conn = struct {
 
     /// Why the connection is over, as a request on `stream` is told.
     fn ended(conn: *Conn, io: Io, stream: u62) Error {
-        if (conn.session.unprocessed(io, stream)) return error.Refused;
+        return if (conn.session.unprocessed(io, stream)) error.Refused else conn.over(io);
+    }
+
+    /// `ended`, for a request that has no stream yet: with none of it sent it may
+    /// go on another connection, unless TLS would end that as it did this.
+    fn endedBefore(conn: *Conn, io: Io) Error {
+        const err = conn.over(io);
+        return if (err == error.ConnectionFailed) error.Refused else err;
+    }
+
+    fn over(conn: *Conn, io: Io) Error {
         const ending = conn.session.quic.ending(io) orelse return error.ConnectionFailed;
         // In TLS 1.3 a server says what it thinks of a client's certificate
         // after the client's handshake is done.
@@ -555,7 +565,7 @@ fn openStream(conn: *Conn, io: Io, bound: *Exchange.Bound) Error!jumpgate.Stream
                 return stream;
             }
         } else |err| return switch (err) {
-            error.ConnectionClosed => error.ConnectionFailed,
+            error.ConnectionClosed => conn.endedBefore(io),
             error.OutOfMemory => error.OutOfMemory,
         };
         try waitFor(conn, io, &.{.{ .more_streams = .bidirectional }}, &news, bound);
@@ -569,7 +579,7 @@ fn waitFor(conn: *Conn, io: Io, own: []const jumpgate.Connection.Wanted, news: *
     conn.session.wait(io, own, news, .{ .tends = true, .asks = true }, bound.at(io)) catch |err| return switch (err) {
         error.Canceled => error.Canceled,
         error.Timeout => error.TimedOut,
-        error.ConnectionClosed => error.ConnectionFailed,
+        error.ConnectionClosed => conn.endedBefore(io),
     };
 }
 

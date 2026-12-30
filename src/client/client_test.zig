@@ -8,6 +8,7 @@ const expect = @import("shakedown").expect;
 const test_io = @import("../testing/io.zig");
 const Client = @import("Client.zig");
 const Credentials = @import("Credentials.zig");
+const Prepare = @import("Prepare.zig");
 const Response = @import("Response.zig");
 const Server = @import("../testing/Server.zig");
 const H2Server = @import("../testing/H2Server.zig");
@@ -2289,6 +2290,65 @@ test "a request an HTTP/2 server may have processed before it failed is not sent
                 try expect.failure(error.ConnectionFailed, client.send(io, .{ .method = case.method, .url = server.url(&url_buf, "/"), .body = case.body }));
                 try expect.equal(@as(u32, 1), FailedOver.asked);
             }
+        }
+    }.inSim, .{});
+}
+
+/// Fails the first connection 100 ms after its first request, and answers what
+/// comes on another.
+const FailedLater = struct {
+    preparing: Prepare = .{ .prepareFn = prepare },
+    var asked: u32 = 0;
+
+    fn on(c: *H2Server.Conn, event: RawH2.h2.Connection.Event) anyerror!bool {
+        if (event != .headers) return true;
+        asked += 1;
+        if (c.number != 0) {
+            try c.answer(event.headers.stream, "200", true);
+            return true;
+        }
+        try test_io.io().sleep(.fromMilliseconds(100), .awake);
+        return FailedOver.on(c, event);
+    }
+
+    /// A POST has its connection, and nothing of it is sent before that is over.
+    fn prepare(io: Io, _: *Prepare, attempt: *Prepare.Attempt) Prepare.Error!void {
+        if (attempt.method.eql(.post)) try io.sleep(.fromMilliseconds(100), .awake);
+    }
+
+    fn hang(client: *Client, io: Io, url: []const u8, result: *?anyerror) void {
+        var response = client.send(io, .{ .url = url }) catch |err| {
+            result.* = err;
+            return;
+        };
+        response.deinit(io);
+    }
+};
+
+test "a request whose HTTP/2 connection is over before anything of it was sent goes on another, whatever its method" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            const server = try H2Server.start(testing.allocator, io, .{ .on = FailedLater.on });
+            defer server.stop();
+            FailedLater.asked = 0;
+            var failing: FailedLater = .{};
+            var client: Client = .init(testing.allocator, .{ .http2 = .prior_knowledge, .retries = .none, .prepare = &failing.preparing });
+            defer client.deinit(io);
+            var url_buf: [64]u8 = undefined;
+            const url = server.url(&url_buf, "/");
+            // The one that reads the connection, and so hears that it is over.
+            var result: ?anyerror = null;
+            var first = io.concurrent(FailedLater.hang, .{ &client, io, url, &result }) catch return error.SkipZigTest;
+            defer first.cancel(io);
+            try io.sleep(.fromMilliseconds(50), .awake);
+            var response = try client.send(io, .{ .method = .post, .url = url, .body = .{ .bytes = "whole" } });
+            defer response.deinit(io);
+            try expect.equal(.ok, response.status);
+            first.await(io);
+            try expect.equal(@as(?anyerror, error.ConnectionFailed), result);
+            try expect.equal(@as(u32, 2), FailedLater.asked);
+            try expect.equal(@as(u64, 2), client.stats().connections_opened);
         }
     }.inSim, .{});
 }
