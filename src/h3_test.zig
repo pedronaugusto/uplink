@@ -19,6 +19,7 @@ const Interim = core.client.Request.Interim;
 
 test {
     _ = h3;
+    _ = @import("h3_ways_test.zig");
 }
 
 const greeting = "hello over QUIC";

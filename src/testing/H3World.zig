@@ -1,6 +1,8 @@
 //! Test-only: a client's machine and a server's on shakedown's simulated
 //! network, speaking HTTP/3 to each other. The network loses, repeats and
 //! reorders datagrams as `Setup.link` says, and repeats exactly for a seed.
+//! With `Setup.web` the origin is a machine of its own that speaks TCP alone,
+//! and the one that speaks HTTP/3 is `alt.test`.
 //!
 //! Beside `Pki.zig` and not over it: that one is a file of the core's, which a
 //! test built over the core as a module cannot have twice.
@@ -9,6 +11,7 @@ const std = @import("std");
 const Io = std.Io;
 const cloak = @import("cloak");
 const shakedown = @import("shakedown");
+const reactor_testing = @import("reactor.testing");
 const core = @import("uplink.core");
 const h3 = @import("../h3.zig");
 const testing = std.testing;
@@ -19,6 +22,9 @@ const Server = core.server.Server;
 const World = @This();
 
 pub const url = "https://server.test:8443";
+
+/// How a client comes to HTTP/3.
+pub const Http3 = @FieldType(Client.Options, "http3");
 
 pub const Setup = struct {
     seed: u64 = 1,
@@ -31,20 +37,54 @@ pub const Setup = struct {
     ech_keys: []const cloak.tls.ech.Key = &.{},
     /// Whether the server is there at all.
     serves: bool = true,
+    /// The link to the machine that is the origin over TCP, where there is one.
+    web: ?Sim.Net.Link = null,
+    http3: Http3 = .{ .prior_knowledge = &h3.engine },
+    /// The server that speaks HTTP/3 has a certificate nobody trusts.
+    is_stranger: bool = false,
 };
 
 setup: Setup,
 sim: *Sim,
 client_node: *Sim.Node,
 server_node: *Sim.Node,
+web_node: *Sim.Node,
+/// What reactor asks of the sockets of the two that speak TCP.
+client_seam: reactor_testing.Seam,
+web_seam: reactor_testing.Seam,
 address: Io.net.IpAddress,
-key: cloak.PrivateKey,
-leaf: []u8,
-identity: cloak.Identity,
-credentials: [1]cloak.tls.Credential,
+web_address: Io.net.IpAddress,
+own: Held,
+stranger: Held,
 trust: cloak.Trust.Snapshot,
 /// The server, while `play`'s body runs.
 server: *Server = undefined,
+/// The origin's own over TCP, with `Setup.web`.
+web: *Server = undefined,
+
+/// A server's key and its certificate.
+const Held = struct {
+    key: cloak.PrivateKey,
+    leaf: []u8,
+    identity: cloak.Identity,
+    credentials: [1]cloak.tls.Credential,
+
+    fn init(held: *Held) !void {
+        const gpa = testing.allocator;
+        held.key = try cloak.PrivateKey.generate(gpa, testing.io, .p256);
+        errdefer held.key.deinit();
+        held.leaf = try issue(held.key);
+        errdefer gpa.free(held.leaf);
+        held.identity = try cloak.Identity.init(gpa, &.{held.leaf}, held.key, .{});
+        held.credentials = .{.{ .identity = held.identity }};
+    }
+
+    fn deinit(held: *Held) void {
+        held.identity.deinit();
+        testing.allocator.free(held.leaf);
+        held.key.deinit();
+    }
+};
 
 pub const Body = fn (world: *World, io: Io, client: *Client) anyerror!void;
 
@@ -79,43 +119,67 @@ fn init(world: *World, setup: Setup) !void {
         .sim = undefined,
         .client_node = undefined,
         .server_node = undefined,
+        .web_node = undefined,
+        .client_seam = undefined,
+        .web_seam = undefined,
         .address = try .parse("10.8.0.2", 8443),
-        .key = try cloak.PrivateKey.generate(gpa, testing.io, .p256),
-        .leaf = undefined,
-        .identity = undefined,
-        .credentials = undefined,
+        .web_address = try .parse("10.8.0.3", 8443),
+        .own = undefined,
+        .stranger = undefined,
         .trust = undefined,
     };
-    errdefer world.key.deinit();
-    world.leaf = try issue(world.key);
-    errdefer gpa.free(world.leaf);
-    world.identity = try cloak.Identity.init(gpa, &.{world.leaf}, world.key, .{});
-    errdefer world.identity.deinit();
-    world.credentials = .{.{ .identity = world.identity }};
-    world.trust = try trusting(world.leaf);
+    try world.own.init();
+    errdefer world.own.deinit();
+    try world.stranger.init();
+    errdefer world.stranger.deinit();
+    world.trust = try trusting(world.own.leaf);
     errdefer world.trust.deinit();
     // A handshake's key share needs more than a task's stack has.
     world.sim = try Sim.init(gpa, .{ .watchdog = null, .seed = setup.seed, .stack_size = .fromRaw(1024 * 1024) });
     errdefer world.sim.deinit();
     world.client_node = try world.sim.node("client", .{});
     world.server_node = try world.sim.node("server", .{ .addresses = &.{world.address} });
-    try world.sim.net().dns("server.test", world.server_node);
-    try world.sim.net().link(world.client_node, world.server_node, setup.link);
+    world.web_node = try world.sim.node("web", .{ .addresses = &.{world.web_address} });
+    world.client_seam.init(world.client_node.io());
+    world.web_seam.init(world.web_node.io());
+    const net = world.sim.net();
+    try net.dns("server.test", if (setup.web == null) world.server_node else world.web_node);
+    try net.dns("alt.test", world.server_node);
+    try net.link(world.client_node, world.server_node, setup.link);
+    if (setup.web) |link| try net.link(world.client_node, world.web_node, link);
 }
 
 fn deinit(world: *World) void {
     world.sim.deinit();
     world.trust.deinit();
-    world.identity.deinit();
-    testing.allocator.free(world.leaf);
-    world.key.deinit();
+    world.stranger.deinit();
+    world.own.deinit();
 }
 
 fn run(world: *World, comptime body: Body) anyerror!void {
-    const io = world.client_node.io();
+    if (world.setup.web == null) return world.runQuic(body);
+    const io = world.web_seam.io();
+    var options = world.setup.server;
+    options.tls = .{ .credentials = .{ .fixed = &world.own.credentials } };
+    var web: Server = .init(testing.allocator, world.setup.handler, options);
+    defer web.deinit(io);
+    world.web = &web;
+    var listener = try world.web_address.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    var serving = try io.concurrent(Server.serve, .{ &web, io, &listener });
+    const asked = world.runQuic(body);
+    web.shutdown(io);
+    const served = serving.await(io);
+    try asked;
+    try served;
+}
+
+fn runQuic(world: *World, comptime body: Body) anyerror!void {
+    const io = world.client_seam.io();
     const server_io = world.server_node.io();
     var server_options = world.setup.server;
-    server_options.tls = .{ .credentials = .{ .fixed = &world.credentials }, .ech_keys = world.setup.ech_keys };
+    const held = if (world.setup.is_stranger) &world.stranger else &world.own;
+    server_options.tls = .{ .credentials = .{ .fixed = &held.credentials }, .ech_keys = world.setup.ech_keys };
     var server: Server = .init(testing.allocator, world.setup.handler, server_options);
     defer server.deinit(server_io);
     world.server = &server;
@@ -142,7 +206,7 @@ fn ask(io: Io, world: *World, comptime body: Body) anyerror!void {
 pub fn clientOptions(world: *const World) Client.Options {
     var options = world.setup.client;
     options.tls.trust = world.trust;
-    options.http3 = .{ .prior_knowledge = &h3.engine };
+    options.http3 = world.setup.http3;
     return options;
 }
 
@@ -156,6 +220,11 @@ pub fn stopServer(world: *World) Io.ConcurrentError!Io.Future(void) {
 /// Nothing gets from one machine to the other until `heal`.
 pub fn part(world: *World) void {
     world.sim.net().partition(&.{world.client_node}, &.{world.server_node});
+}
+
+/// Nothing gets from the client to any other machine, or back, until `heal`.
+pub fn partAll(world: *World) void {
+    world.sim.net().partition(&.{world.client_node}, &.{ world.server_node, world.web_node });
 }
 
 /// Nothing the client sends arrives until `heal`; what the server sends does.

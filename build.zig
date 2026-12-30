@@ -189,6 +189,7 @@ pub fn dev(b: *std.Build, tools: type) void {
     });
     for (h3_module.import_table.keys(), h3_module.import_table.values()) |name, imported| h3_tests.root_module.addImport(name, imported);
     h3_tests.root_module.addImport("shakedown", shakedown.module("shakedown"));
+    h3_tests.root_module.addImport("reactor.testing", reactor_testing);
 
     const test_step = b.step("test", "Run the tests and the example");
     const tests_run = b.addRunArtifact(tests);

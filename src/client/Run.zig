@@ -551,11 +551,16 @@ fn race(run: *Run, io: Io, r: *const Context.Route, quic: *const Context.Route, 
     };
     var buffer: [2]Leg = undefined;
     var legs: Io.Select(Leg) = .init(io, &buffer);
-    defer while (legs.cancel()) |late| switch (late) {
-        // One that came too late serves the next request.
-        .tcp => |result| if (result catch null) |lease| run.releaseFailed(io, lease),
-        .quic => {},
-    };
+    var by_quic = false;
+    defer {
+        while (legs.cancel()) |late| switch (late) {
+            // One that came too late serves the next request.
+            .tcp => |result| if (result catch null) |lease| run.releaseFailed(io, lease),
+            .quic => {},
+        };
+        // What TCP met is no part of what this request came to.
+        if (by_quic) if (run.diagnostics()) |x| x.forgive();
+    }
     var failure: ?Error = null;
     var is_over = false;
     const runs = runs: {
@@ -584,7 +589,7 @@ fn race(run: *Run, io: Io, r: *const Context.Route, quic: *const Context.Route, 
             _ = try over;
             is_over = true;
             if (try run.takeOpen(io, quic, .made)) |lease| {
-                if (failure != null) if (run.diagnostics()) |x| x.forgive();
+                by_quic = true;
                 return lease;
             }
             if (failure) |err| return err;

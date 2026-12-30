@@ -103,9 +103,9 @@ const Goal = struct {
     /// It is the place the origin named in `Alt-Svc`.
     is_alternative: bool = false,
 
-    /// Where `leads` lead; null for nowhere. `records` are the origin's, had by
-    /// now.
-    fn of(context: *const Context, route: *const Route, leads: Leads, records: ?*const Resolver.Binding) Allocator.Error!?Goal {
+    /// Where the origin's `records` lead, or else the place it `said`; null for
+    /// nowhere.
+    fn of(context: *const Context, route: *const Route, said: ?Alternatives.Place, records: ?*const Resolver.Binding) Allocator.Error!?Goal {
         const hides = context.tls.ech != .off;
         var shows = false;
         if (records) |binding| for (binding.records) |*record| {
@@ -121,7 +121,7 @@ const Goal = struct {
         };
         // `Alt-Svc` brings no config, so the name the record hides would show.
         if (shows) return null;
-        const place = if (leads.said) |*said| said else return null;
+        const place = if (said) |*named| named else return null;
         const host = Route.Host.fromSlice(if (place.host().len == 0) route.host() else place.host()) catch return null;
         return .{ .host = host, .port = place.port, .is_alternative = true };
     }
@@ -174,14 +174,14 @@ pub fn begin(w: *Ways, io: Io, means: Means, route: *const Route, leads: Leads) 
     const context = means.context;
     var goal: ?Goal = switch (leads.records) {
         .asked_for => null,
-        .given => |records| (Goal.of(context, route, leads, records) catch return null) orelse return null,
+        .given => |records| (Goal.of(context, route, leads.said, records) catch return null) orelse return null,
     };
     const d = context.gpa.create(Dial) catch {
         if (goal) |*g| g.deinit(context.gpa);
         return null;
     };
     d.* = .{ .route = route.*, .goal = goal, .tcp_at = span.after(Io.Clock.awake.now(io), head_start), .holders = 2 };
-    if (w.enlist(io, means, d, leads)) |under_way| {
+    if (w.enlist(io, means, d, leads.said)) |under_way| {
         if (under_way != d) d.destroy(context.gpa);
         return under_way;
     }
@@ -191,13 +191,13 @@ pub fn begin(w: *Ways, io: Io, means: Means, route: *const Route, leads: Leads) 
 
 /// Put `d` on the list and give it its task; or the dial that got there first.
 /// Null without room or a task for it.
-fn enlist(w: *Ways, io: Io, means: Means, d: *Dial, leads: Leads) ?*Dial {
+fn enlist(w: *Ways, io: Io, means: Means, d: *Dial, said: ?Alternatives.Place) ?*Dial {
     var held = w.state.acquireUncancelable(io);
     defer held.deinit(io);
     const s = held.value();
     if (joinLocked(s, &d.route)) |first| return first;
     s.dials.append(w.known.gpa, d) catch return null;
-    w.tasks.concurrent(io, run, .{ w, io, means, d, leads }) catch |err| switch (err) {
+    w.tasks.concurrent(io, run, .{ w, io, means, d, said }) catch |err| switch (err) {
         error.ConcurrencyUnavailable => {
             _ = s.dials.pop();
             return null;
@@ -248,8 +248,8 @@ pub fn leave(w: *Ways, io: Io, pool: *Pool, d: *Dial) void {
 }
 
 /// The task of a dial.
-fn run(w: *Ways, io: Io, means: Means, d: *Dial, leads: Leads) void {
-    w.settle(io, d, connect(io, means, d, leads));
+fn run(w: *Ways, io: Io, means: Means, d: *Dial, said: ?Alternatives.Place) void {
+    w.settle(io, d, connect(io, means, d, said));
     w.leave(io, means.pool, d);
 }
 
@@ -270,7 +270,7 @@ fn settle(w: *Ways, io: Io, d: *Dial, outcome: Outcome) void {
     }
 }
 
-fn connect(io: Io, means: Means, d: *Dial, leads: Leads) Outcome {
+fn connect(io: Io, means: Means, d: *Dial, said: ?Alternatives.Place) Outcome {
     const context = means.context;
     const by = span.after(Io.Clock.awake.now(io), longest);
     if (d.goal == null) {
@@ -280,7 +280,7 @@ fn connect(io: Io, means: Means, d: *Dial, leads: Leads) Outcome {
             return .nothing;
         };
         defer if (records) |*binding| binding.deinit(context.gpa);
-        d.goal = Goal.of(context, &d.route, leads, if (records) |*binding| binding else null) catch return .nothing;
+        d.goal = Goal.of(context, &d.route, said, if (records) |*binding| binding else null) catch return .nothing;
     }
     const goal = if (d.goal) |*g| g else return .nothing;
     if (!(means.pool.reserve(io, &d.route) catch false)) return .nothing;
@@ -307,4 +307,175 @@ fn connect(io: Io, means: Means, d: *Dial, leads: Leads) Outcome {
         return .nothing;
     };
     return .{ .shared = h };
+}
+
+const testing = std.testing;
+const shakedown = @import("shakedown");
+const expect = shakedown.expect;
+const wire = @import("uplink.wire");
+const test_io = @import("../testing/io.zig");
+
+/// The ways of a client whose HTTP/3 connections go as `engine` has it.
+const Try = struct {
+    io: Io,
+    ways: Ways,
+    context: Context,
+    pool: Pool,
+    kept: Engine.Kept,
+    route: Route,
+    engine: *const Engine,
+
+    fn start(t: *Try, io: Io, engine: *const Engine) !void {
+        t.* = .{
+            .io = io,
+            .ways = .init(testing.allocator),
+            .context = .init(testing.allocator, .{ .max_free_buffers = 4 }),
+            .pool = .init(testing.allocator, .{}),
+            .kept = .init(null),
+            .route = try .init(true, "a.example", 443, null),
+            .engine = engine,
+        };
+        t.route.protocol = .h3;
+        t.says("a.example", "h3=\":1\"");
+    }
+
+    fn stop(t: *Try) void {
+        t.ways.deinit(t.io);
+        t.pool.deinit(t.io);
+        t.context.deinit(t.io);
+    }
+
+    fn says(t: *Try, host: []const u8, value: []const u8) void {
+        const headers: wire.fields.Headers = .init(&.{.{ .name = "Alt-Svc", .value = value }});
+        t.ways.known.learn(t.io, host, 443, &headers);
+    }
+
+    fn known(t: *Try) Alternatives.Answer {
+        return t.ways.known.of(t.io, "a.example", 443);
+    }
+
+    fn dialOn(t: *Try, io: Io) ?*Dial {
+        const means: Means = .{ .engine = t.engine, .kept = &t.kept, .context = &t.context, .pool = &t.pool };
+        return t.ways.begin(io, means, &t.route, .{ .said = t.known().said, .records = .{ .given = null } });
+    }
+};
+
+/// An engine that makes none, for `err`; for a cancel, once it is canceled.
+fn failing(comptime err: Engine.Error) *const Engine {
+    return &struct {
+        const engine: Engine = .{ .connectFn = refuse, .endFn = nothingKept };
+
+        fn refuse(_: *Engine.Kept, _: *Context, io: Io, _: *const Route, _: Engine.Options) Engine.Error!*Multiplexed {
+            if (err == error.Canceled) try io.sleep(.fromSeconds(3600), .awake);
+            return err;
+        }
+
+        fn nothingKept(_: *Engine.Kept, _: *Context, _: Io) void {}
+    }.engine;
+}
+
+test "only what tells of the server or of the way there counts against HTTP/3, and only once TCP reached the origin" {
+    try test_io.simulated(struct {
+        const Case = struct { err: Engine.Error, counts: bool };
+
+        fn inSim() !void {
+            inline for ([_]Case{
+                .{ .err = error.TimedOut, .counts = true },
+                .{ .err = error.ConnectionFailed, .counts = true },
+                .{ .err = error.TlsFailed, .counts = true },
+                .{ .err = error.UnknownHostName, .counts = true },
+                .{ .err = error.OutOfMemory, .counts = false },
+                .{ .err = error.ConcurrencyUnavailable, .counts = false },
+                .{ .err = error.SocketFailed, .counts = false },
+            }) |case| {
+                errdefer std.debug.print("{t}\n", .{case.err});
+                var t: Try = undefined;
+                try t.start(test_io.io(), failing(case.err));
+                defer t.stop();
+                const d = t.dialOn(t.io) orelse return error.NothingBegun;
+                defer t.ways.leave(t.io, &t.pool, d);
+                try testing.expect(try t.ways.wait(t.io, d, null));
+                try expect.equal(false, t.known().rests);
+                t.ways.wentWithout(t.io, d, null);
+                try expect.equal(case.counts, t.known().rests);
+            }
+        }
+    }.inSim, .{});
+}
+
+test "a dial that is canceled counts for nothing, and requests share the one under way" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            var t: Try = undefined;
+            try t.start(test_io.io(), failing(error.Canceled));
+            defer t.stop();
+            const d = t.dialOn(t.io) orelse return error.NothingBegun;
+            defer t.ways.leave(t.io, &t.pool, d);
+            const same = t.dialOn(t.io) orelse return error.NothingBegun;
+            defer t.ways.leave(t.io, &t.pool, same);
+            try testing.expect(d == same);
+            try expect.equal(false, try t.ways.wait(t.io, d, d.tcp_at));
+            t.ways.wentWithout(t.io, d, null);
+            t.ways.tasks.cancel(t.io);
+            try testing.expect(try t.ways.wait(t.io, d, null));
+            try expect.equal(false, t.known().rests);
+        }
+    }.inSim, .{});
+}
+
+test "without a task for it no dial begins, and nothing is remembered" {
+    try test_io.simulated(struct {
+        const Taskless = shakedown.Layer(u8, .{ .groupConcurrent = refuse });
+
+        fn refuse(_: ?*anyopaque, _: *Io.Group, _: []const u8, _: std.mem.Alignment, _: *const fn (*const anyopaque) void) Io.ConcurrentError!void {
+            return error.ConcurrencyUnavailable;
+        }
+
+        fn inSim() !void {
+            var t: Try = undefined;
+            try t.start(test_io.io(), failing(error.ConnectionFailed));
+            defer t.stop();
+            var taskless: Taskless = .init(t.io, 0);
+            try testing.expect(t.dialOn(taskless.io()) == null);
+            try testing.expect(t.ways.join(t.io, &t.route) == null);
+            try expect.equal(false, t.known().rests);
+        }
+    }.inSim, .{});
+}
+
+test "a record goes before Alt-Svc, and a hidden name is shown to no place without a config" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            var t: Try = undefined;
+            try t.start(test_io.io(), failing(error.ConnectionFailed));
+            defer t.stop();
+            const ech = "\x00\x05\x00\x02hi";
+            const h3 = "\x00\x01\x00\x03\x02h3";
+            const Case = struct { params: ?[]const u8, hides: bool = true, host: ?[]const u8, port: u16 = 0, ech: ?[]const u8 = null };
+            for ([_]Case{
+                .{ .params = null, .host = "a.example", .port = 1 },
+                .{ .params = h3, .host = "b.example", .port = 443 },
+                .{ .params = h3 ++ "\x00\x03\x00\x02\x00\x07", .host = "b.example", .port = 7 },
+                .{ .params = h3 ++ ech, .host = "b.example", .port = 443, .ech = "hi" },
+                .{ .params = h3 ++ ech, .hides = false, .host = "b.example", .port = 443 },
+                .{ .params = ech, .host = null },
+                .{ .params = ech, .hides = false, .host = "a.example", .port = 1 },
+            }) |case| {
+                errdefer std.debug.print("{any}\n", .{case});
+                t.context.tls.ech = if (case.hides) .published else .off;
+                var binding: ?Resolver.Binding = if (case.params) |params| try Resolver.Binding.init(testing.allocator, &.{.{ .target = "b.example", .service = .{ .priority = 1, .target = "b.example", .params = params } }}) else null;
+                defer if (binding) |*b| b.deinit(testing.allocator);
+                var found = try Goal.of(&t.context, &t.route, t.known().said, if (binding) |*b| b else null);
+                defer if (found) |*goal| goal.deinit(testing.allocator);
+                const goal = if (found) |*g| g else {
+                    try testing.expect(case.host == null);
+                    continue;
+                };
+                try testing.expectEqualStrings(case.host orelse return error.LedSomewhere, goal.host.constItems());
+                try expect.equal(case.port, goal.port);
+                try expect.equal(case.params == null or case.ech == null and std.mem.eql(u8, case.params.?, ech), goal.is_alternative);
+                if (case.ech) |list| try testing.expectEqualStrings(list, goal.ech orelse return error.NameShown) else try testing.expect(goal.ech == null);
+            }
+        }
+    }.inSim, .{});
 }

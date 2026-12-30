@@ -2,7 +2,8 @@
 //! took, told as it happens, in one callback. An observer is called on the task
 //! sending the request, and for an HTTP/3 connection made beside requests on a
 //! task of the client's own; it must be quick, and may be called from several
-//! tasks at once, by a client that makes such connections or is shared. Every slice in an event is valid only during the call.
+//! tasks at once, by a client that makes such connections or is shared. Every
+//! slice in an event is valid only during the call.
 //!
 //! Nothing is measured unless a client has an observer, so one that has
 //! none pays for no clock reads.
