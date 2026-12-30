@@ -1010,17 +1010,27 @@ client's connections, and `h3.serve` a server's.
   uplink's own, over HTTP/3 as over HTTP/2.
 - **A request's stream is its task's.** What came stays in QUIC's hands until it
   is read, and its window holds the sender back, so a body nobody reads holds up
-  nothing. The connection's window has room for all of them from the start for the
-  same reason.
+  nothing: a server's connection has room for 16 such requests at first, and for
+  more as the handlers read.
   A body is read from QUIC straight to where it goes; what `h3/Exchange.zig` keeps
   is the front of the message, 4 KiB, or one field section.
 - **What a peer can have kept is bounded.** 4 KiB of table each way, 16 requests
   that wait for an entry, 8 streams beside the requests, and for each request one
   field section within the limits and, at a server, 64 KiB of its body until a
-  handler reads it.
+  handler reads it. All bodies of a connection together have its window, 1 MiB at
+  a server until its handlers read what comes, and QUIC's memory for them is less
+  than twice that. What this end sent stays, up to 8 MiB a connection, until the
+  peer has it.
+- **A silence is judged by what the peer lacks.** QUIC takes a whole window of a
+  body at once, and a slow network carries it for longer than the activity
+  timeout. A write that finds no room, or a read that finds nothing, is out of
+  time only when the peer took none of what the stream sent meanwhile
+  (`Exchange.wait`). One that reads nothing is found out within twice the timeout.
 - **An idle connection is asked after.** QUIC forgets a connection that says
   nothing, and a network's translation of a UDP address goes sooner than TCP's.
-  Without a `ping` of the program's, a silent peer is asked every 15 seconds.
+  Without a `ping` of the program's, a silent peer is asked after 15 seconds: by a
+  client for as long as it keeps the connection, by a server while a request is
+  open.
 - **The addresses are tried one after another.** The handshake is one for
   transport and TLS, so what a try costs is a handshake, not a packet. A server
   that TLS refuses is refused at its other addresses too, and ends the attempt.

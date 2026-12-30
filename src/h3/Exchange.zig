@@ -1,6 +1,6 @@
 //! One request's stream, both ways, at either end: the frames of the message
 //! that comes read off it (`look`, `give`), and the one that goes framed onto
-//! it (`frameHead`, `frameData`, `push`, `end`). What a head says and what
+//! it (`frameHead`, `dataHead`, `push`). What a head says and what
 //! becomes of it is the client's or the server's to know; so is how long a wait
 //! lasts.
 //!
@@ -76,8 +76,8 @@ pub fn init(session: *Session, quic: QuicStream, kind: Incoming.Kind, limits: wi
     };
 }
 
-/// The stream is done with: a side that is not over is ended with `code`, and
-/// all that is held of it goes back.
+/// The stream is done with: a side that is not over is given up with `code`,
+/// and all that is held of it goes back.
 pub fn deinit(ex: *Exchange, io: Io, code: ErrorCode) void {
     // The end behind the last of the body may be here, and nobody asked for it.
     if (ex.section == null and ex.body == 0 and (ex.in.state == .body or ex.in.state == .trailed)) {
@@ -86,13 +86,9 @@ pub fn deinit(ex: *Exchange, io: Io, code: ErrorCode) void {
             else => Found.nothing,
         };
     }
-    if (ex.out != .ended) ex.reset(io, code);
-    if (ex.in.state != .ended) {
-        if (ex.over == null) ex.stop(io, code);
-        ex.session.cancel(io, &ex.waiting);
-    }
+    if (ex.in.state != .ended) ex.session.cancel(io, &ex.waiting);
     if (ex.buffer.len != 0) ex.session.buffers.release(io, ex.buffer);
-    ex.quic.deinit(io);
+    ex.quic.deinitWith(io, @backingInt(code));
     ex.* = undefined;
 }
 
@@ -267,6 +263,9 @@ pub fn give(ex: *Exchange, io: Io, w: *Io.Writer, limit: Io.Limit) (Error || Io.
 pub const Bound = struct {
     patience: span.Patience,
     timeout: ?Io.Timeout = null,
+    /// Private: how much of what was sent the peer lacked when the silence
+    /// began.
+    lacked: ?u64 = null,
 
     pub fn at(b: *Bound, io: Io) Io.Timeout {
         if (b.timeout == null) b.timeout = core.serving.Stream.awake(b.patience.end(io));
@@ -276,15 +275,29 @@ pub const Bound = struct {
     /// Something moved: the wait that comes is another.
     pub fn moved(b: *Bound) void {
         b.timeout = null;
+        b.lacked = null;
     }
 };
+
+/// Whether the time `patience` has is over: one with no end reads no clock.
+pub fn isLate(patience: span.Patience, io: Io) bool {
+    const until = patience.until orelse return false;
+    return !span.before(Io.Clock.awake.now(io), until);
+}
 
 pub const On = enum { readable, writable, either };
 
 /// Wait for something to read, once `look` found nothing, or for room to write;
 /// or for news of the connection. The caller looks again. `tends` as
 /// `Session.Beside` has it.
-pub fn wait(ex: *Exchange, io: Io, on: On, tends: bool, timeout: Io.Timeout) Quic.WaitError!void {
+///
+/// A silence is one of the stream both ways. QUIC keeps what was written until
+/// the peer has it, up to a whole window, which may take a slow network longer
+/// than the silence allows, with nothing to read and no room to write
+/// meanwhile. So a silence that ends while the peer took some of it begins
+/// anew. A peer that reads nothing takes no more than its window, and is found
+/// out before a second one is over.
+pub fn wait(ex: *Exchange, io: Io, on: On, tends: bool, bound: *Bound) Quic.WaitError!void {
     // A section found and not taken waits for the peer's encoder: that it may
     // be given again is told as news.
     const reads = on != .writable;
@@ -299,7 +312,24 @@ pub fn wait(ex: *Exchange, io: Io, on: On, tends: bool, timeout: Io.Timeout) Qui
         own[n] = .{ .writable = ex.quic.id };
         n += 1;
     }
-    return ex.session.wait(io, own[0..n], if (reads) &ex.heard_in else &ex.heard_out, .{ .tends = tends, .blocked = blocked }, timeout);
+    if (bound.patience.silence != null and bound.lacked == null) bound.lacked = ex.quic.held(io);
+    while (true) {
+        return ex.session.wait(io, own[0..n], if (reads) &ex.heard_in else &ex.heard_out, .{ .tends = tends, .blocked = blocked }, bound.at(io)) catch |err| {
+            if (err != error.Timeout or !ex.isTaken(io, bound)) return err;
+            continue;
+        };
+    }
+}
+
+/// Whether the peer took some of what was sent since the silence began: then
+/// another begins, but for a wait whose time is over.
+fn isTaken(ex: *const Exchange, io: Io, bound: *Bound) bool {
+    const before = bound.lacked orelse return false;
+    const lacks = ex.quic.held(io);
+    if (lacks >= before or isLate(bound.patience, io)) return false;
+    bound.moved();
+    bound.lacked = lacks;
+    return true;
 }
 
 // What goes.
@@ -311,58 +341,72 @@ pub const SendError = error{
     OutOfMemory,
 };
 
-/// Give QUIC what it takes now of `bytes`: how much.
-pub fn push(ex: *Exchange, io: Io, bytes: []const u8) SendError!usize {
+/// What is to go: a head, a DATA frame's head and its data at most, and the
+/// message's end behind them.
+pub const Outgoing = struct {
+    /// What is left of each, in order.
+    parts: [3][]const u8 = @splat(""),
+    end: enum { none, due, gone } = .none,
+
+    pub fn isDone(o: *const Outgoing) bool {
+        return o.left() == 0 and o.end != .due;
+    }
+
+    fn left(o: *const Outgoing) usize {
+        var n: usize = 0;
+        for (o.parts) |part| n += part.len;
+        return n;
+    }
+
+    /// The first `n` bytes went.
+    fn drop(o: *Outgoing, n: usize) void {
+        var gone = n;
+        for (&o.parts) |*part| {
+            const some = @min(part.len, gone);
+            part.* = part.*[some..];
+            gone -= some;
+        }
+    }
+};
+
+/// Give QUIC what it takes now of `o`, which goes in one packet where it fits:
+/// how many bytes. The end goes with the last of them.
+pub fn push(ex: *Exchange, io: Io, o: *Outgoing) SendError!usize {
     if (ex.out != .open) return error.Stopped;
-    return ex.quic.tryWrite(io, bytes) catch |err| switch (err) {
+    const n = ex.quic.tryWriteParts(io, &o.parts, if (o.end == .due) .end else .more) catch |err| return switch (err) {
         error.WrongDirection => aegis.assert.never("a request's stream goes both ways"),
         error.StreamEnded => error.Stopped,
         else => |e| e,
     };
+    o.drop(n);
+    if (o.end == .due and o.left() == 0) {
+        o.end = .gone;
+        ex.out = .ended;
+    }
+    return n;
 }
 
-/// A HEADERS frame of `fields`, in a pooled buffer the caller gives back, and
-/// behind it, where `data` is given, a DATA frame of it all with as much of
-/// it as the buffer has room for: `rest` is what is left.
-pub fn frameHead(ex: *Exchange, io: Io, fields: []const hpack.Field, data: []const u8) (Session.Error || error{HeadTooLarge})!Framed {
+/// A HEADERS frame of `fields`, in a pooled buffer the caller gives back.
+pub fn frameHead(ex: *Exchange, io: Io, fields: []const hpack.Field) (Session.Error || error{HeadTooLarge})!Framed {
     const buffers = ex.session.buffers;
     const most = Protocol.mostBytes(fields);
     const buffer = try buffers.atLeast(io, most + wire.h3.Head.max_len);
     errdefer buffers.release(io, buffer);
-    const head = try ex.session.encode(io, ex.waiting.stream, fields, buffer[0..most]);
-    if (data.len == 0) return .{ .buffer = buffer, .bytes = head, .rest = "" };
-    const front = frameData(buffer[head.len..], data);
-    return .{ .buffer = buffer, .bytes = buffer[0 .. head.len + front.len], .rest = front.rest };
+    return .{ .buffer = buffer, .bytes = try ex.session.encode(io, ex.waiting.stream, fields, buffer[0..most]) };
 }
 
-pub const Framed = struct { buffer: BufferPool.Buffer, bytes: []const u8, rest: []const u8 };
+pub const Framed = struct { buffer: BufferPool.Buffer, bytes: []const u8 };
 
-/// Write a DATA frame's head for all of `data` to the front of `out`, which has
-/// `Head.max_len` at least, and as much of `data` as fits behind it.
-pub fn frameData(out: []u8, data: []const u8) struct { len: usize, rest: []const u8 } {
+/// Write the head of a DATA frame of all of `data` to `out`; none where there
+/// is no data.
+pub fn dataHead(out: *[wire.h3.Head.max_len]u8, data: []const u8) []const u8 {
+    if (data.len == 0) return "";
     var w: Io.Writer = .fixed(out);
-    (wire.h3.Head{ .kind = .data, .len = @intCast(data.len) }).write(&w) catch aegis.assert.never("the caller gives room for a frame's head"); // safe: a slice is shorter than 2^62
-    const n = @min(data.len, out.len - w.end);
-    @memcpy(out[w.end..][0..n], data[0..n]);
-    return .{ .len = w.end + n, .rest = data[n..] };
+    (wire.h3.Head{ .kind = .data, .len = @intCast(data.len) }).write(&w) catch aegis.assert.never("the room is for a frame's head"); // safe: a slice is shorter than 2^62
+    return w.buffered();
 }
-
-/// How much of a body goes in one piece with its frame's head: a small message
-/// is one write.
-pub const together = 1024;
 
 /// Part of a frame went, and the rest will not.
 pub fn cut(ex: *Exchange) void {
     if (ex.out == .open) ex.out = .cut;
-}
-
-/// End what this end sends.
-pub fn end(ex: *Exchange, io: Io) SendError!void {
-    if (ex.out != .open) return error.Stopped;
-    ex.quic.finish(io) catch |err| return switch (err) {
-        error.WrongDirection => aegis.assert.never("a request's stream goes both ways"),
-        error.StreamEnded => error.Stopped,
-        else => |e| e,
-    };
-    ex.out = .ended;
 }

@@ -595,7 +595,8 @@ on by default, keepalive and its timings, the buffers and the traffic class
 when asked, set before a client's connect, and SO_NOSIGPIPE where the system
 has it. A refused option is returned by name, never passed over. `Dial`
 also takes a local address (only the name's addresses of its family are
-then tried) and an interface. On
+then tried) and an interface, which HTTP/3 keeps to on Linux and macOS alone:
+elsewhere it is `OptionUnsupported`. On
 Windows `Io.Threaded` refuses a timed socket read, so there a request with
 `expect_continue` sends its body at once instead of waiting for the go-ahead,
 and a WebSocket's `ping_interval` is refused with `ConcurrencyUnavailable`. On

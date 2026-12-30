@@ -9,6 +9,7 @@ const expect = shakedown.expect;
 const core = @import("uplink.core");
 const World = @import("testing/H3World.zig");
 const Client = core.client.Client;
+const Server = core.server.Server;
 const Request = core.server.Request;
 const Response = core.server.Response;
 
@@ -58,6 +59,36 @@ fn expectGreeting(io: Io, client: *Client, target: []const u8) anyerror!void {
     const body = try response.collect(testing.allocator, io, .limited(1 << 10));
     defer testing.allocator.free(body);
     try testing.expectEqualStrings(greeting, body);
+}
+
+/// `largeOrSmall`, which says how long it was at a large body it could not send.
+const Watched = struct {
+    handler: Server.Handler = .{ .handleFn = answer },
+    gave_up: ?Io.Duration = null,
+
+    fn of(handler: *Server.Handler) *Watched {
+        return @alignCast(@fieldParentPtr("handler", handler));
+    }
+
+    fn answer(handler: *Server.Handler, io: Io, request: *Request, response: *Response) anyerror!void {
+        const before = Io.Clock.awake.now(io);
+        largeOrSmall(io, request, response) catch |err| {
+            Watched.of(handler).gave_up = before.durationTo(Io.Clock.awake.now(io));
+            return err;
+        };
+    }
+};
+
+/// Takes the request's body before it greets.
+fn swallow(io: Io, request: *Request, response: *Response) anyerror!void {
+    _ = try request.reader(io).discardRemaining();
+    try response.send(io, greeting);
+}
+
+/// Lets the request's body wait.
+fn sleepOn(io: Io, _: *Request, response: *Response) anyerror!void {
+    try io.sleep(.fromSeconds(8), .awake);
+    try response.send(io, greeting);
 }
 
 /// Read a large body to its end and check each byte; `got` is how much came.
@@ -191,12 +222,15 @@ test "many requests at once share one connection, some of them given up" {
     }.ask);
 }
 
+/// 100 kB a second.
+const narrow: shakedown.Sim.Net.Link = .{ .latency = .{ .fixed = .fromMilliseconds(10) }, .bandwidth = 100_000 };
+
 test "a large answer takes the time a slow network needs, longer than the server waits for one that stands still" {
-    // Half of the client's window takes over five seconds.
+    // The client opens its window by an eighth, which takes over a second.
     try World.play(.{
-        .link = .{ .latency = .{ .fixed = .fromMilliseconds(10) }, .bandwidth = 100_000 },
+        .link = narrow,
         .handler = .of(largeOrSmall),
-        .server = .{ .timeouts = .{ .activity = .fromSeconds(2) } },
+        .server = .{ .timeouts = .{ .activity = .fromSeconds(1) } },
     }, struct {
         fn ask(_: *World, io: Io, client: *Client) anyerror!void {
             var results: [1]Result = .{.{}};
@@ -206,6 +240,68 @@ test "a large answer takes the time a slow network needs, longer than the server
 
         fn whole(_: usize) Result.Kind {
             return .whole;
+        }
+    }.ask);
+}
+
+test "a large request takes the time a slow network needs, longer than the client waits for one that stands still" {
+    // QUIC has the last of the body long before the server does, and until then
+    // there is no answer to read.
+    try World.play(.{
+        .link = narrow,
+        .handler = .of(swallow),
+        .client = .{ .retries = .none, .timeouts = .{ .activity = .fromMilliseconds(500) } },
+    }, struct {
+        fn ask(_: *World, io: Io, client: *Client) anyerror!void {
+            const sent = try testing.allocator.alloc(u8, 500_000);
+            defer testing.allocator.free(sent);
+            fill(sent, 0);
+            var response = try client.send(io, .{ .method = .post, .url = World.url ++ "/", .body = .{ .bytes = sent } });
+            defer response.deinit(io);
+            try expect.equal(std.http.Status.ok, response.status);
+        }
+    }.ask);
+}
+
+test "an answer its client never reads is given up after the activity timeout, and the connection stays" {
+    var watched: Watched = .{};
+    try World.play(.{
+        .handler = &watched.handler,
+        .server = .{ .timeouts = .{ .activity = .fromSeconds(2) } },
+    }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            var response = try client.send(io, .{ .url = World.url ++ "/large" });
+            defer response.deinit(io);
+            try io.sleep(.fromSeconds(10), .awake);
+            const gave_up = Watched.of(world.setup.handler).gave_up orelse return error.HandlerStillWrites;
+            // The client's machine takes a window of it, so the silence begins
+            // once more at most.
+            try testing.expect(gave_up.toMilliseconds() >= 2000 and gave_up.toMilliseconds() < 5000);
+            var got: usize = 0;
+            try expect.failure(error.ReadFailed, expectLarge(io, &response, &got));
+            try expect.equal(error.ConnectionFailed, response.failure());
+            try expectGreeting(io, client, World.url ++ "/small");
+            try expect.equal(@as(u64, 1), world.server.stats(io).accepted);
+        }
+    }.ask);
+}
+
+test "a request whose body the server never reads fails after the client's activity timeout, and the connection stays" {
+    try World.play(.{
+        .handler = .of(sleepOn),
+        .client = .{ .retries = .none, .timeouts = .{ .activity = .fromSeconds(2) } },
+    }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            const sent = try testing.allocator.alloc(u8, 1 << 20);
+            defer testing.allocator.free(sent);
+            fill(sent, 0);
+            const before = Io.Clock.awake.now(io);
+            try expect.failure(error.TimedOut, client.send(io, .{ .method = .post, .url = World.url ++ "/", .body = .{ .bytes = sent } }));
+            const took = before.durationTo(Io.Clock.awake.now(io)).toMilliseconds();
+            try testing.expect(took >= 2000 and took < 5000);
+            // Another is not answered in its time either, on the same connection.
+            try expect.failure(error.TimedOut, client.send(io, .{ .url = World.url ++ "/" }));
+            try expect.equal(@as(u64, 1), world.server.stats(io).accepted);
         }
     }.ask);
 }

@@ -50,7 +50,7 @@ pub fn acquire(kept: *Kept, ctx: *Context, io: Io, peer: *const IpAddress) Error
     // The addresses tried are of the local one's family, where there is one.
     const local = ctx.dial.local_address orelse any;
     socket.* = .{
-        .endpoint = jumpgate.Endpoint.bind(ctx.gpa, io, &local, .{}) catch |err| return switch (err) {
+        .endpoint = jumpgate.Endpoint.bind(ctx.gpa, io, &local, .{ .interface = ctx.dial.interface }) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.Canceled => error.Canceled,
             error.ConcurrencyUnavailable => error.ConcurrencyUnavailable,

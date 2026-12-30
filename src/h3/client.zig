@@ -104,8 +104,6 @@ fn connect(kept: *Engine.Kept, ctx: *Context, io: Io, route: *const Context.Rout
     const connect_by: ?Io.Timestamp = if (ctx.timeouts.connect) |limit| span.after(started, limit) else null;
     const by = span.nearer(connect_by, options.deadline);
     const kind: Diagnostics.Timeout = if (connect_by != null and (options.deadline == null or span.before(connect_by.?, options.deadline.?))) .connect else .deadline;
-    // An endpoint goes by the system's routes, and by no interface.
-    if (ctx.dial.interface.index != Io.net.Interface.none.index) return error.OptionUnsupported;
     var ordered: [dial.max_addresses]IpAddress = undefined;
     const found = dial.candidates(io, route.host(), route.port, &.{}, .{
         .local_address = ctx.dial.local_address,
@@ -202,7 +200,7 @@ fn attempt(kept: *Engine.Kept, ctx: *Context, io: Io, route: *const Context.Rout
         },
     };
     conn.session = Session.init(ctx.gpa, &ctx.buffers, .client, quic, ctx.limits) catch |err| {
-        quic.deinit(io);
+        quic.deinitWith(io, @backingInt(ErrorCode.internal_error), "");
         return err;
     };
     errdefer conn.session.deinit(io);
@@ -282,11 +280,11 @@ fn open(m: *Multiplexed, io: Io, fields: []const hpack.Field, opens: Base.Opens)
     const ctx = conn.ctx;
     try io.checkCancel();
     const patience: span.Patience = .{ .until = opens.deadline, .silence = ctx.timeouts.activity };
-    if (isLate(io, patience)) return error.TimedOut;
+    if (Exchange.isLate(patience, io)) return error.TimedOut;
     var bound: Exchange.Bound = .{ .patience = patience };
     const quic = try openStream(conn, io, &bound);
     const st = ctx.gpa.create(Stream) catch |err| {
-        quic.deinit(io);
+        quic.deinitWith(io, @backingInt(ErrorCode.request_cancelled));
         return err;
     };
     st.* = .{
@@ -296,13 +294,14 @@ fn open(m: *Multiplexed, io: Io, fields: []const hpack.Field, opens: Base.Opens)
     };
     errdefer finish(&st.base, io);
     if (!conn.session.takes(io, quic.id.int())) return error.Refused;
-    const framed = st.ex.frameHead(io, fields, "") catch |err| return switch (err) {
+    const framed = st.ex.frameHead(io, fields) catch |err| return switch (err) {
         error.ConnectionClosed => conn.ended(io, quic.id.int()),
         else => |e| e,
     };
     defer ctx.buffers.release(io, framed.buffer);
     // One that is answered before its head went has its answer to give.
-    if (try st.send(io, framed.bytes, &bound, .body) == .whole and opens.end_stream) try st.endSide(io);
+    var head: Exchange.Outgoing = .{ .parts = .{ framed.bytes, "", "" }, .end = if (opens.end_stream) .due else .none };
+    _ = try st.send(io, &head, &bound, .body);
     return &st.base;
 }
 
@@ -313,7 +312,10 @@ fn openStream(conn: *Conn, io: Io, bound: *Exchange.Bound) Error!jumpgate.endpoi
     var news = conn.session.heardNow();
     while (true) {
         if (quic.tryOpen(io, .bidirectional)) |opened| {
-            if (opened) |stream| return stream;
+            if (opened) |stream| {
+                bound.moved();
+                return stream;
+            }
         } else |err| return switch (err) {
             error.ConnectionClosed => error.ConnectionFailed,
             error.OutOfMemory => error.OutOfMemory,
@@ -325,12 +327,6 @@ fn openStream(conn: *Conn, io: Io, bound: *Exchange.Bound) Error!jumpgate.endpoi
             error.ConnectionClosed => error.ConnectionFailed,
         };
     }
-}
-
-/// Whether the time `patience` has is over: one with no end reads no clock.
-fn isLate(io: Io, patience: span.Patience) bool {
-    const until = patience.until orelse return false;
-    return !span.before(Io.Clock.awake.now(io), until);
 }
 
 /// One request's stream: what every version knows of one, and what HTTP/3
@@ -437,7 +433,7 @@ const Stream = struct {
     /// Wait for `on`, and find out whether the server said meanwhile that it
     /// does nothing with the request.
     fn wait(st: *Stream, io: Io, on: Exchange.On, bound: *Exchange.Bound) Error!void {
-        st.ex.wait(io, on, true, bound.at(io)) catch |err| return switch (err) {
+        st.ex.wait(io, on, true, bound) catch |err| return switch (err) {
             error.Canceled => error.Canceled,
             error.Timeout => error.TimedOut,
             error.ConnectionClosed => st.conn.ended(io, st.id()),
@@ -484,26 +480,25 @@ const Stream = struct {
         }
     }
 
-    /// Send all of `bytes`, which end with a frame's end or are followed by
-    /// its rest, waiting for the server to take them. A body stops once the
-    /// server answered and wants no more of it; nothing follows what is cut
+    /// Send all of `out`, waiting for the server to take it. A body stops once
+    /// the server answered and wants no more of it; nothing follows what is cut
     /// short.
-    fn send(st: *Stream, io: Io, bytes: []const u8, bound: *Exchange.Bound, carries: Base.Carries) Error!Base.Sent {
+    fn send(st: *Stream, io: Io, out: *Exchange.Outgoing, bound: *Exchange.Bound, carries: Base.Carries) Error!Base.Sent {
         errdefer st.ex.cut();
-        const sent = try st.sendOn(io, bytes, bound, carries);
+        const sent = try st.sendOn(io, out, bound, carries);
         if (sent == .answered) st.ex.cut();
+        if (out.end == .gone) st.base.sent_end = true;
         return sent;
     }
 
-    fn sendOn(st: *Stream, io: Io, bytes: []const u8, bound: *Exchange.Bound, carries: Base.Carries) Error!Base.Sent {
-        var rest = bytes;
-        while (rest.len != 0) {
-            const n = st.ex.push(io, rest) catch |err| return switch (err) {
+    fn sendOn(st: *Stream, io: Io, out: *Exchange.Outgoing, bound: *Exchange.Bound, carries: Base.Carries) Error!Base.Sent {
+        while (!out.isDone()) {
+            const n = st.ex.push(io, out) catch |err| return switch (err) {
                 error.Stopped => st.stopped(io, bound),
                 error.ConnectionClosed => st.conn.ended(io, st.id()),
                 error.OutOfMemory => error.OutOfMemory,
             };
-            rest = rest[n..];
+            if (out.isDone()) break;
             if (n != 0) {
                 bound.moved();
                 continue;
@@ -529,8 +524,9 @@ const Stream = struct {
 
     /// End this end's side; one the server wants no more of is over already.
     fn endSide(st: *Stream, io: Io) Error!void {
-        st.ex.end(io) catch |err| switch (err) {
-            error.Stopped => {},
+        var nothing: Exchange.Outgoing = .{ .end = .due };
+        _ = st.ex.push(io, &nothing) catch |err| switch (err) {
+            error.Stopped => 0,
             error.ConnectionClosed => return st.conn.ended(io, st.id()),
             error.OutOfMemory => return error.OutOfMemory,
         };
@@ -542,15 +538,13 @@ const Stream = struct {
             _ = try st.step(io);
             if (st.base.answered()) return .answered;
         }
-        if (bytes.len != 0) {
-            var front: [wire.h3.Head.max_len + Exchange.together]u8 = undefined;
-            const framed = Exchange.frameData(&front, bytes);
-            for ([_][]const u8{ front[0..framed.len], framed.rest }) |part| {
-                if (try st.send(io, part, bound, carries) == .answered) return .answered;
-            }
+        if (bytes.len == 0) {
+            if (end_stream) try st.endSide(io);
+            return .whole;
         }
-        if (end_stream) try st.endSide(io);
-        return .whole;
+        var front: [wire.h3.Head.max_len]u8 = undefined;
+        var out: Exchange.Outgoing = .{ .parts = .{ Exchange.dataHead(&front, bytes), bytes, "" }, .end = if (end_stream) .due else .none };
+        return st.send(io, &out, bound, carries);
     }
 };
 
@@ -558,7 +552,7 @@ fn write(base: *Base, io: Io, bytes: []const u8, end_stream: bool, deadline: ?Io
     const st = Stream.of(base);
     try io.checkCancel();
     var patience = base.writesBy(deadline);
-    if (isLate(io, patience)) return error.TimedOut;
+    if (Exchange.isLate(patience, io)) return error.TimedOut;
     if (!base.unbound) patience.silence = st.conn.ctx.timeouts.activity;
     var bound: Exchange.Bound = .{ .patience = patience };
     return st.sendData(io, bytes, end_stream, &bound, carries) catch |err| {
@@ -577,14 +571,15 @@ fn sendTrailers(base: *Base, io: Io, fields: []const hpack.Field) (Error || erro
     try io.checkCancel();
     _ = try st.step(io);
     if (base.answered()) return;
-    if (isLate(io, base.write_patience)) return error.TimedOut;
-    const framed = st.ex.frameHead(io, fields, "") catch |err| return switch (err) {
+    if (Exchange.isLate(base.write_patience, io)) return error.TimedOut;
+    const framed = st.ex.frameHead(io, fields) catch |err| return switch (err) {
         error.ConnectionClosed => st.conn.ended(io, st.id()),
         else => |e| e,
     };
     defer st.conn.ctx.buffers.release(io, framed.buffer);
     var bound: Exchange.Bound = .{ .patience = .{ .until = base.write_patience.until, .silence = st.conn.ctx.timeouts.activity } };
-    if (try st.send(io, framed.bytes, &bound, .body) == .whole) try st.endSide(io);
+    var trailers: Exchange.Outgoing = .{ .parts = .{ framed.bytes, "", "" }, .end = .due };
+    _ = try st.send(io, &trailers, &bound, .body);
 }
 
 fn awaitHead(base: *Base, io: Io, deadline: ?Io.Timestamp) Error!void {
