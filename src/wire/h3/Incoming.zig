@@ -31,7 +31,7 @@ due: bool = false,
 /// The body's length as the head declared it, and what came of it.
 declared: ?u64 = null,
 received: u64 = 0,
-/// Private: the frames that carried nothing.
+/// Private: the frames that carried nothing since the last that did.
 idle: u32 = 0,
 
 pub const Kind = union(enum) {
@@ -71,7 +71,7 @@ const Order = aegis.state.Machine(State, Event, .{ .initial = .head, .terminal =
 } });
 
 /// How many frames without a byte of body, unknown ones and interim
-/// responses among them, a message may have.
+/// responses among them, a message may have one after another.
 pub const max_idle = 100;
 
 pub const Error = error{ FrameUnexpected, FrameError, ExcessiveLoad, IdError, MessageError, RequestIncomplete };
@@ -169,6 +169,7 @@ fn idled(in: *Incoming) error{ExcessiveLoad}!void {
 
 /// Body bytes came: no more than were declared (§4.1.2).
 fn count(in: *Incoming, n: usize) error{MessageError}!void {
+    in.idle = 0;
     if (in.state == .tunnel) return;
     in.received += n;
     if (in.declared) |all| if (in.received > all) return error.MessageError;
@@ -433,6 +434,17 @@ test "frames that carry nothing, one after another, are refused at last" {
     }
     _ = try in.next(&headers_frame);
     try expect.failure(error.ExcessiveLoad, in.response(&status("103")));
+}
+
+test "frames that carry nothing are taken, however many, where body comes between them" {
+    for ([_][]const Field{ &get, &connect }) |head| {
+        var in = try begun(.{ .request = .{} }, head);
+        for (0..10 * max_idle) |_| {
+            try testing.expectEqualStrings("x", (try in.next("\x00\x01x")).what.data);
+            try expect.equal(@as(usize, 2), (try in.next("\x00\x00")).used);
+            try expect.equal(@as(usize, 2), (try in.next("\x21\x00")).used);
+        }
+    }
 }
 
 test "fuzz: a stream reads the same however its bytes are cut" {
