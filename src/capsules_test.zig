@@ -29,6 +29,8 @@ const Peer = struct {
     dropped: u64 = 0,
     /// Whether the last request said that its stream carries capsules.
     is_declared: bool = false,
+    /// Answer with this status, a 200 with a type beside it, in place of `accept`.
+    wrongly: ?std.http.Status = null,
 
     fn start(at: *Peer, io: Io) !void {
         at.listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
@@ -53,6 +55,12 @@ const Peer = struct {
     fn answer(handler: *Server.Handler, io: Io, request: *Request, response: *Response) anyerror!void {
         const at: *Peer = @alignCast(@fieldParentPtr("handler", handler));
         at.is_declared = wire.capsule.isDeclared(&request.headers);
+        if (at.wrongly) |status| {
+            response.status = status;
+            if (status == .ok) try response.header("Content-Type", "text/plain");
+            _ = try response.hijack(io);
+            return;
+        }
         var conn = try capsules.accept(io, request, response, "test");
         at.ended = if (converse(io, &conn)) |_| null else |err| err;
         at.dropped = conn.dropped(io);
@@ -196,6 +204,25 @@ test "a stream that ends within a capsule is told from one that ends between two
                     try opened.stream.flush(io);
                 }
                 try expect.equal(@as(?anyerror, error.Truncated), peer.ended);
+            }
+        }
+    }.inSim, .{});
+}
+
+test "an answer that describes content, or has a status of content, opens no stream of capsules" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            var peer: Peer = .{};
+            try peer.start(io);
+            defer peer.stop(io);
+            for ([_]std.http.Status{ .ok, .partial_content }) |status| {
+                peer.wrongly = status;
+                var client: Client = .init(testing.allocator, .{ .http2 = .prior_knowledge });
+                defer client.deinit(io);
+                var buffer: [64]u8 = undefined;
+                var opened: capsules.Opened = undefined;
+                try expect.failure(error.InvalidHandshake, capsules.connect(&opened, &client, testing.allocator, io, try peer.url(&buffer), "test", &.{}));
             }
         }
     }.inSim, .{});

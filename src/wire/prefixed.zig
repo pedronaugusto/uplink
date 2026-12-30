@@ -143,6 +143,17 @@ test "RFC 7541 C.1's integers are written and read" {
     }
 }
 
+test "every integer of 62 bits is written and read, whatever its prefix" {
+    inline for (.{ 3, 4, 5, 6, 7 }) |n| for ([_]u64{ 0, (1 << 32) + 1, (1 << 62) - 1 }) |value| {
+        var buffer: [max_int_len]u8 = undefined;
+        var w: Io.Writer = .fixed(&buffer);
+        try writeInt(&w, 0, n, value);
+        var pos: usize = 0;
+        try expect.equal(value, try readInt(w.buffered(), &pos, n));
+        try expect.equal(w.end, pos);
+    };
+}
+
 test "an integer cut short is told from one that is too large" {
     var pos: usize = 0;
     try expect.failure(error.Truncated, readInt(&.{}, &pos, 5));
