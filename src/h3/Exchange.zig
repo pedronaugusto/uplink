@@ -45,6 +45,8 @@ end_at: usize = 0,
 body: usize = 0,
 /// Private: a section found, until its fields were taken.
 section: ?[]const u8 = null,
+/// Private: a section was none of the message (`refuse`).
+is_refused: bool = false,
 waiting: Session.Waiting,
 /// Private: how the peer ended its side, once that came.
 over: ?Over = null,
@@ -134,7 +136,7 @@ pub const Found = union(enum) {
     /// Some of the body, which `give` gives.
     body,
     /// A section, to be taken with `Session.decode` and told to `in`, and then
-    /// to `took`.
+    /// to `took`; or to `refuse` alone.
     section: []const u8,
     /// A section said to be longer than the limits take: nothing after it can
     /// be read.
@@ -150,6 +152,7 @@ pub const Error = Incoming.Error || Session.Error;
 /// Find out what is next, from what has come. It waits for nothing, and says
 /// the same until that was taken.
 pub fn look(ex: *Exchange, io: Io) Error!Found {
+    if (ex.is_refused) return error.MessageError;
     while (true) {
         if (ex.body != 0) return .body;
         if (ex.section) |section| {
@@ -248,6 +251,13 @@ pub fn blame(ex: *Exchange, io: Io, err: Error) ErrorCode {
 /// The section that was found is taken.
 pub fn took(ex: *Exchange) void {
     ex.section = null;
+}
+
+/// The section that was found is not taken: it is malformed, or there is no
+/// memory for it. The message ends with it, and nothing behind it is read.
+pub fn refuse(ex: *Exchange) void {
+    ex.section = null;
+    ex.is_refused = true;
 }
 
 /// Give `w` what is here of the body, up to `limit`: how much, or what is next

@@ -33,6 +33,9 @@ pub const Setup = struct {
     /// What they set beside TLS and HTTP/3.
     client: Client.Options = .{},
     server: Server.Options = .{},
+    /// Where they have their memory from.
+    client_gpa: std.mem.Allocator = testing.allocator,
+    server_gpa: std.mem.Allocator = testing.allocator,
     /// The keys the server takes a hidden name with.
     ech_keys: []const cloak.tls.ech.Key = &.{},
     /// Whether the server is there at all.
@@ -180,7 +183,7 @@ fn runQuic(world: *World, comptime body: Body) anyerror!void {
     var server_options = world.setup.server;
     const held = if (world.setup.is_stranger) &world.stranger else &world.own;
     server_options.tls = .{ .credentials = .{ .fixed = &held.credentials }, .ech_keys = world.setup.ech_keys };
-    var server: Server = .init(testing.allocator, world.setup.handler, server_options);
+    var server: Server = .init(world.setup.server_gpa, world.setup.handler, server_options);
     defer server.deinit(server_io);
     world.server = &server;
     if (!world.setup.serves) return ask(io, world, body);
@@ -197,7 +200,7 @@ fn runQuic(world: *World, comptime body: Body) anyerror!void {
 }
 
 fn ask(io: Io, world: *World, comptime body: Body) anyerror!void {
-    var client: Client = .init(testing.allocator, world.clientOptions());
+    var client: Client = .init(world.setup.client_gpa, world.clientOptions());
     defer client.deinit(io);
     return body(world, io, &client);
 }

@@ -643,10 +643,15 @@ const Stream = struct {
                         .too_large => return st.giveUp(io, .excessive_load),
                         .fields => |lent| lent,
                     };
-                    const good = st.base.takeTrailers(fields.items);
+                    const fault: ?ErrorCode = if (st.base.takeTrailers(fields.items)) |good| (if (good) null else .message_error) else |err| switch (err) {
+                        error.OutOfMemory => .internal_error,
+                    };
                     fields.deinit(io);
+                    if (fault) |code| {
+                        st.ex.refuse();
+                        return st.giveUp(io, code);
+                    }
                     st.ex.took();
-                    if (!(good catch return st.giveUp(io, .internal_error))) return st.giveUp(io, .message_error);
                     // Read on from here, the trailers taken: the end is next,
                     // or a fault.
                     st.base.recv_end = false;

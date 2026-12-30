@@ -498,7 +498,7 @@ const Stream = struct {
                             var fields = lent;
                             defer fields.deinit(io);
                             st.takeHead(io, fields.items) catch |err| {
-                                st.ex.took();
+                                st.ex.refuse();
                                 st.code = if (err == error.ExcessiveLoad) .excessive_load else .message_error;
                                 return if (err == error.OutOfMemory) error.OutOfMemory else error.ConnectionFailed;
                             };
