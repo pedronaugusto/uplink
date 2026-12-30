@@ -131,6 +131,7 @@ pub const layers: []const gantry.rules.Layer = &.{
         "src/transport/Stream.zig",
         "src/transport/Multiplexed.zig",
         "src/transport/H2.zig",
+        "src/transport/Engine.zig",
     } },
     .{ .name = "transport tunnels", .patterns = &.{
         "src/transport/H2Tunnel.zig",

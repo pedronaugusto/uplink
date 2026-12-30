@@ -25,6 +25,8 @@ pub const Head = @import("transport/Head.zig");
 pub const Stream = @import("transport/Stream.zig");
 /// A connection that carries several requests at once.
 pub const Multiplexed = @import("transport/Multiplexed.zig");
+/// What makes connections for a version that goes over no `Connection`.
+pub const Engine = @import("transport/Engine.zig");
 /// One HTTP/2 connection, its requests multiplexed over it.
 pub const H2 = @import("transport/H2.zig");
 /// The frames an HTTP/2 connection has for its socket, both ends'.
@@ -44,6 +46,7 @@ test {
     _ = Head;
     _ = Stream;
     _ = Multiplexed;
+    _ = Engine;
     _ = H2;
     _ = @import("transport/H2Tunnel.zig");
     _ = Outbox;

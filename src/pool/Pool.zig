@@ -16,6 +16,8 @@
 //! connection given back is handed straight to the first waiter, and an
 //! HTTP/2 one with room for more streams to as many as it has room for.
 //!
+//! What is said of HTTP/2 here is so of HTTP/3.
+//!
 //! On a route known to speak HTTP/2 one exchange dials at a time, limit or
 //! none: the others wait for its connection, which they are lent as far as it
 //! has room. When the dial fails, or the server turns out to speak HTTP/1.1,
@@ -69,11 +71,11 @@ const State = struct {
         return s.next_turn;
     }
 
-    /// Whether a new connection of `route` will speak HTTP/2, as far as is
-    /// known.
-    fn speaksH2(s: *const State, route: *const Route) bool {
+    /// Whether a new connection of `route` will carry several exchanges, as
+    /// far as is known.
+    fn shares(s: *const State, route: *const Route) bool {
         return switch (route.protocol) {
-            .h2_prior_knowledge => true,
+            .h2_prior_knowledge, .h3 => true,
             .negotiate => std.mem.findScalar(u64, &s.agreed, hashOf(route)) != null,
             .http1, .h2c_upgrade => false,
         };
@@ -280,7 +282,7 @@ pub fn acquire(p: *Pool, io: Io, route: *const Route, deadline: ?Io.Timestamp, w
             return .{ .shared = h };
         }
         if (p.takeLocked(io, s, route)) |found| return found;
-        const h2 = s.speaksH2(route);
+        const h2 = s.shares(route);
         if (p.options.max_per_route == null and !h2) return .open;
         const state = try p.stateOf(s, route);
         if (!state.dialing and p.hasRoom(state)) {
@@ -507,8 +509,9 @@ fn shareLocked(p: *Pool, io: Io, s: *State, h: *Multiplexed) Allocator.Error!voi
 }
 
 /// How the dial an exchange was given as `Acquired.dial` went, told after
-/// `offer`, or `closed`.
-pub const Dialed = enum { http2, http1, failed };
+/// `offer`, or `closed`: to a connection several share, or to one that is its
+/// exchange's alone.
+pub const Dialed = enum { shared, alone, failed };
 
 /// The dial `acquire` gave out as `Acquired.dial` is over. Those who waited
 /// for it share what there is; with HTTP/2 and no room left the first of them
@@ -517,7 +520,7 @@ pub fn dialed(p: *Pool, io: Io, route: *const Route, how: Dialed) void {
     var held = p.state.acquireUncancelable(io);
     defer held.deinit(io);
     const s = held.value();
-    if (how == .http1) s.learn(route, false);
+    if (how == .alone) s.learn(route, false);
     const found = findState(s, route);
     aegis.assert.invariant(found != null and found.?.dialing, "a route keeps its state while its dial is under way");
     const state = found.?;
@@ -526,7 +529,7 @@ pub fn dialed(p: *Pool, io: Io, route: *const Route, how: Dialed) void {
     while (p.hasRoom(state) and !state.dialing) {
         const node = state.waiters.popFirst() orelse break;
         if (p.options.max_per_route != null) state.open += 1;
-        state.dialing = how == .http2;
+        state.dialing = how == .shared;
         Waiter.of(node).grant(io, if (state.dialing) .dial else .open);
     }
     p.forget(s, state);
@@ -622,7 +625,7 @@ pub fn closed(p: *Pool, io: Io, route: *const Route) void {
     // While a dial is under way they wait for its connection, and `dialed`
     // gives them the room there is.
     if (!limited.dialing) if (limited.waiters.popFirst()) |node| {
-        limited.dialing = s.speaksH2(route);
+        limited.dialing = s.shares(route);
         Waiter.of(node).grant(io, if (limited.dialing) .dial else .open);
         return;
     };
@@ -970,7 +973,7 @@ test "a dial that fails lets those who waited for its connection dial for themse
     try test_io.simulated(struct {
         fn inSim() !void {
             const io = test_io.io();
-            for ([_]Dialed{ .failed, .http1 }) |how| {
+            for ([_]Dialed{ .failed, .alone }) |how| {
                 var pool: Pool = .init(testing.allocator, .{});
                 defer pool.deinit(io);
                 var route: Route = try .init(false, "a", 80, null);
@@ -1001,26 +1004,26 @@ test "a route that agreed HTTP/2 is known to speak it, until it agrees HTTP/1.1 
     var state: State = .{};
     var route: Route = try .init(true, "a.example", 443, null);
     route.protocol = .negotiate;
-    try testing.expect(!state.speaksH2(&route));
+    try testing.expect(!state.shares(&route));
     state.learn(&route, true);
     state.learn(&route, true);
-    try testing.expect(state.speaksH2(&route));
+    try testing.expect(state.shares(&route));
     var same: Route = try .init(true, "A.Example", 443, null);
     same.protocol = .negotiate;
-    try testing.expect(state.speaksH2(&same));
+    try testing.expect(state.shares(&same));
     var other: Route = try .init(true, "a.example", 8443, null);
     other.protocol = .negotiate;
-    try testing.expect(!state.speaksH2(&other));
+    try testing.expect(!state.shares(&other));
     state.learn(&route, false);
-    try testing.expect(!state.speaksH2(&route));
+    try testing.expect(!state.shares(&route));
 
     state.learn(&route, true);
     for (0..state.agreed.len) |i| {
         other.port = @intCast(1000 + i);
         state.learn(&other, true);
     }
-    try testing.expect(!state.speaksH2(&route));
-    try testing.expect(state.speaksH2(&other));
+    try testing.expect(!state.shares(&route));
+    try testing.expect(state.shares(&other));
 }
 
 /// How many routes the pool keeps state for.

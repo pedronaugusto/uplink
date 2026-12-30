@@ -202,6 +202,8 @@ pub const Route = struct {
         /// HTTP/1.1 over plain TCP, each request asking the server to
         /// switch to HTTP/2 (`Upgrade: h2c`).
         h2c_upgrade,
+        /// HTTP/3, by prior knowledge.
+        h3,
     };
 
     /// A host name's bytes, held by value.

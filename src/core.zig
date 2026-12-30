@@ -14,6 +14,18 @@ pub const tls = @import("tls.zig");
 pub const transport = @import("transport.zig");
 pub const ws = @import("ws.zig");
 
+// What HTTP/3's module is made of beside those.
+pub const place = @import("place.zig");
+pub const span = @import("span.zig");
+pub const sync = @import("sync.zig");
+/// What a server's versions of HTTP share under a handler.
+pub const serving = struct {
+    pub const answer = @import("server/answer.zig").answer;
+    pub const Context = @import("server/Context.zig");
+    pub const Peer = @import("server/Peer.zig");
+    pub const Stream = @import("server/Stream.zig");
+};
+
 test {
     _ = client;
     _ = transport;

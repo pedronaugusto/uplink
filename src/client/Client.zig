@@ -1,5 +1,5 @@
 //! An HTTP client: requests over kept HTTP/1.1 connections or multiplexed
-//! HTTP/2 ones, through a proxy when one is set, with TLS, timeouts,
+//! HTTP/2 ones, or HTTP/3 where asked for, through a proxy when one is set, with TLS, timeouts,
 //! decompression, redirects, retries, cookies and answers to servers' and
 //! proxies' challenges.
 //!
@@ -56,6 +56,10 @@ pub fn init(gpa: Allocator, options: Options) Client {
 pub fn deinit(c: *Client, io: Io) void {
     const s = &c.shared;
     while (s.pool.drain(io)) |k| s.pool.close(io, k);
+    switch (s.options.http3) {
+        .off => {},
+        .prior_knowledge => |engine| engine.end(&s.engine_kept, &s.context, io),
+    }
     s.pool.deinit(io);
     s.origin_auth.deinit(io);
     s.context.deinit(io);
@@ -68,6 +72,9 @@ pub const Options = Shared.Options;
 /// What a client's HTTP/2 connections allow, and whether they ask after a
 /// silent server (`Options.http2_settings`).
 pub const Http2Settings = Shared.Http2Settings;
+
+/// When a client speaks HTTP/3 (`Options.http3`).
+pub const Http3 = Shared.Http3;
 
 /// Credentials for one origin (`Options.auth`).
 pub const FixedAuth = Shared.FixedAuth;

@@ -9,6 +9,7 @@ const h1 = wire.h1;
 const tls = @import("../tls.zig");
 const Resolver = @import("../net/Resolver.zig");
 const Context = @import("../transport/Context.zig");
+const Engine = @import("../transport/Engine.zig");
 const Observer = @import("../transport/Observer.zig");
 const Proxy = @import("../transport/Proxy.zig");
 const Pool = @import("../pool/Pool.zig");
@@ -25,6 +26,8 @@ context: Context,
 pool: Pool,
 origin_auth: OriginAuth,
 options: Options,
+/// Private: what the HTTP/3 engine keeps for this client.
+engine_kept: Engine.Kept = .init(null),
 
 /// How a client connects and what it does with what comes back.
 pub const Options = struct {
@@ -99,6 +102,9 @@ pub const Options = struct {
     /// The windows and the requests at once of an HTTP/2 connection, and
     /// whether a silent server is asked if it is there.
     http2_settings: Http2Settings = .{},
+    /// Whether requests go in HTTP/3, whose code is a module of its own that
+    /// a program adds in its build: `.{ .prior_knowledge = &h3.engine }`.
+    http3: Http3 = .off,
 };
 
 pub const Http2Settings = @import("../transport/http2.zig").Client;
@@ -132,6 +138,22 @@ pub const Http2 = enum {
     /// response on stream 1. curl's `CURL_HTTP_VERSION_2_0`, git's
     /// `http.version=HTTP/2`.
     upgrade,
+};
+
+/// When a client speaks HTTP/3.
+pub const Http3 = union(enum) {
+    /// Never.
+    off,
+    /// To every `https` origin, without asking and with nothing to fall back
+    /// on: for servers known to speak it. What HTTP/3 has no way for goes as
+    /// without it: a request through a proxy or over a socket of
+    /// `Dial.unix_socket` or `Dial.named_pipe`, a `CONNECT`, an `Upgrade`.
+    ///
+    /// The windows, the requests at once and the question to a silent server
+    /// are those of `http2_settings`; without a `ping` there a connection is
+    /// asked every 15 seconds that it says nothing, as QUIC forgets a silent
+    /// one.
+    prior_knowledge: *const Engine,
 };
 
 /// Why a request failed.

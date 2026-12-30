@@ -339,8 +339,10 @@ pub fn route(run: *Run, io: Io) Error!Context.Route {
 
 /// Which HTTP the request may go in: HTTP/2 as the client allows it, but
 /// HTTP/1.1 for what only it carries — a `CONNECT`, an `Upgrade`, a
-/// request sent whole to an HTTP proxy.
+/// request sent whole to an HTTP proxy. HTTP/3 where the client asks for it
+/// and there is a way (`Shared.Http3`).
 fn protocolFor(run: *const Run, r: Context.Route) Context.Route.Protocol {
+    if (run.goesByHttp3(r)) return .h3;
     const choice = run.shared.options.http2;
     // An extended `CONNECT` is HTTP/2's alone: it goes as any request
     // that may, and a connection in HTTP/1.1 refuses it.
@@ -352,6 +354,13 @@ fn protocolFor(run: *const Run, r: Context.Route) Context.Route.Protocol {
         .upgrade => .h2c_upgrade,
         .off, .negotiate => .http1,
     };
+}
+
+fn goesByHttp3(run: *const Run, r: Context.Route) bool {
+    if (run.shared.options.http3 == .off or !r.secure or r.proxy != null) return false;
+    const dial = run.shared.context.dial;
+    if (dial.unix_socket != null or dial.named_pipe != null) return false;
+    return !run.method.eql(.connect) and !named(run.headers, "upgrade");
 }
 
 /// Whether requests to the current URL go to an HTTP proxy whole, as
@@ -444,6 +453,11 @@ pub fn acquire(run: *Run, io: Io, r: Context.Route) Error!Lease {
                 const dial = got == .dial;
                 errdefer if (dial) c.pool.dialed(io, &r, .failed);
                 const options: Connection.OpenOptions = .{ .diagnostics = d, .deadline = run.deadline };
+                if (r.protocol == .h3) {
+                    const lease = try run.connectHttp3(io, &r, options);
+                    if (dial) c.pool.dialed(io, &r, .shared);
+                    return lease;
+                }
                 const opened = if (H2Tunnel.serves(r)) H2Tunnel.open(&c.context, io, r, options) else Connection.open(&c.context, io, r, options);
                 const conn = opened catch |err| {
                     c.pool.closed(io, &r);
@@ -454,20 +468,32 @@ pub fn acquire(run: *Run, io: Io, r: Context.Route) Error!Lease {
                 };
                 _ = c.context.counters.in_use.fetchAddWrapping(.fromRaw(1), .monotonic);
                 if (!conn.speaksH2()) {
-                    if (dial) c.pool.dialed(io, &r, .http1);
+                    if (dial) c.pool.dialed(io, &r, .alone);
                     return .{ .kind = .{ .h1 = conn }, .reused = false };
                 }
                 const lease = try run.multiplex(io, conn);
-                if (dial) c.pool.dialed(io, &r, .http2);
+                if (dial) c.pool.dialed(io, &r, .shared);
                 return lease;
             },
         }
     }
 }
 
-/// Speak HTTP/2 on `conn`, just opened, and share it with the route's
-/// other exchanges; or, when another exchange's dial was first and its
-/// connection has room, share that one and close `conn`.
+/// A new connection to `r` over HTTP/3, shared as `share` does.
+fn connectHttp3(run: *Run, io: Io, r: *const Context.Route, options: Connection.OpenOptions) Error!Lease {
+    const c = run.shared;
+    const h = c.options.http3.prior_knowledge.connect(&c.engine_kept, &c.context, io, r, options) catch |err| {
+        c.pool.closed(io, r);
+        return switch (err) {
+            error.InvalidHostName => error.InvalidUrl,
+            else => |e| e,
+        };
+    };
+    _ = c.context.counters.in_use.fetchAddWrapping(.fromRaw(1), .monotonic);
+    return run.share(io, h);
+}
+
+/// Speak HTTP/2 on `conn`, just opened, and `share` it.
 fn multiplex(run: *Run, io: Io, conn: *Connection) Error!Lease {
     const c = run.shared;
     const h = H2.create(&c.context, io, conn) catch |err| {
@@ -475,6 +501,14 @@ fn multiplex(run: *Run, io: Io, conn: *Connection) Error!Lease {
         c.pool.close(io, .{ .h1 = conn });
         return err;
     };
+    return run.share(io, h);
+}
+
+/// Share `h`, just opened and counted in use, with the route's other
+/// exchanges; or, when another exchange's dial was first and its connection
+/// has room, share that one and close `h`.
+fn share(run: *Run, io: Io, h: *Multiplexed) Error!Lease {
+    const c = run.shared;
     h.users.store(.fromRaw(1), .monotonic);
     errdefer {
         _ = c.context.counters.in_use.fetchSubWrapping(.fromRaw(1), .monotonic);
