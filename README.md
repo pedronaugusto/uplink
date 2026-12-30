@@ -436,8 +436,8 @@ that needs the program's state is given it by its own type: `Router.addFor`
 routes to a function with the context it takes first, and `Routes` is made for
 one.
 `OPTIONS *` is answered 200, and a `CONNECT` to a host and port 405. An
-extended `CONNECT` (a WebSocket over HTTP/2) is routed by its path as
-method `CONNECT`, so a WebSocket route that takes both versions is added
+extended `CONNECT` (a WebSocket over HTTP/2 or HTTP/3) is routed by its path as
+method `CONNECT`, so a WebSocket route that takes every version is added
 without a method.
 
 **WebSocket.** `ws.accept` answers a server's request and `ws.connect` opens
@@ -450,9 +450,9 @@ whole or in pieces, a flushed piece read by the peer before the message
 ends. One task reads and one writes. A keepalive ping needs
 no task: a reader that waits `ping_interval` sends one, and closes after
 twice that, as a write does that the peer takes nothing of. Compression is warp's; a server keeps no compressor between
-messages by default. Over HTTP/2 both ends speak a WebSocket as an
-extended `CONNECT` (RFC 8441), a stream of a shared connection carrying its
-frames: the client asks so when it speaks HTTP/2 and the server's settings
+messages by default. Over HTTP/2 and HTTP/3 both ends speak a WebSocket as an
+extended `CONNECT` (RFC 8441, RFC 9220), a stream of a shared connection carrying
+its frames: the client asks so when it speaks either and the server's settings
 allow it, and by HTTP/1.1's `Upgrade` otherwise.
 
 **Behind a balancer.** `Server.Options.proxy_protocol` names the load
@@ -572,8 +572,8 @@ the requests at once and the question to a silent peer.
 
 - No server push, which browsers dropped. There is no TLS engine of
   uplink's own (TLS is cloak's), nor QUIC (jumpgate's). A client speaks HTTP/3
-  where it is told to, and never of itself. Over HTTP/3 there are no WebSockets,
-  priorities or 0-RTT.
+  where it is told to, and never of itself. Over HTTP/3 there are no priorities,
+  datagrams or 0-RTT.
 - No middleware framework, sessions, templating or JSON binding: a handler
   is a function, and the rest is a program's own. The reverse proxy opens no
   tunnel: a `CONNECT` that is no WebSocket's is a 501.

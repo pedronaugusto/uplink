@@ -745,21 +745,22 @@ the lock, and say so where they are declared.
   HTTP/1.1 the new protocol starts where the request ends, so `hijack` reads
   a body to its end first, within the server's `drain`, and a WebSocket's
   handshake has none. On
-  HTTP/2, `hijack` after a 2xx to an extended `CONNECT` hands over the
+  HTTP/2 and HTTP/3, `hijack` after a 2xx to an extended `CONNECT` hands over the
   stream instead of the connection, and a WebSocket over it is the same
   `Conn`. The client's side is the same: a request with `protocol` is an
   extended `CONNECT`, and `upgrade` after its 2xx hands over the stream
   (`Upgraded.carrier`), its writes DATA through a buffer of the pool and
   its reads through one, as a connection's are.
-- **The client asks HTTP/2 first, as it negotiates anything.** `connect`
-  sends an extended `CONNECT` when the client speaks HTTP/2; the client
-  waits for the server's first SETTINGS before it does (RFC 8441 §3), and
-  a connection in HTTP/1.1 or a server without
+- **The client asks for a stream first, as it negotiates anything.** `connect`
+  sends an extended `CONNECT` when the client speaks HTTP/2 or HTTP/3; the client
+  waits for the server's first SETTINGS before it does (RFC 8441 §3, RFC 9220
+  §3), and a connection in HTTP/1.1 or a server without
   `SETTINGS_ENABLE_CONNECT_PROTOCOL` refuses it with nothing sent
   (`ExtendedConnectUnsupported`), so `connect` asks by `Upgrade` next, on
   the HTTP/1.1 connection kept for it. Not a fallback that hides a
-  failure: the two forms are one handshake in two versions, as ALPN picks
-  a version.
+  failure: the forms are one handshake in each version, as ALPN picks
+  a version. The settings are each connection's own, so a client that found
+  HTTP/3 itself asks over TCP before it says that the server takes none.
 - **A message is a stream.** The reader yields a message's payload as it
   arrives across its frames, answering control frames between them, so a
   message of any size costs its reader's buffer, and the limits are checked
@@ -832,9 +833,9 @@ the lock, and say so where they are declared.
   refuses a client with any of them. A cache is the caller's choice.
 - **A switch of protocols passes through, in the version each side speaks.**
   An `Upgrade` (never `h2c`, the hop's own) goes on as one, and an extended
-  `CONNECT` (RFC 8441) as one. A WebSocket, whose handshake both have, goes
-  as a `CONNECT` where the client speaks HTTP/2 and the upstream's settings
-  take one, else as an `Upgrade`, whichever the request was: nothing of the
+  `CONNECT` (RFC 8441, RFC 9220) as one. A WebSocket, whose handshake both have,
+  goes as a `CONNECT` where the client speaks HTTP/2 or HTTP/3 and the upstream's
+  settings take one, else as an `Upgrade`, whichever the request was: nothing of the
   first has been sent when the second is tried. The key of an `Upgrade` is
   the requester's, and its proof the upstream's; where only one side has
   them the proxy makes the key and checks the proof, or answers it. Then
@@ -1034,6 +1035,10 @@ client's connections, and `h3.serve` a server's.
   Without a `ping` of the program's, a silent peer is asked after 15 seconds: by a
   client for as long as it keeps the connection, by a server while a request is
   open.
+- **A WebSocket is a request that goes on.** Its stream is open until both ends
+  close, so its connection is never idle meanwhile, and no timeout of a request's
+  ends it: how long it may say nothing is its `ping_interval`'s to say. QUIC's
+  questions tell of a peer that is gone.
 - **A connection ends once the other end has what was sent.** An answer is
   written long before a slow network has carried it. A server's idle time runs
   only while no request's stream is left, and `Server.shutdown` waits for the
@@ -1083,7 +1088,8 @@ carry no UDP, so TCP is there beside it. What is known of an origin is
 | The certificate at the alternative is not the origin's | As any failure: TCP. It is checked against the origin's name, never the alternative's |
 | A 421 from an alternative | The alternative is forgotten, and the origin asked itself |
 | The record publishes ECH, and the client uses it | HTTP/3 only with that config. `Alt-Svc` is not followed: it brings none, and the name would show |
-| A proxy, a Unix socket, a named pipe, a `CONNECT`, an `Upgrade`, no TLS 1.3 | TCP. Nothing is learned through a proxy |
+| An extended `CONNECT`, as a WebSocket's, and HTTP/3's server takes none | TCP, with nothing sent before |
+| A proxy, a Unix socket, a named pipe, any other `CONNECT`, an `Upgrade`, no TLS 1.3 | TCP. Nothing is learned through a proxy |
 
 - **100 ms cost nobody who has UDP.** QUIC is ready after one round trip and TCP
   with TLS 1.3 after two, so QUIC is done first at any distance; the head start
