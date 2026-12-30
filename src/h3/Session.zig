@@ -152,12 +152,9 @@ pub const Waiting = struct {
 
 pub const Error = error{ ConnectionClosed, OutOfMemory };
 
-/// The session of a connection whose handshake is done, which `begin` begins.
-/// `quic` is its own from here, and made to take `datagrams` or not, and to ask
-/// after a peer within `silence`.
-pub fn init(gpa: Allocator, buffers: *BufferPool, role: wire.h3.Role, quic: Quic, limits: wire.h1.Limits, datagrams: bool, silence: Span) Allocator.Error!Session {
-    const max_fields = @as(usize, limits.max_fields) + max_pseudo;
-    const local: wire.h3.Settings = .{
+/// What an end says of itself.
+pub fn settingsOf(role: wire.h3.Role, limits: wire.h1.Limits, datagrams: bool) wire.h3.Settings {
+    return .{
         .qpack_table = table,
         .max_field_section = @as(u62, limits.max_head.raw()) + 32 * (@as(u62, limits.max_fields) + max_pseudo),
         .blocked_streams = max_blocked,
@@ -165,6 +162,15 @@ pub fn init(gpa: Allocator, buffers: *BufferPool, role: wire.h3.Role, quic: Quic
         .connect_protocol = role == .server,
         .datagrams = datagrams,
     };
+}
+
+/// The session of a connection, which `begin` begins: at a client once its
+/// handshake is done.
+/// `quic` is its own from here, and made to take `datagrams` or not, and to ask
+/// after a peer within `silence`.
+pub fn init(gpa: Allocator, buffers: *BufferPool, role: wire.h3.Role, quic: Quic, limits: wire.h1.Limits, datagrams: bool, silence: Span) Allocator.Error!Session {
+    const max_fields = @as(usize, limits.max_fields) + max_pseudo;
+    const local = settingsOf(role, limits, datagrams);
     const sizes = [_]usize{
         partSize(u8, qpack.Table.bytesFor(table)),
         partSize(qpack.Table.Entry, qpack.Table.entriesFor(table)),
@@ -236,7 +242,9 @@ pub fn begin(s: *Session, io: Io) Error!void {
     const shared = held.value();
     shared.silent_at = s.quic.heardAt(io).saturatingAdd(s.silence);
     for (std.enums.values(Own)) |own| {
-        const stream = try s.quic.tryOpen(io, .{ .direction = .unidirectional }) orelse {
+        // With the word also a server that has taken a request early opens them now:
+        // what they say is no secret, whoever the client is.
+        const stream = try s.quic.tryOpen(io, .{ .direction = .unidirectional, .early = true }) orelse {
             // A peer allows three at least (§6.2).
             s.close(io, .general_protocol_error);
             return error.ConnectionClosed;
@@ -614,7 +622,7 @@ pub fn encode(s: *Session, io: Io, stream: u62, fields: []const hpack.Field, out
     const encoder = shared.own.get(.encoder) orelse aegis.assert.never("a session begins before its requests");
     const credit = encoder.credit(io) catch |err| switch (err) {
         error.ConnectionClosed => |e| return e,
-        error.WrongDirection, error.EarlyRejected => aegis.assert.never("this end sends on it, and opens it once the peer is proven"),
+        error.WrongDirection, error.EarlyRejected => aegis.assert.never("this end sends on it, and nobody refuses it"),
     };
     const frame = shared.protocol.head(stream, credit, fields, out) catch |err| switch (err) {
         error.HeadTooLarge => |e| return e,

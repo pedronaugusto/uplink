@@ -5,8 +5,10 @@
 
 const std = @import("std");
 const Io = std.Io;
+const aegis = @import("aegis");
 const cloak = @import("cloak");
 const jumpgate = @import("jumpgate");
+const wire = @import("uplink.wire");
 const core = @import("uplink.core");
 const tls = core.tls;
 const Context = core.transport.Context;
@@ -210,6 +212,8 @@ pub const Server = struct {
     suites: [max_suites]Suite,
     /// The certificates the handshake began with, where they may change.
     certificates: ?tls.Certificates.Set,
+    /// What `settled` wrote.
+    settings: [wire.h3.Settings.max_stored_len]u8,
 
     pub const Error = error{ OutOfMemory, EntropyUnavailable, Canceled, SignerRequired };
 
@@ -221,6 +225,7 @@ pub const Server = struct {
             .log = .{ .inner = if (context.key_log) |*sink| &sink.key_log else null, .io = io },
             .suites = undefined,
             .certificates = null,
+            .settings = undefined,
         };
         const tickets = try context.ticketKeys(io);
         const credentials = switch (from.credentials) {
@@ -246,6 +251,15 @@ pub const Server = struct {
             .keep_peer_leaf = from.client_certificate != .none,
             .key_log = s.log.keyLog(),
         };
+    }
+
+    /// `settings`, as a ticket has them, until the connection's `deinit`: requests
+    /// sent early under any others are refused, so none that is less than what the
+    /// client remembers ever holds for one (RFC 9114 §7.2.4.2, RFC 9297 §2.1.1).
+    pub fn settled(s: *Server, settings: wire.h3.Settings) []const u8 {
+        var w: Io.Writer = .fixed(&s.settings);
+        settings.store(&w) catch aegis.assert.never("the room is for all of them");
+        return w.buffered();
     }
 
     pub fn deinit(s: *Server) void {

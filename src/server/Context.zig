@@ -21,6 +21,7 @@ const Head = @import("../transport/Head.zig");
 const Windows = @import("../coding/windows.zig").Windows;
 const Encoder = @import("../coding/Encoder.zig");
 const Compressor = @import("../ws/Compressor.zig");
+const ReplayGuard = cloak.tls.quic.ReplayGuard;
 
 const Context = @This();
 
@@ -38,6 +39,8 @@ compressors: Compressor.Pool,
 /// Private: the server's own ticket keys, when its TLS options ask for
 /// them.
 tickets: ?cloak.tls.TicketKeys,
+/// Private: what `Options.http3_early` remembers clients by (`replayGuard`).
+replays: aegis.BlockingGuarded(?*ReplayGuard) = .init(null),
 /// Private: the sink every session writes its secrets to, when the TLS
 /// options name a writer for them.
 key_log: ?tls.KeyLogWriter,
@@ -99,6 +102,13 @@ pub const Options = struct {
     /// that takes a stream over without `capsules`, as `ReverseProxy` does, is
     /// not told of them.
     http3_datagrams: bool = false,
+    /// Whether HTTP/3 takes requests in the first packets of a client that was here
+    /// before, a round trip sooner (0-RTT, RFC 8470). Whoever saw such packets go by
+    /// can send them again, so a request that came so waits for the client's
+    /// handshake, unless its handler takes such ones (`Request.early`). Null takes
+    /// none. It needs tickets (`tls.ServerOptions.tickets`), and a client that kept
+    /// one of this server's.
+    http3_early: ?EarlyRequests = null,
     /// Decode a request body under gzip, deflate, zstd or Brotli, as the client
     /// decodes a response's, its checksums verified. Reading a body under any
     /// other coding fails, and its client is told 415; `Request.rawReader`
@@ -127,6 +137,19 @@ pub const Options = struct {
     /// The most free buffers of each size kept, and the most free
     /// compressors of WebSocket messages, of over 200 KiB each.
     max_free_buffers: u32 = 64,
+};
+
+/// By what a server that takes early requests tells a copy of a client's first
+/// packets from the first of them: it remembers each for a while, and takes none
+/// it cannot remember. A server made anew takes none for a `window`, and servers
+/// that share their ticket keys each remember their own alone.
+pub const EarlyRequests = struct {
+    /// How many are remembered at once, 24 bytes each, 1 to 2^24, all taken when
+    /// the server starts. Past it a client's requests come after its handshake.
+    max_remembered: u32 = 1 << 16,
+    /// How far a client's clock and the way its packets took may put them off, a
+    /// millisecond to a minute: each is remembered for up to twice that.
+    window: Io.Duration = .fromSeconds(10),
 };
 
 pub const Http2Settings = @import("../transport/http2.zig").Server;
@@ -290,6 +313,11 @@ pub fn init(gpa: Allocator, options: Options) Context {
     aegis.assert.invariant(options.limits.max_head.compare(.literal("64KiB")) != .gt, "a request head is at most 64 KiB");
     aegis.assert.invariant(options.limits.max_fields <= Head.field_limit, "a request head has at most 256 fields");
     options.http2_settings.check();
+    if (options.http3_early) |early| {
+        aegis.assert.invariant(early.max_remembered >= 1 and early.max_remembered <= 1 << 24, "a server remembers 1 to 2^24 clients that ask early");
+        const span_ms = early.window.toMilliseconds();
+        aegis.assert.invariant(span_ms >= 1 and span_ms <= 60_000, "early requests have a window of a millisecond to a minute");
+    }
     const own: ?tls.ServerOptions.Rotation = if (options.tls) |t| switch (t.tickets) {
         .own => |r| r,
         .none, .keys => null,
@@ -335,12 +363,37 @@ pub fn ticketKeys(c: *Context, io: Io) error{ OutOfMemory, EntropyUnavailable, C
     return keys;
 }
 
+/// What early requests are taken by, one for the server, made at the first call;
+/// null where it takes none.
+pub fn replayGuard(c: *Context, io: Io) error{ OutOfMemory, EntropyUnavailable, Canceled }!?*ReplayGuard {
+    const early = c.options.http3_early orelse return null;
+    const options = c.options.tls orelse return null;
+    if (options.tickets == .none) return null;
+    var held = try c.replays.acquire(io);
+    defer held.deinit(io);
+    if (held.value().*) |guard| return guard;
+    var random: [32]u8 = undefined;
+    try io.randomSecure(&random);
+    const guard = try c.gpa.create(ReplayGuard);
+    errdefer c.gpa.destroy(guard);
+    guard.* = ReplayGuard.init(c.gpa, .{ .max_entries = .fromRaw(early.max_remembered), .window = early.window }, &random, Io.Clock.real.now(io)) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.InvalidOptions => aegis.assert.never("`init` checked them, and 32 fresh bytes are not all zeros"),
+    };
+    held.value().* = guard;
+    return guard;
+}
+
 /// Release what the connections shared; every one must have ended.
 pub fn deinit(c: *Context, io: Io) void {
     c.windows.deinit(c.gpa);
     if (c.encoders) |*e| e.deinit(io);
     c.compressors.deinit(io);
     if (c.tickets) |*t| t.deinit();
+    if (c.replays.teardown().*) |guard| {
+        guard.deinit();
+        c.gpa.destroy(guard);
+    }
     c.buffers.deinit(io);
     c.* = undefined;
 }

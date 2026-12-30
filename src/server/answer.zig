@@ -78,6 +78,9 @@ pub fn answer(handler: *Handler, st: *Stream, peer: *const Peer, version: wire.V
     const overdue = request.overdue(io);
     st.answer_by = null;
     answered catch |err| {
+        // A client that never proved to be there is owed no answer, and it is no
+        // failure of the handler's that waited for it.
+        if (request.early == .ahead and err == error.ConnectionFailed) return ended(st, io, err);
         // The end of a stream taken over is its own protocol's.
         const failed = if (handled) |_| response.state.current() != .hijacked else |_| true;
         if (failed) if (context.options.observer) |o| o.emit(.{ .failed = .{ .method = head.method.name, .path = target.path, .error_name = @errorName(err), .head_sent = response.headSent() } });

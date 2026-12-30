@@ -9,6 +9,7 @@
 const std = @import("std");
 const Io = std.Io;
 const aegis = @import("aegis");
+const cloak = @import("cloak");
 const jumpgate = @import("jumpgate");
 const wire = @import("uplink.wire");
 const core = @import("uplink.core");
@@ -59,6 +60,10 @@ pub fn serve(server: *Server, io: Io, socket: Io.net.Socket) ServeError!void {
     var limits: jumpgate.endpoint.Options = .{ .is_serving = true };
     // The server's own count is the one that holds.
     if (options.max_connections) |max| limits.limits.connections = @max(limits.limits.connections, max);
+    const guard = context.replayGuard(io) catch |err| {
+        socket.close(io);
+        return err;
+    };
     const endpoint = jumpgate.Endpoint.adopt(context.gpa, io, socket, .{}, limits) catch |err| {
         socket.close(io);
         return switch (err) {
@@ -69,7 +74,7 @@ pub fn serve(server: *Server, io: Io, socket: Io.net.Socket) ServeError!void {
             error.OptionUnsupported, error.AddressUnavailable, error.AccessDenied, error.SystemResources, error.Unexpected => aegis.assert.never("the endpoint is kept to no interface"),
         };
     };
-    var serving: Serving = .{ .server = server, .io = io, .endpoint = endpoint, .entry = .{ .ends = .{ .told = Serving.told } } };
+    var serving: Serving = .{ .server = server, .io = io, .endpoint = endpoint, .guard = guard, .entry = .{ .ends = .{ .told = Serving.told } } };
     // The last to go: the connections are let go before it.
     defer endpoint.deinit(io);
     context.enter(io, &serving.entry);
@@ -86,6 +91,8 @@ const Serving = struct {
     server: *Server,
     io: Io,
     endpoint: jumpgate.Endpoint,
+    /// What early requests are taken by; null takes none.
+    guard: ?*cloak.tls.quic.ReplayGuard,
     /// What `Server.shutdown` finds it by.
     entry: Context.Entry,
     /// The connections' tasks, started by the accepting one alone.
@@ -209,18 +216,13 @@ const Serving = struct {
         if (context.options.observer) |o| o.emit(.{ .accepted = .{ .remote = incoming.address() } });
         var shaking: shake.Server = undefined;
         defer shaking.deinit();
-        const quic = handshake(context, io, incoming, &shaking) orelse return;
+        const quic = serving.handshake(incoming, &shaking) orelse return;
         var conn: Conn = .{
             .context = context,
             .handler = serving.server.handler,
             .io = io,
             .entry = .{ .ends = .{ .told = Conn.told } },
-            .peer = .{
-                .remote = quic.address(io),
-                .secure = true,
-                .tls = .agreed(quic.info(io)),
-                .certificate = quic.peerLeaf(io),
-            },
+            .unproven = .{ .remote = quic.address(io), .secure = true },
             .session = Session.init(context.gpa, &context.buffers, .server, quic, context.options.limits, context.options.http3_datagrams, tuning.silence(context.options.http2_settings.ping)) catch {
                 quic.deinitWith(io, @backingInt(ErrorCode.internal_error), "");
                 return sync.bump(&context.counters.dropped);
@@ -230,11 +232,15 @@ const Serving = struct {
         context.enter(io, &conn.entry);
         defer context.leave(io, &conn.entry);
         conn.run();
+        // It asked early, and nobody showed to be there.
+        if (conn.session.quic.early(io) == .going and !context.isStopping()) unmade(context, error.HandshakeUnfinished);
     }
 
     /// Shake hands: null where no connection came of it, which the observer or
     /// the counters were told.
-    fn handshake(context: *Context, io: Io, incoming: jumpgate.endpoint.Incoming, shaking: *shake.Server) ?jumpgate.Connection {
+    fn handshake(serving: *const Serving, incoming: jumpgate.endpoint.Incoming, shaking: *shake.Server) ?jumpgate.Connection {
+        const io = serving.io;
+        const context = &serving.server.context;
         const from = &context.options.tls.?; // `serve` holds its caller to it
         const offered = shaking.options(context, io, from) catch |err| {
             // Whatever it is, the client may come again.
@@ -249,6 +255,10 @@ const Serving = struct {
                 .timeout = if (context.options.timeouts.handshake) |time| tuning.spanOf(time) else unlimited,
                 .answerer = shaking.answerer.calls(),
             },
+            .early = if (serving.guard) |guard| .{
+                .guard = guard,
+                .context = shaking.settled(Session.settingsOf(.server, context.options.limits, context.options.http3_datagrams)),
+            } else null,
         }) catch |err| {
             unmade(context, if (shaking.answerer.is_short) error.OutOfMemory else shaking.answerer.refusal orelse err);
             return null;
@@ -276,7 +286,12 @@ const Conn = struct {
     handler: *Handler,
     io: Io,
     entry: Context.Entry,
-    peer: Peer,
+    /// Who the client says it is while its handshake goes on, which requests that
+    /// come early are told.
+    unproven: Peer,
+    /// Who it is, once that is known. The connection's task writes it, before it
+    /// starts a request's that reads it.
+    peer: ?Peer = null,
     session: Session,
     /// The requests' tasks, and how many of them there are.
     requests: Io.Group = .init,
@@ -429,8 +444,9 @@ const Conn = struct {
     /// Start the task that answers the request on `stream`: whether there was
     /// one.
     fn begin(conn: *Conn, stream: QuicStream) bool {
+        const peer = conn.known();
         _ = conn.working.fetchAddWrapping(.fromRaw(1), .monotonic);
-        conn.requests.concurrent(conn.io, serveRequest, .{ conn, stream }) catch |err| switch (err) {
+        conn.requests.concurrent(conn.io, serveRequest, .{ conn, stream, peer }) catch |err| switch (err) {
             error.ConcurrencyUnavailable => {
                 _ = conn.working.fetchSubWrapping(.fromRaw(1), .monotonic);
                 return false;
@@ -439,11 +455,30 @@ const Conn = struct {
         return true;
     }
 
+    /// Who asks, for a request that begins now; null while the client's handshake
+    /// goes on, when it came early.
+    fn known(conn: *Conn) ?*const Peer {
+        if (conn.peer == null) conn.peer = conn.proven();
+        return if (conn.peer) |*peer| peer else null;
+    }
+
+    /// Who the client is, once its handshake is done.
+    fn proven(conn: *const Conn) ?Peer {
+        const quic = conn.session.quic;
+        if (quic.early(conn.io) == .going) return null;
+        return .{
+            .remote = quic.address(conn.io),
+            .secure = true,
+            .tls = .agreed(quic.info(conn.io)),
+            .certificate = quic.peerLeaf(conn.io),
+        };
+    }
+
     fn exchange(conn: *Conn, stream: QuicStream) Exchange {
         return .init(&conn.session, stream, .{ .request = .{ .connect_protocol = true } }, conn.context.options.limits);
     }
 
-    fn serveRequest(conn: *Conn, quic: QuicStream) void {
+    fn serveRequest(conn: *Conn, quic: QuicStream, peer: ?*const Peer) void {
         const io = conn.io;
         // Once the stream is let go of: what is on its way is the client's to take.
         defer _ = conn.working.fetchSubWrapping(.fromRaw(1), .release);
@@ -452,7 +487,8 @@ const Conn = struct {
         const asked = st.readHead() orelse return;
         st.base = .init(&Stream.calls, &.{ .stream = Stream.streamRead }, conn.context, io, asked.kept, asked.end);
         defer st.base.release();
-        core.serving.answer(conn.handler, &st.base, &conn.peer, .h3);
+        st.base.early = peer == null;
+        core.serving.answer(conn.handler, &st.base, peer orelse &conn.unproven, .h3);
         // One given up while it was answered cost its handler's work.
         if (!st.base.ended and st.isGone(&quic.fate(io))) conn.session.gaveUp(io);
     }
@@ -480,11 +516,29 @@ const Stream = struct {
         .reset = reset,
         .canceled = canceled,
         .noteCanceled = noteCanceled,
+        .confirm = confirm,
         .datagrams = datagrams,
     };
 
     fn of(base: *Base) *Stream {
         return @alignCast(@fieldParentPtr("base", base)); // safe: these calls are installed only on a Stream's base
+    }
+
+    /// Wait for the client's handshake, which its connection has so long for as any
+    /// (`Timeouts.handshake`), and the request as long as it has at all.
+    fn confirm(base: *Base, io: Io) Base.ConfirmError!Peer {
+        const st = Stream.of(base);
+        const conn = st.conn;
+        try conn.session.checkCancel(io);
+        var bound: Exchange.Bound = .{ .patience = .{ .until = base.answer_by } };
+        while (true) {
+            if (conn.proven()) |peer| return peer;
+            conn.session.wait(io, &.{.confirmed}, &st.ex.heard_in, .{ .tends = false }, bound.at(io)) catch |err| return switch (err) {
+                error.Canceled => error.Canceled,
+                error.Timeout => error.TimedOut,
+                error.ConnectionClosed => error.ConnectionFailed,
+            };
+        }
     }
 
     /// Whether the client wants no answer any more: it refused that, or gave up its
