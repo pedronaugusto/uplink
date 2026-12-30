@@ -720,7 +720,8 @@ fn unheard(base: *Base, io: Io) bool {
     const st = Stream.of(base);
     if (base.began) return false;
     const ending = st.conn.session.quic.ending(io) orelse return false;
-    return ending == .idle and st.conn.session.quic.heardAt(io).compare(st.asked) == .lt;
+    // What was heard at that very moment came before: an answer takes a while.
+    return ending == .idle and st.conn.session.quic.heardAt(io).compare(st.asked) != .gt;
 }
 
 fn arrived(base: *Base, io: Io) Io.Cancelable!bool {
