@@ -54,6 +54,8 @@ const Conn = struct {
     /// What the handshake refers to, for as long as the connection is there.
     shaking: shake.Client,
     session: Session,
+    /// When the server's settings are waited for no longer.
+    settled_by: Io.Timestamp,
     /// The requests it carries at once: as many as the client's options say,
     /// and no more than the server allowed at first.
     most: usize,
@@ -114,6 +116,9 @@ fn received(ending: jumpgate.connection.Ending) ?cloak.tls.Alert {
 /// address that others wait for, without a task for them, and at any other.
 const unbounded_attempt = aegis.units.Duration(.second, u32).literal("3s").toIoDuration();
 const unbounded_last = aegis.units.Duration(.second, u32).literal("30s").toIoDuration();
+
+/// How long after the handshake a server's settings are waited for.
+const longest_unsettled = aegis.units.Duration(.second, u32).literal("5s").toIoDuration();
 
 /// How long a server may take nothing of what is on its way to it at a
 /// connection's end, where the client has no activity timeout.
@@ -416,6 +421,7 @@ fn attempt(kept: *Engine.Kept, ctx: *Context, io: Io, route: *const Context.Rout
     conn.kept = kept;
     conn.socket = socket;
     conn.route = route.*;
+    conn.settled_by = span.after(Io.Clock.awake.now(io), longest_unsettled);
     conn.most = @intCast(std.math.clamp(quic.openable(io, .bidirectional), 1, ctx.http2.streams)); // safe: no more than the option, 250 at most
     conn.base = .{
         .vtable = &Conn.calls,
@@ -515,14 +521,18 @@ fn alive(m: *Multiplexed, io: Io, _: ?Io.Timestamp) Io.Cancelable!bool {
 }
 
 /// The server's settings come with its first bytes after the handshake, and are
-/// waited for.
+/// waited for. One that has not sent them by `settled_by` takes none, as far as
+/// is known.
 fn takesConnect(m: *Multiplexed, io: Io, deadline: ?Io.Timestamp) Error!bool {
     const conn = Conn.of(m);
-    var bound: Exchange.Bound = .{ .patience = .{ .until = deadline, .silence = conn.ctx.timeouts.activity } };
+    // They may be here with nobody having looked.
+    conn.session.tend(io);
+    const is_deadline_first = deadline != null and span.before(deadline.?, conn.settled_by);
+    var bound: Exchange.Bound = .{ .patience = .{ .until = if (is_deadline_first) deadline else conn.settled_by } };
     var news = conn.session.heardNow();
     while (true) {
         if (conn.session.takesConnect(io)) |takes| return takes;
-        try waitFor(conn, io, &.{}, &news, &bound);
+        waitFor(conn, io, &.{}, &news, &bound) catch |err| return if (err == error.TimedOut and !is_deadline_first) false else err;
     }
 }
 

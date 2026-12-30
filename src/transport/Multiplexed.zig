@@ -128,8 +128,9 @@ pub fn open(m: *Multiplexed, io: Io, fields: []const wire.hpack.Field, opens: St
 }
 
 /// Whether the server's settings take an extended `CONNECT` (RFC 8441 §3),
-/// once they came, waiting for them no longer than `deadline` or the activity
-/// timeout.
+/// once they came, waiting for them no longer than `deadline` or the version's own
+/// time for them: over HTTP/2 the activity timeout, and over HTTP/3 five seconds
+/// from the handshake, after which the server is one that takes none.
 pub fn takesConnect(m: *Multiplexed, io: Io, deadline: ?Io.Timestamp) Stream.Error!bool {
     return m.vtable.takesConnect(m, io, deadline);
 }

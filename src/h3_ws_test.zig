@@ -290,6 +290,8 @@ test "a WebSocket's pings are answered while nothing else is said, and find out 
 /// A server that speaks HTTP/3 and whose settings say nothing, so it takes no
 /// extended `CONNECT`.
 const Plain = struct {
+    /// The control stream's type, and a SETTINGS frame with nothing in it.
+    control: []const u8 = "\x00\x04\x00",
     /// The connections it took.
     accepted: u32 = 0,
 
@@ -317,8 +319,7 @@ const Plain = struct {
         plain.accepted += 1;
         const control = try connection.open(io, .{ .direction = .unidirectional });
         defer control.deinit(io);
-        // The control stream's type, and a SETTINGS frame with nothing in it.
-        try expect.equal(@as(usize, 3), try control.tryWrite(io, "\x00\x04\x00"));
+        try expect.equal(plain.control.len, try control.tryWrite(io, plain.control));
         try connection.closed(io);
     }
 };
@@ -364,4 +365,36 @@ test "a WebSocket goes over TCP where the origin's HTTP/3 takes none" {
             }
         }.ask);
     }
+}
+
+test "a WebSocket goes over TCP where the origin's HTTP/3 has not sent its settings five seconds after the handshake" {
+    var echo: Echo = .{};
+    try World.play(.{ .handler = &echo.handler, .serves = false, .web = .{}, .http3 = .{ .negotiate = &h3.engine } }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            const server_io = world.server_node.io();
+            var plain: Plain = .{ .control = "\x00" };
+            var serving = try server_io.concurrent(Plain.serve, .{ &plain, world, server_io });
+            // it serves until it is canceled here
+            defer serving.cancel(server_io) catch {};
+            // The first says where HTTP/3 is, and the second has it made ready.
+            for (0..2) |_| {
+                var response = try client.send(io, .{ .url = World.url ++ "/" });
+                response.deinit(io);
+            }
+            try io.sleep(second, .awake);
+            try expect.equal(@as(u32, 1), plain.accepted);
+            for ([_]i64{ 4000, 0 }) |least| {
+                const before = Io.Clock.awake.now(io);
+                var opened: ws.Opened = undefined;
+                try ws.connect(&opened, client, testing.allocator, io, url ++ "/", .{});
+                defer opened.deinit(io);
+                const ms = before.durationTo(Io.Clock.awake.now(io)).toMilliseconds();
+                errdefer std.debug.print("took {d} ms\n", .{ms});
+                try testing.expect(ms >= least - 50 and ms < least + 50);
+                try expect.equal(wire.Version.h2, versionOf(&opened));
+                try expectEcho(io, &opened, "hello either way");
+            }
+            try expect.equal(@as(u32, 1), plain.accepted);
+        }
+    }.ask);
 }

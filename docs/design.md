@@ -1153,7 +1153,7 @@ carry no UDP, so TCP is there beside it. What is known of an origin is
 | The certificate at the alternative is not the origin's | As any failure: TCP. It is checked against the origin's name, never the alternative's |
 | A 421 from an alternative | The alternative is forgotten, and the origin asked itself |
 | The record publishes ECH, and the client uses it | HTTP/3 only with that config. `Alt-Svc` is not followed: it brings none, and the name would show |
-| An extended `CONNECT`, as a WebSocket's, and HTTP/3's server takes none | TCP, with nothing sent before |
+| An extended `CONNECT`, as a WebSocket's, and HTTP/3's server takes none, or has not sent its settings five seconds after the handshake | TCP, with nothing sent before |
 | A proxy, a Unix socket, a named pipe, any other `CONNECT`, an `Upgrade`, no TLS 1.3 | TCP. Nothing is learned through a proxy |
 
 - **100 ms cost nobody who has UDP.** QUIC is ready after one round trip and TCP
