@@ -12,12 +12,19 @@ const Target = @import("../net/dial.zig").Target;
 
 const Engine = @This();
 
-connectFn: *const fn (kept: *Kept, ctx: *Context, io: Io, route: *const Context.Route, options: Options) Connection.OpenError!*Multiplexed,
+connectFn: *const fn (kept: *Kept, ctx: *Context, io: Io, route: *const Context.Route, options: Options) Error!*Multiplexed,
 endFn: *const fn (kept: *Kept, ctx: *Context, io: Io) void,
 
 /// What an engine keeps for one client, from its first connection on: null
 /// until then. It says itself what it is.
 pub const Kept = aegis.BlockingGuarded(?*anyopaque);
+
+/// Why there is no connection.
+pub const Error = Connection.OpenError || error{
+    /// The machine's own socket could not be had, or broke: it says nothing of
+    /// the server or of the way there.
+    SocketFailed,
+};
 
 /// What `connect` needs besides the route.
 pub const Options = struct {
@@ -37,8 +44,8 @@ pub const Options = struct {
 
 /// A connection to `route`, its handshake done, with no exchange on it yet:
 /// within the client's timeouts and `options.deadline`. What fails is told as
-/// `Connection.open` tells it.
-pub fn connect(engine: *const Engine, kept: *Kept, ctx: *Context, io: Io, route: *const Context.Route, options: Options) Connection.OpenError!*Multiplexed {
+/// `Connection.open` tells it, but for `SocketFailed`.
+pub fn connect(engine: *const Engine, kept: *Kept, ctx: *Context, io: Io, route: *const Context.Route, options: Options) Error!*Multiplexed {
     return engine.connectFn(kept, ctx, io, route, options);
 }
 

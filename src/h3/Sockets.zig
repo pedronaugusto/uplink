@@ -30,7 +30,7 @@ pub const Socket = struct {
 
 const Family = std.meta.Tag(IpAddress);
 
-pub const Error = error{ ConnectionFailed, AccessDenied, OptionUnsupported, ConcurrencyUnavailable, OutOfMemory, Canceled };
+pub const Error = error{ SocketFailed, AccessDenied, OptionUnsupported, ConcurrencyUnavailable, OutOfMemory, Canceled };
 
 /// The socket for a connection to `peer`, which `release` gives back.
 pub fn acquire(kept: *Kept, ctx: *Context, io: Io, peer: *const IpAddress) Error!*Socket {
@@ -58,7 +58,7 @@ pub fn acquire(kept: *Kept, ctx: *Context, io: Io, peer: *const IpAddress) Error
             error.ConcurrencyUnavailable => error.ConcurrencyUnavailable,
             error.OptionUnsupported => error.OptionUnsupported,
             error.AccessDenied => error.AccessDenied,
-            else => error.ConnectionFailed,
+            else => error.SocketFailed,
         },
         .family = family,
         .users = 1,

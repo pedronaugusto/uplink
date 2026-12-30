@@ -26,13 +26,12 @@ const dial = core.net.dial;
 const Timed = core.net.Timed;
 const transport = core.transport;
 const Context = transport.Context;
-const Connection = transport.Connection;
 const Diagnostics = transport.Diagnostics;
 const Engine = transport.Engine;
 const Multiplexed = transport.Multiplexed;
 const Base = transport.Stream;
 const Error = Base.Error;
-const OpenError = Connection.OpenError;
+const OpenError = Engine.Error;
 const hpack = wire.hpack;
 const ErrorCode = wire.h3.ErrorCode;
 
@@ -123,7 +122,7 @@ fn connect(kept: *Engine.Kept, ctx: *Context, io: Io, route: *const Context.Rout
     }, core.serving.Stream.awake(by), &ordered) catch |err| return if (err == error.TimedOut) ranOut(diagnostics, kind) else err;
     var hiding: Hiding = .{ .ech = if (options.ech) |configs| .{ .configs = configs } else .unpublished };
     defer hiding.deinit(ctx.gpa);
-    var failure: OpenError = error.ConnectionFailed;
+    var failure: ?OpenError = null;
     for (found.addresses, 0..) |*address, i| {
         const now = Io.Clock.awake.now(io);
         const more = found.addresses.len - i - 1;
@@ -143,6 +142,8 @@ fn connect(kept: *Engine.Kept, ctx: *Context, io: Io, route: *const Context.Rout
                     if (diagnostics) |d| d.timeout = null;
                     break :other e;
                 },
+                // What came of an address says more than this machine's socket.
+                error.SocketFailed => |e| failure orelse e,
                 else => return err,
             };
             continue;
@@ -155,7 +156,7 @@ fn connect(kept: *Engine.Kept, ctx: *Context, io: Io, route: *const Context.Rout
         }
         return &conn.base;
     }
-    return failure;
+    return failure orelse aegis.assert.never("a name that was found has an address");
 }
 
 fn ranOut(diagnostics: ?*Diagnostics, kind: Diagnostics.Timeout) error{TimedOut} {
@@ -238,7 +239,7 @@ fn attempt(kept: *Engine.Kept, ctx: *Context, io: Io, route: *const Context.Rout
         error.HandshakeFailed => if (hiding.takes(&failure)) error.EchRejected else refused(&conn.shaking.answerer, &failure, diagnostics),
         error.EndpointClosed, error.SocketFailed => {
             is_broken = true;
-            return error.ConnectionFailed;
+            return error.SocketFailed;
         },
         error.InvalidAddress, error.HandshakeDisplaced => error.ConnectionFailed,
         // The options are none a handshake can be made with, or there is no

@@ -488,6 +488,7 @@ fn connectHttp3(run: *Run, io: Io, r: *const Context.Route, options: Engine.Opti
         c.pool.closed(io, r);
         return switch (err) {
             error.InvalidHostName => error.InvalidUrl,
+            error.SocketFailed => error.ConnectionFailed,
             else => |e| e,
         };
     };
