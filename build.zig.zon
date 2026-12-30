@@ -30,10 +30,9 @@
             .hash = "reactor-0.13.0-MjQ-WJ99IQBS4fphGNKjmxc92N9S9PzetHy8Obs9pFT_",
         },
 
-        .cloak = .{
-            .url = "git+https://github.com/pedronaugusto/cloak?ref=v0.27.0#d9a948879471f74952296920cbb2379b765f06c3",
-            .hash = "cloak-0.27.0-9onwcb1fiQCDqFlq2McMkWyDt1q5Z9-yJlS7gO_jdSvm",
-        },
+        .cloak = .{ .path = "../cloak-keys" },
+        // Fetched only by a program that asks for HTTP/3.
+        .jumpgate = .{ .path = "../jumpgate-endpoint", .lazy = true },
 
         .warp = .{
             .url = "git+https://github.com/pedronaugusto/warp?ref=v0.8.0#7aaeb5c8c4f82403d979364047096488cfb7a12e",
