@@ -11,8 +11,6 @@ const aegis = @import("aegis");
 const core = @import("uplink.core");
 const BufferPool = core.transport.BufferPool;
 
-const Datagrams = @This();
-
 /// Private: where the session finds it, once it listens.
 node: std.DoublyLinkedList.Node = .{},
 /// The request's stream.
@@ -167,7 +165,7 @@ test "whatever is put into a queue of datagrams, the newest come out as they wen
         }
 
         fn lenOf(number: u8) usize {
-            return @as(usize, number) * 37 % 95;
+            return (@as(usize, number) * 37) % 95;
         }
     }.one, .{});
 }
