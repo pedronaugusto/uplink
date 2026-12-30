@@ -113,6 +113,9 @@ pub const Opens = struct {
     end_stream: bool = false,
     /// A `HEAD`, whose response has no body.
     head: bool = false,
+    /// The request goes ahead of its connection's handshake (`Engine.Early`), or is
+    /// refused where it cannot at once.
+    early: bool = false,
     /// The request takes the interim heads that come (`takeInterim`).
     hears: bool = false,
     /// When the exchange ends, on the awake clock: what bounds this end's

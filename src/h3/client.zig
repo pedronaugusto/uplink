@@ -53,6 +53,8 @@ const Conn = struct {
     route: Context.Route,
     /// What the handshake refers to, for as long as the connection is there.
     shaking: shake.Client,
+    /// Why the handshake failed, which is written until the connection is let go of.
+    failure: jumpgate.endpoint.Failure,
     session: Session,
     /// When the server's settings are waited for no longer.
     settled_by: Io.Timestamp,
@@ -93,10 +95,33 @@ const Conn = struct {
         return if (conn.session.quic.certificateRequested(io) and tls.refusesCertificate(alert)) error.ClientCertificateRejected else error.TlsFailed;
     }
 
+    /// Take the handshake's end down and send the settings; the end is waited for
+    /// until `by`, where requests go ahead of it.
+    fn begin(conn: *Conn, io: Io, by: ?Io.Timestamp) (error{ ConnectionFailed, EarlyFailed } || std.mem.Allocator.Error || Io.Cancelable)!void {
+        const quic = conn.session.quic;
+        if (by) |end_at| {
+            // A server that speaks HTTP/3 takes three streams beside the requests,
+            // which may be opened from the handshake's end on.
+            _ = quic.wait(io, &.{.{ .more_streams = .unidirectional }}, core.serving.Stream.awake(end_at)) catch |err| return switch (err) {
+                error.Canceled => error.Canceled,
+                error.ConnectionClosed, error.Timeout => error.EarlyFailed,
+            };
+            if (quic.early(io) == .going) return error.EarlyFailed;
+        }
+        conn.settled_by = span.after(Io.Clock.awake.now(io), longest_unsettled);
+        conn.most = @intCast(std.math.clamp(quic.openable(io, .bidirectional), 1, conn.ctx.http2.streams)); // safe: no more than the option, 250 at most
+        conn.base.tls = .agreed(quic.info(io));
+        conn.session.begin(io) catch |err| return switch (err) {
+            error.ConnectionClosed => error.ConnectionFailed,
+            error.OutOfMemory => error.OutOfMemory,
+        };
+    }
+
     fn free(m: *Multiplexed, io: Io) void {
         const conn = of(m);
         const gpa = conn.ctx.gpa;
         conn.session.deinit(io);
+        conn.failure.deinit(gpa);
         conn.shaking.deinit();
         Sockets.release(conn.kept, io, conn.socket, .sound);
         gpa.destroy(conn);
@@ -157,6 +182,7 @@ fn connect(kept: *Engine.Kept, ctx: *Context, io: Io, route: *const Context.Rout
         .io = io,
         .route = route,
         .ech = if (options.ech) |configs| .{ .configs = configs } else .unpublished,
+        .early = options.early,
         .addresses = ordered[0..count],
         .by = by,
         .kind = if (by == null) .connect else kind,
@@ -181,6 +207,8 @@ const Try = struct {
     /// What it is that ends it at its limit.
     kind: Diagnostics.Timeout,
     said: Said = .{},
+    /// Who has requests on its connection that went ahead of the handshake.
+    ahead: ?*Engine.Early = null,
 };
 
 /// Why TLS refused a server, or was refused, for `Diagnostics`.
@@ -199,6 +227,9 @@ const Race = struct {
     io: Io,
     route: *const Context.Route,
     ech: shake.Ech,
+    /// Who has requests that may go ahead of the first address's handshake: of that
+    /// one alone, so that a server has them once before it is proven.
+    early: ?*Engine.Early,
     addresses: []const IpAddress,
     /// When all are over, and what that is.
     by: ?Io.Timestamp,
@@ -239,8 +270,7 @@ const Race = struct {
         var buffer: [2 * dial.max_addresses]Event = undefined;
         var events: Events = .init(r.io, &buffer);
         defer while (events.cancel()) |late| switch (late) {
-            // Nobody asked anything on it.
-            .tried => |tried| if (tried.conn catch null) |conn| Conn.free(&conn.base, r.io),
+            .tried => |tried| if (tried.conn catch null) |conn| r.letGo(&r.tries[tried.at], conn),
             .waited => {},
         };
         r.startNext(&events);
@@ -299,7 +329,18 @@ const Race = struct {
         const t = &r.tries[at];
         var hiding: Hiding = .{ .ech = r.ech };
         defer hiding.deinit(r.ctx.gpa);
-        return .{ .at = at, .conn = attemptHidden(r.kept, r.ctx, r.io, r.route, t, &hiding) };
+        return .{ .at = at, .conn = attemptAgain(r, t, &hiding, if (at == 0) r.early else null) };
+    }
+
+    /// Another is taken instead of `conn`, or it came to nothing: the last who has
+    /// a use for it closes it, and only a request that went ahead has one.
+    fn letGo(r: *Race, t: *Try, conn: *Conn) void {
+        if (t.ahead) |requests| {
+            t.ahead = null;
+            requests.takenBack(r.io, &conn.base);
+            conn.session.close(r.io, .no_error);
+        }
+        if (conn.base.users.fetchSubWrapping(.fromRaw(1), .acq_rel).eql(.fromRaw(1))) conn.base.free(r.io, Conn.free);
     }
 
     /// The try at `at` came to nothing: an error where the other addresses would
@@ -362,44 +403,76 @@ const Hiding = struct {
     }
 };
 
-/// `attempt`, made once more where the server does not take the client's ECH.
-fn attemptHidden(kept: *Engine.Kept, ctx: *Context, io: Io, route: *const Context.Route, t: *Try, hiding: *Hiding) OpenError!*Conn {
+/// `attempt`, made once more where the server does not take the client's ECH, and
+/// where one with requests ahead of its handshake came to nothing: those may be on
+/// it still, and only a connection that is let go of says why.
+fn attemptAgain(r: *Race, t: *Try, hiding: *Hiding, early: ?*Engine.Early) OpenError!*Conn {
     const by = span.after(t.began, t.limit);
+    var requests = early;
     while (true) {
-        const left = Io.Clock.awake.now(io).durationTo(by);
+        const left = Io.Clock.awake.now(r.io).durationTo(by);
         if (span.spent(left)) return error.TimedOut;
-        return attempt(kept, ctx, io, route, t.address, left, hiding, &t.said) catch |err| switch (err) {
-            // Once: `Hiding.takes` says so of one refusal alone.
-            error.EchRejected => continue,
+        return attempt(r, t, left, hiding, requests) catch |err| switch (err) {
+            // Once each: `Hiding.takes` says so of one refusal alone, and requests
+            // go ahead of the first handshake alone.
+            error.EchRejected, error.EarlyFailed => {
+                requests = null;
+                continue;
+            },
             else => |e| e,
         };
     }
 }
 
-/// A connection to one address: its handshake done, and its settings sent.
-fn attempt(kept: *Engine.Kept, ctx: *Context, io: Io, route: *const Context.Route, address: *const IpAddress, limit: Io.Duration, hiding: *Hiding, said: *Said) (OpenError || error{EchRejected})!*Conn {
+/// A connection to one address: its handshake done, and its settings sent. Where
+/// the server was here before, requests of `early` go ahead of that.
+fn attempt(r: *Race, t: *Try, limit: Io.Duration, hiding: *Hiding, early: ?*Engine.Early) (OpenError || error{ EchRejected, EarlyFailed })!*Conn {
+    const by = span.after(Io.Clock.awake.now(r.io), limit);
+    const conn = try shakeHands(r, t, limit, hiding, early != null);
+    if (conn.session.quic.early(r.io) == .going) if (early) |requests| {
+        t.ahead = requests;
+        requests.given(r.io, &conn.base);
+    };
+    conn.begin(r.io, if (t.ahead == null) null else by) catch |err| {
+        r.letGo(t, conn);
+        return err;
+    };
+    return conn;
+}
+
+/// A connection to one address, its handshake done, or under way still with leave
+/// for requests to go ahead of it, where it `may_be_early`.
+fn shakeHands(r: *Race, t: *Try, limit: Io.Duration, hiding: *Hiding, may_be_early: bool) (OpenError || error{EchRejected})!*Conn {
+    const kept = r.kept;
+    const ctx = r.ctx;
+    const io = r.io;
+    const address = t.address;
     const socket = try Sockets.acquire(kept, ctx, io, address);
     var is_broken = false;
     errdefer Sockets.release(kept, io, socket, if (is_broken) .broken else .sound);
     const conn = try ctx.gpa.create(Conn);
     errdefer ctx.gpa.destroy(conn);
+    conn.failure = .{};
+    errdefer conn.failure.deinit(ctx.gpa);
     errdefer conn.shaking.deinit();
-    const offered = try conn.shaking.options(ctx, io, route.host(), hiding.ech);
-    var failure: jumpgate.endpoint.Failure = .{};
-    defer failure.deinit(ctx.gpa);
+    const offered = try conn.shaking.options(ctx, io, r.route.host(), hiding.ech);
+    const resumes = offered.resumption != null;
     const quic = socket.endpoint.connect(io, address, .{
         .tls = offered,
         .tuning = tuning.client(&ctx.http2, ctx.http3_datagrams),
         .handshake = .{
             .timeout = tuning.spanOf(limit),
             .answerer = conn.shaking.answerer.calls(),
-            .failure = &failure,
+            .failure = &conn.failure,
         },
+        .early = may_be_early and resumes,
+        // A client that is to be known by no session is known by no token either.
+        .tokens = if (resumes) try Sockets.tokens(kept, io) else null,
     }) catch |err| return switch (err) {
         error.Canceled => error.Canceled,
         error.OutOfMemory => error.OutOfMemory,
         error.HandshakeTimedOut => error.TimedOut,
-        error.HandshakeFailed => if (hiding.takes(&failure)) error.EchRejected else refused(&conn.shaking.answerer, &failure, said),
+        error.HandshakeFailed => if (hiding.takes(&conn.failure)) error.EchRejected else refused(&conn.shaking.answerer, &conn.failure, &t.said),
         error.EndpointClosed, error.SocketFailed => {
             is_broken = true;
             return error.SocketFailed;
@@ -408,7 +481,7 @@ fn attempt(kept: *Engine.Kept, ctx: *Context, io: Io, route: *const Context.Rout
         // The options are none a handshake can be made with, or there is no
         // randomness for one.
         else => |e| {
-            said.err = e;
+            t.said.err = e;
             return error.TlsFailed;
         },
     };
@@ -416,24 +489,20 @@ fn attempt(kept: *Engine.Kept, ctx: *Context, io: Io, route: *const Context.Rout
         quic.deinitWith(io, @backingInt(ErrorCode.internal_error), "");
         return err;
     };
-    errdefer conn.session.deinit(io);
     conn.ctx = ctx;
     conn.kept = kept;
     conn.socket = socket;
-    conn.route = route.*;
-    conn.settled_by = span.after(Io.Clock.awake.now(io), longest_unsettled);
-    conn.most = @intCast(std.math.clamp(quic.openable(io, .bidirectional), 1, ctx.http2.streams)); // safe: no more than the option, 250 at most
+    conn.route = r.route.*;
+    conn.settled_by = .zero;
+    conn.most = 1;
     conn.base = .{
         .vtable = &Conn.calls,
         .version = .h3,
         .route = &conn.route,
         .opened = transport.awake.now(io),
         .peer = address.*,
-        .tls = .agreed(quic.info(io)),
-    };
-    conn.session.begin(io) catch |err| return switch (err) {
-        error.ConnectionClosed => error.ConnectionFailed,
-        error.OutOfMemory => error.OutOfMemory,
+        .tls = null,
+        .users = .init(.fromRaw(1)),
     };
     return conn;
 }
@@ -543,7 +612,7 @@ fn open(m: *Multiplexed, io: Io, fields: []const hpack.Field, opens: Base.Opens)
     const patience: span.Patience = .{ .until = opens.deadline, .silence = ctx.timeouts.activity };
     if (Exchange.isLate(patience, io)) return error.TimedOut;
     var bound: Exchange.Bound = .{ .patience = patience };
-    const quic = try openStream(conn, io, &bound);
+    const quic = if (opens.early) try openAhead(conn, io) else try openStream(conn, io, &bound);
     const st = ctx.gpa.create(Stream) catch |err| {
         quic.deinitWith(io, @backingInt(ErrorCode.request_cancelled));
         return err;
@@ -568,6 +637,16 @@ fn open(m: *Multiplexed, io: Io, fields: []const hpack.Field, opens: Base.Opens)
     var head: Exchange.Outgoing = .{ .parts = .{ framed.bytes, "", "" }, .end = if (opens.end_stream) .due else .none };
     _ = try st.send(io, &head, &bound, .body);
     return &st.base;
+}
+
+/// A stream that goes ahead of the handshake, where the server allowed one more
+/// the last time.
+fn openAhead(conn: *Conn, io: Io) Error!jumpgate.Stream {
+    const opened = conn.session.quic.tryOpen(io, .{ .early = true }) catch |err| return switch (err) {
+        error.ConnectionClosed => error.ConnectionFailed,
+        error.OutOfMemory => error.OutOfMemory,
+    };
+    return opened orelse error.Refused;
 }
 
 /// A stream of the connection's, waited for where the server allows no more
@@ -704,6 +783,7 @@ const Stream = struct {
         return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.ConnectionClosed => st.conn.ended(io, st.id()),
+            error.EarlyRejected => error.Refused,
             else => error.ConnectionFailed,
         };
     }

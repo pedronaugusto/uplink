@@ -146,12 +146,31 @@ needs_http1: bool = false,
 over_http3: ?Alternatives.Moment = null,
 /// Private: how long the lookup of the records that are given to a dial took.
 records_took: Io.Duration = .zero,
+/// The request went ahead of a handshake once, and does so no more.
+early_spent: bool = false,
+/// It did on the connection the current attempt waits for, or came by.
+begun: ?Begun = null,
+/// Whether the current attempt's request is the one that went ahead.
+went_early: bool = false,
 /// The place an `Alt-Svc` named answered that it does not speak for the origin
 /// (421), and the request went again: once at most.
 was_misdirected: bool = false,
 
 /// Errors from a run.
 pub const Error = Shared.SendError;
+
+/// A request on its way ahead of the handshake of its connection. Until the
+/// attempt has the connection (`acquire`), it is a user of its own there.
+const Begun = struct {
+    h: *Multiplexed,
+    st: *Stream,
+    /// Who makes the connection, where that is not the run itself.
+    dial: ?*Ways.Dial,
+};
+
+/// The longest body that goes ahead of a handshake: it takes no more of what the
+/// server lets come so than the others may need, and is sent at once.
+const max_early_body = 16 << 10;
 
 /// A run of `request`, checked whole before anything is sent.
 pub fn init(c: *Shared, io: Io, request: Request) Error!Run {
@@ -594,7 +613,7 @@ fn acquireEither(run: *Run, io: Io, r: *const Context.Route) Error!Lease {
     var binding = try run.serviceRecords(io, r);
     defer if (binding) |*b| b.deinit(c.context.gpa);
     const records: dial.Https.Records = .{ .given = if (binding) |*b| b else null };
-    const d = ways.begin(io, means, &quic, .{ .said = known.said, .records = records, .is_guessed = is_guessed }) orelse return run.acquireOn(io, r, records);
+    const d = ways.begin(io, means, &quic, .{ .said = known.said, .records = records, .is_guessed = is_guessed, .is_early = run.goesEarly() }) orelse return run.acquireOn(io, r, records);
     return run.acquireBeside(io, r, &quic, d, records);
 }
 
@@ -625,8 +644,19 @@ fn serviceRecords(run: *Run, io: Io, r: *const Context.Route) Error!?Resolver.Bi
 fn acquireBeside(run: *Run, io: Io, r: *const Context.Route, quic: *const Context.Route, d: *Ways.Dial, records: dial.Https.Records) Error!Lease {
     const c = run.shared;
     defer c.ways.leave(io, &c.pool, d);
+    if (run.goesEarly()) if (try c.ways.goesAhead(io, d, span.nearer(d.tcp_at, run.deadline))) |h| {
+        if (!run.goAhead(io, h, d)) c.ways.giveBack(io, &c.pool, d, h);
+    };
+    errdefer run.dropBegun(io);
+    const lease = try run.acquireFirst(io, r, quic, d, records);
+    if (run.begun) |b| if (lease.kind != .shared or lease.kind.shared != b.h) run.dropBegun(io);
+    return lease;
+}
+
+fn acquireFirst(run: *Run, io: Io, r: *const Context.Route, quic: *const Context.Route, d: *Ways.Dial, records: dial.Https.Records) Error!Lease {
+    const c = run.shared;
     if (!try c.ways.wait(io, d, span.nearer(d.tcp_at, run.deadline))) return run.race(io, r, quic, d, records);
-    if (try run.takeOpen(io, quic, .made)) |lease| return lease;
+    if (try run.takeMade(io, quic, d)) |lease| return lease;
     const lease = try run.acquireOn(io, r, records);
     c.ways.wentWithout(io, d, lease.from());
     return lease;
@@ -680,7 +710,7 @@ fn race(run: *Run, io: Io, r: *const Context.Route, quic: *const Context.Route, 
         .quic => |over| {
             _ = try over;
             is_over = true;
-            if (try run.takeOpen(io, quic, .made)) |lease| {
+            if (try run.takeMade(io, quic, d)) |lease| {
                 by_quic = true;
                 return lease;
             }
@@ -688,6 +718,86 @@ fn race(run: *Run, io: Io, r: *const Context.Route, quic: *const Context.Route, 
         },
     };
 }
+
+/// The connection `d` came to: the one the request went ahead on, or the pool's.
+fn takeMade(run: *Run, io: Io, quic: *const Context.Route, d: *Ways.Dial) Error!?Lease {
+    const c = run.shared;
+    if (run.begun) |b| if (c.ways.takeOver(io, d, b.h)) {
+        _ = c.context.counters.in_use.fetchAddWrapping(.fromRaw(1), .monotonic);
+        return .{ .kind = .{ .shared = b.h }, .reused = false };
+    };
+    return run.takeOpen(io, quic, .made);
+}
+
+/// Whether the request may go ahead of the handshake of a connection that is made
+/// for it: its caller said so, it did not yet, and all of it can go at once and
+/// again.
+fn goesEarly(run: *const Run) bool {
+    if (!run.request.early or run.early_spent or run.shared.context.tls.resumption == null) return false;
+    if (run.request.protocol != null or run.request.expect_continue or run.sendsTrailers()) return false;
+    const length: ?u64 = switch (run.body) {
+        .none => 0,
+        .bytes => |b| b.len,
+        .source => |s| s.length,
+        .reader, .streamed => null,
+    };
+    return if (length) |n| n <= max_early_body else false;
+}
+
+/// Send the request on `h`, whose handshake is under way: whether it went. The use
+/// of `h` its caller has is the request's then. Where it did not, it goes after the
+/// handshake, which says why it cannot, if so.
+fn goAhead(run: *Run, io: Io, h: *Multiplexed, d: ?*Ways.Dial) bool {
+    run.early_spent = true;
+    const st = run.sendAhead(io, h) catch |err| {
+        if (err == error.Canceled) io.recancel();
+        return false;
+    };
+    run.begun = .{ .h = h, .st = st, .dial = d };
+    return true;
+}
+
+fn sendAhead(run: *Run, io: Io, h: *Multiplexed) StreamError!*Stream {
+    const incoming = try run.openBody(io);
+    defer run.closeBody(io);
+    try run.prepareAttempt(io);
+    run.sent = true;
+    const has_body = run.hasBody();
+    const st = try run.openStream(io, h, run.streamLength(), !has_body, .early);
+    errdefer st.finish(io);
+    if (has_body) try run.sendWhole(io, st, incoming);
+    return st;
+}
+
+/// Give up the request that went ahead, for another that goes.
+fn dropBegun(run: *Run, io: Io) void {
+    const c = run.shared;
+    const b = run.begun orelse return;
+    run.begun = null;
+    b.st.finish(io);
+    if (b.dial) |d| c.ways.giveBack(io, &c.pool, d, b.h) else c.pool.unshare(io, b.h);
+}
+
+/// The run as one that has a request to go ahead on the connection it opens itself.
+const Ahead = struct {
+    early: Engine.Early = .{ .givenFn = given, .takenBackFn = takenBack },
+    run: *Run,
+
+    fn given(e: *Engine.Early, io: Io, h: *Multiplexed) void {
+        const a: *Ahead = @alignCast(@fieldParentPtr("early", e)); // safe: this function is installed only on an Ahead's field
+        _ = h.users.fetchAddWrapping(.fromRaw(1), .monotonic);
+        // The engine is a user still, so this is not the last.
+        if (!a.run.goAhead(io, h, null)) _ = h.users.fetchSubWrapping(.fromRaw(1), .monotonic);
+    }
+
+    fn takenBack(e: *Engine.Early, io: Io, h: *Multiplexed) void {
+        const a: *Ahead = @alignCast(@fieldParentPtr("early", e)); // safe: as above
+        const b = a.run.begun orelse return;
+        a.run.begun = null;
+        b.st.finish(io);
+        _ = h.users.fetchSubWrapping(.fromRaw(1), .monotonic);
+    }
+};
 
 /// Whether a connection was there before the request, or was made for it.
 const Found = enum { kept, made };
@@ -801,7 +911,10 @@ fn openNew(run: *Run, io: Io, r: *const Context.Route, is_awaited: bool, records
 fn connectHttp3(run: *Run, io: Io, r: *const Context.Route, options: Engine.Options) Error!Lease {
     const c = run.shared;
     const engine = c.options.http3.engine().?; // no other client has such a route
-    const h = engine.connect(&c.engine_kept, &c.context, io, r, options) catch |err| {
+    var ahead: Ahead = .{ .run = run };
+    var with = options;
+    if (run.goesEarly()) with.early = &ahead.early;
+    const h = engine.connect(&c.engine_kept, &c.context, io, r, with) catch |err| {
         c.pool.closed(io, r);
         return switch (err) {
             error.InvalidHostName => error.InvalidUrl,
@@ -810,7 +923,11 @@ fn connectHttp3(run: *Run, io: Io, r: *const Context.Route, options: Engine.Opti
         };
     };
     _ = c.context.counters.in_use.fetchAddWrapping(.fromRaw(1), .monotonic);
-    return run.share(io, h);
+    errdefer run.dropBegun(io);
+    const lease = try run.share(io, h);
+    // From here on it is on the attempt's own share.
+    if (run.begun) |b| if (lease.kind.shared == b.h) c.pool.unshare(io, b.h) else run.dropBegun(io);
+    return lease;
 }
 
 /// Speak HTTP/2 on `conn`, just opened, and `share` it.
@@ -821,19 +938,18 @@ fn multiplex(run: *Run, io: Io, conn: *Connection) Error!Lease {
         c.pool.close(io, .{ .h1 = conn });
         return err;
     };
+    h.users.store(.fromRaw(1), .monotonic);
     return run.share(io, h);
 }
 
-/// Share `h`, just opened and counted in use, with the route's other
-/// exchanges; or, when another exchange's dial was first and its connection
-/// has room, share that one and close `h`.
+/// Share `h`, just opened, with one user and counted in use, with the route's
+/// other exchanges; or, when another exchange's dial was first and its connection
+/// has room, share that one and give `h` up.
 fn share(run: *Run, io: Io, h: *Multiplexed) Error!Lease {
     const c = run.shared;
-    h.users.store(.fromRaw(1), .monotonic);
     errdefer {
         _ = c.context.counters.in_use.fetchSubWrapping(.fromRaw(1), .monotonic);
-        h.users.store(.fromRaw(0), .monotonic);
-        c.pool.close(io, .{ .shared = h });
+        c.pool.unshare(io, h);
     }
     while (try c.pool.offer(io, h)) |other| {
         const alive = other.alive(io, run.deadline) catch |err| {
@@ -841,8 +957,7 @@ fn share(run: *Run, io: Io, h: *Multiplexed) Error!Lease {
             return err;
         };
         if (alive) {
-            h.users.store(.fromRaw(0), .monotonic);
-            c.pool.close(io, .{ .shared = h });
+            c.pool.unshare(io, h);
             return .{ .kind = .{ .shared = other }, .reused = true };
         }
         // Closed with its last exchange, this one or another.
@@ -869,6 +984,7 @@ fn attempt(run: *Run, io: Io) Error!Response {
         run.sent = false;
         run.progress = false;
         run.over_http3 = null;
+        run.went_early = false;
         run.releaseEntry(io);
         var lease = try if (refusals < max_refusals - 1) run.acquire(io, r) else run.acquireOn(io, &r, .asked_for);
         const result: StreamError!Response = result: {
@@ -906,7 +1022,7 @@ fn attempt(run: *Run, io: Io) Error!Response {
 /// Whether the server may act on the request twice, as one that failed may
 /// have been acted on: its method says so, or its caller.
 fn mayRepeat(run: *const Run) bool {
-    return run.request.idempotent or run.method.idempotent();
+    return run.request.idempotent or run.request.early or run.method.idempotent();
 }
 
 /// Whether the whole body is still there to send: bytes and a source always,
@@ -1026,20 +1142,8 @@ pub const StreamError = Error || error{Refused};
 /// The exchange as a stream of `h`: the head as fields, the body as data,
 /// the response's head read.
 fn exchangeStream(run: *Run, io: Io, h: *Multiplexed) StreamError!Response {
-    const length: ?u64 = switch (run.body) {
-        .none => if (run.method.eql(.post) or run.method.eql(.put) or run.method.eql(.patch)) 0 else null,
-        .bytes => |b| b.len,
-        .reader => |rd| rd.length,
-        .source => |s| s.length,
-        .streamed => unreachable, // unreachable: a body the caller writes goes through `begin`
-    };
-    const has_body = run.sendsTrailers() or switch (run.body) {
-        .none => false,
-        .bytes => |b| b.len != 0,
-        .reader => |rd| rd.length != 0,
-        .source => |s| s.length != 0,
-        .streamed => unreachable, // unreachable: as above
-    };
+    if (try run.hearAhead(io, h)) |response| return response;
+    const has_body = run.hasBody();
     const expect = run.request.expect_continue and has_body;
     const incoming = try run.openBody(io);
     defer run.closeBody(io);
@@ -1047,28 +1151,85 @@ fn exchangeStream(run: *Run, io: Io, h: *Multiplexed) StreamError!Response {
     if (run.diagnostics()) |d| d.stage = .write;
     run.sent = true;
     // A tunnel's stream stays open for what it carries.
-    const st = try run.openStream(io, h, length, !has_body and run.request.protocol == null, expect);
-    errdefer st.finish(io);
-    // As over HTTP/1.1, an answer that began is progress, a malformed one too.
-    errdefer run.progress = run.progress or st.heard(io);
-    errdefer run.heedFailure(io, h, st);
+    const st = try run.openStream(io, h, run.streamLength(), !has_body and run.request.protocol == null, if (expect) .expects else .plain);
+    errdefer run.gaveUp(io, h, st);
     if (expect) if (try run.awaitContinueStream(io, h, st)) |refused| return refused;
-    if (has_body) {
-        // Sent whole or answered before that: the response comes next.
-        if (incoming) |in| {
-            try run.sendReader(io, st, in.reader, in.length);
-        } else {
-            const more = run.sendsTrailers();
-            if (try run.sendData(io, st, run.body.bytes, !more) == .whole and more) try run.endData(io, st);
-        }
-    }
+    // Sent whole or answered before that: the response comes next.
+    if (has_body) try run.sendWhole(io, st, incoming);
     return run.receiveStream(io, h, st);
 }
+
+/// The response to the request that went ahead of the handshake of `h`. Null where
+/// none did, and where the server took nothing of it: it goes on `h` then as it
+/// would have.
+fn hearAhead(run: *Run, io: Io, h: *Multiplexed) StreamError!?Response {
+    const b = run.begun orelse return null;
+    run.begun = null;
+    aegis.assert.invariant(b.h == h, "an attempt's connection is the one its request went ahead on");
+    run.sent = true;
+    run.went_early = true;
+    return run.receiveStream(io, h, b.st) catch |err| {
+        // What the server wants over another version goes on no stream of this one.
+        const falls_back = b.st.falls_back;
+        run.gaveUp(io, h, b.st);
+        if (err != error.Refused or falls_back or !run.bodyWhole()) return err;
+        run.went_early = false;
+        run.progress = false;
+        return null;
+    };
+}
+
+/// The length a stream's head declares of the body; null for none, and for one
+/// that is not known.
+fn streamLength(run: *const Run) ?u64 {
+    return switch (run.body) {
+        .none => if (run.method.eql(.post) or run.method.eql(.put) or run.method.eql(.patch)) 0 else null,
+        .bytes => |b| b.len,
+        .reader => |rd| rd.length,
+        .source => |s| s.length,
+        .streamed => unreachable, // unreachable: a body the caller writes goes through `begin`
+    };
+}
+
+/// Whether anything follows a stream's head.
+fn hasBody(run: *const Run) bool {
+    return run.sendsTrailers() or switch (run.body) {
+        .none => false,
+        .bytes => |b| b.len != 0,
+        .reader => |rd| rd.length != 0,
+        .source => |s| s.length != 0,
+        .streamed => unreachable, // unreachable: as above
+    };
+}
+
+/// Send the body, and what follows it, on `st`: whole, or until it is answered.
+fn sendWhole(run: *Run, io: Io, st: *Stream, incoming: ?Incoming) StreamError!void {
+    if (incoming) |in| return run.sendReader(io, st, in.reader, in.length);
+    const more = run.sendsTrailers();
+    if (try run.sendData(io, st, run.body.bytes, !more) == .whole and more) try run.endData(io, st);
+}
+
+/// The exchange on `st`, a stream of `h`, failed.
+fn gaveUp(run: *Run, io: Io, h: *Multiplexed, st: *Stream) void {
+    run.heedFailure(io, h, st);
+    // As over HTTP/1.1, an answer that began is progress, a malformed one too.
+    run.progress = run.progress or st.heard(io);
+    st.finish(io);
+}
+
+/// How a request's stream begins.
+pub const Opening = enum {
+    plain,
+    /// With `Expect: 100-continue`.
+    expects,
+    /// Ahead of the connection's handshake.
+    early,
+};
 
 /// Open the request's stream on `h`: its head as fields, the
 /// pseudo-fields first, then the fields HTTP/1.1 would write, less those
 /// of a connection's own; `end_stream` when no body follows.
-pub fn openStream(run: *Run, io: Io, h: *Multiplexed, length: ?u64, end_stream: bool, expect: bool) StreamError!*Stream {
+pub fn openStream(run: *Run, io: Io, h: *Multiplexed, length: ?u64, end_stream: bool, how: Opening) StreamError!*Stream {
     const c = run.shared;
     const buffer = try c.context.buffers.acquire(io, .large);
     defer c.context.buffers.release(io, buffer);
@@ -1089,13 +1250,13 @@ pub fn openStream(run: *Run, io: Io, h: *Multiplexed, length: ?u64, end_stream: 
     const pseudo = opening.put(&list) catch return error.InvalidHeader;
     const lines_start = w.end;
     const framing: h1.Framing = if (length) |n| .{ .length = n } else .none;
-    run.writeFields(io, &w, r, false, framing, expect) catch return error.InvalidHeader;
+    run.writeFields(io, &w, r, false, framing, how == .expects) catch return error.InvalidHeader;
     const alternative = h.alternative.slice();
     if (alternative.len != 0 and !named(run.headers, "alt-used")) h1.writeField(&w, .{ .name = "Alt-Used", .value = alternative }) catch return error.InvalidHeader;
     const n = message.appendLines(&list, pseudo, buffer[lines_start..w.end]) catch return error.InvalidHeader;
     for (list[pseudo..n]) |*f| f.never_index = isCredential(f.name);
     message.neverIndex(list[0..n], run.request.never_index);
-    return h.open(io, list[0..n], .{ .end_stream = end_stream, .head = run.method.eql(.head), .hears = run.request.interim != null, .deadline = run.deadline }) catch |err| switch (err) {
+    return h.open(io, list[0..n], .{ .end_stream = end_stream, .head = run.method.eql(.head), .early = how == .early, .hears = run.request.interim != null, .deadline = run.deadline }) catch |err| switch (err) {
         error.HeadTooLarge => error.InvalidHeader,
         else => |e| run.streamFailure(io, e),
     };
@@ -1592,6 +1753,8 @@ const Next = union(enum) {
 fn judge(run: *Run, io: Io, response: *Response) Error!Next {
     const c = run.shared;
     const status = response.status;
+    // The server, or one behind it, would not have it early (RFC 8470 §5.2).
+    if (status == .too_early and run.went_early and run.body.replayable()) return .again;
     if (status == .proxy_auth_required) return if (try run.answerProxy(io, response)) .again else .done;
     if (status == .unauthorized) {
         if (try run.answerOrigin(io, response)) return .again;

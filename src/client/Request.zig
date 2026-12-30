@@ -44,6 +44,24 @@ retries: ?policy.Retries = null,
 /// reads (RFC 9110 §9.2.2). It may then go again as an idempotent method's
 /// may, the rest of the conditions kept. False: as the method says.
 idempotent: bool = false,
+/// Send this request in the first packets to a server that was reached before,
+/// ahead of the handshake and a round trip sooner (0-RTT, RFC 8470), where it opens
+/// an HTTP/3 connection to one that takes such requests. Whoever sees those packets
+/// can send them again, to any server that would take them and as often as they
+/// like, and who has the server's ticket keys later can read them: for what does no
+/// harm however often it is done, a page to be read, whatever the method, and never
+/// for what is secret for long. The answer is as safe as any other's.
+///
+/// What may be done again by anybody may be by this client: it is `idempotent` too.
+/// What the server did not take goes once more after the handshake, whatever
+/// `retries` says. A body goes ahead where it is bytes or a source of 16 KiB at most;
+/// with a longer one, with trailers or `expect_continue`, the request waits as
+/// others do, and so does one whose client resumes nothing
+/// (`tls.ClientOptions.resumption`).
+///
+/// A server takes such a request on the word of an earlier connection, which has to
+/// have been opened by one that said so too.
+early: bool = false,
 /// Send the head with `Expect: 100-continue` and wait, up to the client's
 /// `expect_continue_timeout`, for the server's go-ahead before the body,
 /// so a refusal costs no upload. Only with a body.

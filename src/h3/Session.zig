@@ -98,6 +98,11 @@ const Shared = struct {
     silent_at: Instant = .epoch,
     /// The connection was ended for it.
     is_silent: bool = false,
+    /// This end's streams are open (`begin`). Until then what the peer says beside
+    /// the requests is left where it is.
+    is_begun: bool = false,
+    /// The server refused what was sent ahead of the handshake.
+    refused_early: bool = false,
     /// The peer broke a rule, and the connection was closed for it: nothing
     /// more is asked of the protocol state.
     failed: bool = false,
@@ -147,6 +152,9 @@ const Theirs = struct {
 pub const Waiting = struct {
     node: std.DoublyLinkedList.Node = .{},
     stream: u62,
+    /// The request went ahead of its connection's handshake. Where the server
+    /// refused it, its id is another's.
+    is_early: bool = false,
     state: enum { no, waiting, ready } = .no,
 };
 
@@ -165,7 +173,9 @@ pub fn settingsOf(role: wire.h3.Role, limits: wire.h1.Limits, datagrams: bool) w
 }
 
 /// The session of a connection, which `begin` begins: at a client once its
-/// handshake is done.
+/// handshake is done. Requests may go before that, ahead of the handshake, by
+/// the settings of a server that has said nothing: with nothing in a table, no
+/// extended `CONNECT` and no datagram (RFC 9114 §7.2.4.2).
 /// `quic` is its own from here, and made to take `datagrams` or not, and to ask
 /// after a peer within `silence`.
 pub fn init(gpa: Allocator, buffers: *BufferPool, role: wire.h3.Role, quic: Quic, limits: wire.h1.Limits, datagrams: bool, silence: Span) Allocator.Error!Session {
@@ -241,6 +251,14 @@ pub fn begin(s: *Session, io: Io) Error!void {
     defer held.deinit(io);
     const shared = held.value();
     shared.silent_at = s.quic.heardAt(io).saturatingAdd(s.silence);
+    const early = s.quic.early(io);
+    if (early == .refused) {
+        shared.protocol.refusedEarly();
+        shared.refused_early = true;
+    }
+    shared.is_begun = true;
+    // Requests that went ahead look after what the server says from here on.
+    defer if (early != .none) s.raise(io);
     for (std.enums.values(Own)) |own| {
         // With the word also a server that has taken a request early opens them now:
         // what they say is no secret, whoever the client is.
@@ -263,7 +281,7 @@ pub fn tend(s: *Session, io: Io) void {
 }
 
 fn tendHeld(s: *Session, io: Io, shared: *Shared) void {
-    if (shared.failed) return;
+    if (shared.failed or !shared.is_begun) return;
     s.takeTheirs(io, shared) catch |err| return s.fail(io, shared, err);
     s.flush(io, shared);
 }
@@ -512,8 +530,8 @@ fn watch(s: *Session, io: Io, blocked: bool, out: []Quic.Wanted) Watched {
     defer held.deinit(io);
     const shared = held.value();
     // Nothing is read there after a fault, so what came would hold for good: the
-    // wait is for the connection's end.
-    if (shared.failed) return .{ .count = 0, .silent_at = shared.silent_at };
+    // wait is for the connection's end. And before the handshake's end nothing is.
+    if (shared.failed or !shared.is_begun) return .{ .count = 0, .silent_at = shared.silent_at };
     out[0] = .{ .opened = .unidirectional };
     var count: usize = 1;
     for (&shared.theirs) |*slot| {
@@ -619,11 +637,11 @@ pub fn encode(s: *Session, io: Io, stream: u62, fields: []const hpack.Field, out
     // The settings, and what the peer has read, which makes room in the table.
     s.tendHeld(io, shared);
     if (shared.failed) return error.ConnectionClosed;
-    const encoder = shared.own.get(.encoder) orelse aegis.assert.never("a session begins before its requests");
-    const credit = encoder.credit(io) catch |err| switch (err) {
+    // Ahead of the handshake there is none, and so nothing for the table.
+    const credit = if (shared.own.get(.encoder)) |encoder| encoder.credit(io) catch |err| switch (err) {
         error.ConnectionClosed => |e| return e,
         error.WrongDirection, error.EarlyRejected => aegis.assert.never("this end sends on it, and nobody refuses it"),
-    };
+    } else 0;
     const frame = shared.protocol.head(stream, credit, fields, out) catch |err| switch (err) {
         error.HeadTooLarge => |e| return e,
         error.NoSpaceLeft => aegis.assert.never("the caller gives room for the fields"),
@@ -649,7 +667,7 @@ pub fn cancel(s: *Session, io: Io, waiting: *Waiting) void {
     const shared = held.value();
     if (waiting.state == .waiting) shared.waiting.remove(&waiting.node);
     waiting.state = .no;
-    if (shared.failed) return;
+    if (shared.failed or (waiting.is_early and shared.refused_early)) return;
     shared.protocol.cancel(waiting.stream) catch |err| return s.fail(io, shared, err);
     s.flush(io, shared);
 }

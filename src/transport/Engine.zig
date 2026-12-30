@@ -44,11 +44,39 @@ pub const Options = struct {
     /// Addresses it does not go to, whatever has them: `ConnectionFailed` where
     /// there is no other.
     passes_over: Networks = .none,
+    /// Told where requests may go ahead of the handshake, for the caller that has
+    /// some which may (0-RTT, RFC 8470). Null keeps the connection's session for no
+    /// such use either.
+    early: ?*Early = null,
 };
 
-/// A connection to `route`, its handshake done, with no exchange on it yet:
-/// within the client's timeouts and `options.deadline`. What fails is told as
-/// `Connection.open` tells it, but for `SocketFailed`.
+/// Has requests go on a connection before its handshake is done, to a server that
+/// was reached before: a field of the type that has them, which its functions find
+/// by `@fieldParentPtr`. Both are called while `connect` runs, never both at once,
+/// and maybe by a task of its own.
+pub const Early = struct {
+    /// Requests may go on `h`, with `Stream.Opens.early`, though nobody proved to
+    /// be the server yet: none of its calls but `open` and `close` is made, and no
+    /// answer is read before `connect` returns `h`. Whoever uses it is one of
+    /// `Multiplexed.users`, beside the engine. Called once at most.
+    givenFn: *const fn (e: *Early, io: Io, h: *Multiplexed) void,
+    /// Nothing came of `h`, though another connection may still: nobody begins to
+    /// use it any more, and the last who does closes it.
+    takenBackFn: *const fn (e: *Early, io: Io, h: *Multiplexed) void,
+
+    pub fn given(e: *Early, io: Io, h: *Multiplexed) void {
+        e.givenFn(e, io, h);
+    }
+
+    pub fn takenBack(e: *Early, io: Io, h: *Multiplexed) void {
+        e.takenBackFn(e, io, h);
+    }
+};
+
+/// A connection to `route`, its handshake done, with one user, the caller, and
+/// beside it those of `options.early`: within the client's timeouts and
+/// `options.deadline`. What fails is told as `Connection.open` tells it, but for
+/// `SocketFailed`.
 pub fn connect(engine: *const Engine, kept: *Kept, ctx: *Context, io: Io, route: *const Context.Route, options: Options) Error!*Multiplexed {
     return engine.connectFn(kept, ctx, io, route, options);
 }

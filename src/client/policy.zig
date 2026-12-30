@@ -152,7 +152,7 @@ fn delaySeconds(text: []const u8) ?u32 {
 /// Whether a status says the server did not act on the request, so even one
 /// that is not idempotent may be sent again.
 pub fn notActedOn(status: std.http.Status) bool {
-    return status == .too_many_requests or status == .service_unavailable;
+    return status == .too_early or status == .too_many_requests or status == .service_unavailable;
 }
 
 const testing = std.testing;

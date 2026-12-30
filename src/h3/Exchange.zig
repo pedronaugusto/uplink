@@ -80,7 +80,7 @@ pub fn init(session: *Session, quic: QuicStream, kind: Incoming.Kind, limits: wi
         .session = session,
         .quic = quic,
         .in = .init(kind, limits),
-        .waiting = .{ .stream = quic.id.int() },
+        .waiting = .{ .stream = quic.id.int(), .is_early = quic.early },
         .heard_in = news,
         .heard_out = news,
         .datagrams = .{ .stream = quic.id.int() },
@@ -113,17 +113,17 @@ pub fn reset(ex: *Exchange, io: Io, code: ErrorCode) void {
 /// have it: nobody has a use for the exchange any more.
 pub fn abandon(ex: *Exchange, io: Io, code: ErrorCode) void {
     ex.quic.reset(io, @backingInt(code)) catch |err| switch (err) {
-        // It is over already.
-        error.ConnectionClosed, error.Stopped, error.StreamEnded => {},
-        error.WrongDirection, error.EarlyRejected => aegis.assert.never("a request's stream goes both ways"),
+        // It is over already, or never was.
+        error.ConnectionClosed, error.Stopped, error.StreamEnded, error.EarlyRejected => {},
+        error.WrongDirection => aegis.assert.never("a request's stream goes both ways"),
     };
 }
 
 /// Refuse what the peer still sends. From either task.
 pub fn stop(ex: *Exchange, io: Io, code: ErrorCode) void {
     ex.quic.stop(io, @backingInt(code)) catch |err| switch (err) {
-        error.ConnectionClosed => {},
-        error.WrongDirection, error.EarlyRejected => aegis.assert.never("a request's stream goes both ways"),
+        error.ConnectionClosed, error.EarlyRejected => {},
+        error.WrongDirection => aegis.assert.never("a request's stream goes both ways"),
     };
 }
 
@@ -147,7 +147,10 @@ pub const Found = union(enum) {
     reset: u62,
 };
 
-pub const Error = Incoming.Error || Session.Error;
+pub const Error = Incoming.Error || Session.Error || error{
+    /// The stream went ahead of the handshake, and the server took nothing of it.
+    EarlyRejected,
+};
 
 /// Find out what is next, from what has come. It waits for nothing, and says
 /// the same until that was taken.
@@ -189,7 +192,7 @@ pub fn look(ex: *Exchange, io: Io) Error!Found {
 
 /// Read what came behind what is held: whether that was anything, the peer's
 /// end and its reset too.
-fn fill(ex: *Exchange, io: Io) Session.Error!bool {
+fn fill(ex: *Exchange, io: Io) (Session.Error || error{EarlyRejected})!bool {
     const n = try ex.read(io, try ex.room(io));
     ex.end_at += n;
     return n != 0 or ex.over != null;
@@ -197,15 +200,15 @@ fn fill(ex: *Exchange, io: Io) Session.Error!bool {
 
 /// Read into `into`: how much, 0 where nothing is there. The peer's end, or its
 /// reset, is in `over` then.
-fn read(ex: *Exchange, io: Io, into: []u8) error{ConnectionClosed}!usize {
+fn read(ex: *Exchange, io: Io, into: []u8) error{ ConnectionClosed, EarlyRejected }!usize {
     const taken = ex.quic.tryRead(io, into) catch |err| switch (err) {
-        error.ConnectionClosed => |e| return e,
+        error.ConnectionClosed, error.EarlyRejected => |e| return e,
         // This end refused the rest (`stop`).
         error.StreamEnded => {
             ex.over = .{ .reset = @backingInt(ErrorCode.request_cancelled) };
             return 0;
         },
-        error.WrongDirection, error.EarlyRejected => aegis.assert.never("a request's stream goes both ways"),
+        error.WrongDirection => aegis.assert.never("a request's stream goes both ways"),
     };
     switch (taken) {
         .data => |n| return n,
@@ -239,8 +242,8 @@ fn room(ex: *Exchange, io: Io) error{OutOfMemory}![]u8 {
 pub fn blame(ex: *Exchange, io: Io, err: Error) ErrorCode {
     switch (err) {
         error.OutOfMemory => return .internal_error,
-        // There is nobody to tell.
-        error.ConnectionClosed => return .no_error,
+        // There is nobody to tell, or nothing the server knows of.
+        error.ConnectionClosed, error.EarlyRejected => return .no_error,
         inline else => |fault| {
             if (wire.h3.endsConnection(fault)) ex.session.broken(io, fault);
             return .of(fault);
@@ -514,7 +517,8 @@ fn displacedDatagrams(beside: *core.transport.Datagrams, io: Io) u64 {
 
 pub const SendError = error{
     ConnectionClosed,
-    /// The peer asked this end to stop, or this end gave the stream up.
+    /// The peer asked this end to stop, or this end gave the stream up; or the
+    /// server refused it as sent ahead of the handshake, which a read says.
     Stopped,
     OutOfMemory,
 };
@@ -552,8 +556,8 @@ pub const Outgoing = struct {
 pub fn push(ex: *Exchange, io: Io, o: *Outgoing) SendError!usize {
     if (ex.out.load(.monotonic) != .open) return error.Stopped;
     const n = ex.quic.tryWriteParts(io, &o.parts, if (o.end == .due) .end else .more) catch |err| return switch (err) {
-        error.WrongDirection, error.EarlyRejected => aegis.assert.never("a request's stream goes both ways"),
-        error.StreamEnded => error.Stopped,
+        error.WrongDirection => aegis.assert.never("a request's stream goes both ways"),
+        error.StreamEnded, error.EarlyRejected => error.Stopped,
         else => |e| e,
     };
     o.drop(n);

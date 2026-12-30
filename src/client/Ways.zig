@@ -57,6 +57,8 @@ pub const Leads = struct {
     records: dial.Https.Records = .asked_for,
     /// Where neither names a place, the origin itself is tried.
     is_guessed: bool = false,
+    /// Requests may go ahead of its handshake (`Ways.goesAhead`).
+    is_early: bool = false,
 };
 
 /// How a dial went.
@@ -85,6 +87,10 @@ pub const Dial = struct {
     /// Private: how it went, and told when that is known.
     outcome: Outcome = .under_way,
     settled: aegis.Condition = .init(),
+    /// Private: whether requests may go ahead of its handshake, and the connection
+    /// they go on, from when they may until it is over or came to nothing.
+    is_early: bool,
+    ahead: ?*Multiplexed = null,
     /// Private: the origin was reached without it.
     without: ?struct { from: ?IpAddress } = null,
 
@@ -133,6 +139,11 @@ const Goal = struct {
 
     fn target(goal: *const Goal) dial.Target {
         return .{ .host = goal.host.constItems(), .port = goal.port, .hints = goal.hints[0..goal.hint_count] };
+    }
+
+    /// Have the requests on `h`, which is made to here, say where they go.
+    fn names(goal: *const Goal, h: *Multiplexed) void {
+        if (goal.is_alternative) h.alternative = .of(goal.host.constItems(), goal.port);
     }
 
     fn deinit(goal: *Goal, gpa: Allocator) void {
@@ -185,7 +196,7 @@ pub fn begin(w: *Ways, io: Io, means: Means, route: *const Route, leads: Leads) 
         if (goal) |*g| g.deinit(context.gpa);
         return null;
     };
-    d.* = .{ .route = route.*, .goal = goal, .tcp_at = span.after(Io.Clock.awake.now(io), head_start), .holders = 2 };
+    d.* = .{ .route = route.*, .goal = goal, .tcp_at = span.after(Io.Clock.awake.now(io), head_start), .holders = 2, .is_early = leads.is_early };
     if (w.enlist(io, means, d, leads)) |under_way| {
         if (under_way != d) d.destroy(context.gpa);
         return under_way;
@@ -202,7 +213,7 @@ fn enlist(w: *Ways, io: Io, means: Means, d: *Dial, leads: Leads) ?*Dial {
     const s = held.value();
     if (joinLocked(s, &d.route)) |first| return first;
     s.dials.append(w.known.gpa, d) catch return null;
-    w.tasks.concurrent(io, run, .{ w, io, means, d, leads.said, leads.is_guessed }) catch |err| switch (err) {
+    w.tasks.concurrent(io, run, .{ w, io, means, d, leads }) catch |err| switch (err) {
         error.ConcurrencyUnavailable => {
             _ = s.dials.pop();
             return null;
@@ -223,6 +234,42 @@ pub fn wait(w: *Ways, io: Io, d: *Dial, until: ?Io.Timestamp) Io.Cancelable!bool
         error.Timeout, error.WaiterLimit => break,
     };
     return d.outcome != .under_way;
+}
+
+/// The connection of `d` for a request to go on ahead of its handshake, with
+/// `Stream.Opens.early`, waited for no longer than `until`: its own use of it,
+/// which `takeOver` or `giveBack` ends. Null where there is none.
+pub fn goesAhead(w: *Ways, io: Io, d: *Dial, until: ?Io.Timestamp) Io.Cancelable!?*Multiplexed {
+    const timeout: Io.Timeout = if (until) |t| .{ .deadline = .{ .raw = t, .clock = .awake } } else .none;
+    var held = try w.state.acquire(io);
+    defer held.deinit(io);
+    while (d.is_early and d.outcome == .under_way and d.ahead == null) held.wait(&d.settled, io, timeout) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        error.Timeout, error.WaiterLimit => break,
+    };
+    const h = d.ahead orelse return null;
+    _ = h.users.fetchAddWrapping(.fromRaw(1), .monotonic);
+    return h;
+}
+
+/// Whether `h`, which `goesAhead` gave, is the pool's now: the use of it is then
+/// one as `Pool.look` gives.
+pub fn takeOver(w: *Ways, io: Io, d: *Dial, h: *Multiplexed) bool {
+    var held = w.state.acquireUncancelable(io);
+    defer held.deinit(io);
+    return d.outcome == .shared and d.outcome.shared == h;
+}
+
+/// End the use of `h` that `goesAhead` gave.
+pub fn giveBack(w: *Ways, io: Io, pool: *Pool, d: *Dial, h: *Multiplexed) void {
+    const is_last = last: {
+        var held = w.state.acquireUncancelable(io);
+        defer held.deinit(io);
+        if (d.outcome == .shared and d.outcome.shared == h) break :last null;
+        break :last h.users.fetchSubWrapping(.fromRaw(1), .acq_rel).eql(.fromRaw(1));
+    } orelse return pool.unshare(io, h);
+    // Its dial is done with it, and told the pool.
+    if (is_last) h.close(io);
 }
 
 /// The origin was reached without `d`, from the machine's address `from`, where
@@ -253,8 +300,8 @@ pub fn leave(w: *Ways, io: Io, pool: *Pool, d: *Dial) void {
 }
 
 /// The task of a dial.
-fn run(w: *Ways, io: Io, means: Means, d: *Dial, said: ?Alternatives.Place, is_guessed: bool) void {
-    w.settle(io, d, connect(io, means, d, said, is_guessed));
+fn run(w: *Ways, io: Io, means: Means, d: *Dial, leads: Leads) void {
+    w.settle(io, d, w.connect(io, means, d, leads));
     w.leave(io, means.pool, d);
 }
 
@@ -264,6 +311,7 @@ fn settle(w: *Ways, io: Io, d: *Dial, outcome: Outcome) void {
         defer held.deinit(io);
         const s = held.value();
         d.outcome = outcome;
+        d.ahead = null;
         _ = s.dials.swapRemove(std.mem.findScalar(*Dial, s.dials.items, d).?); // `enlist` put it there
         d.settled.broadcast(io);
         break :without d.without;
@@ -276,7 +324,35 @@ fn settle(w: *Ways, io: Io, d: *Dial, outcome: Outcome) void {
     }
 }
 
-fn connect(io: Io, means: Means, d: *Dial, said: ?Alternatives.Place, is_guessed: bool) Outcome {
+/// What the engine tells of the connection it makes for a dial.
+const Ahead = struct {
+    early: Engine.Early = .{ .givenFn = given, .takenBackFn = takenBack },
+    ways: *Ways,
+    dial: *Dial,
+
+    fn given(e: *Engine.Early, io: Io, h: *Multiplexed) void {
+        const a: *Ahead = @alignCast(@fieldParentPtr("early", e)); // safe: this function is installed only on an Ahead's field
+        // The requests that go on it now name it.
+        a.dial.goal.?.names(h); // the connection was made to it
+        a.tell(io, h);
+    }
+
+    fn takenBack(e: *Engine.Early, io: Io, _: *Multiplexed) void {
+        const a: *Ahead = @alignCast(@fieldParentPtr("early", e)); // safe: as above
+        a.tell(io, null);
+    }
+
+    fn tell(a: *Ahead, io: Io, h: ?*Multiplexed) void {
+        var held = a.ways.state.acquireUncancelable(io);
+        defer held.deinit(io);
+        a.dial.ahead = h;
+        // One that came to nothing is given once: nobody waits for another.
+        if (h == null) a.dial.is_early = false;
+        a.dial.settled.broadcast(io);
+    }
+};
+
+fn connect(w: *Ways, io: Io, means: Means, d: *Dial, leads: Leads) Outcome {
     const context = means.context;
     const by = span.after(Io.Clock.awake.now(io), longest);
     if (d.goal == null) {
@@ -286,11 +362,12 @@ fn connect(io: Io, means: Means, d: *Dial, said: ?Alternatives.Place, is_guessed
             return .nothing;
         };
         defer if (records) |*binding| binding.deinit(context.gpa);
-        d.goal = Goal.of(context, &d.route, said, is_guessed, if (records) |*binding| binding else null) catch return .nothing;
+        d.goal = Goal.of(context, &d.route, leads.said, leads.is_guessed, if (records) |*binding| binding else null) catch return .nothing;
     }
     const goal = if (d.goal) |*g| g else return .nothing;
     if (!(means.pool.reserve(io, &d.route) catch false)) return .nothing;
-    const h = means.engine.connect(means.kept, context, io, &d.route, .{ .deadline = by, .to = goal.target(), .ech = goal.ech, .passes_over = goal.passes_over }) catch |err| {
+    var ahead: Ahead = .{ .ways = w, .dial = d };
+    const h = means.engine.connect(means.kept, context, io, &d.route, .{ .deadline = by, .to = goal.target(), .ech = goal.ech, .passes_over = goal.passes_over, .early = if (leads.is_early) &ahead.early else null }) catch |err| {
         means.pool.closed(io, &d.route);
         if (err == error.Canceled) {
             io.recancel();
@@ -303,13 +380,14 @@ fn connect(io: Io, means: Means, d: *Dial, said: ?Alternatives.Place, is_guessed
             else => .failed,
         };
     };
-    if (goal.is_alternative) h.alternative = .of(goal.host.constItems(), goal.port);
-    // The dial's own use, until nobody holds it: a pool that keeps nothing idle
-    // would close the connection before the request it was made for has it.
-    h.users.store(.fromRaw(1), .monotonic);
+    // Not again: the requests that went ahead read it.
+    if (h.alternative.slice().len == 0) goal.names(h);
+    // The one use it comes with is the dial's own, until nobody holds that: a pool
+    // that keeps nothing idle would close the connection before the request it was
+    // made for has it.
     means.pool.share(io, h) catch {
-        h.users.store(.fromRaw(0), .monotonic);
-        means.pool.close(io, .{ .shared = h });
+        if (h.users.fetchSubWrapping(.fromRaw(1), .acq_rel).eql(.fromRaw(1))) h.close(io);
+        means.pool.closed(io, &d.route);
         return .nothing;
     };
     return .{ .shared = h };

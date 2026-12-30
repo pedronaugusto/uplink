@@ -581,7 +581,7 @@ fn lend(p: *const Pool, io: Io, s: *State, m: *Shared) void {
 /// and the last user closes it once it cannot, or where it takes none of
 /// those who wait. One that no one uses and is
 /// past its time is closed too, or the one idle longest where `h`, idle now,
-/// is one too many.
+/// is one too many. One that was never shared is closed with its last.
 pub fn unshare(p: *Pool, io: Io, h: *Multiplexed) void {
     var out: ?Kind = null;
     const close_it = blk: {
@@ -617,7 +617,7 @@ pub fn unshare(p: *Pool, io: Io, h: *Multiplexed) void {
             };
             break :blk false;
         };
-        break :blk false;
+        break :blk last;
     };
     if (close_it) p.close(io, .{ .shared = h });
     if (out) |other| p.close(io, other);

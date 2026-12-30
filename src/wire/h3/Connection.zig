@@ -362,6 +362,17 @@ pub fn begin(c: *Connection, id: u62) Begun {
     return .taken;
 }
 
+/// To a client: the server took nothing of what was sent ahead of the handshake
+/// (0-RTT), so no request has begun, the ids of those begin anew, and there is
+/// nothing to say of them. Before any of this end's streams has begun.
+pub fn refusedEarly(c: *Connection) void {
+    const held = c.out.getPtr(.decoder);
+    aegis.assert.invariant(c.role == .client and held.start == 0, "a client's streams begin once its handshake is done");
+    held.end = varint.encodedLen(@backingInt(frame.StreamType.qpack_decoder));
+    c.next_request = 0;
+    c.begun = 0;
+}
+
 /// The request after `id`; the last there can be has none, and stands for
 /// itself.
 fn after(id: u62) u62 {
@@ -778,6 +789,37 @@ test "a server leaves in two steps, and a client learns which requests may go ag
     try e.pass();
     try expect.equal(0, e.server.control.goaway.?);
     try expect.equal(2, e.server_told.len);
+}
+
+test "of requests a server refused unread nothing is said" {
+    const table = 512;
+    var bytes: [bytesFor(table)]u8 = undefined;
+    var decoder_bytes: [qpack.Table.bytesFor(table)]u8 = undefined;
+    var decoder_entries: [qpack.Table.entriesFor(table)]qpack.Table.Entry = undefined;
+    var encoder_bytes: [qpack.Table.bytesFor(table)]u8 = undefined;
+    var encoder_entries: [qpack.Table.entriesFor(table)]qpack.Table.Entry = undefined;
+    var sections: [1]qpack.Encoder.Section = undefined;
+    var c: Connection = .init(.client, .{ .qpack_table = table }, .{}, .{
+        .decoder_bytes = &decoder_bytes,
+        .decoder_entries = &decoder_entries,
+        .encoder_table = table,
+        .encoder_bytes = &encoder_bytes,
+        .encoder_entries = &encoder_entries,
+        .blocked = &.{},
+        .sections = &sections,
+        .bytes = &bytes,
+    });
+    var start: [8]u8 = undefined;
+    const first = c.pending(.decoder);
+    const begins_with = start[0..first.len];
+    @memcpy(begins_with, first);
+    try expect.equal(.taken, c.begin(0));
+    try expect.equal(.taken, c.begin(4));
+    try c.cancel(0);
+    try testing.expect(c.pending(.decoder).len > begins_with.len);
+    c.refusedEarly();
+    try expect.equalSlices(u8, begins_with, c.pending(.decoder));
+    try expect.equal(.taken, c.begin(0));
 }
 
 test "a server that began nothing says so" {

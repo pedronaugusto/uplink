@@ -16,6 +16,9 @@ const Sockets = @This();
 
 gpa: Allocator,
 all: std.ArrayList(*Socket) = .empty,
+/// What servers gave to be known by at their next connection, some 35 KB in all;
+/// null until a connection may use it (`tokens`).
+given: ?jumpgate.endpoint.Tokens = null,
 /// The tasks of `beside`.
 last_words: Io.Group = .init,
 
@@ -65,6 +68,16 @@ pub fn acquire(kept: *Kept, ctx: *Context, io: Io, peer: *const IpAddress) Error
     };
     sockets.all.appendAssumeCapacity(socket);
     return socket;
+}
+
+/// What a connection on one of the sockets is known by to a server that asks who
+/// comes to prove first where it is, and keeps for the next. In place until `end`.
+pub fn tokens(kept: *Kept, io: Io) Allocator.Error!*jumpgate.endpoint.Tokens {
+    var held = kept.acquireUncancelable(io);
+    defer held.deinit(io);
+    const sockets = there(held.value()).?; // the connection's socket was acquired of it
+    if (sockets.given == null) sockets.given = try .init(sockets.gpa, .{});
+    return &sockets.given.?;
 }
 
 /// What `kept` keeps, once there is something.
@@ -131,5 +144,6 @@ pub fn end(kept: *Kept, io: Io) void {
     slot.* = null;
     for (sockets.all.items) |socket| sockets.free(io, socket);
     sockets.all.deinit(sockets.gpa);
+    if (sockets.given) |*given| given.deinit(sockets.gpa);
     sockets.gpa.destroy(sockets);
 }
