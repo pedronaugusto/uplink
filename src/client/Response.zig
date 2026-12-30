@@ -21,7 +21,6 @@ const fields = wire.fields;
 const Version = wire.Version;
 const BufferPool = @import("../transport/BufferPool.zig");
 const Connection = @import("../transport/Connection.zig");
-const Multiplexed = @import("../transport/Multiplexed.zig");
 const Stream = @import("../transport/Stream.zig");
 const Context = @import("../transport/Context.zig");
 const Observer = @import("../transport/Observer.zig");
@@ -53,13 +52,11 @@ peer: ?Io.net.IpAddress = null,
 /// cache. Its text is valid until `deinit`.
 tls: ?TlsInfo = null,
 
-/// Private: what the response came over: a connection of its own, or a
-/// stream of a shared HTTP/2 one.
+/// Private: what the response came over, and holds: null for one from the
+/// cache, or once `upgrade` gave it.
 ctx: *Context,
 pool: *Pool,
-conn: ?*Connection,
-shared: ?*Multiplexed = null,
-stream: ?*Stream = null,
+carrier: ?Upgraded.Carrier = null,
 /// Private: the head, its fields and the body reader's buffer.
 head_buffer: BufferPool.Buffer,
 body_buffer: []u8,
@@ -226,14 +223,21 @@ pub fn readerBuffered(r: *Response, io: Io, buffer: []u8) *Io.Reader {
 }
 
 fn open(r: *Response, io: Io, buffer: ?[]u8) *Io.Reader {
-    if (r.conn) |c| c.io = io;
-    if (r.stream) |st| st.read_io = io;
+    if (r.carrier) |on| switch (on) {
+        .conn => |c| c.io = io,
+        .stream => |s| s.stream.read_io = io,
+    };
     r.body.trailer_io = io;
     if (r.tee) |*t| t.io = io;
     if (!r.started) {
         r.started = true;
-        r.body.in = if (r.conn) |c| c.reader() else if (r.stream) |st| st.reader(io) else if (r.stored) |*st| storedReader(st, io) else Io.Reader.ending;
-        if (r.conn) |c| r.body.tls = c.topSession();
+        r.body.in = if (r.carrier) |on| switch (on) {
+            .conn => |c| c.reader(),
+            .stream => |s| s.stream.reader(io),
+        } else if (r.stored) |*st| storedReader(st, io) else Io.Reader.ending;
+        if (r.carrier) |on| if (on == .conn) {
+            r.body.tls = on.conn.topSession();
+        };
         r.body.trailer_pool = &r.ctx.buffers;
         // A body on its way into the store reads through the tee, which
         // then holds the reader's buffer.
@@ -261,7 +265,10 @@ pub fn ready(r: *Response, io: Io) bool {
     if (r.stored != null) return true;
     if (r.tee) |*t| if (t.interface.bufferedLen() != 0) return true;
     if (r.body.ready()) return true;
-    return if (r.stream) |st| st.waits(io) else false;
+    return switch (r.carrier orelse return false) {
+        .conn => false,
+        .stream => |s| s.stream.waits(io),
+    };
 }
 
 fn storedReader(st: *Stored, io: Io) *Io.Reader {
@@ -291,11 +298,11 @@ pub fn decodingFailure(r: *const Response) ?Decoder.Error {
 /// or null when it had none or the body is not read to its end.
 pub fn trailers(r: *Response) ?fields.Headers {
     if (r.trailer_fields) |t| return t;
-    if (r.stream) |st| {
+    if (r.carrier) |on| if (on == .stream) {
         if (!r.body.complete()) return null;
-        r.trailer_fields = .init(st.trailers orelse return null);
+        r.trailer_fields = .init(on.stream.stream.trailers orelse return null);
         return r.trailer_fields;
-    }
+    };
     const bytes = r.body.trailerBytes() orelse return null;
     // `bytes` starts the pool buffer, which is aligned past a Field's need.
     const end = std.mem.alignForward(usize, bytes.len, @alignOf(fields.Field));
@@ -320,7 +327,9 @@ pub const UpgradeError = error{
 pub fn upgrade(r: *Response, io: Io) UpgradeError!Upgraded {
     const code = @backingInt(r.status);
     if (r.started) return error.NotUpgraded;
-    if (r.stream) |st| {
+    const carrier = r.carrier orelse return error.NotUpgraded;
+    if (carrier == .stream) {
+        const st = carrier.stream.stream;
         // An extended `CONNECT`'s stream: its data both ways from here.
         if (!(r.tunnel and code / 100 == 2)) return error.NotUpgraded;
         const out = try r.ctx.buffers.acquire(io, .small);
@@ -331,18 +340,18 @@ pub fn upgrade(r: *Response, io: Io) UpgradeError!Upgraded {
         st.read_deadline = null;
         st.write_patience = .{};
         st.interface.buffer = in;
-        r.stream = null;
-        var u: Upgraded = .{ .ctx = r.ctx, .pool = r.pool, .carrier = .{ .stream = .{ .shared = r.shared.?, .stream = st } }, .tunnel_buffer = out, .tunnel_in = in };
+        r.carrier = null;
+        var u: Upgraded = .{ .ctx = r.ctx, .pool = r.pool, .carrier = carrier, .tunnel_buffer = out, .tunnel_in = in };
         u.tunnel.buffer = out;
         return u;
     }
-    const conn = r.conn orelse return error.NotUpgraded;
+    const conn = carrier.conn;
     if (code != 101 and !(r.tunnel and code / 100 == 2)) return error.NotUpgraded;
     conn.io = io;
     conn.deadline = null;
     conn.diagnostics = null;
-    r.conn = null;
-    return .{ .ctx = r.ctx, .pool = r.pool, .carrier = .{ .conn = conn } };
+    r.carrier = null;
+    return .{ .ctx = r.ctx, .pool = r.pool, .carrier = carrier };
 }
 
 /// The whole body, at most `limit` bytes, in `gpa`: one allocation where the
@@ -360,7 +369,7 @@ pub fn collect(r: *Response, gpa: Allocator, io: Io, limit: Io.Limit) CollectErr
 /// The length of a body none of which was read; null where the head did not
 /// say.
 fn unread(r: *const Response) ?u64 {
-    if (r.stream) |st| return st.content_length;
+    if (r.carrier) |on| if (on == .stream) return on.stream.stream.content_length;
     return switch (r.body.framing) {
         .length => |n| n,
         .none, .chunked, .until_close => null,
@@ -385,7 +394,10 @@ pub fn failure(r: *const Response) ReadError {
         .incomplete => error.BodyIncomplete,
         .malformed => error.HttpProtocolError,
         .too_large => unreachable, // unreachable: the client caps no body
-        .read_failed => if (r.conn) |c| c.readError() else if (r.stream) |st| streamError(st) else error.ConnectionFailed,
+        .read_failed => switch (r.carrier orelse return error.ConnectionFailed) {
+            .conn => |c| c.readError(),
+            .stream => |s| streamError(s.stream),
+        },
         // The body read fine: the decoder refused it.
         .reading, .done => error.BadContentEncoding,
     };
@@ -430,17 +442,18 @@ pub fn deinit(r: *Response, io: Io) void {
         r.body.interface.seek = 0;
         r.body.interface.end = 0;
     }
-    if (r.conn) |c| {
-        c.io = io;
-        if (r.keep_alive and !r.body.complete() and c.reusable()) r.drain(io);
-        const reusable = r.keep_alive and r.body.complete() and c.reusable() and c.reader().bufferedLen() == 0;
-        receiving.release(io, r.ctx, r.pool, c, reusable);
-    }
-    if (r.stream) |st| {
-        const h = r.shared.?;
-        st.finish(io);
-        receiving.releaseShared(io, r.ctx, r.pool, h);
-    }
+    if (r.carrier) |on| switch (on) {
+        .conn => |c| {
+            c.io = io;
+            if (r.keep_alive and !r.body.complete() and c.reusable()) r.drain(io, c);
+            const reusable = r.keep_alive and r.body.complete() and c.reusable() and c.reader().bufferedLen() == 0;
+            receiving.release(io, r.ctx, r.pool, c, reusable);
+        },
+        .stream => |s| {
+            s.stream.finish(io);
+            receiving.releaseShared(io, r.ctx, r.pool, s.shared);
+        },
+    };
     if (r.decoder) |*d| d.deinit(io, r.ctx.gpa, &r.ctx.buffers, &r.ctx.windows);
     if (r.stored) |*st| st.cache.store.release(io, &st.entry);
     if (r.body.trailer.len != 0) r.ctx.buffers.release(io, r.body.trailer);
@@ -487,10 +500,12 @@ pub fn leaveUnstored(r: *Response, io: Io) void {
 /// End every read of the body from here on at `until`, where the exchange's
 /// own deadline does not come first.
 fn readUntil(r: *Response, until: Io.Timestamp) void {
-    if (r.conn) |c| c.drainBy(until);
-    if (r.stream) |st| if (st.read_deadline == null or span.before(until, st.read_deadline.?)) {
-        st.read_deadline = until;
-    };
+    switch (r.carrier orelse return) {
+        .conn => |c| c.drainBy(until),
+        .stream => |s| if (s.stream.read_deadline == null or span.before(until, s.stream.read_deadline.?)) {
+            s.stream.read_deadline = until;
+        },
+    }
 }
 
 /// A coding may end before the framing that carries it does, and its
@@ -515,25 +530,26 @@ fn readFramingEnd(r: *Response, io: Io, t: *Tee) void {
 
 /// Whether a read of the body met a cancel.
 fn canceled(r: *const Response) bool {
-    if (r.conn) |c| return c.failed() == .canceled;
-    if (r.stream) |st| if (st.read_failure) |e| return e == error.Canceled;
-    return false;
+    return switch (r.carrier orelse return false) {
+        .conn => |c| c.failed() == .canceled,
+        .stream => |s| if (s.stream.read_failure) |e| e == error.Canceled else false,
+    };
 }
 
-/// Read what is left of the body, as it came, within the pool's `drain`,
+/// Read what is left of the body on `conn`, as it came, within the pool's `drain`,
 /// so the connection can be kept; one that does not end within it is left,
 /// and the connection with it.
-fn drain(r: *Response, io: Io) void {
+fn drain(r: *Response, io: Io, conn: *Connection) void {
     const budget = r.pool.options.drain;
     if (!r.started) {
         r.started = true;
-        r.body.in = r.conn.?.reader();
+        r.body.in = conn.reader();
     }
     r.body.trailer_io = io;
-    r.conn.?.drainBy(span.after(Io.Clock.awake.now(io), budget.time));
-    const before = r.conn.?.failed();
+    conn.drainBy(span.after(Io.Clock.awake.now(io), budget.time));
+    const before = conn.failed();
     _ = r.body.drain(budget.bytes);
     // A cancel the drain met stays asked for at the task's next cancelation
     // point: `deinit` has no error to return it by.
-    if (before != .canceled and r.conn.?.failed() == .canceled) io.recancel();
+    if (before != .canceled and conn.failed() == .canceled) io.recancel();
 }

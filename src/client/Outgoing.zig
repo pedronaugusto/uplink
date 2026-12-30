@@ -23,17 +23,16 @@ const Resolver = @import("../net/Resolver.zig");
 const Multiplexed = @import("../transport/Multiplexed.zig");
 const Stream = @import("../transport/Stream.zig");
 const Response = @import("Response.zig");
+const Upgraded = @import("Upgraded.zig");
 const Run = @import("Run.zig");
 const receiving = @import("receiving.zig");
 
 const Outgoing = @This();
 
-/// Private: the request's run, and the connection it is written on: one
-/// of its own, or a stream of a shared HTTP/2 one.
+/// Private: the request's run, and what it is written on, and holds: null
+/// for one answered before its body, or once its response has it.
 run: Run,
-conn: ?*Connection,
-shared: ?*Multiplexed = null,
-stream: ?*Stream = null,
+carrier: ?Upgraded.Carrier = null,
 /// Private: the body writer's buffer, from the pool.
 buffer: BufferPool.Buffer,
 body: Writer,
@@ -167,7 +166,7 @@ pub fn writer(o: *Outgoing) *Io.Writer {
 /// by the writes that go past it.
 pub fn answered(o: *const Outgoing) bool {
     return switch (o.body) {
-        .length, .chunked => if (o.conn) |conn| conn.answeredEarly() else false,
+        .length, .chunked => if (o.carrier) |on| on.conn.answeredEarly() else false,
         .dropped => true,
         .data => |*d| d.answered,
     };
@@ -180,8 +179,10 @@ pub fn finish(o: *Outgoing, io: Io) FinishError!Response {
         o.early = null;
         return o.run.complete(io, answer);
     }
-    if (o.stream != null) return o.finishStream(io);
-    const conn = o.conn orelse return error.ExchangeOver;
+    const conn = switch (o.carrier orelse return error.ExchangeOver) {
+        .conn => |c| c,
+        .stream => |s| return o.finishStream(io, s.shared, s.stream),
+    };
     conn.io = io;
     if (o.run.request.diagnostics) |d| d.stage = .write;
     switch (o.body) {
@@ -201,7 +202,7 @@ pub fn finish(o: *Outgoing, io: Io) FinishError!Response {
     conn.bodyOver();
     var first = try o.run.receive(io, conn, false);
     // The response holds the connection now, and the run the response.
-    o.conn = null;
+    o.carrier = null;
     if (Run.switches(conn.route, &first)) {
         var lease: Run.Lease = .{ .kind = .{ .h1 = conn }, .reused = false };
         first = o.run.switchToH2(io, &first, &lease) catch |err| {
@@ -214,9 +215,7 @@ pub fn finish(o: *Outgoing, io: Io) FinishError!Response {
 
 /// `finish` over HTTP/2: the data ended, or the server answered without the
 /// rest of it, and the response's head read.
-fn finishStream(o: *Outgoing, io: Io) FinishError!Response {
-    const h = o.shared.?;
-    const st = o.stream.?;
+fn finishStream(o: *Outgoing, io: Io, h: *Multiplexed, st: *Stream) FinishError!Response {
     const dw = &o.body.data;
     dw.io = io;
     if (dw.overflowed) return error.BodyTooLong;
@@ -229,8 +228,7 @@ fn finishStream(o: *Outgoing, io: Io) FinishError!Response {
     }
     const first = o.run.receiveH2(io, h, st) catch |err| return Run.noRefusal(err);
     // The response holds the stream now, and the run the response.
-    o.stream = null;
-    o.shared = null;
+    o.carrier = null;
     return o.run.complete(io, first);
 }
 
@@ -243,12 +241,13 @@ fn writeFailed(o: *Outgoing, conn: *Connection) FinishError {
 /// the request borrowed.
 pub fn deinit(o: *Outgoing, io: Io) void {
     const c = o.run.shared;
-    if (o.conn) |conn| receiving.release(io, &c.context, &c.pool, conn, false);
-    if (o.stream) |st| {
-        const h = o.shared.?;
-        st.finish(io);
-        receiving.releaseShared(io, &c.context, &c.pool, h);
-    }
+    if (o.carrier) |on| switch (on) {
+        .conn => |conn| receiving.release(io, &c.context, &c.pool, conn, false),
+        .stream => |s| {
+            s.stream.finish(io);
+            receiving.releaseShared(io, &c.context, &c.pool, s.shared);
+        },
+    };
     if (o.early) |*answer| answer.deinit(io);
     c.context.buffers.release(io, o.buffer);
     o.run.deinit(io);

@@ -130,7 +130,7 @@ pub fn begin(c: *Client, io: Io, request: Request) SendError!Outgoing {
             const out = conn.writer();
             return .{
                 .run = run,
-                .conn = conn,
+                .carrier = .{ .conn = conn },
                 .buffer = buffer,
                 .body = if (length) |n| .{ .length = .init(out, n, buffer) } else .{ .chunked = .init(out, buffer) },
             };
@@ -141,9 +141,7 @@ pub fn begin(c: *Client, io: Io, request: Request) SendError!Outgoing {
             if (expect) if (run.awaitContinueH2(io, h, st) catch |err| return Run.noRefusal(err)) |refused| return refusedEarly(run, refused, buffer);
             var out: Outgoing = .{
                 .run = run,
-                .conn = null,
-                .shared = h,
-                .stream = st,
+                .carrier = .{ .stream = .{ .shared = h, .stream = st } },
                 .buffer = buffer,
                 .body = .{ .data = .{ .stream = st, .io = io, .deadline = run.deadline, .remaining = length } },
             };
@@ -156,7 +154,7 @@ pub fn begin(c: *Client, io: Io, request: Request) SendError!Outgoing {
 /// A request the server answered before its body: what is written is
 /// dropped, and `finish` returns `response`.
 fn refusedEarly(run: Run, response: Response, buffer: BufferPool.Buffer) Outgoing {
-    return .{ .run = run, .conn = null, .buffer = buffer, .body = .{ .dropped = .init(buffer) }, .early = response };
+    return .{ .run = run, .buffer = buffer, .body = .{ .dropped = .init(buffer) }, .early = response };
 }
 
 /// What a client has done, read without a lock.

@@ -41,11 +41,11 @@ tunnel_in: BufferPool.Buffer = &.{},
 write_io: Io = undefined,
 write_failure: ?Stream.Error = null,
 
-/// What a switched exchange goes on.
+/// What an exchange goes on, and what it was switched to with it.
 pub const Carrier = union(enum) {
     /// A connection of its own.
     conn: *Connection,
-    /// One stream of a shared HTTP/2 connection.
+    /// One stream of a connection shared with others.
     stream: struct { shared: *Multiplexed, stream: *Stream },
 };
 
