@@ -114,7 +114,7 @@ const Goal = struct {
             const configs = if (hides) record.service.ech() else null;
             if (configs != null) shows = true;
             if (!record.service.speaks("h3")) continue;
-            var goal: Goal = .{ .host = Route.Host.fromSlice(record.target) catch continue, .port = route.port };
+            var goal: Goal = .{ .host = (Route.Host.fromSlice(record.target) catch null) orelse continue, .port = route.port };
             const to: dial.Target = .of(record, route.port, &goal.hints);
             goal.port = to.port;
             goal.hint_count = to.hints.len;
@@ -368,7 +368,7 @@ fn failing(comptime err: Engine.Error) *const Engine {
         const engine: Engine = .{ .connectFn = refuse, .endFn = nothingKept };
 
         fn refuse(_: *Engine.Kept, _: *Context, io: Io, _: *const Route, _: Engine.Options) Engine.Error!*Multiplexed {
-            if (err == error.Canceled) try io.sleep(.fromSeconds(3600), .awake);
+            if (err == error.Canceled) try io.sleep(aegis.units.Duration(.second, u32).literal("1h").toIoDuration(), .awake);
             return err;
         }
 
@@ -479,7 +479,7 @@ test "a record goes before Alt-Svc, and a hidden name is shown to no place witho
                 };
                 try testing.expectEqualStrings(case.host orelse return error.LedSomewhere, goal.host.constItems());
                 try expect.equal(case.port, goal.port);
-                try expect.equal(case.params == null or case.ech == null and std.mem.eql(u8, case.params.?, ech), goal.is_alternative);
+                try expect.equal(case.params == null or (case.ech == null and std.mem.eql(u8, case.params.?, ech)), goal.is_alternative);
                 if (case.ech) |list| try testing.expectEqualStrings(list, goal.ech orelse return error.NameShown) else try testing.expect(goal.ech == null);
             }
         }

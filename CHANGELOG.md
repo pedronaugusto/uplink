@@ -116,6 +116,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `Diagnostics.timeout` names the limit that ran out while an `https` origin was looked up or connected to: it was null there, and set for `http` and through a proxy.
 - Over HTTP/2, a peer that changes `SETTINGS_HEADER_TABLE_SIZE` after the first message is told the size its table really had: both ends keep the same header table, and the connection goes on.
 - `stale-if-error` serves the stored response, once the retries are used up, for a server that cannot be reached or does not answer in time (`ConnectionFailed`, `TimedOut`) as for one that answers with an error, which is a 500, 502, 503 or 504 (RFC 5861 §4) and no other status.
 - `stale-if-error` serves a stored response that has no `ETag` and no `Last-Modified` as one that has.

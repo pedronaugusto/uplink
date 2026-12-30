@@ -1154,6 +1154,24 @@ test "a SOCKS proxy's target looked up here is given up on at the limit there is
     }.inSim, .{});
 }
 
+test "an origin that is not reached in time says which limit it was, by http and by https" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            const limit: Io.Duration = .fromMilliseconds(50);
+            for ([_][]const u8{ "http://git.test/", "https://git.test/" }) |url| for ([_]Diagnostics.Timeout{ .connect, .deadline }) |kind| {
+                var names: Unanswering = .{};
+                var client: Client = .init(testing.allocator, .{ .resolver = .{ .interface = &names.resolving }, .timeouts = .{ .connect = if (kind == .connect) limit else null } });
+                defer client.deinit(io);
+                var diagnostics: Diagnostics = .{};
+                const timeout: Io.Timeout = if (kind == .deadline) .{ .duration = .{ .raw = limit, .clock = .awake } } else .none;
+                try expect.failure(error.TimedOut, client.send(io, .{ .url = url, .timeout = timeout, .diagnostics = &diagnostics }));
+                try expect.equal(@as(?Diagnostics.Timeout, kind), diagnostics.timeout);
+            };
+        }
+    }.inSim, .{});
+}
+
 /// One HTTP/2 client's memory, for a test's raw peer.
 const RawH2 = struct {
     const wire = @import("uplink.wire");

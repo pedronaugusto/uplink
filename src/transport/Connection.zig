@@ -345,21 +345,8 @@ fn openOnce(ctx: *Context, io: Io, route: Context.Route, options: OpenOptions, a
         .attempt_delay = ctx.dial.attempt_delay,
     };
     const protocols = if (route.protocol == .negotiate) tls.client_protocols else tls.client_protocols_h1;
-    // A direct `https` origin is dialed as its HTTPS records say; a proxy
-    // looks the target up itself, so its records are not asked for here.
-    var binding: ?Resolver.Binding = null;
-    defer if (binding) |*b| b.deinit(ctx.gpa);
-    var record: ?*const Resolver.Binding.Record = null;
-    var dialed = (if (ctx.dial.named_pipe) |path|
-        dial.dialPipe(io, path, dial_options)
-    else if (ctx.dial.unix_socket) |path|
-        dial.dialUnix(io, path, dial_options)
-    else if (route.secure and proxy == null) found: {
-        const d = try dial.dialHttps(ctx.gpa, io, first_host, first_port, .{ .protocols = protocols, .ech = ctx.tls.ech != .off and ech == .published, .records = options.records }, dial_options);
-        binding = d.binding;
-        record = d.record;
-        break :found d.dialed;
-    } else dial.dial(io, first_host, first_port, dial_options)) catch |err| {
+    const https: dial.Https = .{ .protocols = protocols, .ech = ctx.tls.ech != .off and ech == .published, .records = options.records };
+    var reached = dialFirst(ctx, io, &route, https, dial_options) catch |err| {
         if (err == error.TimedOut) if (diagnostics) |d| {
             d.timeout = limit_kind;
         };
@@ -368,6 +355,9 @@ fn openOnce(ctx: *Context, io: Io, route: Context.Route, options: OpenOptions, a
             else => |e| e,
         };
     };
+    defer if (reached.binding) |*b| b.deinit(ctx.gpa);
+    const record = reached.record;
+    const dialed = &reached.dialed;
     sync.bump(&ctx.counters.opened);
     if (diagnostics) |d| d.peer = dialed.peer;
     if (ctx.observer) |o| o.emit(.{ .connected = .{
@@ -397,6 +387,24 @@ fn openOnce(ctx: *Context, io: Io, route: Context.Route, options: OpenOptions, a
         return err;
     };
     return conn;
+}
+
+/// Connect to the first there is on the way: the pipe or the socket every
+/// request goes over, the proxy, or the origin. A direct `https` one is dialed as
+/// its HTTPS records say; a proxy looks the target up itself, so its records are
+/// not asked for here.
+fn dialFirst(ctx: *const Context, io: Io, route: *const Context.Route, https: dial.Https, options: dial.Options) dial.HttpsError!dial.DialedHttps {
+    const dialed = if (ctx.dial.named_pipe) |path|
+        try dial.dialPipe(io, path, options)
+    else if (ctx.dial.unix_socket) |path|
+        try dial.dialUnix(io, path, options)
+    else if (route.proxy) |slot|
+        try dial.dial(io, slot.proxy.host, slot.proxy.port, options)
+    else if (route.secure)
+        return dial.dialHttps(ctx.gpa, io, route.host(), route.port, https, options)
+    else
+        try dial.dial(io, route.host(), route.port, options);
+    return .{ .dialed = dialed, .binding = null, .record = null };
 }
 
 fn timedOutBeforeOpen(diagnostics: ?*Diagnostics) OpenError {
