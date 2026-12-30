@@ -10,12 +10,16 @@
 
 const std = @import("std");
 const Io = std.Io;
+const aegis = @import("aegis");
+const place = @import("../place.zig");
 const span = @import("../span.zig");
 const Timed = @import("../net/Timed.zig");
 const BufferPool = @import("../transport/BufferPool.zig");
+const Head = @import("../transport/Head.zig");
 const Context = @import("Context.zig");
 const wire = @import("uplink.wire");
 const hpack = wire.hpack;
+const message = wire.h2.message;
 const Field = wire.fields.Field;
 
 const Stream = @This();
@@ -183,6 +187,73 @@ pub fn trailerFields(st: *Stream) ?[]Field {
 /// Reset the stream, which is over with it, unless it is already.
 pub fn reset(st: *Stream, io: Io, why: Why) void {
     st.vtable.reset(st, io, why);
+}
+
+/// A request's head, kept.
+pub const Kept = struct {
+    buffer: BufferPool.Buffer,
+    fields: []Field,
+    /// What the fields left of the buffer, for the body reader.
+    rest: []u8,
+    /// The length it declares.
+    content_length: ?u64,
+};
+
+/// For the version that has the stream: the fields `received`, all of the
+/// request where `end`, copied once into a pooled buffer and checked.
+pub fn keepHead(context: *Context, io: Io, received: []const hpack.Field, end: bool) error{OutOfMemory}!union(enum) { kept: Kept, too_large, malformed } {
+    const class = BufferPool.Class.fitting(message.copySize(received) + Head.min_body_buffer) orelse return .too_large;
+    const buffer = try context.buffers.acquire(io, class);
+    const fields = place.requestFields(buffer, received) orelse aegis.assert.never("the class fits the fields");
+    // One that declares data and ends without any is malformed too (RFC 9113
+    // §8.1.1); a declared length is checked against the data as it comes.
+    const checked = message.checkRequest(fields);
+    if (checked == null or (end and (checked.?.content_length orelse 0) != 0)) {
+        context.buffers.release(io, buffer);
+        return .malformed;
+    }
+    // The body reader has what the head left of its buffer, as an HTTP/1.1
+    // request's has: a kilobyte or more, by the class asked for, and no
+    // more than a taken-over stream's own buffer (`Response.hijack`).
+    const used = message.Layout.of(received).len(received.len);
+    const rest = buffer[used..][0..@min(buffer.len - used, BufferPool.Class.record.len())];
+    return .{ .kept = .{ .buffer = buffer, .fields = fields, .rest = rest, .content_length = checked.?.content_length } };
+}
+
+/// For the version that has the stream: a stream of the request `kept`, all of
+/// it where `end`, read through `read_vtable`.
+pub fn init(vtable: *const VTable, read_vtable: *const Io.Reader.VTable, context: *Context, io: Io, kept: Kept, end: bool) Stream {
+    return .{
+        .vtable = vtable,
+        .context = context,
+        .io = io,
+        .head_buffer = kept.buffer,
+        .fields = kept.fields,
+        .recv_end = end,
+        .bodiless = end,
+        .content_length = kept.content_length,
+        .interface = .{ .vtable = read_vtable, .buffer = kept.rest, .seek = 0, .end = 0 },
+    };
+}
+
+/// For the version that has the stream, under the connection's lock: the
+/// trailer fields `received`, kept for the request, which ends with them. False
+/// for a malformed trailer section, for which the stream is to be reset.
+pub fn takeTrailers(st: *Stream, received: []const hpack.Field) error{OutOfMemory}!bool {
+    st.trailer_buffer = try st.context.buffers.acquire(st.io, BufferPool.Class.fitting(message.copySize(received)) orelse .large);
+    const kept = place.fields(st.trailer_buffer, received) orelse return false;
+    if (!message.checkTrailers(kept)) return false;
+    st.trailers = kept;
+    st.recv_end = true;
+    return true;
+}
+
+/// For the version that has the stream: give back what it holds of the
+/// request.
+pub fn release(st: *Stream) void {
+    const buffers = &st.context.buffers;
+    buffers.release(st.io, st.head_buffer);
+    if (st.trailer_buffer.len != 0) buffers.release(st.io, st.trailer_buffer);
 }
 
 /// Whether a cancel of the connection's own task ended its reads or writes.

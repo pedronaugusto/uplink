@@ -35,7 +35,6 @@ const BufferPool = @import("../transport/BufferPool.zig");
 const Encoder = @import("../coding/Encoder.zig");
 const Timed = @import("../net/Timed.zig");
 const Outbox = @import("../transport/Outbox.zig");
-const Socket = @import("Socket.zig");
 const Request = @import("Request.zig");
 const Stream = @import("Stream.zig");
 const hpack = wire.hpack;

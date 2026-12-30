@@ -21,7 +21,6 @@
 
 const std = @import("std");
 const place = @import("../../place.zig");
-const BufferPool = @import("../../transport/BufferPool.zig");
 const aegis = @import("aegis");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -35,7 +34,6 @@ const span = @import("../../span.zig");
 const Timed = @import("../../net/Timed.zig");
 const Outbox = @import("../../transport/Outbox.zig");
 const Ring = @import("../../transport/Ring.zig");
-const Head = @import("../../transport/Head.zig");
 
 const Session = @This();
 
@@ -509,18 +507,13 @@ fn handle(s: *Session, shared: *Shared, event: h2.Connection.Event) error{OutOfM
     switch (event) {
         .headers => |hd| {
             if (find(shared, hd.stream)) |st| {
-                // Trailers: kept for the request, which ends with them.
-                st.base.trailer_buffer = try s.context.buffers.acquire(s.socket.io, BufferPool.Class.fitting(h2.message.copySize(hd.fields)) orelse .large);
-                const kept = place.fields(st.base.trailer_buffer, hd.fields);
-                if (kept == null or !h2.message.checkTrailers(kept.?)) {
+                if (!try st.base.takeTrailers(hd.fields)) {
                     // A malformed trailer section is the stream's error (RFC 9113 §8.1.1):
                     // the reset is the answer, and one the outbox cannot take ends the connection.
                     shared.conn.reset(out(shared), st.id, .protocol_error) catch s.hangUp(shared);
                     s.noteReset(st, .protocol_error);
                     return null;
                 }
-                st.base.trailers = kept;
-                st.base.recv_end = true;
                 st.changed.broadcast(s.socket.io);
                 return null;
             }
@@ -548,9 +541,6 @@ fn handle(s: *Session, shared: *Shared, event: h2.Connection.Event) error{OutOfM
 
 /// A new request's stream: its fields kept, its state made.
 pub fn startStream(s: *Session, shared: *Shared, id: u31, fields: []const hpack.Field, end_stream: bool) error{OutOfMemory}!?*Stream {
-    const gpa = s.context.gpa;
-    const pool = &s.context.buffers;
-    const io = s.socket.io;
     // A stream past those answered at once is refused, which its client may
     // ask again, and a head too large to keep is answered; the connection goes
     // on.
@@ -559,42 +549,24 @@ pub fn startStream(s: *Session, shared: *Shared, id: u31, fields: []const hpack.
         shared.conn.reset(out(shared), id, .refused_stream) catch s.hangUp(shared);
         return null;
     }
-    const class = BufferPool.Class.fitting(h2.message.copySize(fields) + Head.min_body_buffer) orelse {
-        s.refuseHead(shared, id, end_stream);
-        return null;
+    const kept = switch (try Base.keepHead(s.context, s.socket.io, fields, end_stream)) {
+        .kept => |head| head,
+        .too_large => {
+            s.refuseHead(shared, id, end_stream);
+            return null;
+        },
+        .malformed => {
+            // The reset is the answer; one the outbox cannot take ends the connection.
+            shared.conn.reset(out(shared), id, .protocol_error) catch s.hangUp(shared);
+            return null;
+        },
     };
-    const buffer = try pool.acquire(io, class);
-    errdefer pool.release(io, buffer);
-    const kept = place.requestFields(buffer, fields) orelse aegis.assert.never("the class fits the fields");
-    // A malformed request is a stream error at once (RFC 9113 §8.1.1), one
-    // that declares data and ends without any among them; a declared length
-    // is checked against the data as it comes.
-    const checked = h2.message.checkRequest(kept);
-    const head = if (checked != null and !(end_stream and (checked.?.content_length orelse 0) != 0)) checked.? else {
-        pool.release(io, buffer);
-        // The reset is the answer; one the outbox cannot take ends the connection.
-        shared.conn.reset(out(shared), id, .protocol_error) catch s.hangUp(shared);
-        return null;
-    };
-    if (shared.conn.stream(id)) |slot| slot.content_length = head.content_length;
+    errdefer s.context.buffers.release(s.socket.io, kept.buffer);
+    if (shared.conn.stream(id)) |slot| slot.content_length = kept.content_length;
+    const gpa = s.context.gpa;
     const st = shared.spare.pop() orelse try gpa.create(Stream);
     errdefer gpa.destroy(st);
-    // The body reader has what the head left of its buffer, as an HTTP/1.1
-    // request's has: a kilobyte or more, by the class asked for, and no
-    // more than a taken-over stream's own buffer (`Response.hijack`).
-    const used = h2.message.Layout.of(fields).len(fields.len);
-    const rest = buffer[used..][0..@min(buffer.len - used, BufferPool.Class.record.len())];
-    st.* = .{ .session = s, .id = id, .base = .{
-        .vtable = &Stream.calls,
-        .context = s.context,
-        .io = io,
-        .head_buffer = buffer,
-        .fields = kept,
-        .recv_end = end_stream,
-        .bodiless = end_stream,
-        .content_length = head.content_length,
-        .interface = .{ .vtable = &.{ .stream = Stream.streamRead }, .buffer = rest, .seek = 0, .end = 0 },
-    } };
+    st.* = .{ .session = s, .id = id, .base = .init(&Stream.calls, &.{ .stream = Stream.streamRead }, s.context, s.socket.io, kept, end_stream) };
     try shared.streams.append(gpa, st);
     s.stir(shared);
     return st;
@@ -625,11 +597,8 @@ fn refuseHead(s: *Session, shared: *Shared, id: u31, end_stream: bool) void {
 /// A stream that is off the list and done with, under the lock: its buffers go
 /// back, and it is kept for a request to come.
 pub fn retire(s: *Session, shared: *Shared, st: *Stream) void {
-    const io = s.socket.io;
-    const pool = &s.context.buffers;
-    pool.release(io, st.base.head_buffer);
-    if (st.base.trailer_buffer.len != 0) pool.release(io, st.base.trailer_buffer);
-    st.recv.deinit(pool, io);
+    st.base.release();
+    st.recv.deinit(&s.context.buffers, s.socket.io);
     st.* = undefined;
     // One there is no room to keep is freed.
     if (shared.spare.items.len >= s.max_streams + Layout.spare_streams) return s.context.gpa.destroy(st);
