@@ -243,10 +243,10 @@ pub fn multiplex(c: *Socket) void {
 }
 
 /// Run the connection's adapters on `io` from here on: the handler's while
-/// it answers, the server's own again once it has returned. A no-op on a
-/// multiplexed connection, whose tasks share the `Io` it started on.
+/// it answers, the server's own again once it has returned. For HTTP/1.1
+/// alone: the tasks of a multiplexed connection share the `Io` it started on.
 pub fn adopt(c: *Socket, io: Io) void {
-    if (!c.multiplexed) c.io = io;
+    c.io = io;
 }
 
 /// Wait for the next HTTP/2 frame: as long as the streams take, and for the
