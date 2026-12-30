@@ -57,8 +57,8 @@ tls: ?TlsInfo = null,
 peer_certificate: ?[]const u8 = null,
 /// What a router captured from the path, by name.
 params: Params = .{},
-/// The protocol an extended `CONNECT` (RFC 8441) asks the stream to
-/// carry, over HTTP/2: `websocket`, for one.
+/// The protocol an extended `CONNECT` asks the stream to carry, over HTTP/2
+/// (RFC 8441) or HTTP/3 (RFC 9220): `websocket`, for one.
 protocol: ?[]const u8 = null,
 
 /// Private: what the request came on.

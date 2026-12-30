@@ -78,8 +78,8 @@ pub const AcceptError = error{
 
 /// Answer `request` as a WebSocket handshake and take the connection over,
 /// into `out`, which must stay where it is while the connection is used.
-/// Over HTTP/2 the handshake is an extended `CONNECT` (RFC 8441), and the
-/// stream is taken over.
+/// Over HTTP/2 and HTTP/3 the handshake is an extended `CONNECT` (RFC 8441, RFC
+/// 9220), and the stream is taken over.
 ///
 /// `gpa` is the connection's own: what it unpacks messages with, the buffers
 /// it writes them through, and its compressor where the parameters agreed keep
@@ -89,16 +89,16 @@ pub const AcceptError = error{
 /// `Server.Options.max_free_buffers` of them at most.
 pub fn accept(out: *Accepted, gpa: Allocator, io: Io, request: *ServerRequest, response: *ServerResponse, options: AcceptOptions) AcceptError!void {
     const h = &request.headers;
-    const over_h2 = request.version == .h2;
-    const handshake = if (over_h2)
-        request.method.eql(.connect) and std.mem.eql(u8, request.protocol orelse "", "websocket")
+    const by_connect = request.protocol != null;
+    const handshake = if (by_connect)
+        request.method.eql(.connect) and std.mem.eql(u8, request.protocol.?, "websocket")
     else
         request.method.eql(.get) and request.version == .http1_1 and
             h.hasToken("upgrade", "websocket") and h.hasToken("connection", "upgrade");
     const key = h.get("sec-websocket-key") orelse "";
     // Frames follow the request at once, so a handshake has no body.
-    const alone = over_h2 or request.length() == 0;
-    if (!handshake or !alone or (!over_h2 and !ws.validKey(key))) return refuse(io, response, .bad_request, error.NotWebSocket);
+    const alone = by_connect or request.length() == 0;
+    if (!handshake or !alone or (!by_connect and !ws.validKey(key))) return refuse(io, response, .bad_request, error.NotWebSocket);
     const version = std.mem.trim(u8, h.get("sec-websocket-version") orelse "", " \t");
     if (!std.mem.eql(u8, version, "13")) {
         response.header("Sec-WebSocket-Version", "13") catch return error.WriteFailed;
@@ -108,10 +108,10 @@ pub fn accept(out: *Accepted, gpa: Allocator, io: Io, request: *ServerRequest, r
         if (offers(h, p)) break p;
     } else null;
     const agreed = if (options.compression) |c| agreeDeflate(h, c) else null;
-    response.status = if (over_h2) .ok else .switching_protocols;
+    response.status = if (by_connect) .ok else .switching_protocols;
     // A header the upgrade needs that cannot be set refuses it: an answer without one is no
     // handshake the client can take.
-    if (!over_h2) {
+    if (!by_connect) {
         const accept_key = ws.acceptKey(key);
         response.header("Upgrade", "websocket") catch |err| return answerFailed(err);
         response.header("Connection", "Upgrade") catch |err| return answerFailed(err);
@@ -252,8 +252,8 @@ pub const Opened = struct {
 pub const ConnectError = Client.SendError || error{
     /// A URL whose scheme is not `ws` or `wss`.
     InvalidWebSocketUrl,
-    /// The server answered with something other than 101, or over
-    /// HTTP/2 a 2xx.
+    /// The server answered an `Upgrade` with something other than 101, or an
+    /// extended `CONNECT` with something other than a 2xx.
     HandshakeRefused,
     /// A 101 that is not a WebSocket's: a wrong `Sec-WebSocket-Accept`,
     /// an `Upgrade` or `Connection` missing, a subprotocol or extension
@@ -263,32 +263,32 @@ pub const ConnectError = Client.SendError || error{
 
 /// Open a WebSocket to `url` (`ws://` or `wss://`) through `client`,
 /// into `out`, which must stay where it is while the connection is used.
-/// When the client speaks HTTP/2 the WebSocket is asked for as an extended
-/// `CONNECT` (RFC 8441), a stream of a shared connection; a connection in
-/// HTTP/1.1, or a server whose settings do not take one, is asked by
-/// `Upgrade` instead, as RFC 6455 has it, nothing having been sent.
+/// When the client speaks HTTP/2 or HTTP/3 the WebSocket is asked for as an
+/// extended `CONNECT` (RFC 8441, RFC 9220), a stream of a shared connection; a
+/// connection in HTTP/1.1, or a server whose settings do not take one, is asked
+/// by `Upgrade` instead, as RFC 6455 has it, nothing having been sent.
 pub fn connect(out: *Opened, client: *Client, gpa: Allocator, io: Io, url: []const u8, options: ConnectOptions) ConnectError!void {
     var url_buffer: [8192]u8 = undefined;
     const http_url = httpUrl(url, &url_buffer) orelse return error.InvalidWebSocketUrl;
-    if (client.shared.options.http2 != .off) {
-        if (open(out, client, gpa, io, http_url, options, .h2)) return else |err| switch (err) {
+    if (client.shared.options.hasStreams()) {
+        if (open(out, client, gpa, io, http_url, options, .connect)) return else |err| switch (err) {
             error.ExtendedConnectUnsupported => {},
             else => |e| return e,
         }
     }
-    return open(out, client, gpa, io, http_url, options, .http1_1);
+    return open(out, client, gpa, io, http_url, options, .upgrade);
 }
 
-/// The handshake in one version's form: HTTP/1.1's `Upgrade`, or HTTP/2's
-/// extended `CONNECT`.
-fn open(out: *Opened, client: *Client, gpa: Allocator, io: Io, http_url: []const u8, options: ConnectOptions, version: wire.Version) ConnectError!void {
-    const over_h2 = version == .h2;
+/// The two forms of the handshake: HTTP/1.1's, and that of a stream.
+const Form = enum { upgrade, connect };
+
+fn open(out: *Opened, client: *Client, gpa: Allocator, io: Io, http_url: []const u8, options: ConnectOptions, form: Form) ConnectError!void {
     var random: [16]u8 = undefined;
     io.random(&random);
     const key = ws.keyOf(random);
     var headers: [12]std.http.Header = undefined;
     var n: usize = 0;
-    if (!over_h2) {
+    if (form == .upgrade) {
         headers[n] = .{ .name = "Connection", .value = "Upgrade" };
         n += 1;
         headers[n] = .{ .name = "Upgrade", .value = "websocket" };
@@ -323,14 +323,14 @@ fn open(out: *Opened, client: *Client, gpa: Allocator, io: Io, http_url: []const
     const all = try std.mem.concat(gpa, std.http.Header, &.{ headers[0..n], options.headers });
     defer gpa.free(all);
     var response = try client.send(io, .{
-        .method = if (over_h2) .connect else .get,
+        .method = if (form == .connect) .connect else .get,
         .url = http_url,
         .headers = all,
-        .protocol = if (over_h2) "websocket" else null,
+        .protocol = if (form == .connect) "websocket" else null,
     });
     defer response.deinit(io);
     const rh = &response.headers;
-    if (over_h2) {
+    if (form == .connect) {
         if (@backingInt(response.status) / 100 != 2) return error.HandshakeRefused;
     } else {
         if (response.status != .switching_protocols) return error.HandshakeRefused;

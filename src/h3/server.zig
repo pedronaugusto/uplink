@@ -433,7 +433,7 @@ const Conn = struct {
     }
 
     fn exchange(conn: *Conn, stream: QuicStream) Exchange {
-        return .init(&conn.session, stream, .{ .request = .{} }, conn.context.options.limits);
+        return .init(&conn.session, stream, .{ .request = .{ .connect_protocol = true } }, conn.context.options.limits);
     }
 
     fn serveRequest(conn: *Conn, quic: QuicStream) void {

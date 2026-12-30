@@ -2,8 +2,8 @@
 //! or a 2xx to a `CONNECT` the caller sent, what follows on it is no longer
 //! HTTP. This is the raw two-way stream, TLS and proxy tunnel included,
 //! which the caller now owns: a connection of its own, or, after an
-//! extended `CONNECT` over HTTP/2 (RFC 8441), one stream of a shared
-//! connection, its bytes the stream's data. The client's activity timeout
+//! extended `CONNECT` over HTTP/2 (RFC 8441) or HTTP/3 (RFC 9220), one stream
+//! of a shared connection, its bytes the stream's data. The client's activity timeout
 //! still bounds each read and write; the request's own deadline no longer
 //! applies.
 //!

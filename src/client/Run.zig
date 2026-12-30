@@ -392,16 +392,15 @@ pub fn route(run: *Run, io: Io) Error!Context.Route {
 }
 
 /// Which HTTP the request may go in: HTTP/2 as the client allows it, but
-/// HTTP/1.1 for what only it carries — a `CONNECT`, an `Upgrade`, a
-/// request sent whole to an HTTP proxy. HTTP/3 where the client goes by nothing
-/// else and there is a way (`Http3.prior_knowledge`).
+/// HTTP/1.1 for what only it carries — a `CONNECT` that is not an extended one,
+/// an `Upgrade`, a request sent whole to an HTTP proxy. HTTP/3 where the client
+/// goes by nothing else and there is a way (`Http3.prior_knowledge`).
 fn protocolFor(run: *const Run, r: Context.Route) Context.Route.Protocol {
     if (run.shared.options.http3 == .prior_knowledge and run.fitsHttp3(r)) return .h3;
     const choice = run.shared.options.http2;
-    // An extended `CONNECT` is HTTP/2's alone: it goes as any request
-    // that may, and a connection in HTTP/1.1 refuses it.
-    const extended = run.request.protocol != null;
-    if (choice == .off or (run.method.eql(.connect) and !extended) or named(run.headers, "upgrade") or absoluteForm(r)) return .http1;
+    // An extended `CONNECT` goes as any request that may, and a connection in
+    // HTTP/1.1 refuses it.
+    if (choice == .off or run.opensTunnel() or named(run.headers, "upgrade") or absoluteForm(r)) return .http1;
     if (r.secure) return .negotiate;
     return switch (choice) {
         .prior_knowledge => .h2_prior_knowledge,
@@ -415,7 +414,13 @@ fn fitsHttp3(run: *const Run, r: Context.Route) bool {
     const context = &run.shared.context;
     if (!r.secure or r.proxy != null or !context.tls.allowsTls13()) return false;
     if (context.dial.unix_socket != null or context.dial.named_pipe != null) return false;
-    return !run.method.eql(.connect) and !named(run.headers, "upgrade");
+    return !run.opensTunnel() and !named(run.headers, "upgrade");
+}
+
+/// Whether the request is a `CONNECT` to another host, not an extended one, whose
+/// stream carries a protocol to the server itself.
+fn opensTunnel(run: *const Run) bool {
+    return run.method.eql(.connect) and run.request.protocol == null;
 }
 
 /// Whether requests to the current URL go to an HTTP proxy whole, as
@@ -426,7 +431,7 @@ fn absoluteForm(r: Context.Route) bool {
 }
 
 /// A connection for an attempt: one of its own over HTTP/1.1, or a share
-/// of an HTTP/2 one.
+/// of one in HTTP/2 or HTTP/3.
 pub const Lease = struct {
     kind: Pool.Kind,
     reused: bool,
@@ -440,16 +445,28 @@ pub const Lease = struct {
     }
 };
 
-/// Whether the request may go on `lease`: an extended `CONNECT` on an
-/// HTTP/2 connection whose server's settings take one (RFC 8441 §3), and on
+/// Whether the request may go on `lease`: an extended `CONNECT` on a connection
+/// of streams whose server's settings take one (RFC 8441 §3, RFC 9220 §3), and on
 /// no other. Asked before anything of it is sent.
-pub fn mayGoOn(run: *Run, io: Io, lease: Lease) StreamError!void {
-    if (run.request.protocol == null) return;
-    const takes = switch (lease.kind) {
-        .h1 => return error.ExtendedConnectUnsupported,
+///
+/// The settings are a connection's own: a client that found the way over HTTP/3
+/// itself asks the origin over TCP where HTTP/3's server takes none, and `lease`
+/// is that connection's then.
+pub fn mayGoOn(run: *Run, io: Io, lease: *Lease, r: Context.Route) StreamError!void {
+    if (run.request.protocol == null or try run.takesConnect(io, lease.*)) return;
+    const is_http3 = lease.kind == .shared and lease.kind.shared.version == .h3;
+    if (!is_http3 or !run.shared.options.http3.finds()) return error.ExtendedConnectUnsupported;
+    const over_tcp = try run.acquireOn(io, &r, .asked_for);
+    run.releaseFailed(io, lease.*);
+    lease.* = over_tcp;
+    if (!try run.takesConnect(io, lease.*)) return error.ExtendedConnectUnsupported;
+}
+
+fn takesConnect(run: *Run, io: Io, lease: Lease) StreamError!bool {
+    return switch (lease.kind) {
+        .h1 => false,
         .shared => |h| h.takesConnect(io, run.deadline) catch |err| return run.streamFailure(io, err),
     };
-    if (!takes) return error.ExtendedConnectUnsupported;
 }
 
 /// Give back a lease whose exchange failed: an HTTP/1.1 connection is
@@ -778,7 +795,7 @@ fn attempt(run: *Run, io: Io) Error!Response {
         run.releaseEntry(io);
         var lease = try run.acquire(io, r);
         const result: StreamError!Response = result: {
-            run.mayGoOn(io, lease) catch |err| break :result err;
+            run.mayGoOn(io, &lease, r) catch |err| break :result err;
             break :result switch (lease.kind) {
                 .h1 => run.exchange(io, &lease, r),
                 .shared => |h| run.exchangeStream(io, h),

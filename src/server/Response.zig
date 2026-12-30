@@ -594,8 +594,9 @@ pub const HijackError = Error || error{
 /// request's body is read first and dropped, a client that waits for
 /// `100 Continue` told to send it: a body that does not end within
 /// `Server.Options.drain` fails this with `BodyUnread`, nothing sent. On
-/// HTTP/2, after a 2xx to an extended `CONNECT` (RFC 8441), the stream is
-/// what is taken over: its data both ways, until either end ends it.
+/// HTTP/2 and HTTP/3, after a 2xx to an extended `CONNECT` (RFC 8441, RFC
+/// 9220), the stream is what is taken over: its data both ways, until either
+/// end ends it.
 pub fn hijack(r: *Response, io: Io) HijackError!Hijacked {
     r.carrier.adopt(io);
     if (r.state.current() != .open) return error.HeadSent;

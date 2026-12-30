@@ -99,6 +99,8 @@ pub fn init(gpa: Allocator, buffers: *BufferPool, role: wire.h3.Role, quic: Quic
         .qpack_table = table,
         .max_field_section = @as(u62, limits.max_head.raw()) + 32 * (@as(u62, limits.max_fields) + max_pseudo),
         .blocked_streams = max_blocked,
+        // Of a client's settings it says nothing (RFC 9220 §3).
+        .connect_protocol = role == .server,
     };
     const sizes = [_]usize{
         partSize(u8, qpack.Table.bytesFor(table)),
@@ -488,6 +490,15 @@ pub fn opens(s: *Session, io: Io) bool {
     var held = s.guarded.acquireUncancelable(io);
     defer held.deinit(io);
     return !held.value().failed and held.value().protocol.opens();
+}
+
+/// At a client: whether the server's settings take an extended `CONNECT` (RFC
+/// 9220 §3); null until they are here.
+pub fn takesConnect(s: *Session, io: Io) ?bool {
+    var held = s.guarded.acquireUncancelable(io);
+    defer held.deinit(io);
+    const settings = held.value().protocol.control.settings orelse return null;
+    return settings.connect_protocol;
 }
 
 /// How much the peer lacks of what the requests' streams carried, those that

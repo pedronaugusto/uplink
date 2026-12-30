@@ -355,9 +355,16 @@ fn alive(m: *Multiplexed, io: Io, _: ?Io.Timestamp) Io.Cancelable!bool {
     return @as(usize, m.users.load(.acquire).raw()) <= conn.most and conn.session.opens(io);
 }
 
-/// An extended `CONNECT` does not go over HTTP/3 here.
-fn takesConnect(_: *Multiplexed, _: Io, _: ?Io.Timestamp) Error!bool {
-    return false;
+/// The server's settings come with its first bytes after the handshake, and are
+/// waited for.
+fn takesConnect(m: *Multiplexed, io: Io, deadline: ?Io.Timestamp) Error!bool {
+    const conn = Conn.of(m);
+    var bound: Exchange.Bound = .{ .patience = .{ .until = deadline, .silence = conn.ctx.timeouts.activity } };
+    var news = conn.session.heardNow();
+    while (true) {
+        if (conn.session.takesConnect(io)) |takes| return takes;
+        try waitFor(conn, io, &.{}, &news, &bound);
+    }
 }
 
 fn open(m: *Multiplexed, io: Io, fields: []const hpack.Field, opens: Base.Opens) (Error || error{HeadTooLarge})!*Base {
@@ -405,13 +412,19 @@ fn openStream(conn: *Conn, io: Io, bound: *Exchange.Bound) Error!jumpgate.endpoi
             error.ConnectionClosed => error.ConnectionFailed,
             error.OutOfMemory => error.OutOfMemory,
         };
-        if (!conn.session.opens(io)) return error.Refused;
-        conn.session.wait(io, &.{.{ .more_streams = .bidirectional }}, &news, .{ .tends = true }, bound.at(io)) catch |err| return switch (err) {
-            error.Canceled => error.Canceled,
-            error.Timeout => error.TimedOut,
-            error.ConnectionClosed => error.ConnectionFailed,
-        };
+        try waitFor(conn, io, &.{.{ .more_streams = .bidirectional }}, &news, bound);
     }
+}
+
+/// Wait for `own`, or for what the server says beside the requests, before there
+/// is a stream for one: with none of it sent, it may go on another connection.
+fn waitFor(conn: *Conn, io: Io, own: []const jumpgate.endpoint.Connection.Wanted, news: *u32, bound: *Exchange.Bound) Error!void {
+    if (!conn.session.opens(io)) return error.Refused;
+    conn.session.wait(io, own, news, .{ .tends = true }, bound.at(io)) catch |err| return switch (err) {
+        error.Canceled => error.Canceled,
+        error.Timeout => error.TimedOut,
+        error.ConnectionClosed => error.ConnectionFailed,
+    };
 }
 
 /// One request's stream: what every version knows of one, and what HTTP/3

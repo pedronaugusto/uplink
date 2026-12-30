@@ -232,7 +232,7 @@ pub fn forward(p: *const ReverseProxy, io: Io, request: *Request, response: *Res
 const Switch = struct {
     protocol: []const u8,
     /// The request's own form, and so its answer's: an extended `CONNECT` on
-    /// a stream (RFC 8441), or an `Upgrade` of its connection.
+    /// a stream (RFC 8441, RFC 9220), or an `Upgrade` of its connection.
     form: Form,
     /// A WebSocket's key, of a request by `Upgrade` that is a handshake.
     key: ?[]const u8,
@@ -240,13 +240,10 @@ const Switch = struct {
     const Form = enum { connect, upgrade };
 
     /// The protocol an HTTP/1.1 request asks its connection to switch to,
-    /// but `h2c`, which is the hop's own, or an HTTP/2 one its stream.
+    /// but `h2c`, which is the hop's own, or one of a later version its stream.
     fn of(request: *const Request) ?Switch {
         const h = &request.headers;
-        if (request.version == .h2) {
-            if (!request.method.eql(.connect)) return null;
-            return .{ .protocol = request.protocol orelse return null, .form = .connect, .key = null };
-        }
+        if (request.protocol) |protocol| return .{ .protocol = protocol, .form = .connect, .key = null };
         if (request.version != .http1_1 or !h.hasToken("connection", "upgrade")) return null;
         const protocol = std.mem.trim(u8, h.get("upgrade") orelse return null, " \t");
         if (protocol.len == 0 or std.ascii.eqlIgnoreCase(protocol, "h2c")) return null;
@@ -316,7 +313,7 @@ const Exchange = struct {
     fn send(x: *Exchange, io: Io, out: *Outbound) Client.SendError!ClientResponse {
         const asked = x.asked orelse return x.sendAs(io, out, null);
         const either = asked.goesAs(.upgrade);
-        if (asked.goesAs(.connect) and (!either or x.proxy.client.shared.options.http2 != .off)) {
+        if (asked.goesAs(.connect) and (!either or x.proxy.client.shared.options.hasStreams())) {
             return x.sendAs(io, out, .connect) catch |err| {
                 if (err == error.ExtendedConnectUnsupported and either) return x.sendAs(io, out, .upgrade);
                 return err;

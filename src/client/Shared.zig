@@ -108,6 +108,12 @@ pub const Options = struct {
     /// Whether requests go in HTTP/3, whose code is a module of its own that
     /// a program adds in its build: `.{ .negotiate = &h3.engine }`.
     http3: Http3 = .off,
+
+    /// Whether requests may go as streams of a shared connection, which alone
+    /// takes an extended `CONNECT`.
+    pub fn hasStreams(o: *const Options) bool {
+        return o.http2 != .off or o.http3 != .off;
+    }
 };
 
 pub const Http2Settings = @import("../transport/http2.zig").Client;
@@ -150,8 +156,9 @@ pub const Http3 = union(enum) {
     /// To every `https` origin, without asking and with nothing to fall back
     /// on: for servers known to speak it. What HTTP/3 has no way for goes as
     /// without it: a request through a proxy or over a socket of
-    /// `Dial.unix_socket` or `Dial.named_pipe`, a `CONNECT`, an `Upgrade`, and all
-    /// of a client whose TLS options leave out TLS 1.3.
+    /// `Dial.unix_socket` or `Dial.named_pipe`, a `CONNECT` that is not an
+    /// extended one, an `Upgrade`, and all of a client whose TLS options leave out
+    /// TLS 1.3.
     ///
     /// The windows, the requests at once and the question to a silent server
     /// are those of `http2_settings`; without a `ping` there a connection is
@@ -171,7 +178,8 @@ pub const Http3 = union(enum) {
     /// each of the two dials, from its own beginning.
     ///
     /// What HTTP/3 has no way for goes over TCP, as with `prior_knowledge`; so
-    /// does a request to an origin whose HTTPS record hides its name (ECH) and
+    /// does an extended `CONNECT` whose server takes none over HTTP/3, and
+    /// a request to an origin whose HTTPS record hides its name (ECH) and
     /// names no HTTP/3.
     negotiate: *const Engine,
     /// As `negotiate`, and to an `https` origin that says nothing of HTTP/3 too, at
