@@ -346,14 +346,12 @@ pub fn wait(ex: *Exchange, io: Io, on: On, tends: bool, bound: *Bound) Quic.Wait
         own[n] = .{ .readable = ex.quic.id };
         n += 1;
     }
-    if (blocked) switch (ex.giveOver(io)) {
-        .no => {},
-        .may_be => {
-            own[n] = .{ .delivered = ex.quic.id };
-            n += 1;
-        },
-        .yes => return,
-    };
+    if (blocked) {
+        const seen = ex.quic.fate(io);
+        if (ex.giveOver(&seen)) return;
+        own[n] = .{ .changed = .{ .stream = ex.quic.id, .since = seen } };
+        n += 1;
+    }
     switch (on) {
         .readable => {},
         .writable, .either => {
@@ -374,25 +372,24 @@ pub fn wait(ex: *Exchange, io: Io, on: On, tends: bool, bound: *Bound) Quic.Wait
     }
 }
 
-/// Whether the message whose section waits for the peer's encoder was given up,
-/// which `over` says then. What is behind the section is not read meanwhile, so
-/// QUIC is asked; and at a server the answer's side tells of it too, for as long as
-/// that may still be given up.
-fn giveOver(ex: *Exchange, io: Io) enum { no, may_be, yes } {
-    if (ex.quic.resetCode(io)) |code| {
-        ex.over = .{ .reset = code };
-        return .yes;
-    }
-    // A server may want no more of a request that it answers.
-    if (ex.in.kind == .response) return .no;
-    switch (ex.sent(io)) {
-        .going => return .may_be,
-        .whole => return .no,
-        .given_up => {
-            ex.over = .{ .reset = @backingInt(ErrorCode.request_cancelled) };
-            return .yes;
+/// Whether the message whose section waits for the peer's encoder was given up, as
+/// the stream stands, which `over` says then. What is behind the section is not read
+/// meanwhile, so QUIC is asked; and at a server the answer's side tells of it too.
+fn giveOver(ex: *Exchange, stands: *const QuicStream.Fate) bool {
+    const code: u62 = switch (stands.receiving) {
+        .reset => |code| code,
+        .given_up => @backingInt(ErrorCode.request_cancelled),
+        .none, .open, .whole => code: {
+            // A server may want no more of a request that it answers.
+            if (ex.in.kind == .response) return false;
+            switch (stands.sending) {
+                .stopped, .given_up => break :code @backingInt(ErrorCode.request_cancelled),
+                .none, .open, .ended, .delivered => return false,
+            }
         },
-    }
+    };
+    ex.over = .{ .reset = code };
+    return true;
 }
 
 /// Whether what was sent is on its way still: the peer took some since the
@@ -556,31 +553,6 @@ pub fn push(ex: *Exchange, io: Io, o: *Outgoing) SendError!usize {
         ex.out.store(.ended, .monotonic);
     }
     return n;
-}
-
-/// How what this end sends stands, as QUIC has it, whose word any task may ask.
-pub const Sent = enum {
-    /// Some of it, or its end, is still to go or on its way.
-    going,
-    /// The peer has all of it, its end too.
-    whole,
-    /// Either end gave it up, or the connection is over.
-    given_up,
-};
-
-pub fn sent(ex: *const Exchange, io: Io) Sent {
-    if (ex.session.quic.which(io, ex.quic.id) != .over) return .going;
-    // It is over, so this waits for nothing and says how.
-    ex.quic.delivered(io) catch |err| switch (err) {
-        error.Stopped, error.StreamEnded, error.ConnectionClosed => return .given_up,
-        // The caller's next wait meets it.
-        error.Canceled => {
-            io.recancel();
-            return .going;
-        },
-        error.WrongDirection, error.EarlyRejected => aegis.assert.never("a request's stream goes both ways"),
-    };
-    return .whole;
 }
 
 /// A HEADERS frame of `fields`, in a pooled buffer the caller gives back.

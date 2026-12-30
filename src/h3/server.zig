@@ -454,7 +454,7 @@ const Conn = struct {
         defer st.base.release();
         core.serving.answer(conn.handler, &st.base, &conn.peer, .h3);
         // One given up while it was answered cost its handler's work.
-        if (!st.base.ended and st.isGone()) conn.session.gaveUp(io);
+        if (!st.base.ended and st.isGone(&quic.fate(io))) conn.session.gaveUp(io);
     }
 };
 
@@ -487,10 +487,11 @@ const Stream = struct {
         return @alignCast(@fieldParentPtr("base", base)); // safe: these calls are installed only on a Stream's base
     }
 
-    /// Whether the client wants no answer any more.
-    fn isGone(st: *const Stream) bool {
-        const io = st.conn.io;
-        return st.ex.quic.stopCode(io) != null or st.conn.session.quic.ending(io) != null;
+    /// Whether the client wants no answer any more: it refused that, or gave up its
+    /// request before it was whole (§4.1.1), as `stands` has it; or the connection is
+    /// over.
+    fn isGone(st: *const Stream, stands: *const QuicStream.Fate) bool {
+        return stands.sending == .stopped or stands.receiving == .reset or st.conn.session.quic.ending(st.conn.io) != null;
     }
 
     // The request's head, before there is a `base`.
@@ -742,25 +743,21 @@ const Stream = struct {
         var bound: Exchange.Bound = .{ .patience = .{ .until = span.ending(io, timeout) } };
         // The news this wait knows: the reader's is the reader's.
         var heard = session.heardNow();
-        const wanted = [_]jumpgate.Connection.Wanted{.{ .delivered = st.ex.quic.id }};
-        // Another task may answer meanwhile, so every turn asks how the answer
+        // Another task may answer meanwhile, so every turn asks how the stream
         // stands, whether the caller is canceled and what time it is.
-        while (!st.isGone()) {
+        while (true) {
+            const stands = st.ex.quic.fate(io);
+            // This end may have given the answer up, too.
+            if (st.isGone(&stands) or stands.sending == .given_up) return true;
             try session.checkCancel(io);
             if (Exchange.isLate(bound.patience, io)) return false;
-            const count: usize = switch (st.ex.sent(io)) {
-                .going => wanted.len,
-                // `delivered` holds from here on, and says nothing of the client.
-                .whole => 0,
-                .given_up => return true,
-            };
-            session.wait(io, wanted[0..count], &heard, .{ .tends = false }, bound.at(io)) catch |err| return switch (err) {
+            const wanted = [_]jumpgate.Connection.Wanted{.{ .changed = .{ .stream = st.ex.quic.id, .since = stands } }};
+            session.wait(io, &wanted, &heard, .{ .tends = false }, bound.at(io)) catch |err| return switch (err) {
                 error.Canceled => error.Canceled,
                 error.Timeout => false,
                 error.ConnectionClosed => true,
             };
         }
-        return true;
     }
 
     fn seen(base: *Base) Base.Seen {

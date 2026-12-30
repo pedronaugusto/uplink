@@ -32,6 +32,8 @@ fn since(io: Io, before: Io.Timestamp) i64 {
 const Late = struct {
     handler: Server.Handler = .{ .handleFn = answer },
     in_trailers: bool,
+    /// Whether its client gives up what it sends, and not the answer.
+    resets: bool = false,
     taken: u32 = 0,
 
     fn of(world: *const World) *Late {
@@ -77,23 +79,23 @@ test "a request's section that waits for an entry is read once that is here, wit
     }
 }
 
-test "a request given up while its section waits for an entry is let go at once, and the client's encoder is told" {
-    for ([_]bool{ false, true }) |in_trailers| {
-        var late: Late = .{ .in_trailers = in_trailers };
+test "a request given up either way while its section waits for an entry is let go at once, and the client's encoder is told" {
+    for ([_]bool{ false, false, true, true }, [_]bool{ false, true, false, true }) |in_trailers, resets| {
+        errdefer std.debug.print("in trailers: {}, resets: {}\n", .{ in_trailers, resets });
+        var late: Late = .{ .in_trailers = in_trailers, .resets = resets };
         try World.play(.{ .link = steady, .handler = &late.handler }, struct {
             fn ask(world: *World, io: Io, client: *Client) anyerror!void {
                 const at = Late.of(world);
                 var raw: Raw = undefined;
                 try raw.open(world, io, client);
                 defer raw.deinit(io);
-                const stream = try raw.ask(io, .{ .refers = !at.in_trailers, .ends = !at.in_trailers });
+                const stream = try raw.ask(io, .{ .refers = !at.in_trailers, .ends = false });
                 defer stream.deinit(io);
                 if (at.in_trailers) try stream.write(io, "\x01\x03" ++ Raw.late_section);
                 try io.sleep(second, .awake);
                 const before = Io.Clock.awake.now(io);
                 const cancelled = @backingInt(wire.h3.ErrorCode.request_cancelled);
-                if (at.in_trailers) try stream.reset(io, cancelled);
-                try stream.stop(io, cancelled);
+                if (at.resets) try stream.reset(io, cancelled) else try stream.stop(io, cancelled);
                 // The first stream is given up (Stream Cancellation, RFC 9204 §4.4.2).
                 try expect.equal(@as(u8, 0x40), try decoderSays(&raw, io));
                 try testing.expect(since(io, before) < 100);
@@ -123,9 +125,11 @@ fn decoderSays(raw: *Raw, io: Io) anyerror!u8 {
 }
 
 /// A server that speaks HTTP/3 by hand. It answers one request with a head that
-/// refers to an entry, and brings that a second later.
+/// refers to an entry, and a second later brings that or gives the answer up.
 const Slow = struct {
-    fn serve(world: *World, io: Io) anyerror!void {
+    const Then = enum { inserts, resets };
+
+    fn serve(world: *World, io: Io, then: Then) anyerror!void {
         const context = &world.server.context;
         const socket = try world.address.bind(io, .{ .mode = .dgram });
         const endpoint = jumpgate.Endpoint.adopt(testing.allocator, io, socket, .{}, .{ .is_serving = true }) catch |err| {
@@ -151,8 +155,12 @@ const Slow = struct {
         defer stream.deinit(io);
         // A HEADERS frame of `:status: 200` and the entry.
         try stream.write(io, "\x01\x04" ++ Raw.late_section[0..2] ++ "\xd9" ++ Raw.late_section[2..]);
-        try stream.finish(io);
+        if (then == .inserts) try stream.finish(io);
         try io.sleep(second, .awake);
+        if (then == .resets) {
+            try stream.reset(io, @backingInt(wire.h3.ErrorCode.internal_error));
+            return connection.closed(io);
+        }
         const encoder = try connection.open(io, .{ .direction = .unidirectional });
         defer encoder.deinit(io);
         try encoder.write(io, Raw.late_entry);
@@ -165,7 +173,7 @@ test "an answer's section that waits for an entry is read once that is here" {
     try World.play(.{ .link = steady, .handler = &late.handler, .serves = false }, struct {
         fn ask(world: *World, io: Io, client: *Client) anyerror!void {
             const server_io = world.server_node.io();
-            var serving = try server_io.concurrent(Slow.serve, .{ world, server_io });
+            var serving = try server_io.concurrent(Slow.serve, .{ world, server_io, .inserts });
             // it serves until it is canceled here
             defer serving.cancel(server_io) catch {};
             const before = Io.Clock.awake.now(io);
@@ -174,6 +182,22 @@ test "an answer's section that waits for an entry is read once that is here" {
             const took = since(io, before);
             try testing.expect(took >= 1000 and took < 1500);
             try testing.expectEqualStrings(Raw.late.value, response.headers.get(Raw.late.name) orelse return error.NoField);
+        }
+    }.ask);
+}
+
+test "an answer given up while its section waits for an entry fails its request at once" {
+    var late: Late = .{ .in_trailers = false };
+    try World.play(.{ .link = steady, .handler = &late.handler, .serves = false }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            const server_io = world.server_node.io();
+            var serving = try server_io.concurrent(Slow.serve, .{ world, server_io, .resets });
+            // it serves until it is canceled here
+            defer serving.cancel(server_io) catch {};
+            const before = Io.Clock.awake.now(io);
+            try expect.failure(error.ConnectionFailed, client.send(io, .{ .url = World.url ++ "/", .retries = .none }));
+            const took = since(io, before);
+            try testing.expect(took >= 1000 and took < 1500);
         }
     }.ask);
 }
@@ -323,7 +347,7 @@ const Both = struct {
         try expect.equal(@as(?anyerror, error.ReadFailed), at.read);
         try expect.equal(@as(?anyerror, error.WriteFailed), at.wrote);
         const code: wire.h3.ErrorCode = if (at.end == .of_writer) .request_cancelled else .message_error;
-        try expect.equal(@as(?u62, @backingInt(code)), stream.stopCode(io));
+        try expect.equal(jumpgate.Stream.Fate.Sending{ .stopped = @backingInt(code) }, stream.fate(io).sending);
         try expect.equal(@as(u32, 1), world.server.stats(io).open);
     }
 };

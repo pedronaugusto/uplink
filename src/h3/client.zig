@@ -241,7 +241,7 @@ fn attempt(kept: *Engine.Kept, ctx: *Context, io: Io, route: *const Context.Rout
             is_broken = true;
             return error.SocketFailed;
         },
-        error.InvalidAddress, error.HandshakeDisplaced => error.ConnectionFailed,
+        error.InvalidAddress, error.HandshakeDisplaced, error.NetworkUnreachable => error.ConnectionFailed,
         // The options are none a handshake can be made with, or there is no
         // randomness for one.
         else => |e| {
