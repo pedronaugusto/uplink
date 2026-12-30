@@ -96,6 +96,7 @@ pub const Known = enum(u8) {
     @"content-length",
     @"content-type",
     date,
+    @"early-data",
     expect,
     host,
     @"keep-alive",

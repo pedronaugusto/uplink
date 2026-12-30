@@ -212,6 +212,8 @@ fn serveOne(c: *Connection) bool {
         .secure = c.socket.peer.secure,
         .tls = c.socket.peer.tls,
         .peer_certificate = c.socket.peer.certificate,
+        // Whatever its value (RFC 8470 §5.1).
+        .early = if (rh.headers.getKnown(.@"early-data") != null) .passed_on else .no,
         .carrier = .{ .socket = &c.socket },
         .body = .initStrict(c.socket.reader(), framing, head.bodyBuffer()),
         .expects_continue = expects_continue,
@@ -236,7 +238,7 @@ fn serveOne(c: *Connection) bool {
     if (!keep_alive) response.closeAfter();
     sync.bump(&s.counters.requests);
 
-    const handled = c.handler.handle(io, &request, &response);
+    const handled = c.handler.handleInTurn(io, &request, &response);
     // The `Io` the handler answered with may have been its own, gone with it.
     c.socket.adopt(io);
     // A handler that did not end its response has it ended now; one that

@@ -28,7 +28,7 @@ const Cors = @This();
 next: *Handler,
 options: Options,
 /// Private: this as a handler.
-handling: Handler = .{ .handleFn = handled },
+handling: Handler = .{ .handleFn = handled, .takesEarlyFn = takesEarly },
 
 pub const Options = struct {
     origins: Origins,
@@ -106,6 +106,12 @@ pub fn init(next: *Handler, options: Options) InitError!Cors {
 /// This as the server's handler, or another's.
 pub fn handler(c: *Cors) *Handler {
     return &c.handling;
+}
+
+/// As the handler within does.
+fn takesEarly(h: *Handler, request: *const Request) bool {
+    const c: *const Cors = @alignCast(@fieldParentPtr("handling", h));
+    return c.next.takesEarly(request);
 }
 
 fn handled(h: *Handler, io: Io, request: *Request, response: *Response) anyerror!void {

@@ -2473,6 +2473,100 @@ test "a page of an origin that may is told so, any other is told nothing, and wh
     }.inSim, .{});
 }
 
+/// Says how the request stands to its client's handshake.
+fn earliness(io: Io, request: *Request, response: *Response) anyerror!void {
+    return response.send(io, @tagName(request.early));
+}
+
+/// Takes early requests, and answers none before its client is known.
+const Careful = struct {
+    handling: Server.Handler = .{ .handleFn = handled, .takesEarlyFn = takes },
+    calls: std.atomic.Value(u32) = .init(0),
+
+    fn handled(h: *Server.Handler, io: Io, request: *Request, response: *Response) anyerror!void {
+        const c: *Careful = @alignCast(@fieldParentPtr("handling", h));
+        _ = c.calls.fetchAdd(1, .monotonic);
+        response.status = .created;
+        try response.header("X-Own", "1");
+        try request.confirm(io);
+        return response.send(io, @tagName(request.early));
+    }
+
+    fn takes(_: *Server.Handler, request: *const Request) bool {
+        return request.method.eql(.get);
+    }
+};
+
+/// Counts the answers, and the handlers that failed.
+const Tally = struct {
+    observer: Server.Observer = .{ .eventFn = heard },
+    answered: std.atomic.Value(u32) = .init(0),
+    failed: std.atomic.Value(u32) = .init(0),
+
+    fn heard(o: *Server.Observer, event: Server.Observer.Event) void {
+        const t: *Tally = @alignCast(@fieldParentPtr("observer", o));
+        switch (event) {
+            .answered => _ = t.answered.fetchAdd(1, .monotonic),
+            .failed => _ = t.failed.fetchAdd(1, .monotonic),
+            else => {},
+        }
+    }
+};
+
+test "a request a proxy took early is answered 425, but where its route takes such ones" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            var careful: Careful = .{};
+            var router: server_ns.Router = .init(gpa);
+            defer router.deinit();
+            try router.add("GET /waits", .of(earliness));
+            try router.add("GET /takes", .of(earliness));
+            try router.takeEarly("GET /takes");
+            try router.add("/careful", &careful.handling);
+            for ([_]bool{ false, true }) |http2| {
+                errdefer std.debug.print("HTTP/2: {}\n", .{http2});
+                careful.calls = .init(0);
+                var tally: Tally = .{};
+                const running = try Running.start(gpa, .{ .h2c = if (http2) .only else .off, .observer = &tally.observer }, &router.handling);
+                defer running.stop();
+                var client: Client = .init(gpa, .{ .http2 = if (http2) .prior_knowledge else .off });
+                defer client.deinit(io);
+                var url_buf: [64]u8 = undefined;
+                const Case = struct { path: []const u8, method: @import("uplink.wire").Method = .get, field: ?[]const u8, status: std.http.Status, says: []const u8 = "" };
+                for ([_]Case{
+                    .{ .path = "/waits", .field = null, .status = .ok, .says = "no" },
+                    .{ .path = "/waits", .field = "1", .status = .too_early },
+                    // Any other value is as good as the one it may have (RFC 8470 §5.1).
+                    .{ .path = "/waits", .field = "0", .status = .too_early },
+                    .{ .path = "/none", .field = "1", .status = .too_early },
+                    .{ .path = "/takes", .field = null, .status = .ok, .says = "no" },
+                    .{ .path = "/takes", .field = "1", .status = .ok, .says = "passed_on" },
+                    .{ .path = "/careful", .field = null, .status = .created, .says = "no" },
+                    // The handler waits by itself, which does not help here.
+                    .{ .path = "/careful", .field = "1", .status = .too_early },
+                    // It is not called for what it does not take.
+                    .{ .path = "/careful", .method = .delete, .field = "1", .status = .too_early },
+                }) |case| {
+                    errdefer std.debug.print("{s} {s} {s}\n", .{ case.method.name, case.path, case.field orelse "-" });
+                    const fields = [_]std.http.Header{.{ .name = "early-data", .value = case.field orelse "" }};
+                    var response = try client.send(io, .{ .method = case.method, .url = running.url(&url_buf, case.path), .headers = if (case.field == null) &.{} else &fields });
+                    defer response.deinit(io);
+                    try expect.equal(case.status, response.status);
+                    try expect.equal(case.status == .created, response.headers.get("x-own") != null);
+                    const back = try response.collect(gpa, io, .limited(1 << 10));
+                    defer gpa.free(back);
+                    try testing.expectEqualStrings(case.says, back);
+                }
+                try expect.equal(@as(u32, 2), careful.calls.load(.monotonic));
+                try expect.equal(@as(u32, 0), tally.failed.load(.monotonic));
+                try expect.equal(@as(u64, 1), client.stats().connections_opened);
+            }
+        }
+    }.inSim, .{});
+}
+
 test "what CORS cannot mean is refused as it is made" {
     const Cors = server_ns.Cors;
     const next: *Server.Handler = .of(hello);

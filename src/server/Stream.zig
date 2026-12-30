@@ -18,6 +18,7 @@ const BufferPool = @import("../transport/BufferPool.zig");
 const Datagrams = @import("../transport/Datagrams.zig");
 const Head = @import("../transport/Head.zig");
 const Context = @import("Context.zig");
+const Peer = @import("Peer.zig");
 const wire = @import("uplink.wire");
 const hpack = wire.hpack;
 const message = wire.message;
@@ -47,6 +48,8 @@ allowance: ?u64 = null,
 /// The request's trailer fields, in their own pooled buffer.
 trailer_buffer: BufferPool.Buffer = &.{},
 trailers: ?[]Field = null,
+/// The request came ahead of its client's handshake (`Request.Early.ahead`).
+early: bool = false,
 /// The response's headers have gone, an interim one's aside.
 responded: bool = false,
 /// The response ended.
@@ -80,6 +83,8 @@ pub const VTable = struct {
     reset: *const fn (st: *Stream, io: Io, why: Why) void,
     canceled: *const fn (st: *const Stream) bool,
     noteCanceled: *const fn (st: *Stream, io: Io) void,
+    /// Null for a version whose requests all come after the handshake.
+    confirm: ?*const fn (st: *Stream, io: Io) ConfirmError!Peer = null,
     /// Null for a version whose streams have none.
     datagrams: ?*const fn (st: *Stream, io: Io) error{OutOfMemory}!?*Datagrams = null,
 };
@@ -129,6 +134,22 @@ pub const ReadError = error{
     TimedOut,
     Canceled,
 };
+
+/// Why the handshake a request came ahead of did not come to its end.
+pub const ConfirmError = error{
+    /// The connection ended.
+    ConnectionFailed,
+    /// The request's own time ran out (`answer_by`).
+    TimedOut,
+    Canceled,
+};
+
+/// Wait until the client's handshake is done, for a stream that came `early`: who
+/// it is then.
+pub fn confirm(st: *Stream, io: Io) ConfirmError!Peer {
+    const wait = st.vtable.confirm orelse aegis.assert.never("only a version that has early streams makes one");
+    return wait(st, io);
+}
 
 /// The request's data, as it comes.
 pub fn reader(st: *Stream, io: Io) *Io.Reader {

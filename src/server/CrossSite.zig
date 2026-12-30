@@ -28,7 +28,7 @@ const CrossSite = @This();
 next: *Handler,
 options: Options,
 /// Private: this as a handler.
-handling: Handler = .{ .handleFn = handled },
+handling: Handler = .{ .handleFn = handled, .takesEarlyFn = takesEarly },
 
 pub const Options = struct {
     /// Other origins whose pages may, those of a neighbouring name
@@ -49,6 +49,12 @@ pub fn init(next: *Handler, options: Options) error{InvalidOrigin}!CrossSite {
 /// This as the server's handler, or another's.
 pub fn handler(c: *CrossSite) *Handler {
     return &c.handling;
+}
+
+/// As the handler within does.
+fn takesEarly(h: *Handler, request: *const Request) bool {
+    const c: *const CrossSite = @alignCast(@fieldParentPtr("handling", h));
+    return c.next.takesEarly(request);
 }
 
 fn handled(h: *Handler, io: Io, request: *Request, response: *Response) anyerror!void {

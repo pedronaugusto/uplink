@@ -13,6 +13,13 @@ const Response = @import("Response.zig");
 const Handler = @This();
 
 handleFn: *const fn (h: *Handler, io: Io, request: *Request, response: *Response) anyerror!void,
+/// Whether the handler takes `request` early, before its client's handshake is
+/// done (`Request.early`), which is asked of such a request alone: for answers
+/// that do no harm when anybody has them given again. Null for a handler that
+/// takes none: a request then waits for the handshake before the handler is
+/// called, and one that cannot is answered with a 425 (RFC 8470 §3). A handler
+/// around another asks that one.
+takesEarlyFn: ?*const fn (h: *Handler, request: *const Request) bool = null,
 
 /// Answer `request` through `response`. An error before the response's
 /// head was sent is answered with a 500; after it, the connection is
@@ -24,6 +31,31 @@ handleFn: *const fn (h: *Handler, io: Io, request: *Request, response: *Response
 /// the observer is told its name.
 pub fn handle(h: *Handler, io: Io, request: *Request, response: *Response) anyerror!void {
     return h.handleFn(h, io, request, response);
+}
+
+/// Whether the handler takes `request` early (`takesEarlyFn`).
+pub fn takesEarly(h: *Handler, request: *const Request) bool {
+    const takes = h.takesEarlyFn orelse return false;
+    return takes(h, request);
+}
+
+/// Private: answer `request`, for the server that has it: one that came early
+/// once it may be answered.
+pub fn handleInTurn(h: *Handler, io: Io, request: *Request, response: *Response) anyerror!void {
+    if (request.early == .no) return h.handle(io, request, response);
+    const handled = if (h.takesEarly(request) or try isConfirmed(request, io)) h.handle(io, request, response) else error.TooEarly;
+    handled catch |err| {
+        if (err != error.TooEarly or request.early != .passed_on or response.headSent()) return err;
+        // Not a failure: whoever passed it on is told that it may ask again.
+        response.reset(io);
+        response.status = .too_early;
+        return response.send(io, "");
+    };
+}
+
+fn isConfirmed(request: *Request, io: Io) !bool {
+    request.confirm(io) catch |err| return if (err == error.TooEarly) false else err;
+    return true;
 }
 
 /// A handler calling `function`, which needs nothing else: one for each

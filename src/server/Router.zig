@@ -38,11 +38,11 @@ any_host: Node = .{},
 /// Private: a tree per host patterns name.
 hosts: std.ArrayList(HostTree) = .empty,
 /// Private: every route, for the conflict check.
-routes: std.ArrayList(*const Route) = .empty,
+routes: std.ArrayList(*Route) = .empty,
 /// What a request no pattern matches is handed to; null answers 404.
 not_found: ?*Handler = null,
 /// Private: the router as a handler.
-handling: Handler = .{ .handleFn = handled },
+handling: Handler = .{ .handleFn = handled, .takesEarlyFn = takesEarly },
 /// After `add` refused a pattern as a conflict: the pattern it conflicts
 /// with.
 conflict: ?[]const u8 = null,
@@ -52,6 +52,9 @@ const HostTree = struct { host: []const u8, root: Node };
 pub const Route = struct {
     pattern: Pattern,
     handler: *Handler,
+    /// Its requests may be answered ahead of their client's handshake
+    /// (`takeEarly`).
+    early: bool = false,
 };
 
 pub const Node = struct {
@@ -153,6 +156,19 @@ pub fn addFor(r: *Router, pattern: []const u8, context: anytype, comptime functi
     const binding = try r.arena.allocator().create(Binding);
     binding.* = .{ .context = context };
     return r.add(pattern, &binding.handling);
+}
+
+/// Answer the requests `pattern` matches, as it was added, also ahead of their
+/// client's handshake (`Request.early`). Anybody who saw one can have it answered
+/// again: for what may be read any number of times, a page or a picture, and
+/// never for what changes something. The handler can wait after all, with
+/// `Request.confirm`.
+pub fn takeEarly(r: *Router, pattern: []const u8) error{UnknownPattern}!void {
+    for (r.routes.items) |route| if (std.mem.eql(u8, route.pattern.text, pattern)) {
+        route.early = true;
+        return;
+    };
+    return error.UnknownPattern;
 }
 
 fn rootFor(r: *Router, host: ?[]const u8) Allocator.Error!*Node {
@@ -330,6 +346,21 @@ pub fn handler(r: *Router) *Handler {
 fn handled(h: *Handler, io: Io, request: *Request, response: *Response) anyerror!void {
     const r: *const Router = @alignCast(@fieldParentPtr("handling", h));
     return dispatch(r, io, request, response);
+}
+
+/// A path that leads to no route of its own waits, though what it would be told
+/// is no secret.
+fn takesEarly(h: *Handler, request: *const Request) bool {
+    const r: *const Router = @alignCast(@fieldParentPtr("handling", h));
+    if (!leads(request.path)) return false;
+    var ignored: Allowed = .{};
+    const found = r.match(request.method, request.host, request.path, &ignored) orelse return false;
+    return found.route.early or found.route.handler.takesEarly(request);
+}
+
+/// Private: whether a route may be looked for by `path` as it is.
+pub fn leads(path: []const u8) bool {
+    return path.len != 0 and validEscapes(path) and isClean(path);
 }
 
 /// Route `request`: redirect a path that is not clean or that names a
@@ -540,6 +571,42 @@ test "the most specific pattern wins, whatever the order they were added in" {
     try testing.expectEqualStrings("/x/{y}/z/", matched(&r, .get, "/x/1/z/deep/er").?);
     var allowed: Allowed = .{};
     try testing.expectEqualStrings("other.com/a/b", r.match(.get, "other.com:8080", "/a/b", &allowed).?.pattern());
+}
+
+test "a route takes early requests where it was told to, or its handler does by itself" {
+    var inner: Router = .init(testing.allocator);
+    defer inner.deinit();
+    const h: *Handler = .of(nop);
+    try inner.add("GET /in/a", h);
+    try inner.add("GET /in/b", h);
+    try inner.takeEarly("GET /in/a");
+    var r: Router = .init(testing.allocator);
+    defer r.deinit();
+    try r.add("GET /page", h);
+    try r.add("POST /page", h);
+    try r.add("/in/", &inner.handling);
+    try expect.failure(error.UnknownPattern, r.takeEarly("/page"));
+    try r.takeEarly("GET /page");
+    const Case = struct { method: Method, path: []const u8, takes: bool };
+    for ([_]Case{
+        .{ .method = .get, .path = "/page", .takes = true },
+        .{ .method = .head, .path = "/page", .takes = true },
+        .{ .method = .post, .path = "/page", .takes = false },
+        .{ .method = .get, .path = "/in/a", .takes = true },
+        .{ .method = .get, .path = "/in/b", .takes = false },
+        .{ .method = .get, .path = "/none", .takes = false },
+        // What is redirected waits, and what has no path.
+        .{ .method = .get, .path = "//page", .takes = false },
+        .{ .method = .get, .path = "/page%2", .takes = false },
+        .{ .method = .options, .path = "", .takes = false },
+    }) |case| {
+        errdefer std.debug.print("{s} {s}\n", .{ case.method.name, case.path });
+        var request: Request = undefined;
+        request.method = case.method;
+        request.path = case.path;
+        request.host = "example.com";
+        try expect.equal(case.takes, r.handling.takesEarly(&request));
+    }
 }
 
 test "conflicting patterns are refused, naming the one already there" {

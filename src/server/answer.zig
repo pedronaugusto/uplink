@@ -43,11 +43,13 @@ pub fn answer(handler: *Handler, st: *Stream, peer: *const Peer, version: wire.V
         .secure = peer.secure,
         .tls = peer.tls,
         .peer_certificate = peer.certificate,
+        .early = if (st.early) .ahead else .no,
         .carrier = .{ .stream = st },
         .body = .init(Io.Reader.ending, .none, &.{}),
         .expects_continue = std.ascii.eqlIgnoreCase(std.mem.trim(u8, requestExpect(head.fields), " \t"), "100-continue") and body_coming,
     };
     defer request.release(io);
+    if (request.headers.getKnown(.@"early-data") != null) request.early = .passed_on;
     if (context.options.max_body) |max| st.allowance = max.raw();
     // A body declared longer than the server takes is refused before it is read.
     const too_large = if (context.options.max_body) |max| aegis.units.Bytes(u64).fromRaw(head.content_length orelse 0).compare(max) == .gt else false;
@@ -67,7 +69,7 @@ pub fn answer(handler: *Handler, st: *Stream, peer: *const Peer, version: wire.V
     const limit = context.options.timeouts.request;
     const arrived: Io.Timestamp = if (context.options.observer != null or limit != null) Io.Clock.awake.now(io) else .zero;
     st.answer_by = if (limit) |time| span.after(arrived, time) else null;
-    const handled = handler.handle(io, &request, &response);
+    const handled = handler.handleInTurn(io, &request, &response);
     // A handler that did not end its response has it ended now; one that
     // cannot be ended is the handler's failure, as its own error is.
     const answered: anyerror!void = if (handled) |_| response.end(io) else |err| err;

@@ -78,8 +78,10 @@ pub fn Captures(comptime pattern: []const u8) type {
 /// A router over `table`, a tuple of `.{ pattern, function }`, checked and
 /// ordered at compile time. Each function is a
 /// `fn (Context, Io, *Request, *Response, Captures(pattern)) anyerror!void`;
-/// with `void` for `Context`, the same without the first parameter. The
-/// type's values are made by `init`, each with a context of its own.
+/// with `void` for `Context`, the same without the first parameter. A route
+/// written `.{ pattern, function, .early }` answers its requests also ahead of
+/// their client's handshake, as `Router.takeEarly` has it. The type's values are
+/// made by `init`, each with a context of its own.
 pub fn Routes(comptime Context: type, comptime table: anytype) type {
     // The table ends, and so does every loop over it here and in the
     // functions below: how long it may be is the program's to say.
@@ -96,6 +98,7 @@ pub fn Routes(comptime Context: type, comptime table: anytype) type {
                 fn (Io, *Request, *Response, Captures(table[i][0])) anyerror!void
             else
                 fn (Context, Io, *Request, *Response, Captures(table[i][0])) anyerror!void;
+            if (table[i].len > 3 or (table[i].len == 3 and !std.mem.eql(u8, @tagName(table[i][2]), "early"))) @compileError("a route is a pattern and its handler, and `.early` or nothing: \"" ++ ps[i].text ++ "\"");
             if (@TypeOf(table[i][1]) != Want) @compileError("the handler of \"" ++ ps[i].text ++ "\" is not a " ++ @typeName(Want));
         }
         break :blk ps;
@@ -126,7 +129,7 @@ pub fn Routes(comptime Context: type, comptime table: anytype) type {
         /// What every function is given first.
         context: Context,
         /// Private: the routes as a handler.
-        handling: Handler = .{ .handleFn = handled },
+        handling: Handler = .{ .handleFn = handled, .takesEarlyFn = takesEarly },
 
         /// The routes for `context`, which outlives them where it is a
         /// pointer. The server calls the functions from many tasks at once:
@@ -145,6 +148,21 @@ pub fn Routes(comptime Context: type, comptime table: anytype) type {
             const self: *const Self = @alignCast(@fieldParentPtr("handling", h));
             return Router.dispatch(self, io, request, response);
         }
+
+        fn takesEarly(h: *Handler, request: *const Request) bool {
+            const self: *const Self = @alignCast(@fieldParentPtr("handling", h));
+            if (!Router.leads(request.path)) return false;
+            var ignored: Router.Allowed = .{};
+            const hit = self.find(request.method, request.host, request.path, &ignored) orelse return false;
+            return is_early[hit.index];
+        }
+
+        const is_early: [count]bool = blk: {
+            var all: [count]bool = undefined;
+            for (0..count) |i| all[i] = table[i].len == 3;
+            const kept = all;
+            break :blk kept;
+        };
 
         /// Private: the route a request matched, and the escaped values its
         /// wildcards took.
@@ -240,6 +258,18 @@ test "comptime routes order their patterns by specificity and type their capture
     const deep = r.find(.get, "h", "/users/7/repos", &allowed).?;
     try expect.equal(@as(usize, 0), deep.index);
     try expect.equal(null, r.find(.get, "h", "/other", &allowed));
+    const Mixed = Routes(void, .{
+        .{ "GET /users/{id}", user, .early },
+        .{ "/users/{rest...}", anyUser },
+    });
+    var mixed: Mixed = .init({});
+    var request: Request = undefined;
+    request.method = .get;
+    request.host = "h";
+    request.path = "/users/7";
+    try testing.expect(mixed.handler().takesEarly(&request));
+    request.path = "/users/7/repos";
+    try testing.expect(!mixed.handler().takesEarly(&request));
     const C = Captures("GET /a/{x}/b/{y...}");
     try testing.expect(@hasField(C, "x") and @hasField(C, "y"));
 }

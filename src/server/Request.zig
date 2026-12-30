@@ -60,6 +60,10 @@ params: Params = .{},
 /// The protocol an extended `CONNECT` asks the stream to carry, over HTTP/2
 /// (RFC 8441) or HTTP/3 (RFC 9220): `websocket`, for one.
 protocol: ?[]const u8 = null,
+/// Whether the request may be a copy of what its client sent once (RFC 8470):
+/// anything but `.no` reaches only a handler that takes such requests
+/// (`Handler.takesEarlyFn`, `Router.takeEarly`).
+early: Early = .no,
 
 /// Private: what the request came on.
 carrier: Carrier,
@@ -88,6 +92,24 @@ scratch: Borrowed = .{},
 captured: Borrowed = .{},
 /// Private: how much of the last of them the captures take.
 captured_len: usize = 0,
+
+/// How a request stands to its client's handshake. One that came ahead of it can
+/// be sent again by whoever saw it go by, any number of times, to any server
+/// that would take it.
+pub const Early = enum {
+    /// Its client proved itself first, as every client does that does not say
+    /// otherwise.
+    no,
+    /// It came in the first packets of a client that was here before, over
+    /// HTTP/3 (`Server.Options.http3_early`). Until `confirm` it may be a copy,
+    /// `remote` may be an address somebody else wrote on it, so a list of allowed
+    /// ones says nothing of it, and `tls` is null.
+    ahead,
+    /// A proxy in front of this server took it so and passed it on, as its field
+    /// `Early-Data` says. Only that proxy knows when its client has proven
+    /// itself: there is nothing to wait for here.
+    passed_on,
+};
 
 /// What a request comes on, and its response goes on.
 pub const Carrier = union(enum) {
@@ -249,6 +271,36 @@ pub fn param(r: *const Request, name: []const u8) ?[]const u8 {
 /// another task than the one that reads calls it before that begins.
 pub fn reader(r: *Request, io: Io) *Io.Reader {
     return r.open(io, true);
+}
+
+/// Why a request that came early was not confirmed.
+pub const ConfirmError = error{
+    /// It was `passed_on`: the client is to ask again. A handler that ends with
+    /// this has it told so, with a 425.
+    TooEarly,
+    /// The connection ended first: nobody proved to be there.
+    ConnectionFailed,
+    /// The request's time ran out.
+    TimedOut,
+    Canceled,
+};
+
+/// Wait until the request is no copy, and its client the one it says: what a
+/// handler that takes early requests does before anything that may happen once
+/// only. `early` is `.no` after it, and `tls` says what was agreed. At once for a
+/// request that did not come early.
+pub fn confirm(r: *Request, io: Io) ConfirmError!void {
+    switch (r.early) {
+        .no => return,
+        .passed_on => return error.TooEarly,
+        .ahead => {},
+    }
+    const st = r.carrier.asStream() orelse aegis.assert.never("only a stream has a request ahead of the handshake");
+    const peer = try st.confirm(io);
+    r.remote = peer.remote;
+    r.tls = peer.tls;
+    r.peer_certificate = peer.certificate;
+    r.early = .no;
 }
 
 /// End this request `time` from now, whatever `Timeouts.request` said; null
