@@ -266,22 +266,7 @@ pub fn acquire(p: *Pool, io: Io, route: *const Route, deadline: ?Io.Timestamp, w
     defer held.deinit(io);
     const state = enlist: {
         const s = held.value();
-        var i: usize = 0;
-        while (i < s.multiplexed.items.len) : (i += 1) {
-            const m = &s.multiplexed.items[i];
-            const h = m.h;
-            if (!h.route.eql(route)) continue;
-            // One idle past its time, or that can carry nothing more, goes.
-            if (m.unused() and (!h.usable(io) or p.aged(io, h.opened) or p.expiredAt(m.since, awake.now(io)))) {
-                _ = s.multiplexed.swapRemove(i);
-                return .{ .expired = .{ .shared = h } };
-            }
-            if (!p.takes(io, h)) continue;
-            _ = h.users.fetchAddWrapping(.fromRaw(1), .monotonic);
-            m.since = null;
-            return .{ .shared = h };
-        }
-        if (p.takeLocked(io, s, route)) |found| return found;
+        if (p.findLocked(io, s, route)) |found| return found;
         const h2 = s.shares(route);
         if (p.options.max_per_route == null and !h2) return .open;
         const state = try p.stateOf(s, route);
@@ -319,6 +304,46 @@ pub fn acquire(p: *Pool, io: Io, route: *const Route, deadline: ?Io.Timestamp, w
         .idle => |k| .{ .idle = k },
         .shared => |h| .{ .shared = h },
     };
+}
+
+/// A connection of `route` that is there, as `acquire` finds it: `shared`,
+/// `idle` or `expired`; null where a new one is to be made. It waits for nothing.
+pub fn look(p: *Pool, io: Io, route: *const Route) ?Acquired {
+    var held = p.state.acquireUncancelable(io);
+    defer held.deinit(io);
+    return p.findLocked(io, held.value(), route);
+}
+
+/// Take the room of a new connection to `route`, for a dial beside the
+/// exchanges: whether there is any. It waits for nothing. What the dial makes is
+/// given to `share`; one that fails is told as `closed`.
+pub fn reserve(p: *Pool, io: Io, route: *const Route) Allocator.Error!bool {
+    if (p.options.max_per_route == null) return true;
+    var held = p.state.acquireUncancelable(io);
+    defer held.deinit(io);
+    const state = try p.stateOf(held.value(), route);
+    if (!p.hasRoom(state)) return false;
+    state.open += 1;
+    return true;
+}
+
+/// A shared connection of `route` with room for another exchange, else the idle
+/// one last kept, under the lock.
+fn findLocked(p: *Pool, io: Io, s: *State, route: *const Route) ?Acquired {
+    for (s.multiplexed.items, 0..) |*m, i| {
+        const h = m.h;
+        if (!h.route.eql(route)) continue;
+        // One idle past its time, or that can carry nothing more, goes.
+        if (m.unused() and (!h.usable(io) or p.aged(io, h.opened) or p.expiredAt(m.since, awake.now(io)))) {
+            _ = s.multiplexed.swapRemove(i);
+            return .{ .expired = .{ .shared = h } };
+        }
+        if (!p.takes(io, h)) continue;
+        _ = h.users.fetchAddWrapping(.fromRaw(1), .monotonic);
+        m.since = null;
+        return .{ .shared = h };
+    }
+    return p.takeLocked(io, s, route);
 }
 
 /// The idle connection last kept for `route`, under the lock.
@@ -710,6 +735,30 @@ test "a burst's connections to one route are kept for the next, up to half the p
             try expect.equal(@as(u32, 32), pool.count());
             try expect.equal(&conns[0], pool.keep(io, .{ .h1 = &conns[32] }).evicted.?.h1);
             while (pool.drain(io)) |_| {}
+        }
+    }.inSim, .{});
+}
+
+test "a look finds what is kept and makes no room, and a dial beside takes the room there is" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            var pool: Pool = .init(testing.allocator, .{ .max_per_route = 1 });
+            defer pool.deinit(io);
+            const route: Route = try .init(true, "a", 443, null);
+            try expect.equal(null, pool.look(io, &route));
+            // The look took no room of the one there is.
+            try expect.equal(true, try pool.reserve(io, &route));
+            try expect.equal(false, try pool.reserve(io, &route));
+            var conn: Connection = undefined;
+            conn.route = route;
+            try expect.equal(Kept{}, pool.keep(io, .{ .h1 = &conn }));
+            const found = pool.look(io, &route) orelse return error.NothingFound;
+            try expect.equal(&conn, found.idle.h1);
+            try expect.equal(null, pool.look(io, &route));
+            pool.closed(io, &route);
+            try expect.equal(true, try pool.reserve(io, &route));
+            pool.closed(io, &route);
         }
     }.inSim, .{});
 }
