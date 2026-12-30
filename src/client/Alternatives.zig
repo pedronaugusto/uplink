@@ -66,20 +66,26 @@ const Failure = struct {
     at: Moment,
     /// The machine's own address on the connection that worked instead.
     from: ?IpAddress,
+
+    /// Whether HTTP/3 is still left alone for it.
+    fn holds(failure: *const Failure, now: Moment) bool {
+        return !failure.at.sleptUntil(now) and span.shorter(failure.at.all.durationTo(now.all), failure.rest);
+    }
 };
 
 /// A moment on the clock that runs while the machine sleeps, and on the one
 /// that does not.
-const Moment = struct {
+pub const Moment = struct {
+    /// Private: the two, read one after the other.
     all: Io.Timestamp,
     up: Io.Timestamp,
 
-    fn now(io: Io) Moment {
+    pub fn now(io: Io) Moment {
         return .{ .all = Io.Clock.boot.now(io), .up = Io.Clock.awake.now(io) };
     }
 
     /// Whether the machine slept between the two.
-    fn sleptUntil(then: Moment, later: Moment) bool {
+    pub fn sleptUntil(then: Moment, later: Moment) bool {
         const up = then.up.durationTo(later.up);
         return span.shorter(span.sum(up, least_sleep), then.all.durationTo(later.all));
     }
@@ -149,9 +155,8 @@ pub fn of(a: *Alternatives, io: Io, host: []const u8, port: u16) Answer {
     var answer: Answer = .{ .said = if (origin.said) |said| said.place else null };
     if (origin.failure) |failure| {
         const now: Moment = .now(io);
-        if (failure.at.sleptUntil(now)) {
-            origin.failure = null;
-        } else answer.rests = span.shorter(failure.at.all.durationTo(now.all), failure.rest);
+        answer.rests = failure.holds(now);
+        if (failure.at.sleptUntil(now)) origin.failure = null;
     }
     return answer;
 }
@@ -193,7 +198,8 @@ fn read(headers: *const wire.fields.Headers, now: Second) ?Said {
 }
 
 /// HTTP/3 to the origin did not work, and another connection did, from the
-/// machine's address `from`: leave it alone for a while.
+/// machine's address `from`: leave it alone for a while. Two that failed at once
+/// failed once.
 pub fn failed(a: *Alternatives, io: Io, host: []const u8, port: u16, from: ?IpAddress) void {
     var key: Key = .{};
     const name = key.of(host, port) orelse return;
@@ -202,6 +208,7 @@ pub fn failed(a: *Alternatives, io: Io, host: []const u8, port: u16, from: ?IpAd
     // Without memory for it, it is tried again.
     const origin = a.enter(held.value(), name) orelse return;
     const now: Moment = .now(io);
+    if (origin.failure) |*before| if (before.holds(now)) return;
     const rest = if (origin.failure) |before| if (before.at.sleptUntil(now)) first_rest else longer(before.rest) else first_rest;
     origin.failure = .{ .rest = rest, .at = now, .from = from };
 }
@@ -411,6 +418,8 @@ test "a way that failed is left alone, for twice as long each time, until it wor
             }
             t.store.worked(t.io, "a.example", 443);
             try expect.equal(@as(u32, 0), t.count());
+            // Two that failed at once, as two requests' may, are one failure.
+            t.fails();
             t.fails();
             t.clock.advance(.fromSeconds(5 * 60));
             try expect.equal(false, t.rests());
