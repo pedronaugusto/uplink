@@ -50,6 +50,12 @@ pub const h2 = @import("wire/h2.zig");
 pub const huffman = @import("wire/huffman.zig");
 /// HPACK, HTTP/2's header compression.
 pub const hpack = @import("wire/hpack.zig");
+/// QPACK, HTTP/3's field compression.
+pub const qpack = @import("wire/qpack.zig");
+/// Capsules, and with them the HTTP datagrams of a stream (RFC 9297).
+pub const capsule = @import("wire/capsule.zig");
+/// How urgent a client finds a response (RFC 9218).
+pub const Priority = @import("wire/priority.zig").Priority;
 /// The WebSocket protocol's frames, keys, close codes and extension.
 pub const ws = @import("wire/ws.zig");
 /// A request method: any token.
@@ -83,5 +89,8 @@ test {
     _ = message;
     _ = huffman;
     _ = hpack;
+    _ = qpack;
+    _ = capsule;
+    _ = Priority;
     _ = h2;
 }

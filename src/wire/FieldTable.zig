@@ -97,6 +97,20 @@ pub fn addHashed(t: *Table, name: []const u8, value: []const u8, name_hash: u32,
     newest.value_hash = value_hash;
 }
 
+/// `add` of entry `i`, 0 the newest, once more: it may go for its own copy.
+pub fn addAgain(t: *Table, i: usize) void {
+    aegis.assert.invariant(i < t.count, "i < t.count");
+    const e = t.entries[(t.first + t.count - 1 - i) % t.entries.len];
+    const start: usize = e.at;
+    const source = t.bytes[start..][0 .. e.name_len + e.value_len];
+    const entry = t.place(e.name_len, e.value_len) orelse aegis.assert.never("an entry of the table fits it");
+    // An evicted entry's bytes are there until they are written over.
+    @memmove(entry, source);
+    const newest = &t.entries[(t.first + t.count - 1) % t.entries.len];
+    newest.name_hash = e.name_hash;
+    newest.value_hash = e.value_hash;
+}
+
 /// `add` for a name and a value of these lengths: the entry's bytes, for
 /// the caller to write, the name first, or null when it is larger than
 /// the table. Until they are written they hold what was there, evicted
@@ -142,6 +156,26 @@ test "the oldest entries go for a new one, and one larger than the table empties
     t.add("d", &large);
     try expect.equal(0, t.count);
     try expect.equal(0, t.size);
+}
+
+test "an entry is added again, in its own place or in another's" {
+    var bytes: [bytesFor(100)]u8 = undefined;
+    var entries: [entriesFor(100)]Entry = undefined;
+    var t: Table = .init(&bytes, &entries, 100);
+    t.add("a", "1");
+    t.add("b", "2");
+    for ([_][]const u8{ "a", "b", "a" }) |name| {
+        t.addAgain(1);
+        try expect.equal(2, t.count);
+        try testing.expectEqualStrings(name, t.get(0).?[0]);
+        try expect.equal(hashOf(name), t.entries[(t.first + 1) % t.entries.len].name_hash);
+    }
+    const long: [60]u8 = @splat('x');
+    t.add("c", &long);
+    try expect.equal(1, t.count);
+    t.addAgain(0);
+    try expect.equal(1, t.count);
+    try testing.expectEqualStrings(&long, t.get(0).?[1]);
 }
 
 test "entries keep their text however often the ring wraps" {

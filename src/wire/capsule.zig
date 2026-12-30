@@ -107,6 +107,11 @@ pub fn isDeclared(headers: *const fields.Headers) bool {
     return declared;
 }
 
+test {
+    _ = varint;
+    _ = structured;
+}
+
 const testing = std.testing;
 const expect = @import("shakedown").expect;
 

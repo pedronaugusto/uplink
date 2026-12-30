@@ -15,6 +15,9 @@ pub const Error = error{
     Malformed,
 };
 
+/// The most bytes `writeInt` writes for a number of 62 bits.
+pub const max_int_len = 10;
+
 /// Read an integer of an `n`-bit prefix from `bytes` at `pos.*`.
 pub fn readInt(bytes: []const u8, pos: *usize, comptime n: u4) Error!u64 {
     if (pos.* >= bytes.len) return error.Truncated;
@@ -72,7 +75,7 @@ pub const Literal = struct {
     }
 
     /// The bytes it decodes to.
-    pub fn decodedLen(l: Literal) Error!usize {
+    pub fn decodedLen(l: Literal) error{Malformed}!usize {
         if (!l.huffman) return l.bytes.len;
         return huffman.decodedLen(l.bytes) catch |err| return switch (err) {
             error.InvalidCode => error.Malformed,

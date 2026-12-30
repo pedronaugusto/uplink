@@ -383,6 +383,11 @@ pub const Encoder = struct {
     }
 };
 
+test {
+    _ = Table;
+    _ = prefixed;
+}
+
 const testing = std.testing;
 const expect = @import("shakedown").expect;
 
