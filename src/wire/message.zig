@@ -180,6 +180,14 @@ pub fn appendLines(out: []hpack.Field, n: usize, lines: []u8) error{TooManyField
     return count;
 }
 
+/// Have the fields of `out` that `names` names, in either case, never put in a
+/// table.
+pub fn neverIndex(out: []hpack.Field, names: []const []const u8) void {
+    for (names) |name| for (out) |*f| {
+        if (std.ascii.eqlIgnoreCase(f.name, name)) f.never_index = true;
+    };
+}
+
 /// The room `copy` needs for `fields`, in one buffer laid out as `Layout`
 /// says, with slack for its alignment.
 pub fn copySize(fields: []const hpack.Field) usize {
@@ -216,7 +224,7 @@ pub fn copy(strings: []u8, out: []Field, fields: []const hpack.Field) error{NoSp
         if (strings.len - at < f.name.len + f.value.len) return error.NoSpaceLeft;
         @memcpy(strings[at..][0..f.name.len], f.name);
         @memcpy(strings[at + f.name.len ..][0..f.value.len], f.value);
-        out[i] = .{ .name = strings[at..][0..f.name.len], .value = strings[at + f.name.len ..][0..f.value.len] };
+        out[i] = .{ .name = strings[at..][0..f.name.len], .value = strings[at + f.name.len ..][0..f.value.len], .never_index = f.never_index };
         at += f.name.len + f.value.len;
     }
     return out[0..fields.len];
@@ -239,7 +247,9 @@ pub fn copyRequest(strings: []u8, out: []Field, fields: []const hpack.Field) err
         const start = at;
         @memcpy(strings[at..][0..f.value.len], f.value);
         at += f.value.len;
+        var never = f.never_index;
         if (joins) for (fields[i + 1 ..]) |more| if (isCookie(more) and more.value.len != 0) {
+            never = never or more.never_index;
             const between = if (at == start) "" else "; ";
             if (strings.len - at < between.len + more.value.len) return error.NoSpaceLeft;
             @memcpy(strings[at..][0..between.len], between);
@@ -247,7 +257,7 @@ pub fn copyRequest(strings: []u8, out: []Field, fields: []const hpack.Field) err
             at += between.len + more.value.len;
         };
         joined = joined or joins;
-        out[count] = .{ .name = name, .value = strings[start..at] };
+        out[count] = .{ .name = name, .value = strings[start..at], .never_index = never };
         count += 1;
     }
     return out[0..count];
@@ -397,6 +407,27 @@ test "lines become fields, lower case, a connection's own left out" {
     try testing.expectEqualStrings("a b", out[1].value);
     try testing.expectEqualStrings("te", out[2].name);
     try expect.failure(error.TooManyFields, appendLines(out[0..1], 0, &text));
+}
+
+test "a field never to be put in a table stays one in its copy, and one that is named becomes one" {
+    const block: []const hpack.Field = &.{
+        .{ .name = "x-token", .value = "secret", .never_index = true },
+        .{ .name = "cookie", .value = "a=1" },
+        .{ .name = "x-app", .value = "1" },
+        .{ .name = "cookie", .value = "b=2", .never_index = true },
+    };
+    var strings: [64]u8 = undefined;
+    var out: [4]Field = undefined;
+    for (try copy(&strings, &out, block), block) |kept, f| try expect.equal(f.never_index, kept.never_index);
+    // The cookies are one, with what was asked of either.
+    const joined = try copyRequest(&strings, &out, block);
+    try expect.equal(3, joined.len);
+    for (joined, [_]bool{ true, true, false }) |kept, never| try expect.equal(never, kept.never_index);
+
+    var sent = [_]hpack.Field{ .{ .name = "x-token", .value = "secret" }, .{ .name = "x-app", .value = "1" } };
+    neverIndex(&sent, &.{ "X-Token", "x-other" });
+    try testing.expect(sent[0].never_index);
+    try testing.expect(!sent[1].never_index);
 }
 
 test "a block is copied into room of its own" {

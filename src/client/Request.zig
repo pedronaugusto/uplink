@@ -20,6 +20,10 @@ url: []const u8,
 /// adds none of its own, and drops these, with `Proxy-Authorization`, when
 /// a redirect leaves the origin.
 headers: []const std.http.Header = &.{},
+/// The names of fields of `headers`, beside the credentials above, whose values
+/// are secret: over HTTP/2 and HTTP/3 they are in no table, here or at anyone who
+/// passes them on (RFC 7541 §7.1, RFC 9204 §7.1).
+never_index: []const []const u8 = &.{},
 body: Body = .none,
 /// Sent after the body, a checksum of it for one. HTTP/1.1 sends the body in
 /// chunks then, its length unsaid; one with no body takes none (`InvalidBody`).
@@ -126,6 +130,8 @@ pub const Trailers = union(enum) {
         /// The fields to send, valid until the request's response. Called for
         /// each time the body is sent.
         fieldsFn: *const fn (after: *After, io: Io) []const std.http.Header,
+        /// What `Request.never_index` is for the head, which the call may set.
+        never_index: []const []const u8 = &.{},
     };
 };
 

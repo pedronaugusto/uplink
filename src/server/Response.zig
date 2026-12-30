@@ -44,6 +44,10 @@ const Response = @This();
 
 /// The status the head will carry; 200 unless set before the head goes.
 status: Status = .ok,
+/// The names of fields, of the head or the trailer, whose values are secret: over
+/// HTTP/2 and HTTP/3 they are in no table, here or at anyone who passes them on
+/// (RFC 7541 §7.1, RFC 9204 §7.1). They must live until the response has ended.
+never_index: []const []const u8 = &.{},
 
 /// Private: what the response goes out on: what its request came on.
 carrier: Request.Carrier,
@@ -229,6 +233,7 @@ pub fn interim(r: *Response, io: Io, status: std.http.Status, headers: []const s
     var digits: [3]u8 = undefined;
     list[0] = .{ .name = ":status", .value = digits[0..std.fmt.printInt(&digits, code, 10, .lower, .{})] };
     const n = wire.message.appendLines(&list, 1, lines.buffered()) catch return error.HeadTooLarge;
+    wire.message.neverIndex(list[0..n], r.never_index);
     st.writeHeaders(io, list[0..n], false) catch |err| return r.failStream(err);
 }
 
@@ -426,6 +431,7 @@ fn endStream(r: *Response, st: *Stream) Error!void {
     if (r.trailer_len != 0) {
         var list: [max_fields]hpack.Field = undefined;
         const n = wire.message.appendLines(&list, 0, r.trailer_buffer[0..r.trailer_len]) catch return error.HeadTooLarge;
+        wire.message.neverIndex(list[0..n], r.never_index);
         st.writeHeaders(st.io, list[0..n], true) catch |err| return r.failStream(err);
         return;
     }
@@ -702,6 +708,7 @@ pub const Mark = struct {
     has_content_encoding: bool = false,
     has_vary: bool = false,
     compressible: bool = false,
+    never_index: []const []const u8 = &.{},
 };
 
 /// Private: where `resetTo` comes back to.
@@ -712,6 +719,7 @@ pub fn mark(r: *const Response) Mark {
         .has_content_encoding = r.has_content_encoding,
         .has_vary = r.has_vary,
         .compressible = r.compressible,
+        .never_index = r.never_index,
     };
 }
 
@@ -731,6 +739,7 @@ pub fn resetTo(r: *Response, io: Io, to: Mark) void {
         .has_content_encoding = to.has_content_encoding,
         .has_vary = to.has_vary,
         .compressible = to.compressible,
+        .never_index = to.never_index,
         .carrier = kept.carrier,
         .request = kept.request,
         .head_only = kept.head_only,
@@ -943,6 +952,7 @@ fn sendStreamHead(r: *Response, st: *Stream, streamed: ?Encoder.Coding, named: ?
         n += 1;
     }
     n = wire.message.appendLines(&list, n, r.fields_buffer[0..r.fields_len]) catch return error.HeadTooLarge;
+    wire.message.neverIndex(list[0..n], r.never_index);
     const end_stream = r.framing == .none or r.head_only or (r.framing == .length and r.declared.? == 0 and r.trailer_len == 0);
     const written = st.respond(st.io, list[0..n], end_stream, whole);
     // The head may have gone where the body after it failed.

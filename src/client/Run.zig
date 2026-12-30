@@ -1023,6 +1023,7 @@ pub fn openStream(run: *Run, io: Io, h: *Multiplexed, length: ?u64, end_stream: 
     if (alternative.len != 0 and !named(run.headers, "alt-used")) h1.writeField(&w, .{ .name = "Alt-Used", .value = alternative }) catch return error.InvalidHeader;
     const n = message.appendLines(&list, pseudo, buffer[lines_start..w.end]) catch return error.InvalidHeader;
     for (list[pseudo..n]) |*f| f.never_index = isCredential(f.name);
+    message.neverIndex(list[0..n], run.request.never_index);
     return h.open(io, list[0..n], .{ .end_stream = end_stream, .head = run.method.eql(.head), .hears = run.request.interim != null, .deadline = run.deadline }) catch |err| switch (err) {
         error.HeadTooLarge => error.InvalidHeader,
         else => |e| run.streamFailure(io, e),
@@ -1100,6 +1101,7 @@ pub fn endData(run: *Run, io: Io, st: *Stream) StreamError!void {
     for (trailers) |t| h1.writeField(&w, t) catch return error.InvalidHeader;
     var list: [max_fields]hpack.Field = undefined;
     const n = message.appendLines(&list, 0, w.buffered()) catch return error.InvalidHeader;
+    message.neverIndex(list[0..n], if (run.request.trailers == .after) run.request.trailers.after.never_index else run.request.never_index);
     st.sendTrailers(io, list[0..n]) catch |err| return switch (err) {
         error.HeadTooLarge => error.InvalidHeader,
         else => |e| run.streamFailure(io, e),

@@ -225,6 +225,8 @@ pub fn forward(p: *const ReverseProxy, io: Io, request: *Request, response: *Res
     try scratch.init(io, &p.client.shared.context.buffers, .small, p.gpa);
     defer scratch.deinit(io);
     var x: Exchange = .{ .proxy = p, .request = request, .response = response, .arena = scratch.allocator(), .asked = asked, .before = response.mark() };
+    // The names it adds are the exchange's.
+    defer response.never_index = x.before.never_index;
     return x.run(io);
 }
 
@@ -272,6 +274,8 @@ const Exchange = struct {
     key: [24]u8 = undefined,
     interim: ClientRequest.Interim = .{ .headFn = passInterim },
     trailers: ClientRequest.Trailers.After = .{ .fieldsFn = passTrailers },
+    /// The request's fields that are to be in no table upstream either.
+    never_index: []const []const u8 = &.{},
     /// The request's trailer had no room: the exchange fails.
     trailers_lost: bool = false,
     /// The response before anything of the upstream's: with the fields of the
@@ -283,6 +287,7 @@ const Exchange = struct {
         const request = x.request;
         var out: Outbound = .{ .url = try p.join(x.arena, request), .headers = .empty, .arena = x.arena };
         try x.outboundFields(&out.headers);
+        if (request.carrier == .stream) x.never_index = try neverIndexed(x.arena, &.{}, request.carrier.stream.fields);
         if (p.options.rewrite) |r| r.rewrite(io, request, &out) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             error.OutOfMemory => return error.OutOfMemory,
@@ -296,6 +301,7 @@ const Exchange = struct {
         var upstream = x.send(io, &out) catch |err| return x.failedUpstream(io, err);
         defer upstream.deinit(io);
         if (x.trailers_lost) return error.OutOfMemory;
+        x.response.never_index = try neverIndexed(x.arena, x.response.never_index, upstream.headers.fields);
         const code = @backingInt(upstream.status);
         if (x.asked) |asked| {
             if (if (x.went == .connect) code / 100 == 2 else code == 101) return x.switchWith(io, asked, &upstream);
@@ -341,6 +347,7 @@ const Exchange = struct {
             },
             .url = out.url,
             .headers = if (form == null) out.headers.items else try x.switchFields(io, out.headers.items),
+            .never_index = x.never_index,
             .protocol = if (form == .connect) x.asked.?.protocol else null,
             .body = body,
             .trailers = if (trailed) .{ .after = &x.trailers } else .none,
@@ -383,12 +390,20 @@ const Exchange = struct {
         // Room of the call's own: an upstream may send any number of these.
         var passed: [64]std.http.Header = undefined;
         var n: usize = 0;
+        var secret: [passed.len][]const u8 = undefined;
+        var secrets: usize = 0;
         for (headers.fields) |f| if (!staysUpstream(headers, f.name)) {
             // A hint with more fields is not passed on: any may be left out.
             if (n == passed.len) return;
             passed[n] = .{ .name = f.name, .value = f.value };
             n += 1;
+            if (!f.never_index) continue;
+            secret[secrets] = f.name;
+            secrets += 1;
         };
+        const names = x.response.never_index;
+        defer x.response.never_index = names;
+        x.response.never_index = secret[0..secrets];
         x.response.interim(io, status, passed[0..n]) catch |err| switch (err) {
             // Met again where the exchange waits next.
             error.Canceled => io.recancel(),
@@ -409,6 +424,10 @@ const Exchange = struct {
                 x.trailers_lost = true;
                 return &.{};
             };
+        };
+        a.never_index = neverIndexed(x.arena, &.{}, came.fields) catch {
+            x.trailers_lost = true;
+            return &.{};
         };
         return passed.items;
     }
@@ -539,6 +558,7 @@ const Exchange = struct {
         }
         if (upstream.trailers()) |t| {
             if (length != null and !announced) return error.TrailerAfterLength;
+            response.never_index = try neverIndexed(x.arena, response.never_index, t.fields);
             // What may not follow a body is left out, and what is a hop's.
             for (t.fields) |f| if (fields.mayTrail(f.name) and !hopByHop(&t, f.name)) {
                 response.trailer(f.name, f.value) catch |err| return sendFailed(err);
@@ -674,6 +694,19 @@ const Pipe = struct {
         _ = from.stream(to, .limited(to.buffer.len)) catch return error.Ended;
     }
 };
+
+/// `names`, and those of `received` that came never to be put in a table, which
+/// holds for whoever they are passed on to as well (RFC 7541 §7.1.3, RFC 9204
+/// §7.1.3).
+fn neverIndexed(arena: Allocator, names: []const []const u8, received: []const fields.Field) error{OutOfMemory}![]const []const u8 {
+    var count: usize = 0;
+    for (received) |f| count += @intFromBool(f.never_index);
+    if (count == 0) return names;
+    var all: std.ArrayList([]const u8) = try .initCapacity(arena, names.len + count);
+    all.appendSliceAssumeCapacity(names);
+    for (received) |f| if (f.never_index) all.appendAssumeCapacity(f.name);
+    return all.items;
+}
 
 /// Send `status` alone, as the whole answer.
 fn answer(io: Io, response: *Response, status: std.http.Status) Error!void {

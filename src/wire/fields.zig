@@ -14,6 +14,9 @@ const std = @import("std");
 pub const Field = struct {
     name: []const u8,
     value: []const u8,
+    /// It came over HTTP/2 or HTTP/3 never to be put in a table, which whoever
+    /// passes it on keeps to (RFC 7541 §7.1.3, RFC 9204 §7.1.3).
+    never_index: bool = false,
 };
 
 /// Whether `c` may appear in a token (RFC 9110 §5.6.2): a field name, a

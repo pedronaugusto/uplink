@@ -363,6 +363,51 @@ test "a request's trailer goes upstream after its body and the answer's comes ba
     }.inSim, .{});
 }
 
+/// Answers with the names of the fields that came never to be put in a table, those
+/// of the trailer behind the head's, and sends one of its own so in both.
+fn secretive(io: Io, request: *Request, response: *Response) anyerror!void {
+    const body = try request.collect(testing.allocator, io, .limited(64));
+    defer testing.allocator.free(body);
+    response.never_index = &.{ "x-key", "x-sum" };
+    try response.header("X-Key", "secret");
+    try response.header("X-App", "1");
+    const w = try response.writer(io);
+    for (request.headers.fields) |f| if (f.never_index) try w.print("{s}|", .{f.name});
+    try response.flush(io);
+    if (request.trailers()) |t| for (t.fields) |f| if (f.never_index) try w.print("{s}|", .{f.name});
+    try response.trailer("X-Sum", "8");
+    try response.end(io);
+}
+
+test "a field that came never to be put in a table goes on so, both ways, in the head and in the trailer" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            var f: Fixture = undefined;
+            try f.startIn(.{ .front = true, .upstream = true }, .of(secretive), "", .{ .upstream = undefined });
+            defer f.stop();
+            var client: Client = .init(gpa, .{ .http2 = .prior_knowledge });
+            defer client.deinit(io);
+            var buf: [64]u8 = undefined;
+            var response = try client.send(io, .{
+                .method = .post,
+                .url = f.front.url(&buf, "/"),
+                .headers = &.{ .{ .name = "X-Token", .value = "secret" }, .{ .name = "X-App", .value = "1" } },
+                .never_index = &.{ "x-token", "x-sum" },
+                .body = .{ .bytes = "the body" },
+                .trailers = .{ .fields = &.{.{ .name = "X-Sum", .value = "8" }} },
+            });
+            defer response.deinit(io);
+            for (response.headers.fields) |field| try expect.equal(std.mem.eql(u8, field.name, "x-key"), field.never_index);
+            const body = try response.collect(gpa, io, .limited(64));
+            defer gpa.free(body);
+            try testing.expectEqualStrings("x-token|x-sum|", body);
+            for (response.trailers().?.fields) |field| try testing.expect(field.never_index);
+        }
+    }.inSim, .{});
+}
+
 fn hinting(io: Io, _: *Request, response: *Response) anyerror!void {
     try response.interim(io, .early_hints, &.{ .{ .name = "Link", .value = "</a.css>" }, .{ .name = "Keep-Alive", .value = "timeout=1" } });
     try response.send(io, "done");
