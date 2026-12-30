@@ -1,7 +1,6 @@
 //! What the fields made of `;` parts share (RFC 9110 §5.6.6): where a part
 //! ends, and its value.
 
-const std = @import("std");
 const fields = @import("fields.zig");
 
 /// Where the first part of `text` ends, a `;` in quotes being its own; null for

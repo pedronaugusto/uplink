@@ -399,8 +399,9 @@ test "records the caller asked for are dialed by, and none are asked for again" 
             got.dialed.stream.deinit(io);
             try expect.equal(null, got.binding);
             try expect.equal(true, got.record == &binding.records[0]);
-            // Told that there are none, the dial does not find out otherwise.
-            try expect.failure(error.UnknownHostName, dialHttps(gpa, io, "hinted.test", 443, .{ .protocols = protocols, .ech = false, .records = .{ .given = null } }, options));
+            // Told that there are none, the dial does not find out otherwise:
+            // the name is there and has no address of its own.
+            try expect.failure(error.NoAddressReturned, dialHttps(gpa, io, "hinted.test", 443, .{ .protocols = protocols, .ech = false, .records = .{ .given = null } }, options));
         }
     }.inSim, .{});
 }
