@@ -37,6 +37,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Over HTTP/2, a PRIORITY_UPDATE that names no request, one too short to name any, and one from a server end the connection, as RFC 9218 §7.1 asks. They were passed over.
 - `Diagnostics.timeout` names the limit that ran out while an `https` origin was looked up or connected to: it was null there, and set for `http` and through a proxy.
 
 ## [0.16.0] - 2026-12-30

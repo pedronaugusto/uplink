@@ -461,7 +461,7 @@ pub fn receive(c: *Connection, w: *Io.Writer, h: Head, payload: []const u8) Erro
         .goaway => c.goawayFrame(w, h, payload),
         .window_update => c.windowUpdateFrame(w, h, payload),
         .continuation => c.connectionError(w, .protocol_error),
-        .priority_update => if (h.stream != 0) c.connectionError(w, .protocol_error) else null,
+        .priority_update => c.priorityUpdate(w, h, payload),
         // An unknown frame type is ignored (RFC 9113 §4.1).
         _ => null,
     };
@@ -556,6 +556,18 @@ fn priority(c: *Connection, w: *Io.Writer, h: Head, payload: []const u8) Error!?
     const p = h2.Priority.parse(payload[0..5]);
     if (p.dependency == h.stream) return c.streamError(w, h.stream, .protocol_error);
     // RFC 7540 priorities are deprecated (RFC 9113 §5.3.2): taken, not used.
+    return null;
+}
+
+/// A client's word on the priority of an answer (RFC 9218 §7.1), taken and not
+/// used: answers take turns over HTTP/2. How many it names that have not begun
+/// is not counted, as nothing is kept for any.
+fn priorityUpdate(c: *Connection, w: *Io.Writer, h: Head, payload: []const u8) Error!?Event {
+    if (h.stream != 0 or c.role == .client) return c.connectionError(w, .protocol_error);
+    if (payload.len < 4) return c.connectionError(w, .frame_size_error);
+    const id: u31 = @truncate(std.mem.readInt(u32, payload[0..4], .big));
+    // An even one is a push, and a server here makes none.
+    if (id % 2 == 0) return c.connectionError(w, .protocol_error);
     return null;
 }
 
@@ -1078,6 +1090,37 @@ test "nothing read gives nothing back, however small the window" {
         try expect.equal(said, out.end);
         try server.giveBack(&out, id, 1);
         try testing.expect(out.end > said);
+    }
+}
+
+test "a PRIORITY_UPDATE names a request, from a client and beside every stream, or ends the connection" {
+    const Case = struct { Role, u31, []const u8, ?ErrorCode };
+    const cases = [_]Case{
+        .{ .server, 0, "\x00\x00\x00\x01u=1", null },
+        .{ .server, 0, "\x00\x00\x00\x07", null },
+        .{ .server, 1, "\x00\x00\x00\x01u=1", .protocol_error },
+        .{ .server, 0, "\x00\x00\x00\x00u=1", .protocol_error },
+        // A push there is none of.
+        .{ .server, 0, "\x00\x00\x00\x02u=1", .protocol_error },
+        .{ .server, 0, "\x00\x00\x01", .frame_size_error },
+        .{ .client, 0, "\x00\x00\x00\x01u=1", .protocol_error },
+    };
+    for (cases) |case| {
+        const role, const on, const payload, const want = case;
+        var m: TestMemory = .{};
+        var c: Connection = .init(role, .{}, .{}, m.memory());
+        var out_buf: [256]u8 = undefined;
+        var out: Io.Writer = .fixed(&out_buf);
+        const got = feedOne(&c, &out, .{ .len = 0, .type = .priority_update, .flags = 0, .stream = on }, payload);
+        if (want) |code| {
+            try expect.failure(error.ConnectionError, got);
+            // The GOAWAY's code is behind its head and its last stream.
+            const said = out.buffered()[out.end - 4 ..];
+            try expect.equal(@backingInt(code), std.mem.readInt(u32, said[0..4], .big));
+        } else {
+            try expect.equal(null, try got);
+            try expect.equal(0, out.end);
+        }
     }
 }
 
