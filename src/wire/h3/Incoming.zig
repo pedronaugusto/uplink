@@ -190,8 +190,14 @@ fn take(in: *Incoming, head: bool) void {
 /// Check a request's head. `fields` are the section's, its `cookie` fields
 /// joined (`message.copyRequest`).
 pub fn request(in: *Incoming, fields: []const Field) error{MessageError}!message.Request {
-    in.take(true);
     const head = message.checkRequest(fields) orelse return error.MessageError;
+    try in.asked(&head);
+    return head;
+}
+
+/// `request`, for a head that `message.checkRequest` gave.
+pub fn asked(in: *Incoming, head: *const message.Request) error{MessageError}!void {
+    in.take(true);
     if (head.protocol != null and !in.kind.request.connect_protocol) return error.MessageError;
     if (head.method.eql(.connect)) {
         in.go(.connect);
@@ -199,36 +205,42 @@ pub fn request(in: *Incoming, fields: []const Field) error{MessageError}!message
         in.declared = head.content_length;
         in.go(.final);
     }
-    return head;
 }
 
 /// Check a response's head. One of a 1xx is followed by another.
 pub fn response(in: *Incoming, fields: []const Field) error{ MessageError, ExcessiveLoad }!message.Response {
-    in.take(true);
     const head = message.checkResponse(fields) orelse return error.MessageError;
+    try in.answered(head.status, head.content_length);
+    return head;
+}
+
+/// `response`, for a head that `message.checkResponse` gave: its status and
+/// the length it declares.
+pub fn answered(in: *Incoming, status_code: u10, content_length: ?u64) error{ MessageError, ExcessiveLoad }!void {
+    in.take(true);
     // There is no upgrade in HTTP/3 (§4.5).
-    if (head.status == 101) return error.MessageError;
-    if (head.status < 200) {
+    if (status_code == 101) return error.MessageError;
+    if (status_code < 200) {
         try in.idled();
-        in.go(.interim);
-        return head;
+        return in.go(.interim);
     }
     const to = in.kind.response;
-    if (to.connect and head.status < 300) {
-        in.go(.connect);
-        return head;
-    }
+    if (to.connect and status_code < 300) return in.go(.connect);
     // One that has no body by its nature may declare the length it would have.
-    const bodiless = to.head or head.status == 204 or head.status == 304;
-    in.declared = if (bodiless) 0 else head.content_length;
+    const bodiless = to.head or status_code == 204 or status_code == 304;
+    in.declared = if (bodiless) 0 else content_length;
     in.go(.final);
-    return head;
 }
 
 /// Check a trailer section.
 pub fn trailers(in: *Incoming, fields: []const Field) error{MessageError}!void {
-    in.take(false);
     if (!message.checkTrailers(fields)) return error.MessageError;
+    in.trailed();
+}
+
+/// `trailers`, for a section that `message.checkTrailers` passed.
+pub fn trailed(in: *Incoming) void {
+    in.take(false);
     in.go(.trailers);
 }
 

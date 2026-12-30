@@ -1,8 +1,7 @@
 //! The HTTP version a message was exchanged in.
 
-/// uplink exchanges messages in `http1_0`, `http1_1` and `h2`; `h3` is
-/// named so that a `switch` over a version is exhaustive, and no message is
-/// read or written in it.
+/// uplink exchanges messages in each; in `h3` where a program asks for the
+/// module that speaks it.
 pub const Version = enum {
     http1_0,
     http1_1,
