@@ -1,10 +1,10 @@
 //! HTTP/3 (RFC 9114), sans I/O: its frames, settings and error codes, the
-//! streams that go beside the requests, and the message on a request's own.
-//! The field sections are `wire.qpack`'s. QUIC, and what ties the streams of
-//! one connection together, is not here.
+//! streams that go beside the requests, what ties those to one connection
+//! (`Connection`), and the message on a request's own. The field sections are
+//! `wire.qpack`'s. QUIC is not here.
 //!
 //! Each reader is given all that came on its stream and was not used, and
-//! says how much of it is done with; it keeps no bytes. What a peer does
+//! says how much of it is done with; none but `Connection` keeps bytes. What a peer does
 //! wrong is an error with a code of its own (`ErrorCode.of`), and
 //! `endsConnection` says whether it costs the stream or the connection.
 
@@ -35,14 +35,11 @@ pub const Incoming = @import("h3/Incoming.zig");
 /// HTTP datagrams in QUIC's.
 pub const Datagram = @import("h3/Datagram.zig");
 
-/// The size of `fields` as SETTINGS_MAX_FIELD_SECTION_SIZE counts it (§4.2.2):
-/// every name and value, and 32 for each field. A section larger than the
-/// peer's setting is not sent.
-pub fn sectionSize(fields: []const Field) u64 {
-    var size: u64 = 0;
-    for (fields) |f| size += f.name.len + f.value.len + 32;
-    return size;
-}
+/// What SETTINGS_MAX_FIELD_SECTION_SIZE counts of a head.
+pub const sectionSize = frame.sectionSize;
+/// One connection's state beside its requests: all of the above but the
+/// messages, under one roof.
+pub const Connection = @import("h3/Connection.zig");
 
 test {
     _ = frame;
@@ -51,6 +48,7 @@ test {
     _ = Streams;
     _ = Incoming;
     _ = Datagram;
+    _ = Connection;
 }
 
 const std = @import("std");

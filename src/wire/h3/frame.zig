@@ -5,6 +5,7 @@
 const std = @import("std");
 const varint = @import("../varint.zig");
 const Priority = @import("../priority.zig").Priority;
+const Field = @import("../hpack.zig").Field;
 const Io = std.Io;
 
 /// Who an end of the connection is. A frame one may send is often one the
@@ -189,6 +190,15 @@ pub fn writePriorityUpdate(w: *Io.Writer, stream: u62, priority: Priority) Io.Wr
     try (Head{ .kind = .priority_update, .len = @intCast(varint.encodedLen(stream) + vw.end) }).write(w); // safe: 15 at most
     try varint.write(w, stream);
     try w.writeAll(vw.buffered());
+}
+
+/// The size of `fields` as SETTINGS_MAX_FIELD_SECTION_SIZE counts it (§4.2.2):
+/// every name and value, and 32 for each field. A section larger than the
+/// peer's setting is not sent.
+pub fn sectionSize(fields: []const Field) u64 {
+    var size: u64 = 0;
+    for (fields) |f| size += f.name.len + f.value.len + 32;
+    return size;
 }
 
 /// The `n`th of the numbers that are reserved to mean nothing, for frames,

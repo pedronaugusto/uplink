@@ -54,6 +54,7 @@ pub const layers: []const gantry.rules.Layer = &.{
         "src/wire/message.zig",
         "src/wire/h2.zig",
         "src/wire/h3/Incoming.zig",
+        "src/wire/h3/Connection.zig",
         "src/wire/h3.zig",
     } },
     .{ .name = "wire", .patterns = &.{
