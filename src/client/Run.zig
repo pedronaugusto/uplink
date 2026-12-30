@@ -36,6 +36,8 @@ const Pool = @import("../pool/Pool.zig");
 const Context = @import("../transport/Context.zig");
 const Diagnostics = @import("../transport/Diagnostics.zig");
 const Engine = @import("../transport/Engine.zig");
+const dial = @import("../net/dial.zig");
+const Resolver = @import("../net/Resolver.zig");
 const Head = @import("../transport/Head.zig");
 const Scratch = @import("../transport/Scratch.zig");
 const BufferPool = @import("../transport/BufferPool.zig");
@@ -45,6 +47,8 @@ const Response = @import("Response.zig");
 const receiving = @import("receiving.zig");
 const OriginAuth = @import("OriginAuth.zig");
 const Credentials = @import("Credentials.zig");
+const Alternatives = @import("Alternatives.zig");
+const Ways = @import("Ways.zig");
 const Prepare = @import("Prepare.zig");
 const Cache = @import("Cache.zig");
 const policy = @import("policy.zig");
@@ -131,6 +135,12 @@ revalidating: ?Revalidating = null,
 /// A 304 did not fit the variant asked about: the rest of the run asks no
 /// store, so that this happens once at most.
 anew: bool = false,
+/// An HTTP/3 connection fell silent under the last attempt, which it had
+/// nothing of: the next goes over TCP.
+fell_silent: bool = false,
+/// The place an `Alt-Svc` named answered that it does not speak for the origin
+/// (421), and the request went again: once at most.
+was_misdirected: bool = false,
 
 /// Errors from a run.
 pub const Error = Shared.SendError;
@@ -294,10 +304,18 @@ fn nextResponse(run: *Run, io: Io) Error!?Response {
     run.requested_at = span.calendar(io);
     var r = run.attempt(io) catch |err| {
         if (try run.retryFailure(io, err)) return null;
-        if (try run.insteadOf(io, err)) |kept| return kept;
+        if (try run.insteadOf(io, err)) |kept| {
+            // The next request may be to another origin.
+            run.fell_silent = false;
+            return kept;
+        }
         return err;
     };
     try run.arrived(io, &r);
+    if (run.isMisdirected(&r)) {
+        r.deinit(io);
+        return null;
+    }
     return run.throughCache(io, r);
 }
 
@@ -311,6 +329,41 @@ fn arrived(run: *Run, io: Io, response: *Response) Error!void {
     // The first field alone counts (RFC 6797 §8.1).
     if (c.options.hsts) |hsts| if (run.url.secure and c.context.tls.verify == .full) if (response.headers.get("strict-transport-security")) |value| try hsts.learn(io, run.url.host, value);
     if (c.options.cache) |cache| if (!run.method.safe() and @backingInt(response.status) < 400) run.invalidate(io, cache, response);
+    run.learnWays(io, response);
+}
+
+/// Take what `response` says of the ways to its origin: `Alt-Svc`, over checked
+/// TLS and with no proxy between, or that the place one named is none (421, where
+/// an `Alt-Svc` counts for nothing: RFC 7838 §6).
+fn learnWays(run: *Run, io: Io, response: *const Response) void {
+    const c = run.shared;
+    if (!c.options.http3.finds()) return;
+    if (viaAlternative(response)) |h| if (response.status == .misdirected_request) {
+        h.retire();
+        return c.ways.known.forget(io, run.url.host, run.url.port);
+    };
+    const r = switch (response.carrier) {
+        .conn => |conn| &conn.route,
+        .stream => |s| s.shared.route,
+    };
+    if (!r.secure or r.proxy != null or c.context.tls.verify != .full or response.status == .misdirected_request) return;
+    c.ways.known.learn(io, run.url.host, run.url.port, &response.headers);
+}
+
+/// The connection `response` came on, where an `Alt-Svc` led to it.
+fn viaAlternative(response: *const Response) ?*Multiplexed {
+    if (response.carrier != .stream) return null;
+    const h = response.carrier.stream.shared;
+    return if (h.alternative.slice().len == 0) null else h;
+}
+
+/// Whether the origin itself is to be asked, as the place its `Alt-Svc` named
+/// answers for it no longer: the request was not acted on, whatever its method
+/// (RFC 9110 §15.5.20).
+fn isMisdirected(run: *Run, response: *const Response) bool {
+    if (response.status != .misdirected_request or run.was_misdirected or viaAlternative(response) == null) return false;
+    run.was_misdirected = run.bodyWhole();
+    return run.was_misdirected;
 }
 
 /// Hand the run's final URL to `response`.
@@ -340,10 +393,10 @@ pub fn route(run: *Run, io: Io) Error!Context.Route {
 
 /// Which HTTP the request may go in: HTTP/2 as the client allows it, but
 /// HTTP/1.1 for what only it carries — a `CONNECT`, an `Upgrade`, a
-/// request sent whole to an HTTP proxy. HTTP/3 where the client asks for it
-/// and there is a way (`Shared.Http3`).
+/// request sent whole to an HTTP proxy. HTTP/3 where the client goes by nothing
+/// else and there is a way (`Http3.prior_knowledge`).
 fn protocolFor(run: *const Run, r: Context.Route) Context.Route.Protocol {
-    if (run.goesByHttp3(r)) return .h3;
+    if (run.shared.options.http3 == .prior_knowledge and run.fitsHttp3(r)) return .h3;
     const choice = run.shared.options.http2;
     // An extended `CONNECT` is HTTP/2's alone: it goes as any request
     // that may, and a connection in HTTP/1.1 refuses it.
@@ -357,11 +410,11 @@ fn protocolFor(run: *const Run, r: Context.Route) Context.Route.Protocol {
     };
 }
 
-fn goesByHttp3(run: *const Run, r: Context.Route) bool {
+/// Whether HTTP/3 has a way for the request.
+fn fitsHttp3(run: *const Run, r: Context.Route) bool {
     const context = &run.shared.context;
-    if (run.shared.options.http3 == .off or !r.secure or r.proxy != null or !context.tls.allowsTls13()) return false;
-    const dial = context.dial;
-    if (dial.unix_socket != null or dial.named_pipe != null) return false;
+    if (!r.secure or r.proxy != null or !context.tls.allowsTls13()) return false;
+    if (context.dial.unix_socket != null or context.dial.named_pipe != null) return false;
     return !run.method.eql(.connect) and !named(run.headers, "upgrade");
 }
 
@@ -374,7 +427,18 @@ fn absoluteForm(r: Context.Route) bool {
 
 /// A connection for an attempt: one of its own over HTTP/1.1, or a share
 /// of an HTTP/2 one.
-pub const Lease = struct { kind: Pool.Kind, reused: bool };
+pub const Lease = struct {
+    kind: Pool.Kind,
+    reused: bool,
+
+    /// The machine's own address on the connection, where that is known.
+    fn from(lease: Lease) ?Io.net.IpAddress {
+        return switch (lease.kind) {
+            .h1 => |conn| conn.ownAddress(),
+            .shared => |h| h.from,
+        };
+    }
+};
 
 /// Whether the request may go on `lease`: an extended `CONNECT` on an
 /// HTTP/2 connection whose server's settings take one (RFC 8441 §3), and on
@@ -399,15 +463,199 @@ pub fn releaseFailed(run: *Run, io: Io, lease: Lease) void {
     }
 }
 
-/// A kept connection to `r` that still looks alive, or a new one, waiting
-/// for one while the route is at its limit.
+/// A connection for the request on `r`: one that is there and still looks
+/// alive, or a new one, waiting for one while the route is at its limit. A client
+/// that finds the ways to an origin itself goes over HTTP/3 where there is one.
 pub fn acquire(run: *Run, io: Io, r: Context.Route) Error!Lease {
+    if (run.shared.options.http3.finds() and run.fitsHttp3(r)) return run.acquireEither(io, &r);
+    return run.acquireOn(io, &r, .asked_for);
+}
+
+/// A connection to the origin of `r`, over HTTP/3 or on `r` itself, as
+/// docs/design.md has it ("How a client comes to HTTP/3").
+fn acquireEither(run: *Run, io: Io, r: *const Context.Route) Error!Lease {
+    const c = run.shared;
+    const ways = &c.ways;
+    var quic = r.*;
+    quic.protocol = .h3;
+    const fell_silent = run.fell_silent;
+    run.fell_silent = false;
+    if (!fell_silent) if (try run.takeOpen(io, &quic, .kept)) |lease| return lease;
+    const known = ways.known.of(io, r.host(), r.port);
+    if (fell_silent or known.rests) {
+        const lease = try run.acquireOn(io, r, .asked_for);
+        if (fell_silent) {
+            ways.known.failed(io, r.host(), r.port, lease.from());
+        } else if (!lease.reused) if (lease.from()) |from| ways.known.reached(io, r.host(), r.port, from);
+        return lease;
+    }
+    const means: Ways.Means = .{ .engine = c.options.http3.engine().?, .kept = &c.engine_kept, .context = &c.context, .pool = &c.pool }; // one that finds has one
+    // TCP is there: the request goes at once, and HTTP/3 is for those to come.
+    if (try run.takeOpen(io, r, .kept)) |lease| {
+        if (known.said != null) if (ways.begin(io, means, &quic, .{ .said = known.said })) |d| {
+            ways.wentWithout(io, d, lease.from());
+            ways.leave(io, &c.pool, d);
+        };
+        return lease;
+    }
+    if (run.diagnostics()) |d| d.stage = .connect;
+    if (ways.join(io, &quic)) |d| return run.acquireBeside(io, r, &quic, d, .asked_for);
+    var binding = try run.serviceRecords(io, r);
+    defer if (binding) |*b| b.deinit(c.context.gpa);
+    const records: dial.Https.Records = .{ .given = if (binding) |*b| b else null };
+    const d = ways.begin(io, means, &quic, .{ .said = known.said, .records = records }) orelse return run.acquireOn(io, r, records);
+    return run.acquireBeside(io, r, &quic, d, records);
+}
+
+/// The HTTPS records of the origin of `r`, which say whether it answers over
+/// HTTP/3: null for none, and where the resolver reads none.
+fn serviceRecords(run: *Run, io: Io, r: *const Context.Route) Error!?Resolver.Binding {
+    const context = &run.shared.context;
+    const resolver = context.resolve();
+    if (!resolver.readsServices()) return null;
+    const now = Io.Clock.awake.now(io);
+    const connect_by: ?Io.Timestamp = if (context.timeouts.connect) |limit| span.after(now, limit) else null;
+    const by = span.nearer(connect_by, run.deadline);
+    const limit: ?Io.Duration = if (by) |t| now.durationTo(t) else null;
+    return dial.records(context.gpa, io, r.host(), r.port, .{ .resolver = resolver, .timeout = limit }) catch |err| switch (err) {
+        error.TimedOut => {
+            if (run.diagnostics()) |d| d.timeout = if (run.deadline != null and span.order(by.?, run.deadline.?) == .eq) .deadline else .connect;
+            return error.TimedOut;
+        },
+        error.InvalidHostName => error.InvalidUrl,
+        else => |e| e,
+    };
+}
+
+/// A connection to an origin that `d` is being made to over HTTP/3, on `quic`:
+/// that one where it is there in its time, or before TCP's, on `r`, which is
+/// tried beside it then. Gives `d` back.
+fn acquireBeside(run: *Run, io: Io, r: *const Context.Route, quic: *const Context.Route, d: *Ways.Dial, records: dial.Https.Records) Error!Lease {
+    const c = run.shared;
+    defer c.ways.leave(io, &c.pool, d);
+    if (!try c.ways.wait(io, d, span.nearer(d.tcp_at, run.deadline))) return run.race(io, r, quic, d, records);
+    if (try run.takeOpen(io, quic, .made)) |lease| return lease;
+    const lease = try run.acquireOn(io, r, records);
+    c.ways.wentWithout(io, d, lease.from());
+    return lease;
+}
+
+/// The first there is of `d`'s connection and one on `r`. Where TCP fails, `d`
+/// has its time, and where both do, TCP's failure is told. The loser over TCP is
+/// given up; `d` goes on by itself, for the requests to come.
+fn race(run: *Run, io: Io, r: *const Context.Route, quic: *const Context.Route, d: *Ways.Dial, records: dial.Https.Records) Error!Lease {
+    const c = run.shared;
+    const Leg = union(enum) {
+        tcp: Error!Lease,
+        quic: Io.Cancelable!bool,
+    };
+    var buffer: [2]Leg = undefined;
+    var legs: Io.Select(Leg) = .init(io, &buffer);
+    defer while (legs.cancel()) |late| switch (late) {
+        // One that came too late serves the next request.
+        .tcp => |result| if (result catch null) |lease| run.releaseFailed(io, lease),
+        .quic => {},
+    };
+    var failure: ?Error = null;
+    var is_over = false;
+    const runs = runs: {
+        legs.concurrent(.quic, Ways.wait, .{ &c.ways, io, d, run.deadline }) catch break :runs false;
+        legs.concurrent(.tcp, acquireOn, .{ run, io, r, records }) catch break :runs false;
+        break :runs true;
+    };
+    // Without a task to spare TCP is not raced.
+    if (!runs) {
+        const lease = try run.acquireOn(io, r, records);
+        c.ways.wentWithout(io, d, lease.from());
+        return lease;
+    }
+    while (true) switch (try legs.await()) {
+        .tcp => |result| {
+            const lease = result catch |err| {
+                // These are this task's own, or this machine's.
+                if (is_over or err == error.Canceled or err == error.OutOfMemory) return err;
+                failure = err;
+                continue;
+            };
+            c.ways.wentWithout(io, d, lease.from());
+            return lease;
+        },
+        .quic => |over| {
+            _ = try over;
+            is_over = true;
+            if (try run.takeOpen(io, quic, .made)) |lease| {
+                if (failure != null) if (run.diagnostics()) |x| x.forgive();
+                return lease;
+            }
+            if (failure) |err| return err;
+        },
+    };
+}
+
+/// Whether a connection was there before the request, or was made for it.
+const Found = enum { kept, made };
+
+/// A connection on `r` that is there and still looks alive; null for none. It
+/// makes none, and waits for none.
+fn takeOpen(run: *Run, io: Io, r: *const Context.Route, how: Found) Error!?Lease {
+    while (run.shared.pool.look(io, r)) |found| if (try run.take(io, r, found, how)) |lease| return lease;
+    return null;
+}
+
+/// Use the connection the pool found; null for one past its time or whose
+/// server is gone, which is closed.
+fn take(run: *Run, io: Io, r: *const Context.Route, found: Pool.Acquired, how: Found) Error!?Lease {
+    const c = run.shared;
+    const kind: Pool.Kind = switch (found) {
+        .open, .dial => aegis.assert.never("the room for a connection is none"),
+        .expired => |k| {
+            c.pool.close(io, k);
+            return null;
+        },
+        .shared => |h| shared: {
+            const alive = h.alive(io, run.deadline) catch {
+                c.pool.unshare(io, h);
+                return error.Canceled;
+            };
+            if (!alive) {
+                // Closed with its last exchange, this one or another.
+                c.pool.unshare(io, h);
+                return null;
+            }
+            break :shared .{ .shared = h };
+        },
+        .idle => |k| idle: {
+            // Only HTTP/1.1 connections are kept idle.
+            const conn = k.h1;
+            conn.unpark(io, run.diagnostics(), run.deadline) catch {
+                c.pool.close(io, .{ .h1 = conn });
+                return error.OutOfMemory;
+            };
+            const alive = conn.alive(io) catch {
+                c.pool.close(io, .{ .h1 = conn });
+                return error.Canceled;
+            };
+            if (!alive) {
+                c.pool.close(io, .{ .h1 = conn });
+                return null;
+            }
+            break :idle .{ .h1 = conn };
+        },
+    };
+    _ = c.context.counters.in_use.fetchAddWrapping(.fromRaw(1), .monotonic);
+    if (how == .kept) if (c.context.observer) |o| o.emit(.{ .reused = .{ .host = r.host(), .port = r.port } });
+    return .{ .kind = kind, .reused = how == .kept };
+}
+
+/// A connection on `r` and no other: one that is there, or a new one, dialed by
+/// `records` where the origin has some.
+fn acquireOn(run: *Run, io: Io, r: *const Context.Route, records: dial.Https.Records) Error!Lease {
     const c = run.shared;
     const d = run.diagnostics();
     while (true) {
         var waited = false;
         if (d) |x| x.stage = .wait;
-        const got = c.pool.acquire(io, &r, run.deadline, &waited) catch |err| return switch (err) {
+        const got = c.pool.acquire(io, r, run.deadline, &waited) catch |err| return switch (err) {
             error.TimedOut => {
                 if (d) |x| x.timeout = .deadline;
                 return error.TimedOut;
@@ -416,75 +664,47 @@ pub fn acquire(run: *Run, io: Io, r: Context.Route) Error!Lease {
             error.OutOfMemory => error.OutOfMemory,
         };
         switch (got) {
-            .expired => |k| c.pool.close(io, k),
-            .shared => |h| {
-                const alive = h.alive(io, run.deadline) catch {
-                    c.pool.unshare(io, h);
-                    return error.Canceled;
-                };
-                if (!alive) {
-                    // Closed with its last exchange, this one or another.
-                    c.pool.unshare(io, h);
-                    continue;
-                }
-                _ = c.context.counters.in_use.fetchAddWrapping(.fromRaw(1), .monotonic);
-                if (c.context.observer) |o| o.emit(.{ .reused = .{ .host = r.host(), .port = r.port } });
-                return .{ .kind = .{ .shared = h }, .reused = true };
-            },
-            .idle => |k| {
-                // Only HTTP/1.1 connections are kept idle.
-                const conn = k.h1;
-                conn.unpark(io, d, run.deadline) catch {
-                    c.pool.close(io, .{ .h1 = conn });
-                    return error.OutOfMemory;
-                };
-                const alive = conn.alive(io) catch {
-                    c.pool.close(io, .{ .h1 = conn });
-                    return error.Canceled;
-                };
-                if (!alive) {
-                    c.pool.close(io, .{ .h1 = conn });
-                    continue;
-                }
-                _ = c.context.counters.in_use.fetchAddWrapping(.fromRaw(1), .monotonic);
-                if (c.context.observer) |o| o.emit(.{ .reused = .{ .host = r.host(), .port = r.port } });
-                return .{ .kind = .{ .h1 = conn }, .reused = true };
-            },
-            .open, .dial => {
-                // Others wait for a dial's connection, whatever becomes of it.
-                const dial = got == .dial;
-                errdefer if (dial) c.pool.dialed(io, &r, .failed);
-                const options: Connection.OpenOptions = .{ .diagnostics = d, .deadline = run.deadline };
-                if (r.protocol == .h3) {
-                    const lease = try run.connectHttp3(io, &r, .{ .diagnostics = d, .deadline = run.deadline });
-                    if (dial) c.pool.dialed(io, &r, .shared);
-                    return lease;
-                }
-                const opened = if (H2Tunnel.serves(r)) H2Tunnel.open(&c.context, io, r, options) else Connection.open(&c.context, io, r, options);
-                const conn = opened catch |err| {
-                    c.pool.closed(io, &r);
-                    return switch (err) {
-                        error.InvalidHostName => error.InvalidUrl,
-                        else => |e| e,
-                    };
-                };
-                _ = c.context.counters.in_use.fetchAddWrapping(.fromRaw(1), .monotonic);
-                if (!conn.speaksH2()) {
-                    if (dial) c.pool.dialed(io, &r, .alone);
-                    return .{ .kind = .{ .h1 = conn }, .reused = false };
-                }
-                const lease = try run.multiplex(io, conn);
-                if (dial) c.pool.dialed(io, &r, .shared);
-                return lease;
-            },
+            .open, .dial => return run.openNew(io, r, got == .dial, records),
+            .expired, .shared, .idle => if (try run.take(io, r, got, .kept)) |lease| return lease,
         }
     }
+}
+
+/// A new connection on `r`, whose room the pool gave. Where it `is_awaited`,
+/// others wait for it, whatever becomes of it.
+fn openNew(run: *Run, io: Io, r: *const Context.Route, is_awaited: bool, records: dial.Https.Records) Error!Lease {
+    const c = run.shared;
+    const d = run.diagnostics();
+    errdefer if (is_awaited) c.pool.dialed(io, r, .failed);
+    if (r.protocol == .h3) {
+        const lease = try run.connectHttp3(io, r, .{ .diagnostics = d, .deadline = run.deadline });
+        if (is_awaited) c.pool.dialed(io, r, .shared);
+        return lease;
+    }
+    const options: Connection.OpenOptions = .{ .diagnostics = d, .deadline = run.deadline, .records = records };
+    const opened = if (H2Tunnel.serves(r.*)) H2Tunnel.open(&c.context, io, r.*, options) else Connection.open(&c.context, io, r.*, options);
+    const conn = opened catch |err| {
+        c.pool.closed(io, r);
+        return switch (err) {
+            error.InvalidHostName => error.InvalidUrl,
+            else => |e| e,
+        };
+    };
+    _ = c.context.counters.in_use.fetchAddWrapping(.fromRaw(1), .monotonic);
+    if (!conn.speaksH2()) {
+        if (is_awaited) c.pool.dialed(io, r, .alone);
+        return .{ .kind = .{ .h1 = conn }, .reused = false };
+    }
+    const lease = try run.multiplex(io, conn);
+    if (is_awaited) c.pool.dialed(io, r, .shared);
+    return lease;
 }
 
 /// A new connection to `r` over HTTP/3, shared as `share` does.
 fn connectHttp3(run: *Run, io: Io, r: *const Context.Route, options: Engine.Options) Error!Lease {
     const c = run.shared;
-    const h = c.options.http3.prior_knowledge.connect(&c.engine_kept, &c.context, io, r, options) catch |err| {
+    const engine = c.options.http3.engine().?; // no other client has such a route
+    const h = engine.connect(&c.engine_kept, &c.context, io, r, options) catch |err| {
         c.pool.closed(io, r);
         return switch (err) {
             error.InvalidHostName => error.InvalidUrl,
@@ -729,6 +949,11 @@ fn exchangeStream(run: *Run, io: Io, h: *Multiplexed) StreamError!Response {
     errdefer st.finish(io);
     // As over HTTP/1.1, an answer that began is progress, a malformed one too.
     errdefer run.progress = run.progress or st.heard(io);
+    // A machine that slept meanwhile says nothing of the way there.
+    const asked: ?Alternatives.Moment = if (h.version == .h3 and run.shared.options.http3.finds()) .now(io) else null;
+    errdefer if (asked) |then| {
+        run.fell_silent = st.unheard(io) and !then.sleptUntil(.now(io));
+    };
     if (expect) if (try run.awaitContinueStream(io, h, st)) |refused| return refused;
     if (has_body) {
         // Sent whole or answered before that: the response comes next.
@@ -767,6 +992,8 @@ pub fn openStream(run: *Run, io: Io, h: *Multiplexed, length: ?u64, end_stream: 
     const lines_start = w.end;
     const framing: h1.Framing = if (length) |n| .{ .length = n } else .none;
     run.writeFields(io, &w, r, false, framing, expect) catch return error.InvalidHeader;
+    const alternative = h.alternative.slice();
+    if (alternative.len != 0 and !named(run.headers, "alt-used")) h1.writeField(&w, .{ .name = "Alt-Used", .value = alternative }) catch return error.InvalidHeader;
     const n = message.appendLines(&list, pseudo, buffer[lines_start..w.end]) catch return error.InvalidHeader;
     for (list[pseudo..n]) |*f| f.never_index = isCredential(f.name);
     return h.open(io, list[0..n], .{ .end_stream = end_stream, .head = run.method.eql(.head), .hears = run.request.interim != null, .deadline = run.deadline }) catch |err| switch (err) {

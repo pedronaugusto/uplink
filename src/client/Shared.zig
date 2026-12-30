@@ -20,6 +20,7 @@ const Credentials = @import("Credentials.zig");
 const OriginAuth = @import("OriginAuth.zig");
 const Prepare = @import("Prepare.zig");
 const Request = @import("Request.zig");
+const Ways = @import("Ways.zig");
 const policy = @import("policy.zig");
 
 context: Context,
@@ -28,6 +29,8 @@ origin_auth: OriginAuth,
 options: Options,
 /// Private: what the HTTP/3 engine keeps for this client.
 engine_kept: Engine.Kept = .init(null),
+/// The ways to origins over HTTP/3, for a client that finds them out itself.
+ways: Ways,
 
 /// How a client connects and what it does with what comes back.
 pub const Options = struct {
@@ -103,7 +106,7 @@ pub const Options = struct {
     /// whether a silent server is asked if it is there.
     http2_settings: Http2Settings = .{},
     /// Whether requests go in HTTP/3, whose code is a module of its own that
-    /// a program adds in its build: `.{ .prior_knowledge = &h3.engine }`.
+    /// a program adds in its build: `.{ .negotiate = &h3.engine }`.
     http3: Http3 = .off,
 };
 
@@ -155,6 +158,38 @@ pub const Http3 = union(enum) {
     /// asked every 15 seconds that it says nothing, as QUIC forgets a silent
     /// one.
     prior_knowledge: *const Engine,
+    /// To an `https` origin that says it answers there: in its HTTPS record, where
+    /// the resolver reads those (`net.Dns` does, the system's does not), or in the
+    /// `Alt-Svc` of an answer over TLS that was checked, which the client keeps in
+    /// memory for as long as the origin says.
+    ///
+    /// A connection that is there is used at once, HTTP/3's before TCP's. Where
+    /// none is, HTTP/3 is tried alone for 100 ms, or until it fails, and then TCP
+    /// beside it; the first connection made carries the request. An origin that TCP
+    /// reached and HTTP/3 did not is asked over TCP alone for 5 minutes, twice as
+    /// long each time it fails again, 48 hours at most. `Timeouts.connect` bounds
+    /// each of the two dials, from its own beginning.
+    ///
+    /// What HTTP/3 has no way for goes over TCP, as with `prior_knowledge`; so
+    /// does a request to an origin whose HTTPS record hides its name (ECH) and
+    /// names no HTTP/3.
+    negotiate: *const Engine,
+
+    /// What makes the connections; null where none are made.
+    pub fn engine(h: Http3) ?*const Engine {
+        return switch (h) {
+            .off => null,
+            .prior_knowledge, .negotiate => |e| e,
+        };
+    }
+
+    /// Whether the client finds out itself which origins to ask over HTTP/3.
+    pub fn finds(h: Http3) bool {
+        return switch (h) {
+            .off, .prior_knowledge => false,
+            .negotiate => true,
+        };
+    }
 };
 
 /// Why a request failed.

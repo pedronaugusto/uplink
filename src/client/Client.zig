@@ -47,6 +47,7 @@ pub fn init(gpa: Allocator, options: Options) Client {
         .pool = .init(gpa, options.pool),
         .origin_auth = .init(gpa),
         .options = o,
+        .ways = .init(gpa),
     } };
 }
 
@@ -57,11 +58,9 @@ pub fn init(gpa: Allocator, options: Options) Client {
 /// released first.
 pub fn deinit(c: *Client, io: Io) void {
     const s = &c.shared;
+    s.ways.deinit(io);
     while (s.pool.drain(io)) |k| s.pool.close(io, k);
-    switch (s.options.http3) {
-        .off => {},
-        .prior_knowledge => |engine| engine.end(&s.engine_kept, &s.context, io),
-    }
+    if (s.options.http3.engine()) |engine| engine.end(&s.engine_kept, &s.context, io);
     s.pool.deinit(io);
     s.origin_auth.deinit(io);
     s.context.deinit(io);

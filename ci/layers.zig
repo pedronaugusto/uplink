@@ -156,6 +156,7 @@ pub const layers: []const gantry.rules.Layer = &.{
         "src/client/CookieJar.zig",
         "src/client/Hsts.zig",
         "src/client/Alternatives.zig",
+        "src/client/Ways.zig",
         "src/client/CacheStore.zig",
         "src/client/CacheDisk.zig",
         "src/client/Cache.zig",
