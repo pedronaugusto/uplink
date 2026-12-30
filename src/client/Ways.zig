@@ -11,6 +11,7 @@ const std = @import("std");
 const aegis = @import("aegis");
 const span = @import("../span.zig");
 const dial = @import("../net/dial.zig");
+const Networks = @import("../net/Networks.zig");
 const Resolver = @import("../net/Resolver.zig");
 const Context = @import("../transport/Context.zig");
 const Engine = @import("../transport/Engine.zig");
@@ -104,6 +105,8 @@ const Goal = struct {
     ech: ?[]u8 = null,
     /// It is the place the origin named in `Alt-Svc`.
     is_alternative: bool = false,
+    /// The addresses of its name it does not go to.
+    passes_over: Networks = .none,
 
     /// Where the origin's `records` lead, or else the place it `said`, or the
     /// origin itself where it `is_guessed`; null for nowhere.
@@ -125,7 +128,7 @@ const Goal = struct {
         if (shows) return null;
         const place = if (said) |*named| named else return if (is_guessed) .{ .host = route.host_name, .port = route.port } else null;
         const host = Route.Host.fromSlice(if (place.host().len == 0) route.host() else place.host()) catch return null;
-        return .{ .host = host, .port = place.port, .is_alternative = true };
+        return .{ .host = host, .port = place.port, .is_alternative = true, .passes_over = if (place.may_be_near) .none else Alternatives.near };
     }
 
     fn target(goal: *const Goal) dial.Target {
@@ -286,7 +289,7 @@ fn connect(io: Io, means: Means, d: *Dial, said: ?Alternatives.Place, is_guessed
     }
     const goal = if (d.goal) |*g| g else return .nothing;
     if (!(means.pool.reserve(io, &d.route) catch false)) return .nothing;
-    const h = means.engine.connect(means.kept, context, io, &d.route, .{ .deadline = by, .to = goal.target(), .ech = goal.ech }) catch |err| {
+    const h = means.engine.connect(means.kept, context, io, &d.route, .{ .deadline = by, .to = goal.target(), .ech = goal.ech, .passes_over = goal.passes_over }) catch |err| {
         means.pool.closed(io, &d.route);
         if (err == error.Canceled) {
             io.recancel();
@@ -349,7 +352,7 @@ const Try = struct {
 
     fn says(t: *Try, host: []const u8, value: []const u8) void {
         const headers: wire.fields.Headers = .init(&.{.{ .name = "Alt-Svc", .value = value }});
-        t.ways.known.learn(t.io, host, 443, &headers);
+        t.ways.known.learn(t.io, host, 443, &headers, null);
     }
 
     fn known(t: *Try) Alternatives.Answer {

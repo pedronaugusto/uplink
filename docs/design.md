@@ -1136,6 +1136,7 @@ carry no UDP, so TCP is there beside it. What is known of an origin is
 | Its HTTPS record names `h3` | QUIC to the record's target, port and hints: the record goes before `Alt-Svc` |
 | A response over checked TLS has `Alt-Svc: h3=…; ma=…` | Kept for the origin until `ma` is over, less the response's `Age`; `clear`, or a field without `h3`, takes it back |
 | `persist` | Nothing: what is known lives in memory, with the client |
+| The alternative is at a loopback, link-local or private address | That address is passed over, unless the origin itself was reached at such a one. With no other address it is as QUIC that failed |
 | An HTTP/3 connection is there | It is used |
 | Only a TCP connection is there, and HTTP/3 known | The request goes on it at once, and QUIC is dialed beside for those that follow |
 | Neither is there, and HTTP/3 known | QUIC first; TCP after 100 ms, or at once when QUIC fails. The first one done carries the request |
@@ -1164,6 +1165,13 @@ carry no UDP, so TCP is there beside it. What is known of an origin is
   later than that waits for nothing.
 - **Only connections race.** A request is written on the one it goes on, so no
   server is sent one twice.
+- **An origin out in the network names no machine near the client.** An address of
+  the client's own machine, link or private network means another machine to each
+  client, so an origin at a public one cannot know what is there; it is the
+  address that counts, not the name, which anybody's DNS may point anywhere. One
+  reached at such an address is on that network, and may name its neighbours. An
+  HTTPS record is not held to it: its target is DNS's word, as the origin's own
+  address is.
 - **What failed, failed on one network.** No `Io` tells of the machine's networks,
   so two signs stand for it: the clocks say that it slept, and TCP's connection
   what its own address is. A network that gives the same address goes unnoticed

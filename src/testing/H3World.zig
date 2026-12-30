@@ -42,6 +42,7 @@ pub const Setup = struct {
     serves: bool = true,
     /// The link to the machine that is the origin over TCP, where there is one.
     web: ?Sim.Net.Link = null,
+    web_ip: []const u8 = "10.8.0.3",
     http3: Http3 = .{ .prior_knowledge = &h3.engine },
     /// The server that speaks HTTP/3 has a certificate nobody trusts.
     is_stranger: bool = false,
@@ -126,7 +127,7 @@ fn init(world: *World, setup: Setup) !void {
         .client_seam = undefined,
         .web_seam = undefined,
         .address = try .parse("10.8.0.2", 8443),
-        .web_address = try .parse("10.8.0.3", 8443),
+        .web_address = try .parse(setup.web_ip, 8443),
         .own = undefined,
         .stranger = undefined,
         .trust = undefined,

@@ -348,15 +348,20 @@ fn learnWays(run: *Run, io: Io, response: *const Response) void {
     };
     // One out of the cache came on no connection.
     const carrier = response.carrier orelse return;
+    var peer: ?Io.net.IpAddress = null;
     const r = switch (carrier) {
-        .conn => |conn| &conn.route,
+        .conn => |conn| route: {
+            peer = conn.peer;
+            break :route &conn.route;
+        },
         .stream => |s| route: {
             if (s.shared.version == .h3 and s.shared.isFirstAnswer()) c.ways.known.worked(io, run.url.host, run.url.port);
+            if (s.shared.alternative.slice().len == 0) peer = s.shared.peer;
             break :route s.shared.route;
         },
     };
     if (!r.secure or r.proxy != null or c.context.tls.verify != .full or response.status == .misdirected_request) return;
-    c.ways.known.learn(io, run.url.host, run.url.port, &response.headers);
+    c.ways.known.learn(io, run.url.host, run.url.port, &response.headers, peer);
 }
 
 /// The connection `response` came on, where an `Alt-Svc` led to it.

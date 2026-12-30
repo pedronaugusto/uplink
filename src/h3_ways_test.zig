@@ -271,6 +271,16 @@ test "HTTP/3 that is refused sends the request to TCP at once" {
     }
 }
 
+test "an origin at a public address leads its client to no private one" {
+    var origin: Origin = .{};
+    try World.play(.{ .web = .{}, .web_ip = "203.0.113.3", .http3 = negotiate, .handler = &origin.handler, .client = cold }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            for (0..4) |_| try within(try took(io, client, .h2), 0, 50);
+            try expect.equal(@as(u64, 0), world.server.stats(io).accepted);
+        }
+    }.ask);
+}
+
 test "a machine with no network at all remembers nothing of HTTP/3" {
     var origin: Origin = .{};
     var options = cold;

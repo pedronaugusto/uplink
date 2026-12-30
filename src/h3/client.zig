@@ -139,13 +139,20 @@ fn connect(kept: *Engine.Kept, ctx: *Context, io: Io, route: *const Context.Rout
         };
         return err;
     };
+    // They are `ordered`'s first.
+    var count: usize = 0;
+    for (found.addresses) |address| if (!options.passes_over.contains(address)) {
+        ordered[count] = address;
+        count += 1;
+    };
+    if (count == 0) return error.ConnectionFailed;
     var race: Race = .{
         .kept = kept,
         .ctx = ctx,
         .io = io,
         .route = route,
         .ech = if (options.ech) |configs| .{ .configs = configs } else .unpublished,
-        .addresses = found.addresses,
+        .addresses = ordered[0..count],
         .by = by,
         .kind = if (by == null) .connect else kind,
         .diagnostics = diagnostics,

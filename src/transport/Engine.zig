@@ -8,6 +8,7 @@ const Connection = @import("Connection.zig");
 const Context = @import("Context.zig");
 const Diagnostics = @import("Diagnostics.zig");
 const Multiplexed = @import("Multiplexed.zig");
+const Networks = @import("../net/Networks.zig");
 const Target = @import("../net/dial.zig").Target;
 
 const Engine = @This();
@@ -40,6 +41,9 @@ pub const Options = struct {
     /// The ECH configs the origin's HTTPS record publishes, to hide its name with;
     /// null for a client that uses none, or a record without.
     ech: ?[]const u8 = null,
+    /// Addresses it does not go to, whatever has them: `ConnectionFailed` where
+    /// there is no other.
+    passes_over: Networks = .none,
 };
 
 /// A connection to `route`, its handshake done, with no exchange on it yet:

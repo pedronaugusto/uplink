@@ -14,6 +14,7 @@ const std = @import("std");
 const aegis = @import("aegis");
 const wire = @import("uplink.wire");
 const span = @import("../span.zig");
+const Networks = @import("../net/Networks.zig");
 const sync = @import("../sync.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -33,6 +34,25 @@ const longest_rest = aegis.units.Duration(.second, u32).fromRaw(48 * 60 * 60).to
 /// How much longer one clock may have run than the other for the machine not to
 /// have slept: they are read one after the other.
 const least_sleep = aegis.units.Duration(.second, u32).literal("10s").toIoDuration();
+
+/// Addresses that lead each machine somewhere else: its own, those of its link,
+/// and the private ones of its network.
+pub const near: Networks = .{ .ranges = &near_ranges };
+const near_ranges = ranges: {
+    @setEvalBranchQuota(20_000);
+    break :ranges [_]Networks.Range{
+        .of("0.0.0.0/8"),
+        .of("127.0.0.0/8"),
+        .of("::/127"),
+        .of("169.254.0.0/16"),
+        .of("fe80::/10"),
+        .of("10.0.0.0/8"),
+        .of("172.16.0.0/12"),
+        .of("192.168.0.0/16"),
+        .of("100.64.0.0/10"),
+        .of("fc00::/7"),
+    };
+};
 
 gpa: Allocator,
 /// Private: origins, as `Key` writes them, owned, to what is known.
@@ -98,6 +118,9 @@ pub const Place = struct {
     /// Private: the host's bytes; `host` reads them.
     name: Name,
     port: u16,
+    /// The origin itself was reached at an address that is `near`: the place it
+    /// names may be at one too.
+    may_be_near: bool = false,
 
     const Name = aegis.bounded.Array(u8, Io.net.HostName.max_len);
 
@@ -174,15 +197,17 @@ pub fn of(a: *Alternatives, io: Io, host: []const u8, port: u16) Answer {
 /// Take what the origin said in the `Alt-Svc` fields of a response of its own,
 /// over TLS that was checked. The first way over HTTP/3 it names is kept, and
 /// where it names none, what it said before goes. Without memory for it nothing
-/// is learned, and requests go as they did.
-pub fn learn(a: *Alternatives, io: Io, host: []const u8, port: u16, headers: *const wire.fields.Headers) void {
+/// is learned, and requests go as they did. The origin was reached at `peer`, null
+/// where the response came from a place it had named.
+pub fn learn(a: *Alternatives, io: Io, host: []const u8, port: u16, headers: *const wire.fields.Headers, peer: ?IpAddress) void {
     if (headers.getKnown(.@"alt-svc") == null) return;
-    const said = read(headers, span.calendar(io)) orelse return a.forget(io, host, port);
+    var said = read(headers, span.calendar(io)) orelse return a.forget(io, host, port);
     var key: Key = .{};
     const name = key.of(host, port) orelse return;
     var held = a.known.acquireUncancelable(io);
     defer held.deinit(io);
     const origin = a.enter(held.value(), name) orelse return;
+    said.place.may_be_near = if (peer) |address| near.contains(address) else if (origin.said) |before| before.place.may_be_near else false;
     // Another place did not fail.
     if (origin.said) |before| if (before.place.port != said.place.port or !std.ascii.eqlIgnoreCase(before.place.host(), said.place.host())) {
         origin.failure = null;
@@ -376,7 +401,7 @@ const Try = struct {
 
     fn hears(t: *Try, host: []const u8, fields: []const wire.fields.Field) void {
         const headers: wire.fields.Headers = .init(fields);
-        t.store.learn(t.io, host, 443, &headers);
+        t.store.learn(t.io, host, 443, &headers, there);
     }
 
     /// The port the origin named, zero for none.
@@ -398,7 +423,40 @@ const Try = struct {
     }
 
     const here: IpAddress = .{ .ip4 = .{ .bytes = .{ 192, 0, 2, 7 }, .port = 50_000 } };
+    /// The origin.
+    const there: IpAddress = .{ .ip4 = .{ .bytes = .{ 203, 0, 113, 7 }, .port = 443 } };
 };
+
+test "an origin may name a place at a near address where it was reached at one itself" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            var t: Try = undefined;
+            t.begin(testing.allocator);
+            defer t.store.deinit();
+            const headers: wire.fields.Headers = .init(&.{.{ .name = "Alt-Svc", .value = "h3=\":1\"" }});
+            const Case = struct { ?[]const u8, bool };
+            for ([_]Case{
+                .{ null, false },
+                .{ "127.0.0.1", true },
+                // A place it named says no more than it did.
+                .{ null, true },
+                .{ "203.0.113.7", false },
+                .{ null, false },
+                .{ "::1", true },
+                .{ "2001:db8::1", false },
+                .{ "fe80::1", true },
+                .{ "::ffff:203.0.113.7", false },
+                .{ "::ffff:192.168.1.1", true },
+            }) |case| {
+                const peer, const may_be_near = case;
+                errdefer std.debug.print("reached at {s}\n", .{peer orelse "a place it named"});
+                t.store.learn(t.io, "a.example", 443, &headers, if (peer) |text| try .parse(text, 443) else null);
+                const said = t.store.of(t.io, "a.example", 443).said orelse return error.NothingLearned;
+                try expect.equal(may_be_near, said.may_be_near);
+            }
+        }
+    }.inSim, .{});
+}
 
 test "an origin's word on HTTP/3 counts for as long as it says, and its last one alone" {
     try test_io.simulated(struct {
