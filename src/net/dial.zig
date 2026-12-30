@@ -33,7 +33,8 @@ const Resolver = @import("Resolver.zig");
 const OwnedStream = @import("stream.zig").Owned;
 const span = @import("../span.zig");
 
-const max_addresses = reactor.net.max_addresses;
+/// The most addresses of a name that are tried.
+pub const max_addresses = reactor.net.max_addresses;
 
 /// How connections are made.
 pub const Options = struct {
@@ -96,6 +97,32 @@ pub fn dial(io: Io, host: []const u8, port: u16, options: Options) DialError!Dia
 /// Connect to `host` on `port`, the lookup and every attempt ending at
 /// `deadline`; `hints` are tried when the name has no address.
 fn dialBy(io: Io, host: []const u8, port: u16, hints: []const IpAddress, options: Options, deadline: Io.Timeout) DialError!Dialed {
+    var ordered: [max_addresses]IpAddress = undefined;
+    const found = try candidates(io, host, port, hints, options, deadline, &ordered);
+    var connected = try connectAny(io, found.addresses, aegis.units.clampSpan(options.attempt_delay), deadline, .of(options));
+    return .{
+        .stream = connected.stream.move(),
+        .peer = connected.address,
+        .lookup = found.lookup,
+        .addresses = found.known,
+    };
+}
+
+/// Where a dial's attempts go.
+pub const Candidates = struct {
+    /// The addresses to try, in their order (`interleave`): those of the local
+    /// address's family alone, where there is one.
+    addresses: []const IpAddress,
+    /// How many the name had.
+    known: u8,
+    /// How long its lookup took; zero for an address.
+    lookup: Io.Duration,
+};
+
+/// Look `host` up and put what to connect to on `port` into `out`, no later
+/// than `deadline`: the first half of a dial, for whatever is connected then.
+/// `hints` stand in for the addresses of a name that has none.
+pub fn candidates(io: Io, host: []const u8, port: u16, hints: []const IpAddress, options: Options, deadline: Io.Timeout, out: *[max_addresses]IpAddress) DialError!Candidates {
     var storage: [max_addresses]IpAddress = undefined;
     const literal = reactor.net.literal(host, port) != null;
     const looking = Io.Clock.awake.now(io);
@@ -110,13 +137,10 @@ fn dialBy(io: Io, host: []const u8, port: u16, hints: []const IpAddress, options
     var same: [max_addresses]IpAddress = undefined;
     const usable = if (options.local_address) |local| ofFamily(addresses, local, &same) else addresses;
     if (usable.len == 0) return error.AddressFamilyMismatch;
-    var ordered: [max_addresses]IpAddress = undefined;
-    var connected = try connectAny(io, interleave(usable, &ordered), aegis.units.clampSpan(options.attempt_delay), deadline, .of(options));
     return .{
-        .stream = connected.stream.move(),
-        .peer = connected.address,
+        .addresses = interleave(usable, out),
+        .known = @intCast(addresses.len), // safe: a lookup keeps at most `max_addresses`, 32
         .lookup = lookup,
-        .addresses = @intCast(addresses.len), // safe: a lookup keeps at most `max_addresses`, 32
     };
 }
 

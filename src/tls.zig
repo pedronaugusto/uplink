@@ -37,7 +37,11 @@ pub const Info = struct {
     /// after it leaves what was agreed. Its text is the session's, until its
     /// `deinit`.
     pub fn of(session: *const cloak.tls.Session) ?Info {
-        const i = session.info() orelse return null;
+        return .agreed(session.info() orelse return null);
+    }
+
+    /// Of a handshake that is done, whatever carried it.
+    pub fn agreed(i: cloak.tls.Connection.Info) Info {
         return .{ .version = i.version, .suite = i.suite, .group = i.group, .protocol = i.alpn, .server_name = i.server_name, .resumed = i.resumed, .ech = i.ech_accepted };
     }
 };
@@ -220,6 +224,8 @@ pub const ServerOptions = struct {
 /// preference first; and when it speaks HTTP/1.1 alone.
 pub const client_protocols: []const []const u8 = &.{ "h2", "http/1.1" };
 pub const client_protocols_h1: []const []const u8 = &.{"http/1.1"};
+/// HTTP/3, over QUIC: there TLS agrees no other.
+pub const http3_protocols: []const []const u8 = &.{"h3"};
 /// HTTP/2 alone, for an endpoint whose HTTPS record leaves HTTP/1.1 out.
 pub const client_protocols_h2: []const []const u8 = &.{"h2"};
 
