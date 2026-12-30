@@ -184,9 +184,9 @@ pub fn heard(st: *Stream, io: Io) bool {
     return st.vtable.heard(st, io);
 }
 
-/// Whether the connection ended because the server fell silent before the request:
-/// nothing came of it since, on any stream. A version that does not say when the
-/// other end was last heard says no.
+/// Whether the server is gone, as far as the request can tell: nothing came of it
+/// since, on any stream, and the connection ended for that or the activity timeout
+/// is over. A version that does not say when the other end was last heard says no.
 pub fn unheard(st: *Stream, io: Io) bool {
     return st.vtable.unheard(st, io);
 }

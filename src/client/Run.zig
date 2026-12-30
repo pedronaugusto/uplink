@@ -510,11 +510,14 @@ pub fn heedEnd(run: *Run, io: Io, h: *Multiplexed) void {
     run.doubtHttp3(io);
 }
 
-/// The attempt on `st` failed: whether its connection ever carried a response, a
-/// server that is not heard any more is on no way that works.
-pub fn heedSilence(run: *Run, io: Io, st: *Stream) void {
+/// The attempt on `st`, a stream of `h`, failed: whether `h` ever carried a
+/// response, a server that is not heard any more is on no way that works. No other
+/// request goes on `h`.
+pub fn heedSilence(run: *Run, io: Io, h: *Multiplexed, st: *Stream) void {
+    if (!st.unheard(io)) return;
+    h.retire();
     const since = run.over_http3 orelse return;
-    if (st.unheard(io) and !since.sleptUntil(.now(io))) run.doubtHttp3(io);
+    if (!since.sleptUntil(.now(io))) run.doubtHttp3(io);
 }
 
 /// The next attempt goes over TCP, this run's or another's; once that reaches the
@@ -1029,7 +1032,7 @@ fn exchangeStream(run: *Run, io: Io, h: *Multiplexed) StreamError!Response {
     errdefer st.finish(io);
     // As over HTTP/1.1, an answer that began is progress, a malformed one too.
     errdefer run.progress = run.progress or st.heard(io);
-    errdefer run.heedSilence(io, st);
+    errdefer run.heedSilence(io, h, st);
     if (expect) if (try run.awaitContinueStream(io, h, st)) |refused| return refused;
     if (has_body) {
         // Sent whole or answered before that: the response comes next.

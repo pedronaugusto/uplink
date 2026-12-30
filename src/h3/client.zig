@@ -884,7 +884,11 @@ fn unheard(base: *Base, io: Io) bool {
     const st = Stream.of(base);
     if (base.began) return false;
     // What was heard at that very moment came before: an answer takes a while.
-    return st.conn.session.fellSilent(io) and st.conn.session.quic.heardAt(io).compare(st.asked) != .gt;
+    if (st.conn.session.quic.heardAt(io).compare(st.asked) == .gt) return false;
+    if (st.conn.session.fellSilent(io)) return true;
+    // One that is there says at once that a packet came.
+    const longest = st.conn.ctx.timeouts.activity orelse return false;
+    return jumpgate.Endpoint.now(io).compare(st.asked.saturatingAdd(tuning.spanOf(longest))) != .lt;
 }
 
 fn arrived(base: *Base, io: Io) Io.Cancelable!bool {

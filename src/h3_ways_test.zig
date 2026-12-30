@@ -436,6 +436,23 @@ test "a request under which HTTP/3 falls silent goes again over TCP, which count
     }
 }
 
+test "an HTTP/3 connection that says nothing for the activity timeout carries no other request, and HTTP/3 rests" {
+    var origin: Origin = .{};
+    try World.play(.{ .web = .{}, .http3 = negotiate, .handler = &origin.handler, .client = .{ .timeouts = .{ .activity = .fromSeconds(5) } } }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            for (0..2) |_| _ = try took(io, client, .h2);
+            try io.sleep(.fromSeconds(1), .awake);
+            _ = try took(io, client, .h3);
+            world.part();
+            const before = Io.Clock.awake.now(io);
+            try expect.failure(error.TimedOut, client.send(io, .{ .url = World.url ++ "/" }));
+            try within(before.durationTo(Io.Clock.awake.now(io)).toMilliseconds(), 5000, 5100);
+            for (0..3) |_| try within(try took(io, client, .h2), 0, 50);
+            try expect.equal(true, rests(io, client));
+        }
+    }.ask);
+}
+
 /// Send a request that is not sent twice, over `version`.
 fn post(io: Io, client: *Client, version: wire.Version) anyerror!void {
     var response = try client.send(io, .{ .method = .post, .url = World.url ++ "/", .body = .{ .bytes = "x" } });
