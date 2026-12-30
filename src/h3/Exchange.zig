@@ -512,6 +512,31 @@ pub fn push(ex: *Exchange, io: Io, o: *Outgoing) SendError!usize {
     return n;
 }
 
+/// How what this end sends stands, as QUIC has it, whose word any task may ask.
+pub const Sent = enum {
+    /// Some of it, or its end, is still to go or on its way.
+    going,
+    /// The peer has all of it, its end too.
+    whole,
+    /// Either end gave it up, or the connection is over.
+    given_up,
+};
+
+pub fn sent(ex: *const Exchange, io: Io) Sent {
+    if (ex.session.quic.which(io, ex.quic.id) != .over) return .going;
+    // It is over, so this waits for nothing and says how.
+    ex.quic.delivered(io) catch |err| switch (err) {
+        error.Stopped, error.StreamEnded, error.ConnectionClosed => return .given_up,
+        // The caller's next wait meets it.
+        error.Canceled => {
+            io.recancel();
+            return .going;
+        },
+        error.WrongDirection, error.EarlyRejected => aegis.assert.never("a request's stream goes both ways"),
+    };
+    return .whole;
+}
+
 /// A HEADERS frame of `fields`, in a pooled buffer the caller gives back.
 pub fn frameHead(ex: *Exchange, io: Io, fields: []const hpack.Field) (Session.Error || error{HeadTooLarge})!Framed {
     const buffers = ex.session.buffers;

@@ -733,17 +733,27 @@ const Stream = struct {
     fn awaitGone(base: *Base, io: Io, timeout: Io.Timeout) Io.Cancelable!bool {
         const st = Stream.of(base);
         const session = &st.conn.session;
-        // This end gave the stream up, and `delivered` would hold for good.
-        if (st.ex.out == .ended and !base.ended) return true;
         var bound: Exchange.Bound = .{ .patience = .{ .until = span.ending(io, timeout) } };
-        // An answer that is whole holds from its end on, and says nothing.
+        // The news this wait knows: the reader's is the reader's.
+        var heard = session.heardNow();
         const wanted = [_]jumpgate.Connection.Wanted{.{ .delivered = st.ex.quic.id }};
-        const count: usize = if (base.ended) 0 else wanted.len;
-        while (!st.isGone()) session.wait(io, wanted[0..count], &st.ex.heard_in, .{ .tends = false }, bound.at(io)) catch |err| return switch (err) {
-            error.Canceled => error.Canceled,
-            error.Timeout => false,
-            error.ConnectionClosed => true,
-        };
+        // Another task may answer meanwhile, so every turn asks how the answer
+        // stands, whether the caller is canceled and what time it is.
+        while (!st.isGone()) {
+            try session.checkCancel(io);
+            if (Exchange.isLate(bound.patience, io)) return false;
+            const count: usize = switch (st.ex.sent(io)) {
+                .going => wanted.len,
+                // `delivered` holds from here on, and says nothing of the client.
+                .whole => 0,
+                .given_up => return true,
+            };
+            session.wait(io, wanted[0..count], &heard, .{ .tends = false }, bound.at(io)) catch |err| return switch (err) {
+                error.Canceled => error.Canceled,
+                error.Timeout => false,
+                error.ConnectionClosed => true,
+            };
+        }
         return true;
     }
 

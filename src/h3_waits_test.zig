@@ -152,3 +152,76 @@ test "a connection that is over for a fault is let go, whatever its client sent 
         }
     }.ask);
 }
+
+/// Answers while another task waits for the client to leave.
+const Beside = struct {
+    handler: Server.Handler = .{ .handleFn = answer },
+    /// Whether the answer is one its client takes; otherwise it is longer than the
+    /// client's window.
+    is_short: bool,
+    /// How long the other task waits, where that has an end.
+    within: ?Io.Duration = null,
+    /// What the wait came to, and whether the handler is done.
+    came: ?(Request.GoneError!bool) = null,
+    is_done: bool = false,
+
+    fn of(world: *const World) *Beside {
+        return @alignCast(@fieldParentPtr("handler", world.setup.handler));
+    }
+
+    fn answer(handler: *Server.Handler, io: Io, request: *Request, response: *Response) anyerror!void {
+        const at: *Beside = @alignCast(@fieldParentPtr("handler", handler));
+        defer at.is_done = true;
+        const timeout: Io.Timeout = if (at.within) |time| .{ .duration = .{ .raw = time, .clock = .awake } } else .none;
+        var leaving = try io.concurrent(Request.gone, .{ request, io, timeout });
+        // what it came to is taken below
+        defer _ = leaving.cancel(io) catch false;
+        if (!at.is_short) {
+            try expect.failure(error.WriteFailed, response.send(io, &long));
+            at.came = leaving.await(io);
+            return;
+        }
+        try response.send(io, "hello");
+        try io.sleep(second, .awake);
+        at.came = if (at.within == null) leaving.cancel(io) else leaving.await(io);
+    }
+
+    const long: [3 << 20]u8 = @splat('x');
+};
+
+test "a wait for the client to leave ends as this end gives the answer up" {
+    var beside: Beside = .{ .is_short = false };
+    const options: Server.Options = .{ .timeouts = .{ .activity = second } };
+    try World.play(.{ .link = steady, .handler = &beside.handler, .server = options }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            const at = Beside.of(world);
+            var raw: Raw = undefined;
+            try raw.open(world, io, client);
+            defer raw.deinit(io);
+            const stream = try raw.ask(io, .{});
+            defer stream.deinit(io);
+            try io.sleep(.fromSeconds(5), .awake);
+            try testing.expect(at.is_done);
+            try expect.equal(true, try at.came.?);
+            try expect.equal(@as(u32, 1), world.server.stats(io).open);
+        }
+    }.ask);
+}
+
+test "a wait for the client to leave goes on past an answer its client has, until it is canceled or its time is over" {
+    for ([_]?Io.Duration{ null, .fromSeconds(3) }) |within| {
+        var beside: Beside = .{ .is_short = true, .within = within };
+        try World.play(.{ .link = steady, .handler = &beside.handler }, struct {
+            fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+                const at = Beside.of(world);
+                var response = try client.send(io, .{ .url = World.url ++ "/" });
+                defer response.deinit(io);
+                try io.sleep(.fromMilliseconds(500), .awake);
+                try testing.expect(!at.is_done);
+                try io.sleep(.fromSeconds(4), .awake);
+                try testing.expect(at.is_done);
+                if (at.within == null) try expect.failure(error.Canceled, at.came.?) else try expect.equal(false, try at.came.?);
+            }
+        }.ask);
+    }
+}
