@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Breaking
+
+- `server.Response.Hijacked` has `carrier`, a `server.Request.Carrier`: the connection taken over (`socket`) or the stream (`stream`), where it had the fields `server.Response.Hijacked.socket` and `server.Response.Hijacked.stream`, both of which are gone. Migration: `hijacked.carrier.stream` for `hijacked.stream.?`, and `hijacked.carrier.socket` for `hijacked.socket` on HTTP/1.1; its `reader`, `writer` and calls are as they were.
+- `Upgraded.Carrier.stream` (`client.Upgraded.Carrier.stream`) has the fields `shared` and `stream`, where the first was `h2`. Migration: write `carrier.stream.shared` for `carrier.stream.h2` where two are compared.
+- In private fields, what an exchange goes on is one union. `client.Response.carrier` (`Response.carrier`) is in place of `client.Response.conn`, `client.Response.h2` and `client.Response.stream` (`Response.conn`, `Response.h2`, `Response.stream`); `client.Outgoing.carrier` (`Outgoing.carrier`) in place of `client.Outgoing.conn`, `client.Outgoing.h2` and `client.Outgoing.stream` (`Outgoing.conn`, `Outgoing.h2`, `Outgoing.stream`); `server.Request.carrier` in place of `server.Request.socket` and `server.Request.stream`; and `server.Response.carrier` in place of `server.Response.socket` and `server.Response.stream`. `client.Outgoing.DataWriter.h2` (`Outgoing.DataWriter.h2`) is gone, and `client.Outgoing.DataWriter.stream`, `client.Outgoing.DataWriter.failure`, `client.Upgraded.write_failure` (`Outgoing.DataWriter.stream`, `Outgoing.DataWriter.failure`, `Upgraded.write_failure`) and `server.Response.cut` name types of another file. Migration: none, for no program had to read them.
+
 ## [0.16.0] - 2026-12-30
 
 ### Breaking

@@ -18,7 +18,7 @@ to use it.
  pool       which connection serves which exchange: idle sets, route limits, waiters
  coding     warp's decoders and encoders, a body's codings undone or applied
  transport  one connection: TCP, then TLS to a proxy, a CONNECT or SOCKS tunnel,
-            TLS to the server; HTTP/2 connections shared by requests; the
+            TLS to the server; connections shared by requests, HTTP/2's; the
             buffers connections borrow; a body as its framing delimits it; a
             head gathered from a socket
  net        names and sockets: lookup, resolvers, DNS, Happy Eyeballs, socket
@@ -87,6 +87,7 @@ because a module's tests run only from the build that has it as root.
 | A socket, its layers, its buffers while busy | `transport.Connection`, held by an exchange while busy and by the pool while idle |
 | Which connection serves which request; idle sets; per-route counts and waiters | `pool.Pool`, and nothing else |
 | The I/O buffers connections and exchanges borrow | `transport.BufferPool` |
+| A connection requests share, its streams and its protocol state | `transport.H2`, behind `transport.Multiplexed` and `transport.Stream`, which the pool and an exchange go by |
 | Read and write deadlines | `net.Timed`, one for each socket, over reactor's `net.Deadlines`: a connection hands it each operation's nearest deadline |
 | The proxies, and their answers to challenges | `transport.Context` (the proxies), `transport.ProxyAuth` (one answer per proxy, shared by its connections) |
 | Answers to servers' 401s | `client.OriginAuth`: per origin, counted by the requests using them, told to `Credentials` once |
@@ -97,7 +98,8 @@ because a module's tests run only from the build that has it as root.
 | Body framing state | the exchange's `transport.Body` |
 | Everything a request of one client shares | `client.Shared` |
 | What a server's connections share: options, buffers, encoders, counters, the live list | `server.Context` |
-| One served connection's socket, TLS session and wait | `server.Socket` |
+| One served connection's socket, TLS session and wait, and who its client is | `server.Socket` |
+| A served HTTP/2 connection's streams and protocol state | `h2.Session`, behind `server.Stream`, which a request and its response go by |
 | The patterns and their tree | `server.Router` |
 
 A lock sits beside the data it guards, in aegis's `BlockingGuarded`, so the
@@ -606,8 +608,11 @@ the lock, and say so where they are declared.
 
 - **The server is a DAG of its own.** `Context` holds what connections share
   and knows nothing of requests; `Socket` is one connection's I/O and its
-  deadlines; `Request` and `Response` sit on a `Socket`; `Handler` names
-  them; `Connection` is the loop that reads requests and calls the handler;
+  deadlines, with who its client is (`Peer`); `Stream` is what a request on a
+  connection shared with others is read and answered by; `Request` and
+  `Response` sit on one of the two; `Handler` names them; `Connection` is the
+  loop that reads requests and calls the handler, and `answer` does that for a
+  stream's;
   `Server` accepts. Nothing imports upward, so the response cannot reach the
   accept loop and the context cannot reach a handler.
 - **One way to time an operation.** The client's connections and the
@@ -853,6 +858,16 @@ the lock, and say so where they are declared.
   frames, answers what the protocol answers by itself onto a writer, and
   returns events. The server's driver is one reading task, one sending task
   and a task per stream; nothing in the codec knows which.
+- **What is HTTP/2's own is behind the calls of a stream.** `transport.Stream`
+  and `server.Stream` hold what a stream has in any version that has streams: a
+  head, trailers, a body's reader, the times it is kept to, and the rules a head
+  is taken by. HTTP/2's struct holds that one beside its id, its window's data
+  and its reset, and gives a table of functions, as what is behind an
+  `Io.Reader` does. So the policy, the pool, `Request`, `Response` and what is
+  done around a handler are written once. A body given whole goes in one such
+  call, and one that streams in one for each buffer of it; it is read by the
+  stream's own `Io.Reader`. Neither costs a copy or an allocation. HTTP/1.1 has no streams, and stays
+  outside: its body is framed on the connection itself.
 - **A stream's data waits in a buffer no larger than its window.** The
   window is given back as the handler reads, the connection's as the data comes,
   so a slow handler slows its own stream and no other, and what waits on a
