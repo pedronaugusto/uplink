@@ -387,6 +387,9 @@ fn open(m: *Multiplexed, io: Io, fields: []const hpack.Field, opens: Base.Opens)
     };
     errdefer finish(&st.base, io);
     if (!conn.session.takes(io, quic.id.int())) return error.Refused;
+    try st.ex.heedProtocol(io, for (fields) |f| {
+        if (std.mem.eql(u8, f.name, ":protocol")) break f.value;
+    } else null);
     const framed = st.ex.frameHead(io, fields) catch |err| return switch (err) {
         error.ConnectionClosed => conn.ended(io, quic.id.int()),
         else => |e| e,

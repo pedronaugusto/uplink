@@ -514,7 +514,16 @@ const Stream = struct {
             switch (found) {
                 .nothing => {},
                 .section => |section| switch (st.takeHead(section)) {
-                    .kept => |kept| return st.endOf(kept),
+                    .kept => |kept| {
+                        st.ex.heedProtocol(io, kept.head.protocol) catch |err| switch (err) {
+                            // Which `code` says.
+                            error.OutOfMemory => {
+                                conn.context.buffers.release(io, kept.buffer);
+                                return null;
+                            },
+                        };
+                        return st.endOf(kept);
+                    },
                     .blocked => {},
                     .too_large => {
                         st.refuseHead();

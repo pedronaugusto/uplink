@@ -9,6 +9,7 @@
 const std = @import("std");
 const aegis = @import("aegis");
 const core = @import("uplink.core");
+const jumpgate = @import("jumpgate");
 const BufferPool = core.transport.BufferPool;
 
 /// Private: where the session finds it, once it listens.
@@ -21,6 +22,9 @@ landing: BufferPool.Buffer = &.{},
 /// Private: what another's task took. Under the session's lock, and so is
 /// `dropped`.
 queue: Queue = .{},
+/// Private: the stream of a request that has no use for any, which is given up as
+/// one comes for it (`Session.refuse`).
+refuses: ?jumpgate.Stream = null,
 /// How many gave way before they were read.
 dropped: u64 = 0,
 /// Private: the peer takes them too. The writer's own.

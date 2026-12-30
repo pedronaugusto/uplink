@@ -1048,7 +1048,10 @@ client's connections, and `h3.serve` a server's.
   receiver of one request takes its own and hands on what it finds before it, and
   the connection's other tasks are woken once something was handed on. A task that
   did nothing else would cost every connection one. What nobody waits for stays with
-  QUIC.
+  QUIC. A receiver that finds one for a request that has no use for any, which is
+  every request but an extended `CONNECT` and that one too for a WebSocket, gives that
+  request up with H3_DATAGRAM_ERROR (RFC 9297 §2). Where no request of a connection
+  takes datagrams none is looked at.
 - **A datagram that finds no room is lost, the oldest first.** QUIC keeps 128 each
   way, 1.5 KB each at most. A request whose datagrams another's receiver took has 72
   KiB for them, taken once there is one; those of requests nobody listens for yet

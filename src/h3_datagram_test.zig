@@ -40,6 +40,8 @@ const Peer = struct {
     overflowed: u64 = 0,
     /// The number it waits for, the last there is.
     until: u8 = 99,
+    /// Why the body of a request that has no use for datagrams ended.
+    ended: ?anyerror = null,
 
     fn of(world: *const World) *Peer {
         return @alignCast(@fieldParentPtr("handler", world.setup.handler));
@@ -47,6 +49,13 @@ const Peer = struct {
 
     fn answer(handler: *Server.Handler, io: Io, request: *Request, response: *Response) anyerror!void {
         const at: *Peer = @alignCast(@fieldParentPtr("handler", handler));
+        if (request.protocol == null) {
+            _ = request.reader(io).discardRemaining() catch |err| {
+                at.ended = err;
+                return err;
+            };
+            return response.send(io, "");
+        }
         var conn = try capsules.accept(io, request, response, "test");
         if (std.mem.eql(u8, request.path, "/late")) return at.takeLate(io, &conn);
         const is_counted = std.mem.eql(u8, request.path, "/count");
@@ -327,6 +336,45 @@ test "a datagram that overtakes its request is kept for it" {
             try testing.expectEqualStrings("\x01two", (try raw.connection.receiveDatagram(io, &buffer)).bytes);
         }
     }.ask);
+}
+
+/// A datagram for a GET, behind its request or before it.
+fn Useless(comptime overtakes: bool) type {
+    return struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            var raw: Raw = undefined;
+            try raw.open(world, io, client);
+            defer raw.deinit(io);
+            const first = try raw.ask(io, .{ .protocol = "test", .ends = false });
+            defer first.deinit(io);
+            var buffer: [64]u8 = undefined;
+            // The first request's handler is there, and takes what comes.
+            _ = try raw.connection.sendDatagram(io, "\x00one", .{});
+            try testing.expectEqualStrings("\x00one", (try raw.connection.receiveDatagram(io, &buffer)).bytes);
+            if (overtakes) {
+                _ = try raw.connection.sendDatagram(io, "\x01two", .{});
+                try io.sleep(.fromMilliseconds(100), .awake);
+            }
+            const second = try raw.ask(io, .{ .ends = false });
+            defer second.deinit(io);
+            try io.sleep(.fromMilliseconds(100), .awake);
+            if (!overtakes) _ = try raw.connection.sendDatagram(io, "\x01two", .{});
+            try io.sleep(.fromSeconds(1), .awake);
+            const code = @backingInt(wire.h3.ErrorCode.datagram_error);
+            try expect.equal(jumpgate.Stream.Fate{ .sending = .{ .stopped = code }, .receiving = .{ .reset = code } }, second.fate(io));
+            try expect.equal(@as(?anyerror, error.ReadFailed), Peer.of(world).ended);
+            _ = try raw.connection.sendDatagram(io, "\x00three", .{});
+            try testing.expectEqualStrings("\x00three", (try raw.connection.receiveDatagram(io, &buffer)).bytes);
+        }
+    };
+}
+
+test "a datagram for a request that has no use for any gives that one up alone, also when it comes first" {
+    inline for ([_]bool{ false, true }) |overtakes| {
+        errdefer std.debug.print("before the request: {}\n", .{overtakes});
+        var peer: Peer = .{};
+        try World.play(setup(&peer, .{}), Useless(overtakes).ask);
+    }
 }
 
 test "none goes to a client that wants no more of its answer" {

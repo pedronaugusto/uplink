@@ -87,7 +87,8 @@ const Shared = struct {
     /// At a server: what the client said beside a request of how soon its answer
     /// goes, where that may have come before the request's head.
     told: [max_told]?Told = @splat(null),
-    /// The datagrams of the requests that are listened for (`Datagrams`).
+    /// The datagrams of the requests that are listened for, and of those that have no
+    /// use for any (`Datagrams`).
     listening: std.DoublyLinkedList = .{},
     /// The datagrams of requests nobody listens for, as they came: the first may
     /// overtake the head, or the answer, that has someone listen.
@@ -676,38 +677,59 @@ pub fn takesConnect(s: *Session, io: Io) ?bool {
 // Datagrams.
 
 /// Take the datagrams `mine` is for from here on, those among them that came
-/// before. False where this end takes none.
+/// before. False where this end takes none, or the request has no use for them.
 pub fn listen(s: *Session, io: Io, mine: *Datagrams) error{OutOfMemory}!bool {
-    if (!s.has_datagrams) return false;
+    if (!s.has_datagrams or mine.refuses != null) return false;
     aegis.assert.invariant(mine.landing.len == 0, "a request is listened for once");
     mine.landing = try s.buffers.acquire(io, .small);
     var held = s.guarded.acquireUncancelable(io);
     defer held.deinit(io);
     const shared = held.value();
     shared.listening.append(&mine.node);
+    s.takeEarly(io, shared, mine, mine.landing);
+    return true;
+}
+
+/// The request `mine` is of has no use for datagrams: one that comes for it gives up
+/// `stream`, which is the request's, both ways, and so does one that came before
+/// (RFC 9297 §2).
+pub fn refuse(s: *Session, io: Io, mine: *Datagrams, stream: QuicStream) error{OutOfMemory}!void {
+    if (!s.has_datagrams) return;
+    var held = s.guarded.acquireUncancelable(io);
+    defer held.deinit(io);
+    const shared = held.value();
+    mine.refuses = stream;
+    shared.listening.append(&mine.node);
+    if (shared.early.count == 0) return;
+    const landing = try s.buffers.acquire(io, .small);
+    defer s.buffers.release(io, landing);
+    s.takeEarly(io, shared, mine, landing);
+}
+
+/// Give `mine` its own of those that were kept, each by way of `landing`.
+fn takeEarly(s: *Session, io: Io, shared: *Shared, mine: *Datagrams, landing: []u8) void {
     const early = &shared.early;
     for (0..early.count) |_| {
-        const data = early.pop(mine.landing) orelse break;
+        const data = early.pop(landing) orelse break;
         const datagram = wire.h3.Datagram.read(data) catch aegis.assert.never("it was read before it was kept");
-        if (datagram.stream == mine.stream) s.keep(io, mine, datagram.payload) else _ = early.push(data);
+        if (datagram.stream == mine.stream) _ = s.give(io, mine, datagram.payload) else _ = early.push(data);
     }
     if (early.count == 0 and early.buffer.len != 0) {
         s.buffers.release(io, early.buffer);
         early.* = .{};
     }
-    return true;
 }
 
 /// `mine` is done with, and gives back what it holds; nothing where nobody
-/// listened.
+/// listened, or refused them.
 pub fn unlisten(s: *Session, io: Io, mine: *Datagrams) void {
-    if (mine.landing.len == 0) return;
+    if (mine.landing.len == 0 and mine.refuses == null) return;
     {
         var held = s.guarded.acquireUncancelable(io);
         defer held.deinit(io);
         held.value().listening.remove(&mine.node);
     }
-    s.buffers.release(io, mine.landing);
+    if (mine.landing.len != 0) s.buffers.release(io, mine.landing);
     if (mine.queue.buffer.len != 0) s.buffers.release(io, mine.queue.buffer);
 }
 
@@ -742,14 +764,14 @@ pub fn takeDatagram(s: *Session, io: Io, mine: *Datagrams) ?[]const u8 {
 
 /// Give `data`, which is `datagram`, to whoever listens for it, or keep it for
 /// who will: whether someone listens, who is then to be told. One of a request that
-/// is over is dropped, and one of a request the peer may not ask is a fault (§2.1).
+/// is over is dropped, one of a request that has no use for it ends that (`refuse`),
+/// and one of a request the peer may not ask is a fault (§2.1).
 fn handOn(s: *Session, io: Io, shared: *Shared, data: []const u8, datagram: *const wire.h3.Datagram) error{IdError}!bool {
     var next = shared.listening.first;
     while (next) |node| : (next = node.next) {
         const other: *Datagrams = @fieldParentPtr("node", node);
         if (other.stream != datagram.stream) continue;
-        s.keep(io, other, datagram.payload);
-        return true;
+        return s.give(io, other, datagram.payload);
     }
     switch (s.quic.which(io, .fromInt(datagram.stream))) {
         .there, .to_come => {},
@@ -758,6 +780,27 @@ fn handOn(s: *Session, io: Io, shared: *Shared, data: []const u8, datagram: *con
     }
     if (shared.early.buffer.len == 0) shared.early.buffer = (s.buffers.acquire(io, .record) catch null) orelse return false; // it is lost, as any may be
     _ = shared.early.push(data);
+    return false;
+}
+
+/// Keep `payload` for whoever listens to `other`, or give up the request that has no
+/// use for it: whether it is kept.
+fn give(s: *Session, io: Io, other: *Datagrams, payload: []const u8) bool {
+    const stream = other.refuses orelse {
+        s.keep(io, other, payload);
+        return true;
+    };
+    const code = @backingInt(ErrorCode.datagram_error);
+    stream.reset(io, code) catch |err| switch (err) {
+        // What this end sends is over already.
+        error.ConnectionClosed, error.Stopped, error.StreamEnded => {},
+        error.WrongDirection, error.EarlyRejected => aegis.assert.never("a request's stream goes both ways"),
+    };
+    stream.stop(io, code) catch |err| switch (err) {
+        // Nothing comes any more.
+        error.ConnectionClosed => {},
+        error.WrongDirection, error.EarlyRejected => aegis.assert.never("a request's stream goes both ways"),
+    };
     return false;
 }
 

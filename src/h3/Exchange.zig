@@ -413,6 +413,15 @@ fn isHeard(ex: *const Exchange, io: Io, silence: ?Io.Duration) bool {
 
 // Datagrams.
 
+/// The request's head is known, `protocol` being an extended `CONNECT`'s. Whoever
+/// speaks one knows whether it has datagrams, but for a WebSocket, which has none
+/// (RFC 9220), as no other request has: one that comes for it gives it up
+/// (`Session.refuse`).
+pub fn heedProtocol(ex: *Exchange, io: Io, protocol: ?[]const u8) error{OutOfMemory}!void {
+    if (protocol) |name| if (!std.ascii.eqlIgnoreCase(name, "websocket")) return;
+    return ex.session.refuse(io, &ex.datagrams, ex.quic);
+}
+
 /// Take the request's datagrams from here on, on a stream that carries bytes both
 /// ways; null where this end takes none. `tends` as `Session.Beside` has it.
 pub fn listen(ex: *Exchange, io: Io, tends: bool) error{OutOfMemory}!?*core.transport.Datagrams {
