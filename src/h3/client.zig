@@ -689,10 +689,10 @@ fn endAndFinish(base: *Base, io: Io) void {
 
 fn finish(base: *Base, io: Io) void {
     const st = Stream.of(base);
-    // With its answer given up the request has no use either, and what is on its
-    // way of it is not waited for (§4.1.1).
-    const is_answered = base.recv_end or if (st.step(io)) |next| next == .end else |_| false;
-    if (!is_answered) st.ex.abandon(io, st.code);
+    // Nobody waits for a request that has no answer: what is on its way of it
+    // goes. One that was answered arrives, as over TCP, though its answer is
+    // not read.
+    if (base.status == null) st.ex.abandon(io, st.code);
     letGo(st, io);
 }
 
