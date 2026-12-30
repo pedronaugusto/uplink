@@ -957,7 +957,8 @@ the lock, and say so where they are declared.
 ### HTTP/3's wire
 
 `wire.h3` and `wire.qpack` are HTTP/3 (RFC 9114) and its field compression
-(RFC 9204) without a connection under them.
+(RFC 9204) without a connection under them. [http3.md](http3.md) says rule by
+rule what the RFCs ask of HTTP/3 and which test holds it.
 
 - **The connection's state is what goes beside the requests.** HTTP/3 has no
   frames of its own for streams, windows or resets, which are QUIC's, so
