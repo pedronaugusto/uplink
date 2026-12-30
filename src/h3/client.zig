@@ -2,9 +2,10 @@
 //! them, behind the same calls as HTTP/2's (`Multiplexed`, `Stream`), so what
 //! sends a request knows no difference.
 //!
-//! The addresses of a name are tried one after another, in a dial's order. The
-//! handshake is QUIC's and TLS's in one, so the client's `connect` timeout
-//! bounds the attempts together, and `handshake` each.
+//! The addresses of a name are tried as a dial over TCP tries them, in its order
+//! and each `attempt_delay` after the one before. The handshake is QUIC's and
+//! TLS's in one, so the client's `connect` timeout bounds the attempts together,
+//! and `handshake` each.
 
 const std = @import("std");
 const Io = std.Io;
@@ -100,7 +101,7 @@ fn received(ending: jumpgate.connection.Ending) ?cloak.tls.Alert {
 // Connecting.
 
 /// How long an attempt lasts that no timeout of the client's bounds: at an
-/// address there is another to try after, and at the last.
+/// address that others wait for, without a task for them, and at any other.
 const unbounded_attempt = aegis.units.Duration(.second, u32).literal("3s").toIoDuration();
 const unbounded_last = aegis.units.Duration(.second, u32).literal("30s").toIoDuration();
 
@@ -122,50 +123,187 @@ fn connect(kept: *Engine.Kept, ctx: *Context, io: Io, route: *const Context.Rout
     const found = dial.candidates(io, options.to orelse .{ .host = route.host(), .port = route.port }, .{
         .local_address = ctx.dial.local_address,
         .resolver = ctx.resolve(),
-    }, core.serving.Stream.awake(by), &ordered) catch |err| return if (err == error.TimedOut) ranOut(diagnostics, kind) else err;
-    var hiding: Hiding = .{ .ech = if (options.ech) |configs| .{ .configs = configs } else .unpublished };
-    defer hiding.deinit(ctx.gpa);
-    var failure: ?OpenError = null;
-    for (found.addresses, 0..) |*address, i| {
-        const now = Io.Clock.awake.now(io);
-        const more = found.addresses.len - i - 1;
-        const share: Io.Duration = if (by) |t| share: {
-            const left = now.durationTo(t);
-            if (span.spent(left)) return ranOut(diagnostics, kind);
-            break :share if (more == 0) left else shorter(unbounded_attempt, portion(left, more + 1));
-        } else if (more == 0) unbounded_last else unbounded_attempt;
-        const handshake = ctx.timeouts.handshake;
-        const bounded = handshake != null and span.shorter(handshake.?, share);
-        if (diagnostics) |d| d.peer = address.*;
-        const conn = attemptHidden(kept, ctx, io, route, address, if (bounded) handshake.? else share, &hiding, diagnostics) catch |err| {
-            failure = switch (err) {
-                error.TimedOut => ranOut(diagnostics, if (bounded) .handshake else if (more == 0 and by != null) kind else .connect),
-                // The next address may be another server's, or another way there.
-                error.ConnectionFailed, error.AccessDenied => |e| other: {
-                    if (diagnostics) |d| d.timeout = null;
-                    break :other e;
-                },
-                // What came of an address says more than this machine's socket.
-                error.SocketFailed => |e| failure orelse e,
-                else => return err,
-            };
-            continue;
+    }, core.serving.Stream.awake(by), &ordered) catch |err| {
+        if (err == error.TimedOut) if (diagnostics) |d| {
+            d.timeout = kind;
         };
-        sync.bump(&ctx.counters.opened);
-        if (ctx.observer) |o| {
-            const agreed = conn.base.tls.?; // QUIC goes by TLS alone
-            o.emit(.{ .connected = .{ .host = route.host(), .port = route.port, .peer = address.*, .lookup = found.lookup, .took = span.since(io, started) } });
-            o.emit(.{ .tls = .{ .host = route.host(), .proxy = false, .took = span.since(io, now), .resumed = agreed.resumed, .ech = agreed.ech } });
-        }
-        return &conn.base;
+        return err;
+    };
+    var race: Race = .{
+        .kept = kept,
+        .ctx = ctx,
+        .io = io,
+        .route = route,
+        .ech = if (options.ech) |configs| .{ .configs = configs } else .unpublished,
+        .addresses = found.addresses,
+        .by = by,
+        .kind = if (by == null) .connect else kind,
+        .diagnostics = diagnostics,
+    };
+    const conn, const tried = try race.run();
+    if (diagnostics) |d| d.peer = tried.address.*;
+    sync.bump(&ctx.counters.opened);
+    if (ctx.observer) |o| {
+        const agreed = conn.base.tls.?; // QUIC goes by TLS alone
+        o.emit(.{ .connected = .{ .host = route.host(), .port = route.port, .peer = tried.address.*, .lookup = found.lookup, .took = span.since(io, started) } });
+        o.emit(.{ .tls = .{ .host = route.host(), .proxy = false, .took = span.since(io, tried.began), .resumed = agreed.resumed, .ech = agreed.ech } });
     }
-    return failure orelse aegis.assert.never("a name that was found has an address");
+    return &conn.base;
 }
 
-fn ranOut(diagnostics: ?*Diagnostics, kind: Diagnostics.Timeout) error{TimedOut} {
-    if (diagnostics) |d| d.timeout = kind;
-    return error.TimedOut;
-}
+/// One address, and what came of it.
+const Try = struct {
+    address: *const IpAddress,
+    began: Io.Timestamp,
+    limit: Io.Duration,
+    /// What it is that ends it at its limit.
+    kind: Diagnostics.Timeout,
+    said: Said = .{},
+};
+
+/// Why TLS refused a server, or was refused, for `Diagnostics`.
+const Said = struct {
+    err: ?anyerror = null,
+    alert: ?cloak.tls.Alert = null,
+    verification: ?anyerror = null,
+};
+
+/// The addresses of one `connect`, tried as a dial over TCP tries them
+/// (`net/dial.zig`): each `attempt_delay` after the one before, or at once when
+/// one fails. The first that shakes hands wins, and the others are let go.
+const Race = struct {
+    kept: *Engine.Kept,
+    ctx: *Context,
+    io: Io,
+    route: *const Context.Route,
+    ech: shake.Ech,
+    addresses: []const IpAddress,
+    /// When all are over, and what that is.
+    by: ?Io.Timestamp,
+    kind: Diagnostics.Timeout,
+    diagnostics: ?*Diagnostics,
+    tries: [dial.max_addresses]Try = undefined,
+    started: usize = 0,
+    running: usize = 0,
+    /// False once a task could not be had: the rest go in turn.
+    spare: bool = true,
+    failure: ?OpenError = null,
+
+    const Event = union(enum) {
+        tried: Tried,
+        /// The delay armed when this many had started.
+        waited: Io.Cancelable!usize,
+    };
+    const Tried = struct { at: usize, conn: OpenError!*Conn };
+    const Events = Io.Select(Event);
+    const Won = struct { *Conn, *const Try };
+
+    fn run(r: *Race) OpenError!Won {
+        // One address needs no task.
+        if (r.addresses.len != 1) if (try r.atOnce()) |won| return won;
+        while (r.started != r.addresses.len) {
+            const at = r.started;
+            r.begin(at, r.addresses.len - at - 1);
+            r.started += 1;
+            if (r.attemptAt(at).conn) |conn| return .{ conn, &r.tries[at] } else |err| try r.failed(at, err);
+        }
+        return r.failure orelse aegis.assert.never("a name that was found has an address");
+    }
+
+    /// Those there is a task for, one beside the other; null where none of them
+    /// is a connection.
+    fn atOnce(r: *Race) OpenError!?Won {
+        // Every try arms at most one delay.
+        var buffer: [2 * dial.max_addresses]Event = undefined;
+        var events: Events = .init(r.io, &buffer);
+        defer while (events.cancel()) |late| switch (late) {
+            // Nobody asked anything on it.
+            .tried => |tried| if (tried.conn catch null) |conn| Conn.free(&conn.base, r.io),
+            .waited => {},
+        };
+        r.startNext(&events);
+        while (r.running != 0) switch (try events.await()) {
+            .tried => |tried| {
+                r.running -= 1;
+                if (tried.conn) |conn| return .{ conn, &r.tries[tried.at] } else |err| try r.failed(tried.at, err);
+                r.startNext(&events);
+            },
+            // One that a failure outran is stale: the start that followed the
+            // failure armed its own.
+            .waited => |armed| if (try armed == r.started) r.startNext(&events),
+        };
+        return null;
+    }
+
+    fn startNext(r: *Race, events: *Events) void {
+        if (!r.spare or r.started == r.addresses.len) return;
+        r.begin(r.started, 0);
+        events.concurrent(.tried, attemptAt, .{ r, r.started }) catch {
+            r.spare = false;
+            return;
+        };
+        r.started += 1;
+        r.running += 1;
+        if (r.started == r.addresses.len) return;
+        events.concurrent(.waited, delayed, .{ r.io, aegis.units.clampSpan(r.ctx.dial.attempt_delay), r.started }) catch {
+            r.spare = false;
+        };
+    }
+
+    fn delayed(io: Io, delay: Io.Duration, armed_at: usize) Io.Cancelable!usize {
+        try io.sleep(delay, .awake);
+        return armed_at;
+    }
+
+    /// The try at `at`, which has all the time there is, or a part of it where
+    /// `after` others wait for its end.
+    fn begin(r: *Race, at: usize, after: usize) void {
+        const now = Io.Clock.awake.now(r.io);
+        const share = if (r.by) |t| share: {
+            const left = now.durationTo(t);
+            break :share if (after == 0) left else shorter(unbounded_attempt, portion(left, after + 1));
+        } else if (after == 0) unbounded_last else unbounded_attempt;
+        const handshake = r.ctx.timeouts.handshake;
+        const is_shorter = handshake != null and span.shorter(handshake.?, share);
+        r.tries[at] = .{
+            .address = &r.addresses[at],
+            .began = now,
+            .limit = if (is_shorter) handshake.? else share,
+            .kind = if (is_shorter) .handshake else if (after == 0) r.kind else .connect,
+        };
+    }
+
+    fn attemptAt(r: *Race, at: usize) Tried {
+        const t = &r.tries[at];
+        var hiding: Hiding = .{ .ech = r.ech };
+        defer hiding.deinit(r.ctx.gpa);
+        return .{ .at = at, .conn = attemptHidden(r.kept, r.ctx, r.io, r.route, t, &hiding) };
+    }
+
+    /// The try at `at` came to nothing: an error where the other addresses would
+    /// not do either.
+    fn failed(r: *Race, at: usize, err: OpenError) OpenError!void {
+        // What came of an address says more than this machine's socket.
+        if (err == error.SocketFailed and r.failure != null) return;
+        r.failure = err;
+        const t = &r.tries[at];
+        if (r.diagnostics) |d| {
+            d.peer = t.address.*;
+            d.timeout = if (err == error.TimedOut) t.kind else null;
+            if (t.said.err) |said| {
+                d.stage = .tls;
+                d.tls_error = said;
+                d.tls_alert = t.said.alert;
+                d.tls_verification = t.said.verification;
+            }
+        }
+        return switch (err) {
+            // The next may be another server's, or another way there.
+            error.TimedOut, error.ConnectionFailed, error.AccessDenied, error.SocketFailed => {},
+            else => err,
+        };
+    }
+};
 
 fn shorter(a: Io.Duration, b: Io.Duration) Io.Duration {
     return if (span.shorter(a, b)) a else b;
@@ -178,7 +316,7 @@ fn portion(whole: Io.Duration, among: usize) Io.Duration {
     return part.toIoDuration();
 }
 
-/// How the attempts of one `connect` hide the server's name.
+/// How the attempts at one address hide the server's name.
 const Hiding = struct {
     ech: shake.Ech,
     /// What a server gave to try again with.
@@ -203,12 +341,12 @@ const Hiding = struct {
 };
 
 /// `attempt`, made once more where the server does not take the client's ECH.
-fn attemptHidden(kept: *Engine.Kept, ctx: *Context, io: Io, route: *const Context.Route, address: *const IpAddress, limit: Io.Duration, hiding: *Hiding, diagnostics: ?*Diagnostics) OpenError!*Conn {
-    const by = span.after(Io.Clock.awake.now(io), limit);
+fn attemptHidden(kept: *Engine.Kept, ctx: *Context, io: Io, route: *const Context.Route, t: *Try, hiding: *Hiding) OpenError!*Conn {
+    const by = span.after(t.began, t.limit);
     while (true) {
         const left = Io.Clock.awake.now(io).durationTo(by);
         if (span.spent(left)) return error.TimedOut;
-        return attempt(kept, ctx, io, route, address, left, hiding, diagnostics) catch |err| switch (err) {
+        return attempt(kept, ctx, io, route, t.address, left, hiding, &t.said) catch |err| switch (err) {
             // Once: `Hiding.takes` says so of one refusal alone.
             error.EchRejected => continue,
             else => |e| e,
@@ -217,7 +355,7 @@ fn attemptHidden(kept: *Engine.Kept, ctx: *Context, io: Io, route: *const Contex
 }
 
 /// A connection to one address: its handshake done, and its settings sent.
-fn attempt(kept: *Engine.Kept, ctx: *Context, io: Io, route: *const Context.Route, address: *const IpAddress, limit: Io.Duration, hiding: *Hiding, diagnostics: ?*Diagnostics) (OpenError || error{EchRejected})!*Conn {
+fn attempt(kept: *Engine.Kept, ctx: *Context, io: Io, route: *const Context.Route, address: *const IpAddress, limit: Io.Duration, hiding: *Hiding, said: *Said) (OpenError || error{EchRejected})!*Conn {
     const socket = try Sockets.acquire(kept, ctx, io, address);
     var is_broken = false;
     errdefer Sockets.release(kept, io, socket, if (is_broken) .broken else .sound);
@@ -239,7 +377,7 @@ fn attempt(kept: *Engine.Kept, ctx: *Context, io: Io, route: *const Context.Rout
         error.Canceled => error.Canceled,
         error.OutOfMemory => error.OutOfMemory,
         error.HandshakeTimedOut => error.TimedOut,
-        error.HandshakeFailed => if (hiding.takes(&failure)) error.EchRejected else refused(&conn.shaking.answerer, &failure, diagnostics),
+        error.HandshakeFailed => if (hiding.takes(&failure)) error.EchRejected else refused(&conn.shaking.answerer, &failure, said),
         error.EndpointClosed, error.SocketFailed => {
             is_broken = true;
             return error.SocketFailed;
@@ -248,10 +386,7 @@ fn attempt(kept: *Engine.Kept, ctx: *Context, io: Io, route: *const Context.Rout
         // The options are none a handshake can be made with, or there is no
         // randomness for one.
         else => |e| {
-            if (diagnostics) |d| {
-                d.stage = .tls;
-                d.tls_error = e;
-            }
+            said.err = e;
             return error.TlsFailed;
         },
     };
@@ -282,18 +417,17 @@ fn attempt(kept: *Engine.Kept, ctx: *Context, io: Io, route: *const Context.Rout
 
 /// Why no connection came of a handshake, told as TLS over TCP tells it: the
 /// same server refuses at its other addresses what TLS refused here.
-fn refused(answerer: *const shake.Answerer, failure: *const jumpgate.endpoint.Failure, diagnostics: ?*Diagnostics) OpenError {
+fn refused(answerer: *const shake.Answerer, failure: *const jumpgate.endpoint.Failure, said: *Said) OpenError {
     if (answerer.is_short) return error.OutOfMemory;
     const came: ?cloak.tls.Alert = if (failure.ending) |ending| received(ending) else null;
     const alert: ?cloak.tls.Alert = came orelse if (failure.alert) |sent| @as(cloak.tls.Alert, @fromBackingInt(sent)) else null;
     if (alert == null and answerer.refusal == null) return error.ConnectionFailed;
-    if (diagnostics) |d| {
-        d.stage = .tls;
-        d.tls_error = if (answerer.refusal != null) error.VerificationRejected else if (came != null) error.PeerAlert else error.HandshakeFailed;
-        d.tls_alert = alert;
-        d.tls_verification = answerer.refusal;
-    }
-    if (came) |said| if (failure.is_certificate_requested and tls.refusesCertificate(said)) return error.ClientCertificateRejected;
+    said.* = .{
+        .err = if (answerer.refusal != null) error.VerificationRejected else if (came != null) error.PeerAlert else error.HandshakeFailed,
+        .alert = alert,
+        .verification = answerer.refusal,
+    };
+    if (came) |theirs| if (failure.is_certificate_requested and tls.refusesCertificate(theirs)) return error.ClientCertificateRejected;
     return error.TlsFailed;
 }
 

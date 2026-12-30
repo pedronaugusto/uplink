@@ -1253,6 +1253,49 @@ test "a connection goes where it is told to, and the certificate is asked for th
     }.ask);
 }
 
+test "an address the system lets nothing go to costs a connection nothing, and one that swallows what is sent there the attempt delay" {
+    try World.play(.{ .link = steady, .handler = .of(hello) }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            const ctx = &client.shared.context;
+            const route: core.transport.Context.Route = try .init(true, "server.test", 443, null);
+            // A socket that was not set up for it may not send to everybody, and
+            // no machine has the other.
+            for ([_][]const u8{ "255.255.255.255", "10.8.0.9" }, [_]i64{ 20, 270 }) |first, least| {
+                errdefer std.debug.print("first: {s}\n", .{first});
+                const there: core.net.dial.Target = .{ .host = "nowhere.test", .port = 8443, .hints = &.{ try .parse(first, 8443), world.address } };
+                var kept: core.transport.Engine.Kept = .init(null);
+                defer h3.engine.end(&kept, ctx, io);
+                const before = Io.Clock.awake.now(io);
+                const connection = try h3.engine.connect(&kept, ctx, io, &route, .{ .to = there });
+                defer connection.close(io);
+                const ms = before.durationTo(Io.Clock.awake.now(io)).toMilliseconds();
+                errdefer std.debug.print("took {d} ms\n", .{ms});
+                try testing.expect(ms >= least and ms < least + 30);
+                try testing.expect(connection.peer.?.eql(&world.address));
+            }
+        }
+    }.ask);
+}
+
+test "of two addresses that answer the first is the connection, and the other keeps none" {
+    // Slower than the delay, so that both are asked.
+    try World.play(.{ .link = .{ .latency = .{ .fixed = .fromMilliseconds(200) } }, .handler = .of(hello) }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            const ctx = &client.shared.context;
+            var kept: core.transport.Engine.Kept = .init(null);
+            defer h3.engine.end(&kept, ctx, io);
+            const there: core.net.dial.Target = .{ .host = "nowhere.test", .port = 8443, .hints = &.{ world.address, world.address } };
+            const route: core.transport.Context.Route = try .init(true, "server.test", 443, null);
+            const before = Io.Clock.awake.now(io);
+            const connection = try h3.engine.connect(&kept, ctx, io, &route, .{ .to = there });
+            defer connection.close(io);
+            try testing.expect(before.durationTo(Io.Clock.awake.now(io)).toMilliseconds() < 500);
+            try io.sleep(.fromSeconds(2), .awake);
+            try expect.equal(@as(u32, 1), world.server.stats(io).open);
+        }
+    }.ask);
+}
+
 /// A server's key for a hidden name, and the configs an HTTPS record publishes.
 const Hidden = struct {
     pair: cloak.tls.ech.KeyPair,

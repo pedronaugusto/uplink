@@ -1112,9 +1112,12 @@ client's connections, and `h3.serve` a server's.
 - **A server leaves in two steps** (RFC 9114 §5.2). Its first GOAWAY says that it
   will and refuses nothing; the second, two round trips later, says which request
   was the last. One that was on its way meanwhile is answered.
-- **The addresses are tried one after another.** The handshake is one for
-  transport and TLS, so what a try costs is a handshake, not a packet. A server
-  that TLS refuses is refused at its other addresses too, and ends the attempt.
+- **The addresses are raced as TCP's are.** The next is tried `attempt_delay` after
+  the one before, or at once when that one fails, as it does where the system has
+  no way there; the first whose handshake is done is the connection. The handshake
+  is one for transport and TLS, so a second try costs a server a handshake, not a
+  packet, and only one that needs longer than the delay has a second. A server that
+  TLS refuses is refused at its other addresses too, and ends the attempt.
 
 ### How a client comes to HTTP/3
 
