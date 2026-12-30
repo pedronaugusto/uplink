@@ -25,35 +25,58 @@ const question_of_ours: settings.Ping = .{
 /// kept for each of its requests with one small packet.
 const first_window = 64 << 10;
 
-/// A client's connections: a server opens no request, and pushes nothing.
+/// How many requests may stand with a whole first window nobody reads before
+/// they hold up the bodies of the others on their connection. What a connection
+/// has kept is bounded by its window, so this is what a client has for the
+/// asking, 1 MiB; it gets more, up to the settings' window, as handlers read
+/// what it sends. Requests without a body take none of it.
+const unread_at_first = 16;
+
+/// A client's connections: a server opens no request, and pushes nothing. The
+/// windows are whole from the start, as an answer that waits for a window costs
+/// a round trip, and it is the client that chose its server.
+///
+/// One that is kept for the next request is asked after too, so that it is there
+/// for as long as the pool keeps it.
 pub fn client(from: *const settings.Client) Tuning {
-    return of(from.window.raw(), from.connection_window.raw(), from.window.raw(), from.connection_window.raw(), 0, from.ping);
+    var tuning = asked(from.ping);
+    tuning.keep_alive_for = .connection;
+    tuning.streams = .{
+        .bidirectional = 0,
+        .unidirectional = Session.max_theirs,
+        .window = from.window.raw(),
+        .max_window = from.window.raw(),
+        .connection_window = from.connection_window.raw(),
+        .max_connection_window = from.connection_window.raw(),
+    };
+    return tuning;
 }
 
-/// A server's. Both windows grow to what the settings say as the handlers read;
-/// the connection's has room for all its requests from the start, so those
-/// nobody reads yet take none of what the others need.
+/// A server's. Both windows grow to what the settings say as the handlers read.
+/// It asks after a client while a request of its is open, and no longer: a
+/// client that wants to keep its connection says so itself.
 pub fn server(from: *const settings.Server) Tuning {
     const window = from.window.raw();
     const connection_window = from.connection_window.raw();
     const first = @min(first_window, window);
-    // 250 requests of 64 KiB at most.
-    return of(window, connection_window, first, @min(first * from.streams, connection_window), from.streams, from.ping);
+    var tuning = asked(from.ping);
+    tuning.keep_alive_for = .streams;
+    tuning.streams = .{
+        .bidirectional = from.streams,
+        .unidirectional = Session.max_theirs,
+        .window = first,
+        .max_window = window,
+        .connection_window = @min(first * @min(from.streams, unread_at_first), connection_window),
+        .max_connection_window = connection_window,
+    };
+    return tuning;
 }
 
-fn of(window: u32, connection_window: u32, first: u32, connection_first: u32, requests: u32, ping: ?settings.Ping) Tuning {
+fn asked(ping: ?settings.Ping) Tuning {
     const question: settings.Ping = ping orelse question_of_ours;
     return .{
         .idle = spanOf(span.sum(question.after, question.timeout)),
         .keep_alive = spanOf(question.after),
-        .streams = .{
-            .bidirectional = requests,
-            .unidirectional = Session.max_theirs,
-            .window = first,
-            .max_window = window,
-            .connection_window = connection_first,
-            .max_connection_window = connection_window,
-        },
         .max_datagram_frame_size = 0,
     };
 }
