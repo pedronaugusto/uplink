@@ -1043,9 +1043,10 @@ client's connections, and `h3.serve` a server's.
   turns with them. A receiver looks at them before the stream, and gives the stream a
   turn after 64, so a flood of them holds no capsule back for good.
 - **Who waits for a datagram shares them out.** A connection has one row of them. The
-  receiver of one request takes what is there, keeps its own and hands on the rest;
-  other tasks are woken only for theirs. A task that did nothing else would cost
-  every connection one. What nobody waits for stays with QUIC.
+  receiver of one request takes its own and hands on what it finds before it, and
+  the connection's other tasks are woken once something was handed on. A task that
+  did nothing else would cost every connection one. What nobody waits for stays with
+  QUIC.
 - **A datagram that finds no room is lost, the oldest first.** QUIC keeps 128 each
   way, 1.5 KB each at most. A request whose datagrams another's receiver took has 72
   KiB for them, taken once there is one; those of requests nobody listens for yet

@@ -422,7 +422,7 @@ fn mostDatagram(beside: *core.transport.Datagrams, io: Io) ?usize {
     const ex = ofBeside(beside);
     // Not `isAgreed`, whose answer is the writer's to keep.
     if (!ex.session.sendsDatagrams(io)) return null;
-    return @min(ex.session.quic.maxDatagram(io), Datagrams.max_len) - wire.h3.Datagram.headLen(ex.datagrams.stream);
+    return @min(ex.session.quic.maxDatagram(io), Datagrams.max_len) -| wire.h3.Datagram.headLen(ex.datagrams.stream);
 }
 
 fn takeDatagram(beside: *core.transport.Datagrams, io: Io) ?[]const u8 {

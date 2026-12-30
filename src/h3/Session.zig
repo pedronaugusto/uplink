@@ -624,6 +624,9 @@ pub fn takeDatagram(s: *Session, io: Io, mine: *Datagrams) ?[]const u8 {
     const shared = held.value();
     if (mine.queue.pop(mine.landing)) |payload| return payload;
     if (shared.failed) return null;
+    var is_handed = false;
+    // Once for all of them, as it wakes every task that waits.
+    defer if (is_handed) s.raise(io);
     for (0..max_reads) |_| {
         var one: [1]Quic.Received = undefined;
         const came = s.quic.takeDatagrams(io, &one, mine.landing);
@@ -633,23 +636,25 @@ pub fn takeDatagram(s: *Session, io: Io, mine: *Datagrams) ?[]const u8 {
             return null;
         };
         if (datagram.stream == mine.stream) return datagram.payload;
-        s.handOn(io, shared, came[0].bytes, &datagram);
+        if (s.handOn(io, shared, came[0].bytes, &datagram)) is_handed = true;
     }
     return null;
 }
 
 /// Give `data`, which is `datagram`, to whoever listens for it, or keep it for
-/// who will. One of a request that is over stays until newer ones take its room.
-fn handOn(s: *Session, io: Io, shared: *Shared, data: []const u8, datagram: *const wire.h3.Datagram) void {
+/// who will: whether someone listens, who is then to be told. One of a request that
+/// is over stays until newer ones take its room.
+fn handOn(s: *Session, io: Io, shared: *Shared, data: []const u8, datagram: *const wire.h3.Datagram) bool {
     var next = shared.listening.first;
     while (next) |node| : (next = node.next) {
         const other: *Datagrams = @fieldParentPtr("node", node);
         if (other.stream != datagram.stream) continue;
         s.keep(io, other, datagram.payload);
-        return s.raise(io);
+        return true;
     }
-    if (shared.early.buffer.len == 0) shared.early.buffer = (s.buffers.acquire(io, .record) catch null) orelse return; // it is lost, as any may be
+    if (shared.early.buffer.len == 0) shared.early.buffer = (s.buffers.acquire(io, .record) catch null) orelse return false; // it is lost, as any may be
     _ = shared.early.push(data);
+    return false;
 }
 
 fn keep(s: *Session, io: Io, other: *Datagrams, payload: []const u8) void {
