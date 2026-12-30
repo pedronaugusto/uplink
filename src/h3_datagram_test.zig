@@ -225,7 +225,7 @@ test "an end that receives nothing is told how many gave way, and one that sends
                 try io.sleep(.fromMilliseconds(5), .awake);
             }
             try expectMessage(&opened.conn, io, own, "taken");
-            try expect.equal(@as(u64, 0), opened.conn.displaced());
+            try expect.equal(@as(u64, 0), opened.conn.displaced(io));
             try expect.equal(@as(u64, 72), at.overflowed);
             try expect.equal(@as(usize, 128), at.datagrams);
             try expect.equal(@as(u64, 0), at.dropped);
@@ -241,8 +241,8 @@ test "an end that receives nothing is told how many gave way, and one that sends
             for (0..200) |_| try opened.conn.send(io, &@as([1000]u8, @splat('d')), .{});
             try opened.conn.sendCapsule(io, own, "end");
             try expectMessage(&opened.conn, io, own, "end");
-            try testing.expect(opened.conn.displaced() > 0);
-            try expect.equal(@as(u64, 200), at.datagrams + opened.conn.displaced());
+            try testing.expect(opened.conn.displaced(io) > 0);
+            try expect.equal(@as(u64, 200), at.datagrams + opened.conn.displaced(io));
         }
     }.ask);
 }

@@ -32,7 +32,7 @@ pub fn open(raw: *Raw, world: *World, io: Io, client: *Client) anyerror!void {
         .shaking = .{ .tuning = tuning.client(&context.http2, context.http3_datagrams), .timeout = .literal("10s"), .answerer = raw.shaking.answerer.calls() },
     });
     errdefer raw.connection.deinit(io);
-    raw.control = try raw.connection.open(io, .unidirectional);
+    raw.control = try raw.connection.open(io, .{ .direction = .unidirectional });
     errdefer raw.control.deinit(io);
     // The control stream's type, and a SETTINGS frame with nothing in it, or that
     // datagrams are taken.
@@ -83,7 +83,7 @@ pub fn ask(raw: *Raw, io: Io, asks: Asks) anyerror!jumpgate.endpoint.Stream {
         try w.writeByte(@intCast(value.len));
         try w.writeAll(value);
     }
-    const stream = try raw.connection.open(io, .bidirectional);
+    const stream = try raw.connection.open(io, .{});
     errdefer stream.deinit(io);
     // A HEADERS frame, whose length is one byte below 64.
     try stream.write(io, &.{ 0x01, @intCast(w.end) });

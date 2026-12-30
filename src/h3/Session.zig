@@ -235,7 +235,7 @@ pub fn begin(s: *Session, io: Io) Error!void {
     const shared = held.value();
     shared.silent_at = s.quic.heardAt(io).saturatingAdd(s.silence);
     for (std.enums.values(Own)) |own| {
-        const stream = try s.quic.tryOpen(io, .unidirectional) orelse {
+        const stream = try s.quic.tryOpen(io, .{ .direction = .unidirectional }) orelse {
             // A peer allows three at least (§6.2).
             s.close(io, .general_protocol_error);
             return error.ConnectionClosed;
@@ -300,7 +300,7 @@ fn takeFrom(s: *Session, io: Io, shared: *Shared, theirs: *Theirs) Protocol.Erro
     for (0..max_reads) |_| {
         const taken = theirs.quic.tryRead(io, shared.protocol.room(&theirs.uni)) catch |err| switch (err) {
             error.ConnectionClosed => return .open,
-            error.WrongDirection, error.StreamEnded => aegis.assert.never("the peer sends on it, and it is let go of under the lock this holds"),
+            error.WrongDirection, error.StreamEnded, error.EarlyRejected => aegis.assert.never("the peer sends on it, and it is let go of under the lock this holds"),
         };
         switch (taken) {
             .empty => return .open,
@@ -366,7 +366,7 @@ fn flush(s: *Session, io: Io, shared: *Shared) void {
                     shared.failed = true;
                     return s.close(io, .internal_error);
                 },
-                error.WrongDirection, error.StreamEnded => aegis.assert.never("this end sends on it, and never ends it"),
+                error.WrongDirection, error.StreamEnded, error.EarlyRejected => aegis.assert.never("this end sends on it, and never ends it"),
             };
             if (n == 0) break;
             shared.protocol.sent(own, n);
@@ -746,11 +746,7 @@ fn handOn(s: *Session, io: Io, shared: *Shared, data: []const u8, datagram: *con
         s.keep(io, other, datagram.payload);
         return true;
     }
-    const which = s.quic.which(io, .fromInt(datagram.stream)) catch |err| switch (err) {
-        // Every request is over with it.
-        error.ConnectionClosed => Quic.Which.over,
-    };
-    switch (which) {
+    switch (s.quic.which(io, .fromInt(datagram.stream))) {
         .there, .to_come => {},
         .over => return false,
         .not_allowed => return error.IdError,

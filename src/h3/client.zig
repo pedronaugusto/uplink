@@ -404,7 +404,7 @@ fn openStream(conn: *Conn, io: Io, bound: *Exchange.Bound) Error!jumpgate.endpoi
     const quic = conn.session.quic;
     var news = conn.session.heardNow();
     while (true) {
-        if (quic.tryOpen(io, .bidirectional)) |opened| {
+        if (quic.tryOpen(io, .{})) |opened| {
             if (opened) |stream| {
                 bound.moved();
                 return stream;

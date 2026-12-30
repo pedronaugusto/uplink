@@ -1055,7 +1055,7 @@ client's connections, and `h3.serve` a server's.
   have 16 KiB together, as the first may overtake its request. No datagram costs an
   allocation of uplink's. Each loss an end can know of is counted for it: what gave way
   before it was read (`Conn.dropped`, and `Conn.overflowed` for the connection), and
-  what never went (`Conn.displaced`). A peer can have all that kept, so `http3_datagrams` is off at
+  what never went (`Conn.displaced`, for the connection too). A peer can have all that kept, so `http3_datagrams` is off at
   first; and a handler that takes a stream over without `capsules` would not hear of
   them.
 - **An idle connection is asked after.** QUIC forgets a connection that says

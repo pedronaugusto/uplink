@@ -299,7 +299,7 @@ const Plain = struct {
         });
         defer connection.deinit(io);
         plain.accepted += 1;
-        const control = try connection.open(io, .unidirectional);
+        const control = try connection.open(io, .{ .direction = .unidirectional });
         defer control.deinit(io);
         // The control stream's type, and a SETTINGS frame with nothing in it.
         try expect.equal(@as(usize, 3), try control.tryWrite(io, "\x00\x04\x00"));

@@ -113,7 +113,7 @@ pub fn abandon(ex: *Exchange, io: Io, code: ErrorCode) void {
     ex.quic.reset(io, @backingInt(code)) catch |err| switch (err) {
         // It is over already.
         error.ConnectionClosed, error.Stopped, error.StreamEnded => {},
-        error.WrongDirection => aegis.assert.never("a request's stream goes both ways"),
+        error.WrongDirection, error.EarlyRejected => aegis.assert.never("a request's stream goes both ways"),
     };
 }
 
@@ -123,7 +123,7 @@ pub fn stop(ex: *Exchange, io: Io, code: ErrorCode) void {
     ex.over = .{ .reset = @backingInt(code) };
     ex.quic.stop(io, @backingInt(code)) catch |err| switch (err) {
         error.ConnectionClosed => {},
-        error.WrongDirection => aegis.assert.never("a request's stream goes both ways"),
+        error.WrongDirection, error.EarlyRejected => aegis.assert.never("a request's stream goes both ways"),
     };
 }
 
@@ -195,7 +195,7 @@ fn fill(ex: *Exchange, io: Io) Session.Error!bool {
 fn read(ex: *Exchange, io: Io, into: []u8) error{ConnectionClosed}!usize {
     const taken = ex.quic.tryRead(io, into) catch |err| switch (err) {
         error.ConnectionClosed => |e| return e,
-        error.WrongDirection, error.StreamEnded => aegis.assert.never("a request's stream goes both ways, and is not read once it is over"),
+        error.WrongDirection, error.StreamEnded, error.EarlyRejected => aegis.assert.never("a request's stream goes both ways, and is not read once it is over"),
     };
     switch (taken) {
         .data => |n| return n,
@@ -385,6 +385,7 @@ const datagram_calls: core.transport.Datagrams.VTable = .{
     .wait = awaitAny,
     .dropped = droppedDatagrams,
     .overflowed = overflowedDatagrams,
+    .displaced = displacedDatagrams,
 };
 
 fn ofBeside(beside: *core.transport.Datagrams) *Exchange {
@@ -406,7 +407,7 @@ fn sendDatagram(beside: *core.transport.Datagrams, io: Io, payload: []const u8, 
     var buffer: [8]u8 = undefined;
     var w: Io.Writer = .fixed(&buffer);
     (wire.h3.Datagram{ .stream = ex.datagrams.stream, .payload = "" }).write(&w) catch aegis.assert.never("a number takes 8 bytes at most");
-    const sent = ex.session.quic.sendDatagramParts(io, &.{ w.buffered(), payload }, .{
+    ex.session.quic.sendDatagramParts(io, &.{ w.buffered(), payload }, .{
         .expires = if (lasts) |time| jumpgate.Endpoint.now(io).saturatingAdd(tuning.spanOf(time)) else null,
         // Before what any stream carries: it is of use now, or not at all.
         .urgency = .highest,
@@ -415,10 +416,7 @@ fn sendDatagram(beside: *core.transport.Datagrams, io: Io, payload: []const u8, 
         error.ConnectionClosed => error.StreamClosed,
         error.TooManyReports => aegis.assert.never("no report is asked for"),
     };
-    return switch (sent) {
-        .queued => .beside,
-        .displaced => .in_place,
-    };
+    return .beside;
 }
 
 fn mostDatagram(beside: *core.transport.Datagrams, io: Io) ?usize {
@@ -454,6 +452,10 @@ fn droppedDatagrams(beside: *core.transport.Datagrams, io: Io) u64 {
 
 fn overflowedDatagrams(beside: *core.transport.Datagrams, io: Io) u64 {
     return ofBeside(beside).session.quic.overflowed(io);
+}
+
+fn displacedDatagrams(beside: *core.transport.Datagrams, io: Io) u64 {
+    return ofBeside(beside).session.quic.crowdedOut(io);
 }
 
 // What goes.
@@ -498,7 +500,7 @@ pub const Outgoing = struct {
 pub fn push(ex: *Exchange, io: Io, o: *Outgoing) SendError!usize {
     if (ex.out != .open) return error.Stopped;
     const n = ex.quic.tryWriteParts(io, &o.parts, if (o.end == .due) .end else .more) catch |err| return switch (err) {
-        error.WrongDirection => aegis.assert.never("a request's stream goes both ways"),
+        error.WrongDirection, error.EarlyRejected => aegis.assert.never("a request's stream goes both ways"),
         error.StreamEnded => error.Stopped,
         else => |e| e,
     };
