@@ -490,6 +490,18 @@ pub fn opens(s: *Session, io: Io) bool {
     return !held.value().failed and held.value().protocol.opens();
 }
 
+/// How much the peer lacks of what the requests' streams carried, those that
+/// are done with among them. While it gets less the peer is there, and takes it.
+pub fn lacks(s: *Session, io: Io) u64 {
+    var held = s.guarded.acquireUncancelable(io);
+    defer held.deinit(io);
+    var beside: u64 = 0;
+    for (&held.value().own.values) |own| if (own) |stream| {
+        beside += stream.held(io);
+    };
+    return s.quic.held(io) -| beside;
+}
+
 /// At a client: whether the server said that it did nothing with the request
 /// `stream`.
 pub fn unprocessed(s: *Session, io: Io, stream: u62) bool {

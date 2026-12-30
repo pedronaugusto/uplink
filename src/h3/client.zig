@@ -104,6 +104,10 @@ fn received(ending: jumpgate.connection.Ending) ?cloak.tls.Alert {
 const unbounded_attempt = aegis.units.Duration(.second, u32).literal("3s").toIoDuration();
 const unbounded_last = aegis.units.Duration(.second, u32).literal("30s").toIoDuration();
 
+/// How long a server may take nothing of what is on its way to it at a
+/// connection's end, where the client has no activity timeout.
+const unbounded_silence = aegis.units.Duration(.second, u32).literal("30s").toIoDuration();
+
 fn connect(kept: *Engine.Kept, ctx: *Context, io: Io, route: *const Context.Route, options: Connection.OpenOptions) OpenError!*Multiplexed {
     const diagnostics = options.diagnostics;
     if (diagnostics) |d| d.stage = .connect;
@@ -261,14 +265,35 @@ fn close(m: *Multiplexed, io: Io) void {
     if (!Sockets.beside(conn.kept, io, finishAndFree, .{ conn, io })) finishAndFree(conn, io);
 }
 
-/// The server has the activity timeout to take what is on its way.
 fn finishAndFree(conn: *Conn, io: Io) void {
-    const limit = conn.ctx.timeouts.activity orelse unbounded_last;
-    conn.session.quic.finish(io, @backingInt(ErrorCode.no_error), "", tuning.spanOf(limit)) catch |err| switch (err) {
+    deliver(conn, io) catch |err| switch (err) {
         // The connection goes at once then.
         error.Canceled => io.recancel(),
     };
     conn.free(io);
+}
+
+/// Wait until the server has what was sent, for as long as it takes some of it:
+/// one that takes nothing for the activity timeout is gone.
+fn deliver(conn: *Conn, io: Io) Io.Cancelable!void {
+    const quic = conn.session.quic;
+    const silence = conn.ctx.timeouts.activity orelse unbounded_silence;
+    var lacked = conn.session.lacks(io);
+    while (lacked != 0) {
+        _ = quic.wait(io, &.{.settled}, span.within(silence)) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            error.ConnectionClosed => return,
+            error.Timeout => {
+                const lacks = conn.session.lacks(io);
+                if (lacks >= lacked) return;
+                lacked = lacks;
+                continue;
+            },
+        };
+        break;
+    }
+    // Of a stream the end alone may be on its way.
+    return quic.finish(io, @backingInt(ErrorCode.no_error), "", tuning.spanOf(silence));
 }
 
 fn canOpen(m: *Multiplexed, io: Io) bool {
@@ -659,13 +684,21 @@ fn endAndFinish(base: *Base, io: Io) void {
     const st = Stream.of(base);
     // One that does not end is given up, which `finish` tells the server.
     if (!base.sent_end) st.endSide(io) catch st.ex.cut();
-    finish(base, io);
+    letGo(st, io);
 }
 
 fn finish(base: *Base, io: Io) void {
     const st = Stream.of(base);
+    // With its answer given up the request has no use either, and what is on its
+    // way of it is not waited for (§4.1.1).
+    const is_answered = base.recv_end or if (st.step(io)) |next| next == .end else |_| false;
+    if (!is_answered) st.ex.abandon(io, st.code);
+    letGo(st, io);
+}
+
+fn letGo(st: *Stream, io: Io) void {
     const ctx = st.conn.ctx;
     st.ex.deinit(io, st.code);
-    base.release(io, ctx);
+    st.base.release(io, ctx);
     ctx.gpa.destroy(st);
 }

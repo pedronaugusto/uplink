@@ -1036,7 +1036,13 @@ client's connections, and `h3.serve` a server's.
   only while no request's stream is left, and `Server.shutdown` waits for the
   client to have every answer, up to `Timeouts.shutdown`. A client closes a
   connection whose request or tunnel is still on its way on a task of its own,
-  which `Client.deinit` waits for, up to the activity timeout.
+  which `Client.deinit` waits for.
+- **And no longer than the other end takes it.** With no handler left at work a
+  server's connection looks at each activity timeout whether its client has more
+  of the answers than before; where it has not, the connection ends. So does a
+  client that acknowledges all and never ends the request it was told to stop. A
+  client that closes waits for its server in the same way. A request whose answer
+  was given up is reset instead, and waited for by nobody.
 - **A server leaves in two steps** (RFC 9114 §5.2). Its first GOAWAY says that it
   will and refuses nothing; the second, two round trips later, says which request
   was the last. One that was on its way meanwhile is answered.

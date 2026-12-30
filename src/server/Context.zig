@@ -162,7 +162,10 @@ pub const Timeouts = struct {
     /// Between requests on a kept connection.
     idle: ?Io.Duration = .fromSeconds(60),
     /// Any single read or write, while a request is answered, that moves
-    /// nothing.
+    /// nothing. Over HTTP/3 also what follows the last answer's end: a
+    /// connection whose client takes no more of what is on its way to it, or
+    /// does not end a request it was told to stop, ends within twice the time.
+    /// With null nothing ends it there but `shutdown`.
     activity: ?Io.Duration = .fromSeconds(30),
     /// A whole request, from its head's arrival to its answer's end, however
     /// steadily it moves: past it a read of the request or a write of the

@@ -94,7 +94,12 @@ pub fn deinit(ex: *Exchange, io: Io, code: ErrorCode) void {
 
 /// Give up what this end sends.
 pub fn reset(ex: *Exchange, io: Io, code: ErrorCode) void {
-    if (ex.out == .ended) return;
+    if (ex.out != .ended) ex.abandon(io, code);
+}
+
+/// Give up what this end sent, its end among it, as far as the peer does not
+/// have it: nobody has a use for the exchange any more.
+pub fn abandon(ex: *Exchange, io: Io, code: ErrorCode) void {
     ex.out = .ended;
     ex.quic.reset(io, @backingInt(code)) catch |err| switch (err) {
         // It is over already.
