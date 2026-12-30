@@ -88,17 +88,7 @@ pub fn receive(c: *Conn, io: Io) ReceiveError!?Message {
             return .{ .kind = .datagram, .value = payload };
         };
         c.given = 0;
-        const step = c.capsules.next(r.buffered());
-        r.toss(step.used);
-        switch (step.what) {
-            .capsule => |one| return .{ .kind = one.kind, .value = one.value },
-            .too_large => |kind| {
-                if (kind != .datagram) return error.CapsuleTooLarge;
-                c.passed += 1;
-                continue;
-            },
-            .more => {},
-        }
+        if (try c.nextCapsule(r)) |message| return message;
         // Whichever comes first, also in the middle of a capsule.
         if (c.beside) |datagrams| if (try datagrams.wait(io) == .again) continue;
         r.fillMore() catch |err| switch (err) {
@@ -109,6 +99,25 @@ pub fn receive(c: *Conn, io: Io) ReceiveError!?Message {
             },
             error.ReadFailed => return if (c.canceled()) error.Canceled else error.ReadFailed,
         };
+        // It is the stream's turn, and what came on it goes before the datagrams that
+        // are here.
+        if (try c.nextCapsule(r)) |message| return message;
+    }
+}
+
+/// The next capsule that is here whole; null with none.
+fn nextCapsule(c: *Conn, r: *Io.Reader) error{CapsuleTooLarge}!?Message {
+    while (true) {
+        const step = c.capsules.next(r.buffered());
+        r.toss(step.used);
+        switch (step.what) {
+            .capsule => |one| return .{ .kind = one.kind, .value = one.value },
+            .too_large => |kind| {
+                if (kind != .datagram) return error.CapsuleTooLarge;
+                c.passed += 1;
+            },
+            .more => return null,
+        }
     }
 }
 
