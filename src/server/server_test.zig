@@ -3926,8 +3926,8 @@ test "cookies a handler sets go out as a field each, and one that would add a fi
     }.inSim, .{});
 }
 
-/// What `leaving` and its client leave unread at once: a stream's window on
-/// the server, and on the client.
+/// What `leaving` and its client leave unread at once: a quarter of a stream's
+/// window on the server, and all of one on the client.
 const left_up = 256 << 10;
 const left_down = 1 << 20;
 
@@ -5922,6 +5922,38 @@ test "an HTTP/2 client that waits for the window hears of it as the request that
                 try client.upload(waits, &one_stream);
                 try expect.equal(@as(u10, 200), (try client.answer(waits)).status);
             }
+        }
+    }.inSim, .{});
+}
+
+test "a body of a MiB comes whole over HTTP/2 before its handler reads, and sixteen on a connection" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const running = try Running.start(testing.allocator, .{ .h2c = .only }, .of(readOrLeave));
+            defer running.stop();
+            var client: RawClient = undefined;
+            try client.connect(running, .{});
+            defer client.close();
+            while (client.proto.send_window == 65535 or !client.proto.remote_known) _ = try client.next();
+            const body = try testing.allocator.alloc(u8, 1 << 20);
+            defer testing.allocator.free(body);
+            @memset(body, 'x');
+            var ids: [16]u31 = undefined;
+            // All of it goes with no word of the server's between.
+            for (&ids) |*id| {
+                id.* = try client.request("POST", "/late", &.{}, false);
+                try client.data(id.*, body, true);
+            }
+            try expect.equal(@as(i64, 0), client.proto.send_window);
+            // Their answers come together: the last one asked for need not be the last to come.
+            var answered: usize = 0;
+            while (answered < ids.len) if (try client.next()) |event| switch (event) {
+                .headers => |head| {
+                    try testing.expectEqualStrings("200", head.fields[0].value);
+                    answered += 1;
+                },
+                else => {},
+            };
         }
     }.inSim, .{});
 }

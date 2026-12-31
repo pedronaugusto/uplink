@@ -58,7 +58,7 @@ pub const Client = struct {
 pub const Server = struct {
     /// What a client may send of one request's body before the handler reads
     /// it, from 65,535 bytes to 2^31-1.
-    window: Bytes = .literal("256KiB"),
+    window: Bytes = .literal("1MiB"),
     /// What a client may send of all the requests of a connection before their handlers
     /// read it, from 65,535 bytes to 2^31-1: what one connection may have the server
     /// keep of bodies. Once that much waits unread, no body on the connection goes on

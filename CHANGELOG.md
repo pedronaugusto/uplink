@@ -12,6 +12,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- A server's `http2_settings.window` is 1 MiB, instead of 256 KiB, for HTTP/2 and HTTP/3: an upload from far away goes faster, as a client waits less often for the handler. What a connection may have the server keep is 16 MiB, its `connection_window`. Migration: a server that is short of memory sets both.
 - Over HTTP/2 a server's `http2_settings.connection_window` bounds what a connection has it keep of bodies no handler has read, all of them together, as over HTTP/3. Once that much waits, no body on the connection goes on until a handler reads its own or ends.
 
 ## [0.17.1] - 2026-12-31
