@@ -931,9 +931,13 @@ the lock, and say so where they are declared.
   stream's own `Io.Reader`. Neither costs a copy or an allocation. HTTP/1.1 has no streams, and stays
   outside: its body is framed on the connection itself.
 - **A stream's data waits in a buffer no larger than its window.** The
-  window is given back as the handler reads, the connection's as the data comes,
-  so a slow handler slows its own stream and no other, and what waits on a
-  connection is at most a stream's window for each stream.
+  window is given back as its reader reads. The connection's is given back with it
+  on a server, whose client says how much is sent: what waits there is at most the
+  connection's window, however many streams it has, and a stream that ends gives
+  back what nobody read of it. On a client it is given back as the data comes. The
+  program asked for each response it leaves unread, and one that waits for another
+  on the same connection would wait for ever: an unread response stops its own
+  stream and no other, and what waits is at most a stream's window for each stream.
 - **Every limit is a test of the attack it stops.** Streams at once,
   header-block bytes across CONTINUATION frames, the decoded header list,
   resets (the peer's and those its errors draw), SETTINGS, PINGs and empty

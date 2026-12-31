@@ -27,6 +27,13 @@ pub const Client = struct {
     window: Bytes = .literal("1MiB"),
     /// What a server may have on its way in all the responses of a connection,
     /// from 65,535 bytes to 2^31-1.
+    ///
+    /// Over HTTP/2 a response that lies unread stops its own body and no other, so
+    /// what a connection may keep of them is `streams` times `window`: 128 MiB as set
+    /// here. HTTP/3's own rules count what is unread against the connection: once that
+    /// much waits, no body on it goes on until a response is read, or ended
+    /// (`Response.deinit`). A program that leaves responses open while it reads
+    /// another has room here for a `window` of each.
     connection_window: Bytes = .literal("16MiB"),
     /// The most requests one connection carries at once, 1 to 250, and no more
     /// than its server allows; past it another is opened.
@@ -52,8 +59,10 @@ pub const Server = struct {
     /// What a client may send of one request's body before the handler reads
     /// it, from 65,535 bytes to 2^31-1.
     window: Bytes = .literal("256KiB"),
-    /// What a client may have on its way in all the requests of a connection,
-    /// from 65,535 bytes to 2^31-1.
+    /// What a client may send of all the requests of a connection before their handlers
+    /// read it, from 65,535 bytes to 2^31-1: what one connection may have the server
+    /// keep of bodies. Once that much waits unread, no body on the connection goes on
+    /// until a handler reads its own, or ends; requests without one are answered still.
     connection_window: Bytes = .literal("16MiB"),
     /// The most requests of one connection answered at once, 1 to 250; one
     /// past it is refused, and may be sent again.

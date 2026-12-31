@@ -180,13 +180,19 @@ fn finish(session: *Session, st: *Stream) void {
         var held = session.shared.acquireUncancelable(io);
         defer held.deinit(io);
         const shared = held.value();
+        if (shared.conn.stream(st.id)) |s| {
+            if (s.state == .closed) shared.conn.release(st.id) else if (st.base.recv_end or st.reset_code != null) shared.conn.release(st.id);
+        }
+        // What of its body no one read holds up the others no longer, once the client
+        // hears of it: sent while the stream's own time still bounds the write.
+        if (!shared.closed and st.recv.len != 0) {
+            shared.conn.giveBack(Session.out(shared), st.id, st.recv.len) catch session.hangUp(shared);
+            session.post(shared);
+        }
         for (shared.streams.items, 0..) |s, i| if (s == st) {
             _ = shared.streams.swapRemove(i);
             break;
         };
-        if (shared.conn.stream(st.id)) |s| {
-            if (s.state == .closed) shared.conn.release(st.id) else if (st.base.recv_end or st.reset_code != null) shared.conn.release(st.id);
-        }
         session.retire(shared, st);
         session.settle(shared);
     }

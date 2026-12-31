@@ -522,7 +522,9 @@ connection, unless some of its reader's body is gone. `CONNECT`, a request
 with `Upgrade` and one sent whole to an HTTP proxy go in HTTP/1.1.
 
 `Options.http2_settings`, on both ends, sets a connection's windows and how
-many requests it carries at once. Its `ping` asks an end that has been silent
+many requests it carries at once. What waits unread of one body is at most its
+`window`, and what a client has a server keep of all its bodies on a connection
+at most the `connection_window`. Its `ping` asks an end that has been silent
 whether it is there, and ends the connection with one that does not answer; a
 client asks too before a request goes on a connection silent for that long.
 

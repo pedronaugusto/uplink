@@ -6,6 +6,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Breaking
+
+- `wire.h2.Connection` at a server's end takes what is unread of all its streams from the connection's window, `Limits.connection_window`, where only a stream's own window counted it. Migration: a program that drives one itself calls `giveBack` once for every byte of an `Event.data`, also after its stream was reset or forgotten; what is never given back is lost to the connection's window for good. `Server` does so already.
+
+### Changed
+
+- Over HTTP/2 a server's `http2_settings.connection_window` bounds what a connection has it keep of bodies no handler has read, all of them together, as over HTTP/3. Once that much waits, no body on the connection goes on until a handler reads its own or ends.
+
 ## [0.17.1] - 2026-12-31
 
 ### Changed

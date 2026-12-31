@@ -66,7 +66,8 @@ fields: []hpack.Field,
 /// Flow control of the connection as a whole.
 send_window: i64 = 65535,
 recv_window: i64 = 65535,
-/// Bytes received that no WINDOW_UPDATE has given back.
+/// Bytes received that count against the window no more (`boundsUnread`), and that no
+/// WINDOW_UPDATE has given back.
 recv_unacked: u64 = 0,
 /// The highest stream the peer opened, and the next this end opens.
 last_peer_stream: u31 = 0,
@@ -120,9 +121,9 @@ pub const Limits = struct {
     /// CONTINUATION) per window.
     max_empty: u32 = 100,
     /// The connection's receive window, raised to at `start`, at most
-    /// 2^31-1 bytes (RFC 9113 §6.9.1): how much may be on its way at once. A
-    /// stream's is the local SETTINGS' `initial_window_size`, and that bounds
-    /// what waits to be read.
+    /// 2^31-1 bytes (RFC 9113 §6.9.1): how much may be on its way at once, and at a
+    /// server how much may wait to be read (`giveBack`). A stream's is the local
+    /// SETTINGS' `initial_window_size`, and bounds what waits to be read of it.
     connection_window: Bytes = .literal("16MiB"),
 
     pub const Bytes = aegis.units.Bytes(u32);
@@ -581,12 +582,11 @@ fn data(c: *Connection, w: *Io.Writer, h: Head, payload: []const u8) Error!?Even
         error.ProtocolError => .protocol_error,
         error.FrameSizeError => .frame_size_error,
     });
-    try c.giveBackAll(w, payload.len);
-    const s = c.stream(h.stream) orelse return c.streamError(w, h.stream, .stream_closed);
-    if (!receives(s.state)) return c.streamError(w, h.stream, .stream_closed);
-    if (!s.headers_received) return c.streamError(w, h.stream, .protocol_error);
+    const s = c.stream(h.stream) orelse return c.drop(w, h, payload, .stream_closed);
+    if (!receives(s.state)) return c.drop(w, h, payload, .stream_closed);
+    if (!s.headers_received) return c.drop(w, h, payload, .protocol_error);
     s.recv_window -= @intCast(payload.len); // safe: a frame is under 2^24 bytes
-    if (s.recv_window < 0) return c.streamError(w, h.stream, .flow_control_error);
+    if (s.recv_window < 0) return c.drop(w, h, payload, .flow_control_error);
     // The padding is given back at once.
     s.recv_unacked += payload.len - body.len;
     if (body.len == 0 and !h.has(Flags.end_stream)) {
@@ -595,20 +595,38 @@ fn data(c: *Connection, w: *Io.Writer, h: Head, payload: []const u8) Error!?Even
     }
     s.data_received += body.len;
     const end = h.has(Flags.end_stream);
-    if (s.content_length) |n| if (s.data_received > n or (end and s.data_received != n)) return c.streamError(w, h.stream, .protocol_error);
+    if (s.content_length) |n| if (s.data_received > n or (end and s.data_received != n)) return c.drop(w, h, payload, .protocol_error);
     if (end) c.endRemote(s);
+    try c.giveBackAll(w, if (c.boundsUnread()) payload.len - body.len else payload.len);
     return .{ .data = .{ .stream = h.stream, .bytes = body, .end_stream = end } };
 }
 
-/// `n` bytes of data came: given back to the connection's window at once,
-/// whoever they are for, a WINDOW_UPDATE sent once half of it is owed. What
-/// waits to be read is held to each stream's own window, so data no one
-/// reads yet stops its stream and no other.
+/// Data no stream takes: it goes back to the connection's window at once, and the
+/// stream is reset with `code`.
+fn drop(c: *Connection, w: *Io.Writer, h: Head, payload: []const u8, code: ErrorCode) Error!?Event {
+    try c.giveBackAll(w, payload.len);
+    return c.streamError(w, h.stream, code);
+}
+
+/// Whether data takes from the connection's window until it is read, and not only
+/// until it came.
+///
+/// A server's does: its client says how much is sent, on as many streams as it may
+/// open, and what the server keeps of it has one bound. The handlers it then waits for
+/// read their streams or end them. A client's does not: each response was asked for by
+/// the program that leaves it unread, which may be waiting for another on the same
+/// connection. Data no one reads stops its stream there, and no other.
+fn boundsUnread(c: *const Connection) bool {
+    return c.role == .server;
+}
+
+/// `n` bytes of data count no more: given back to the connection's window,
+/// whatever stream they came on. A WINDOW_UPDATE is sent once as much is owed as
+/// the peer has left. With nothing unread that is half the window. The more is
+/// unread, the sooner it is, and a peer that has nothing left hears of every byte.
 fn giveBackAll(c: *Connection, w: *Io.Writer, n: usize) Error!void {
     c.recv_unacked += n;
-    // Twice what is owed fits: it is within a window, under 2^31 bytes.
-    const owed_twice = aegis.units.Bytes(u64).fromRaw(c.recv_unacked).mul(2) catch aegis.assert.never("twice what is owed fits a u64");
-    if (owed_twice.compare(c.limits.connection_window.convert(u64)) == .lt) return;
+    if (c.recv_unacked == 0 or c.recv_unacked < c.recv_window) return;
     windowUpdate(w, 0, @intCast(c.recv_unacked)) catch return error.WriteFailed;
     c.recv_window += @intCast(c.recv_unacked);
     c.recv_unacked = 0;
@@ -712,10 +730,16 @@ fn localSettings(c: *const Connection) h2.Settings {
     return c.local_pending orelse c.local;
 }
 
-/// The application took `n` bytes of data off `id`: given back to the
-/// stream's window, a WINDOW_UPDATE sent once half of it is owed. The
-/// connection's was given back as the data came.
+/// `n` bytes of the data that came on `id` are held no more, read or dropped: given
+/// back to the stream's window, a WINDOW_UPDATE sent once half of it is owed, and at
+/// a server to the connection's. A client gave it back to that as it came.
+///
+/// A server gives back every byte of an `Event.data` once, also where its stream was
+/// reset or is forgotten (`release`): the connection's window counts them all until
+/// then, so that what is unread never passes it, and one that is not given back is
+/// lost to the connection for good.
 pub fn giveBack(c: *Connection, w: *Io.Writer, id: u31, n: usize) Error!void {
+    if (c.boundsUnread()) try c.giveBackAll(w, n);
     const s = c.stream(id) orelse return;
     s.recv_unacked += n;
     // An increment of 0 is a protocol error (RFC 9113 §6.9), and what half a
@@ -840,7 +864,8 @@ pub fn goaway(c: *Connection, w: *Io.Writer, code: ErrorCode) WriteError!void {
     c.goawayWrite(w, code, "") catch return error.WriteFailed;
 }
 
-/// Forget `id` once its exchange is done both ways, freeing its slot.
+/// Forget `id` once its exchange is done both ways, freeing its slot. What of its data
+/// a server did not give back still is to be.
 pub fn release(c: *Connection, id: u31) void {
     const s = c.stream(id) orelse return;
     c.count(id, counts(s.state), false);
@@ -1049,7 +1074,7 @@ test "data no stream takes is given back to the connection's window, its padding
     try expect.equal(total, server.recv_window + @as(i64, @intCast(server.recv_unacked)));
 }
 
-test "data that waits to be read takes from its stream's window, and nothing from the connection's" {
+test "at a server data that waits to be read takes from its stream's window and the connection's, until it is given back" {
     var p: Pair = undefined;
     p.init(.{ .connection_window = .fromRaw(4096) });
     const id = try p.request();
@@ -1058,16 +1083,96 @@ test "data that waits to be read takes from its stream's window, and nothing fro
     const total = p.server.recv_window;
     const stream_total = p.server.localSettings().initial_window_size;
     _ = try p.serve();
-    // Half of it has come, and none was read: the whole is open again.
-    const update = h2.Head.parse(p.out.buffered()[0..h2.head_len]);
-    try expect.equal(h2.FrameType.window_update, update.type);
-    try expect.equal(@as(u31, 0), update.stream);
-    try expect.equal(total, p.server.recv_window);
+    try expect.equal(total - data_bytes.len, p.server.recv_window);
+    try expect.equal(@as(u64, 0), p.server.recv_unacked);
     try expect.equal(@as(i64, stream_total) - data_bytes.len, p.server.stream(id).?.recv_window);
-    // Read, it goes back to the stream, and not to the connection again.
+    // Read, it goes back to both.
     try p.server.giveBack(&p.out, id, data_bytes.len);
     try expect.equal(total, p.server.recv_window + @as(i64, @intCast(p.server.recv_unacked)));
     try expect.equal(@as(u64, data_bytes.len), p.server.stream(id).?.recv_unacked);
+}
+
+/// Send `n` bytes on `id` from `p`'s client, as far as its windows let them go, and
+/// have the server take them: how many went.
+fn sendUnread(p: *Pair, id: u31, n: usize) !usize {
+    const bytes: [1000]u8 = @splat('x');
+    var sent: usize = 0;
+    while (sent < n) {
+        const went = try p.client.writeData(&p.sent, id, bytes[0..@min(bytes.len, n - sent)], false);
+        _ = try p.serve();
+        if (went == 0) break;
+        sent += went;
+    }
+    return sent;
+}
+
+test "unread data stops at the connection's window, and what is given back of any stream lets it go on" {
+    // Read, or dropped with a stream that was reset, or forgotten.
+    for ([_]enum { read, reset, forgotten }{ .read, .reset, .forgotten }) |how| {
+        var p: Pair = undefined;
+        p.init(.{});
+        const window: usize = @intCast(p.server.recv_window);
+        const first = try p.request();
+        const second = try p.request();
+        try expect.equal(@as(usize, 30_000), try sendUnread(&p, first, 30_000));
+        try expect.equal(window - 30_000, try sendUnread(&p, second, window));
+        // Every byte of the window is unread, and no more of it was given.
+        try expect.equal(@as(i64, 0), p.server.recv_window);
+        try expect.equal(@as(u64, 0), p.server.recv_unacked);
+        try expect.equal(@as(usize, 0), try sendUnread(&p, try p.request(), 1));
+        if (how != .read) try p.server.reset(&p.out, first, .no_error);
+        if (how == .forgotten) p.server.release(first);
+        const before = p.out.end;
+        try p.server.giveBack(&p.out, first, 30_000);
+        const update = h2.Head.parse(p.out.buffered()[before..][0..h2.head_len]);
+        try expect.equal(h2.FrameType.window_update, update.type);
+        try expect.equal(@as(u31, 0), update.stream);
+        try expect.equal(@as(i64, 30_000), p.server.recv_window);
+    }
+}
+
+test "at a client data that waits to be read takes from its stream's window, and nothing from the connection's" {
+    var p: Pair = undefined;
+    p.init(.{});
+    const window = p.client.recv_window;
+    const frame: [1000]u8 = @splat('x');
+    // Three windows of the connection's, none of it read.
+    for (0..3) |_| {
+        const id = try p.request();
+        _ = try p.serve();
+        try p.server.writeHeaders(&p.out, id, &.{.{ .name = ":status", .value = "200" }}, false, &p.scratch);
+        for (0..60) |_| {
+            try expect.equal(frame.len, try p.server.writeData(&p.out, id, &frame, false));
+            try p.hear();
+            _ = try p.serve();
+        }
+        try expect.equal(window, p.client.recv_window + @as(i64, @intCast(p.client.recv_unacked)));
+        try expect.equal(@as(i64, 65_535 - 60_000), p.client.stream(id).?.recv_window);
+        // Read, it goes back to the stream, and not to the connection again.
+        if (id == 1) try p.client.giveBack(&p.sent, id, 30_000);
+        try expect.equal(window, p.client.recv_window + @as(i64, @intCast(p.client.recv_unacked)));
+    }
+}
+
+test "a connection whose window is partly unread carries any amount that is read" {
+    var p: Pair = undefined;
+    p.init(.{});
+    const window = p.server.recv_window;
+    const left = try p.request();
+    const unread: usize = @intCast(window - 100);
+    try expect.equal(unread, try sendUnread(&p, left, unread));
+    // A hundred bytes of the window are left to all the others.
+    const id = try p.request();
+    var read: usize = 0;
+    while (read < 20_000) {
+        p.out.end = 0;
+        const n = try sendUnread(&p, id, 60);
+        try testing.expect(n != 0);
+        try p.server.giveBack(&p.out, id, n);
+        read += n;
+        try p.hear();
+        try expect.equal(window - @as(i64, @intCast(unread)), p.server.recv_window + @as(i64, @intCast(p.server.recv_unacked)));
+    }
 }
 
 test "nothing read gives nothing back, however small the window" {
@@ -1326,6 +1431,12 @@ const Pair = struct {
         const id = try p.client.open();
         try p.client.writeHeaders(&p.sent, id, &.{.{ .name = ":method", .value = "POST" }}, false, &p.scratch);
         return id;
+    }
+
+    /// Have the client take what the server said.
+    fn hear(p: *Pair) !void {
+        _ = try feed(&p.client, &p.sent, p.out.buffered(), &p.events);
+        p.out.end = 0;
     }
 
     /// What the server makes of what the client sent.

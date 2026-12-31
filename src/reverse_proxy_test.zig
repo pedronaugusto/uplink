@@ -87,8 +87,9 @@ const Fixture = struct {
     proxy: ReverseProxy,
     upstream_url: [64]u8,
 
-    /// The three between them: which end speaks HTTP/2, from the first byte.
-    const Speaks = struct { front: bool = false, upstream: bool = false };
+    /// The three between them: which end speaks HTTP/2, from the first byte, and the
+    /// windows of the proxy's connections to the upstream.
+    const Speaks = struct { front: bool = false, upstream: bool = false, windows: @import("client/Shared.zig").Http2Settings = .{} };
 
     fn start(f: *Fixture, handler: *Server.Handler, path: []const u8, options: ReverseProxy.Options) !void {
         return f.startIn(.{}, handler, path, options);
@@ -98,7 +99,7 @@ const Fixture = struct {
         const gpa = testing.allocator;
         f.upstream = try Running.start(gpa, .{ .h2c = if (speaks.upstream) .only else .off }, handler);
         errdefer f.upstream.stop();
-        f.client = .init(gpa, .{ .http2 = if (speaks.upstream) .prior_knowledge else .off });
+        f.client = .init(gpa, .{ .http2 = if (speaks.upstream) .prior_knowledge else .off, .http2_settings = speaks.windows });
         errdefer f.client.deinit(test_io.io());
         var with = options;
         with.upstream = f.upstream.url(&f.upstream_url, path);
@@ -747,6 +748,43 @@ test "what may not follow a body is left out of the trailer that comes back" {
 }
 
 /// A mebibyte, its length not said.
+const plenty = 4 << 20;
+
+fn plentiful(io: Io, _: *Request, response: *Response) anyerror!void {
+    try (try response.writer(io)).splatByteAll('p', plenty);
+    return response.end(io);
+}
+
+test "a client that reads its answer slowly holds up no other's on the connection to the upstream they share" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            var f: Fixture = undefined;
+            // A stream's window is the larger one: were what is unread taken from the
+            // connection's, one answer nobody reads would leave the others nothing.
+            const windows: @import("client/Shared.zig").Http2Settings = .{ .window = .literal("1MiB"), .connection_window = .literal("64KiB") };
+            try f.startIn(.{ .upstream = true, .windows = windows }, .of(plentiful), "", .{ .upstream = undefined });
+            defer f.stop();
+            var client: Client = .init(testing.allocator, .{});
+            defer client.deinit(io);
+            var url_buf: [64]u8 = undefined;
+            const url = f.front.url(&url_buf, "/");
+            // Its head is read, and of its body nothing: more than the sockets and the
+            // windows between take, so that the proxy stands with it.
+            var slowly = try client.send(io, .{ .url = url });
+            defer slowly.deinit(io);
+            try io.sleep(.fromSeconds(1), .awake);
+            for (0..3) |_| {
+                var response = try client.send(io, .{ .url = url });
+                defer response.deinit(io);
+                try expect.equal(@as(usize, plenty), try response.reader(io).discardRemaining());
+            }
+            try expect.equal(@as(usize, plenty), try slowly.reader(io).discardRemaining());
+            try expect.equal(@as(u64, 1), f.client.stats().connections_opened);
+        }
+    }.inSim, .{});
+}
+
 fn undeclared(io: Io, _: *Request, response: *Response) anyerror!void {
     const w = try response.writer(io);
     const piece: [4 << 10]u8 = @splat('u');

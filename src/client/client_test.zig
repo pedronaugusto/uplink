@@ -3158,6 +3158,53 @@ test "a client's HTTP/2 windows are those it was set" {
     }.inSim, .{});
 }
 
+/// Answers each request with `held_body`, as far as the windows let it go.
+fn pours(c: *H2Server.Conn, event: RawH2.h2.Connection.Event) anyerror!bool {
+    if (event == .headers) {
+        const id = event.headers.stream;
+        try c.answer(id, "200", false);
+        c.proto.stream(id).?.user = held_body.len;
+    }
+    // A frame at a time.
+    for (&c.streams) |*s| while (s.user != 0) {
+        const n = try c.proto.writeData(c.w, s.id, held_body[0..s.user], true);
+        if (n == 0) break;
+        s.user -= n;
+    };
+    return true;
+}
+const held_body: [64 << 10]u8 = @splat('x');
+
+test "responses no one reads stop no other on their HTTP/2 connection, however many they are" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            const server = try H2Server.start(testing.allocator, io, .{ .on = pours });
+            defer server.stop();
+            // The connection's window has room for four of them.
+            var client: Client = .init(testing.allocator, .{ .http2 = .prior_knowledge, .http2_settings = .{ .window = .literal("64KiB"), .connection_window = .literal("256KiB") } });
+            defer client.deinit(io);
+            var url_buf: [64]u8 = undefined;
+            const url = server.url(&url_buf, "/");
+            var held: [7]Response = undefined;
+            var count: usize = 0;
+            defer for (held[0..count]) |*one| one.deinit(io);
+            for (&held) |*one| {
+                one.* = try client.send(io, .{ .url = url });
+                count += 1;
+            }
+            // The last one asked for is read whole first, and then the others.
+            while (count != 0) {
+                const last = &held[count - 1];
+                try expect.equal(held_body.len, try last.reader(io).discardRemaining());
+                last.deinit(io);
+                count -= 1;
+            }
+            try expect.equal(@as(u64, 1), client.stats().connections_opened);
+        }
+    }.inSim, .{});
+}
+
 test "an HTTP/2 connection with nothing but pings and settings waiting carries the next request" {
     try test_io.simulated(struct {
         fn inSim() !void {

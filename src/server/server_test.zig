@@ -5267,6 +5267,18 @@ const RawClient = struct {
         try c.writer.interface.flush();
     }
 
+    /// Send all of `bytes` on `id` and end it, reading for the windows where they are
+    /// shut: what comes meanwhile is passed over.
+    fn upload(c: *RawClient, id: u31, bytes: []const u8) !void {
+        var rest = bytes;
+        while (rest.len != 0) {
+            const n = try c.proto.writeData(&c.writer.interface, id, rest, true);
+            try c.writer.interface.flush();
+            rest = rest[n..];
+            if (n == 0) _ = try c.next();
+        }
+    }
+
     /// Send a frame as it is, whatever the protocol says of it.
     fn frame(c: *RawClient, frame_type: h2.FrameType, flags: u8, id: u31, payload: []const u8) !void {
         try h2.writeFrame(&c.writer.interface, .{ .len = @intCast(payload.len), .type = frame_type, .flags = flags, .stream = id }, &.{payload});
@@ -5804,36 +5816,134 @@ test "bodies no handler reads leave an HTTP/2 connection its whole window" {
     }.inSim, .{});
 }
 
-/// Echo a body at `/echo`; elsewhere leave it unread until the client is gone.
-fn echoOrLeave(io: Io, request: *Request, response: *Response) anyerror!void {
-    if (std.mem.eql(u8, request.path, "/echo")) return h2Echo(io, request, response);
+/// Read a body whole at `/read`, and after ten seconds at `/late`; answer without it at
+/// `/early`, a second later; elsewhere leave it unread until the client is gone.
+fn readOrLeave(io: Io, request: *Request, response: *Response) anyerror!void {
+    const is_late = std.mem.eql(u8, request.path, "/late");
+    if (is_late) try io.sleep(.fromSeconds(10), .awake);
+    if (is_late or std.mem.eql(u8, request.path, "/read")) {
+        _ = try request.reader(io).discardRemaining();
+        return response.send(io, "read");
+    }
+    if (std.mem.eql(u8, request.path, "/early")) {
+        try io.sleep(.fromSeconds(1), .awake);
+        return response.send(io, "unread");
+    }
     _ = try request.carrier.stream.awaitGone(io, .none);
 }
 
-test "bodies that wait for their handlers stop their own HTTP/2 streams, and no other" {
+/// A connection's window of four streams'.
+const four_streams: Server.Options = .{ .h2c = .only, .http2_settings = .{ .window = .literal("64KiB"), .connection_window = .literal("256KiB") } };
+const one_stream: [64 << 10]u8 = @splat('x');
+const two_connections: [512 << 10]u8 = @splat('x');
+
+test "bodies that wait for their handlers stop an HTTP/2 connection's at its window, until they are read" {
     try test_io.simulated(struct {
         fn inSim() !void {
-            const running = try Running.start(testing.allocator, .{ .h2c = .only }, .of(echoOrLeave));
+            const running = try Running.start(testing.allocator, four_streams, .of(readOrLeave));
             defer running.stop();
             var client: RawClient = undefined;
             try client.connect(running, .{});
             defer client.close();
             while (client.proto.send_window == 65535 or !client.proto.remote_known) _ = try client.next();
-            // Every byte the connection's window lets go at once, a stream's
-            // whole window each, and none of it read.
-            const body = try testing.allocator.alloc(u8, client.proto.remote.initial_window_size);
+            // Every byte the connection's window lets go, none of it read.
+            for (0..4) |_| try client.data(try client.request("POST", "/late", &.{}, false), &one_stream, true);
+            try test_io.io().sleep(.fromSeconds(1), .awake);
+            try client.proto.ping(&client.writer.interface, "are you?".*);
+            try client.writer.interface.flush();
+            while (true) if (try client.next()) |event| if (event == .ping_ack) break;
+            try expect.equal(@as(i64, 0), client.proto.send_window);
+            // A request without a body is answered; one with a body waits for them.
+            try expect.equal(@as(u10, 200), (try client.answer(try client.request("GET", "/read", &.{}, true))).status);
+            const id = try client.request("POST", "/read", &.{}, false);
+            const before = Io.Clock.awake.now(test_io.io());
+            try client.upload(id, &one_stream);
+            const seconds = before.durationTo(Io.Clock.awake.now(test_io.io())).toSeconds();
+            try testing.expect(seconds >= 8 and seconds <= 9);
+            try expect.equal(@as(u10, 200), (try client.answer(id)).status);
+        }
+    }.inSim, .{});
+}
+
+test "an HTTP/2 request that ends with its body unread gives the connection back what it held" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            for ([_]enum { answered, reset }{ .answered, .reset }) |how| {
+                const running = try Running.start(testing.allocator, four_streams, .of(readOrLeave));
+                defer running.stop();
+                var client: RawClient = undefined;
+                try client.connect(running, .{});
+                defer client.close();
+                while (client.proto.send_window == 65535 or !client.proto.remote_known) _ = try client.next();
+                // Three windows of the connection's, none of it read.
+                for (0..12) |_| {
+                    const id = try client.request("POST", if (how == .answered) "/early" else "/none", &.{}, false);
+                    while (client.proto.send_window < one_stream.len) _ = try client.next();
+                    try client.data(id, &one_stream, false);
+                    switch (how) {
+                        .answered => try expect.equal(@as(u10, 200), (try client.answer(id)).status),
+                        .reset => {
+                            try client.proto.reset(&client.writer.interface, id, .cancel);
+                            try client.writer.interface.flush();
+                        },
+                    }
+                    client.proto.release(id);
+                }
+                const id = try client.request("POST", "/read", &.{}, false);
+                try client.upload(id, &two_connections);
+                try expect.equal(@as(u10, 200), (try client.answer(id)).status);
+                // Whole again, but for what is not yet worth a frame.
+                try testing.expect(client.proto.send_window >= 128 << 10);
+            }
+        }
+    }.inSim, .{});
+}
+
+test "an HTTP/2 client that waits for the window hears of it as the request that held it ends, with nothing else to send" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            for ([_]enum { answered, reset }{ .answered, .reset }) |how| {
+                // One body holds the connection's whole window.
+                const running = try Running.start(testing.allocator, .{ .h2c = .only, .http2_settings = .{ .window = .literal("64KiB"), .connection_window = .literal("64KiB") } }, .of(readOrLeave));
+                defer running.stop();
+                var client: RawClient = undefined;
+                try client.connect(running, .{});
+                defer client.close();
+                while (client.proto.send_window == 65535 or !client.proto.remote_known) _ = try client.next();
+                const holds = try client.request("POST", if (how == .answered) "/early" else "/none", &.{}, false);
+                try client.data(holds, &one_stream, false);
+                // Its head has come before the other ends.
+                const waits = try client.request("POST", "/read", &.{}, false);
+                if (how == .reset) {
+                    try test_io.io().sleep(.fromSeconds(1), .awake);
+                    try client.proto.reset(&client.writer.interface, holds, .cancel);
+                    try client.writer.interface.flush();
+                }
+                try client.upload(waits, &one_stream);
+                try expect.equal(@as(u10, 200), (try client.answer(waits)).status);
+            }
+        }
+    }.inSim, .{});
+}
+
+test "an HTTP/2 connection with bodies unread below its window carries the others for as long as they are read" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const running = try Running.start(testing.allocator, four_streams, .of(readOrLeave));
+            defer running.stop();
+            var client: RawClient = undefined;
+            try client.connect(running, .{});
+            defer client.close();
+            while (client.proto.send_window == 65535 or !client.proto.remote_known) _ = try client.next();
+            for (0..3) |_| try client.data(try client.request("POST", "/none", &.{}, false), &one_stream, false);
+            const body = try testing.allocator.alloc(u8, 4 << 20);
             defer testing.allocator.free(body);
             @memset(body, 'x');
-            const window: usize = @intCast(client.proto.send_window);
-            for (0..window / body.len) |_| {
-                try client.data(try client.request("POST", "/none", &.{}, false), body, false);
-            }
-            while (client.proto.send_window < body.len) _ = try client.next();
-            const id = try client.request("POST", "/echo", &.{}, false);
-            try client.data(id, body, true);
-            const answer = try client.answer(id);
-            try expect.equal(@as(u10, 200), answer.status);
-            try expect.equal(body.len, answer.len);
+            const id = try client.request("POST", "/read", &.{}, false);
+            try client.upload(id, body);
+            try expect.equal(@as(u10, 200), (try client.answer(id)).status);
+            // The three are held still.
+            try testing.expect(client.proto.send_window <= one_stream.len);
         }
     }.inSim, .{});
 }
