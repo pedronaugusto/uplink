@@ -240,6 +240,7 @@ fn serveOne(c: *Connection) bool {
 
     const handled = c.handler.handleInTurn(io, &request, &response);
     // The `Io` the handler answered with may have been its own, gone with it.
+    c.socket.goOneWay();
     c.socket.adopt(io);
     // A handler that did not end its response has it ended now; one that
     // cannot be ended is the handler's failure, as its own error is.

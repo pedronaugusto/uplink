@@ -645,6 +645,7 @@ pub const Stream = struct {
         .writeData = writeData,
         .awaitReadable = awaitReadable,
         .awaitGone = awaitGone,
+        .goBothWays = goBothWays,
         .seen = seen,
         .reset = reset,
         .canceled = canceled,
@@ -674,14 +675,14 @@ pub const Stream = struct {
         const io = st.base.read_io;
         var held = s.shared.acquire(io) catch return error.Canceled;
         defer held.deinit(io);
-        const until = st.base.readEnd(io);
+        var until = st.base.readEnd(io);
         if (st.base.overdue(io)) return st.expire(held.value());
         while (st.recv.len == 0) {
             if (st.base.recv_end) return error.EndOfStream;
             if (st.reset_code != null or held.value().closed) return error.StreamClosed;
-            s.awaitChange(&st.changed, io, &held, until) catch |err| return switch (err) {
-                error.TimedOut => st.expire(held.value()),
-                error.Canceled, error.WaiterLimit => error.Canceled,
+            s.awaitChange(&st.changed, io, &held, until) catch |err| switch (err) {
+                error.TimedOut => if (!st.base.goesOn(io, &until)) return st.expire(held.value()),
+                error.Canceled, error.WaiterLimit => return error.Canceled,
             };
         }
         if (st.base.allowance == 0) return error.BodyTooLarge;
@@ -695,6 +696,7 @@ pub const Stream = struct {
         const n = if (written) |_| bytes.len else |_| 0;
         st.recv.take(&s.context.buffers, io, n);
         try written;
+        st.base.duplex.mark(io);
         if (st.base.allowance) |*left| left.* -= n;
         const shared = held.value();
         shared.conn.giveBack(out(shared), st.id, n) catch s.hangUp(shared);
@@ -783,6 +785,7 @@ pub const Stream = struct {
                 else => error.StreamClosed,
             };
             rest = rest[n..];
+            if (n != 0) st.base.duplex.mark(io);
             if (rest.len == 0 and (n != 0 or !end_stream or bytes.len == 0)) {
                 if (end_stream) st.base.ended = true;
                 s.post(shared);
@@ -795,9 +798,9 @@ pub const Stream = struct {
                 s.post(shared);
                 if (until == null) until = st.base.writeEnd(io);
                 const shut = if (shared.conn.send_window <= 0) &s.opened else &st.changed;
-                s.awaitChange(shut, io, held, until.?) catch |err| return switch (err) {
-                    error.TimedOut => st.expire(held.value()),
-                    error.Canceled, error.WaiterLimit => error.Canceled,
+                s.awaitChange(shut, io, held, until.?) catch |err| switch (err) {
+                    error.TimedOut => if (!st.base.goesOn(io, &until.?)) return st.expire(held.value()),
+                    error.Canceled, error.WaiterLimit => return error.Canceled,
                 };
             } else {
                 // The frame goes before the next is encoded.
@@ -837,6 +840,12 @@ pub const Stream = struct {
             };
         }
         return true;
+    }
+
+    fn goBothWays(base: *Base) error{ConcurrencyUnavailable}!void {
+        // What a wait reads there may be the other's.
+        if (Stream.of(base).session.alone) return error.ConcurrencyUnavailable;
+        base.duplex = .{ .on = true };
     }
 
     fn seen(base: *Base) Base.Seen {

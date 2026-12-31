@@ -108,6 +108,30 @@ pub fn complete(b: *const Body) bool {
     return b.state.current() == .done and b.interface.seek == b.interface.end;
 }
 
+/// Whether nothing of the body is waited for: what is left of it is in the
+/// connection's buffer, or a fault that ends it.
+pub fn arrived(b: *const Body) bool {
+    if (b.state.current() != .reading) return true;
+    const came = b.in.buffered();
+    switch (b.framing) {
+        .none => return true,
+        .length => return b.remaining <= came.len,
+        .until_close => return false,
+        .chunked => {},
+    }
+    // On a copy, as `ready` looks.
+    var d = b.chunked;
+    var at: usize = 0;
+    while (!d.done()) {
+        const step = d.feed(came[at..]) catch return true;
+        at += step.consumed;
+        d.take(step.data);
+        at += step.data;
+        if (step.consumed == 0 and step.data == 0) return false;
+    }
+    return true;
+}
+
 fn stream(r: *Io.Reader, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
     const b: *Body = @alignCast(@fieldParentPtr("interface", r)); // safe: this vtable is installed only on a Body's interface
     switch (b.state.current()) {
@@ -383,6 +407,24 @@ test "a body is ready once a byte of it came, or its end, not at a chunk's frami
     try testing.expect(plain.ready());
     in.toss(1);
     try testing.expect(!plain.ready());
+}
+
+test "a body has arrived once nothing of it is waited for, its end and its trailer among it" {
+    const whole = "3\r\nabc\r\n2;x=y\r\nde\r\n0\r\nX-Sum: 5\r\n\r\nHTTP";
+    const ends_at = std.mem.find(u8, whole, "HTTP").?;
+    var buf: [16]u8 = undefined;
+    for (0..whole.len + 1) |came| {
+        var in: Io.Reader = .fixed(whole[0..came]);
+        const b: Body = .initStrict(&in, .chunked, &buf);
+        try expect.equal(came >= ends_at, b.arrived());
+        // It is only looked at.
+        try expect.equal(came, in.bufferedLen());
+    }
+    for ([_]struct { h1.Framing, bool }{ .{ .none, true }, .{ .{ .length = 0 }, true }, .{ .{ .length = 5 }, true }, .{ .{ .length = 6 }, false }, .{ .until_close, false } }) |case| {
+        var in: Io.Reader = .fixed("abcde");
+        const b: Body = .init(&in, case[0], &buf);
+        try expect.equal(case[1], b.arrived());
+    }
 }
 
 test "a chunked body's trailer fields are gathered, and an empty section takes nothing" {

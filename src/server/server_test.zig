@@ -6615,6 +6615,117 @@ test "the PROXY protocol's header comes before TLS, and HTTP/2 hears who asked t
     }.inSim, .{});
 }
 
+/// Gives what comes back as it comes, read in one task and answered in another, and the
+/// request's trailer after it. At `/ticks` five pieces of its own go first, 20 s apart.
+fn converse(io: Io, request: *Request, response: *Response) anyerror!void {
+    try request.bothWays(io);
+    var room: [16 << 10]u8 = undefined;
+    var between: Io.Queue(u8) = .init(&room);
+    const Reading = struct {
+        fn run(within: Io, from: *Io.Reader, to: *Io.Queue(u8)) anyerror!void {
+            defer to.close(within);
+            while (true) {
+                const came = from.peekGreedy(1) catch |err| {
+                    if (err == error.EndOfStream) return;
+                    return err;
+                };
+                try to.putAll(within, came);
+                from.toss(came.len);
+            }
+        }
+    };
+    var reading = try io.concurrent(Reading.run, .{ io, request.reader(io), &between });
+    // Where the answer fails, why the reading ended is no matter.
+    defer reading.cancel(io) catch {};
+    const w = try response.writer(io);
+    try response.flush(io);
+    if (std.mem.eql(u8, request.path, "/ticks")) for (0..5) |_| {
+        try io.sleep(.fromSeconds(20), .awake);
+        try w.writeAll("tick");
+        try response.flush(io);
+    };
+    var piece: [4 << 10]u8 = undefined;
+    while (between.get(io, &piece, 1)) |n| {
+        try w.writeAll(piece[0..n]);
+        try response.flush(io);
+    } else |err| if (err == error.Canceled) return err;
+    try reading.await(io);
+    if (request.trailers()) |t| for (t.fields) |f| try response.trailer(f.name, f.value);
+    try response.end(io);
+}
+
+test "one task writes a body while another reads the answer to it, at the client and at the server, over either version" {
+    try test_io.simulated(struct {
+        const known: Request_.Trailers = .{ .fields = &.{.{ .name = "X-Sum", .value = "known" }} };
+
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            const bytes = try gpa.alloc(u8, 4 << 20);
+            defer gpa.free(bytes);
+            for (bytes, 0..) |*b, i| b.* = @truncate(i % 251);
+            for ([_]bool{ false, true }) |http2| {
+                errdefer std.debug.print("HTTP/2: {}\n", .{http2});
+                const running = try Running.start(gpa, .{ .h2c = if (http2) .only else .off }, .of(converse));
+                defer running.stop();
+                var client: Client = .init(gpa, .{ .http2 = if (http2) .prior_knowledge else .off, .timeouts = .{ .activity = .fromSeconds(30) } });
+                defer client.deinit(io);
+                var buf: [64]u8 = undefined;
+                try eachInTurn(io, &client, running.url(&buf, "/"), 0);
+                // One way is silent for longer than any wait may be, while the other is not.
+                try eachInTurn(io, &client, running.url(&buf, "/ticks"), 5);
+                try atOnce(io, &client, running.url(&buf, "/"), bytes);
+                try expect.equal(@as(u64, 1), client.stats().connections_opened);
+                try expect.equal(@as(u32, 0), client.stats().in_use);
+            }
+        }
+
+        /// Each piece is answered before the next is sent, and the head before the first.
+        fn eachInTurn(io: Io, client: *Client, url: []const u8, ticks: usize) !void {
+            var out = try client.begin(io, .{ .method = .post, .url = url, .body = .{ .streamed = .{ .both_ways = true } }, .trailers = known });
+            defer out.deinit(io);
+            try out.flush(io);
+            var response = try out.receive(io);
+            defer response.deinit(io);
+            const from = response.reader(io);
+            for (0..ticks) |_| try testing.expectEqualStrings("tick", try from.take(4));
+            for ([_][]const u8{ "one,", "two,", "six." }) |piece| {
+                try out.writer().writeAll(piece);
+                try out.flush(io);
+                try testing.expectEqualStrings(piece, try from.take(4));
+            }
+            try out.end(io);
+            try expect.equal(@as(usize, 0), try from.discardRemaining());
+            try testing.expectEqualStrings("known", response.trailers().?.get("x-sum").?);
+        }
+
+        /// More than all the buffers and windows on the way take.
+        fn atOnce(io: Io, client: *Client, url: []const u8, bytes: []const u8) !void {
+            const gpa = testing.allocator;
+            var out = try client.begin(io, .{ .method = .post, .url = url, .body = .{ .streamed = .{ .length = bytes.len, .both_ways = true } } });
+            defer out.deinit(io);
+            const Writing = struct {
+                fn run(to: *@import("../client/Outgoing.zig"), within: Io, all: []const u8) anyerror!void {
+                    try to.writer().writeAll(all);
+                    try to.end(within);
+                }
+            };
+            var writing = try io.concurrent(Writing.run, .{ &out, io, bytes });
+            // Before the response is let go of; a failure to write is told below.
+            errdefer writing.cancel(io) catch {};
+            var response = try out.receive(io);
+            defer response.deinit(io);
+            const back = response.collect(gpa, io, .limited(bytes.len + 1)) catch |err| {
+                writing.cancel(io) catch |why| std.debug.print("the body: {t}\n", .{why});
+                return err;
+            };
+            defer gpa.free(back);
+            try writing.await(io);
+            try expect.equalSlices(u8, bytes, back);
+        }
+    }.inSim, .{});
+}
+
 /// Answers without a look at the body: a refusal at `/full`, else a success.
 fn curt(io: Io, request: *Request, response: *Response) anyerror!void {
     if (std.mem.eql(u8, request.path, "/full")) response.status = .payload_too_large;
@@ -6662,6 +6773,45 @@ test "an answer is heard while the body waits for more, and one the server has n
                 try expect.equal(std.http.Status.ok, next.status);
                 try expect.equal(@as(u64, if (http2) 1 else 2), client.stats().connections_opened);
             };
+        }
+    }.inSim, .{});
+}
+
+test "a body that is given up fails its answer, and the server does not take it for whole" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            for ([_]bool{ false, true }) |http2| {
+                errdefer std.debug.print("HTTP/2: {}\n", .{http2});
+                const running = try Running.start(gpa, .{ .h2c = if (http2) .only else .off }, .of(converse));
+                defer running.stop();
+                var client: Client = .init(gpa, .{ .http2 = if (http2) .prior_knowledge else .off });
+                defer client.deinit(io);
+                var buf: [64]u8 = undefined;
+                var out = try client.begin(io, .{ .method = .post, .url = running.url(&buf, "/"), .body = .{ .streamed = .{ .both_ways = true } } });
+                defer out.deinit(io);
+                const Writing = struct {
+                    fn run(to: *@import("../client/Outgoing.zig"), within: Io) anyerror!void {
+                        try to.writer().writeAll("one,");
+                        try to.flush(within);
+                        try within.sleep(.fromSeconds(1), .awake);
+                        to.giveUp(within);
+                    }
+                };
+                var writing = try io.concurrent(Writing.run, .{ &out, io });
+                // Told by the answer.
+                errdefer writing.cancel(io) catch {};
+                var response = try out.receive(io);
+                defer response.deinit(io);
+                // The one that writes ends before the response is let go of.
+                errdefer writing.cancel(io) catch {};
+                const from = response.reader(io);
+                try testing.expectEqualStrings("one,", try from.take(4));
+                // It waits for more now, and is not left to wait.
+                try expect.failure(error.ReadFailed, from.take(4));
+                try writing.await(io);
+            }
         }
     }.inSim, .{});
 }

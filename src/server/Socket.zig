@@ -16,6 +16,8 @@ const place = @import("../place.zig");
 const span = @import("../span.zig");
 const sync = @import("../sync.zig");
 const Timed = @import("../net/Timed.zig");
+const watching = @import("../net/watching.zig");
+const Duplex = @import("../transport/Duplex.zig");
 const Networks = @import("../net/Networks.zig");
 const stream_owner = @import("../net/stream.zig");
 const reactor = @import("reactor");
@@ -82,6 +84,13 @@ unanswered: bool = false,
 hijacked: bool = false,
 /// The final head of the request being answered went out, on HTTP/1.1.
 responded: bool = false,
+/// HTTP/1.1: a request's body and its response go at the same time, each a task's
+/// (`goBothWays`), until the handler returns.
+duplex: Duplex = .{},
+/// Private: what the response has written since.
+sent_beside: usize = 0,
+/// Private: the task that read the body was canceled, and it alone.
+read_canceled: bool = false,
 /// Private: `close` ends the connection with a reset (`resetOnClose`).
 reset_on_close: bool = false,
 
@@ -259,9 +268,23 @@ pub fn multiplex(c: *Socket) void {
 
 /// Run the connection's adapters on `io` from here on: the handler's while
 /// it answers, the server's own again once it has returned. For HTTP/1.1
-/// alone: the tasks of a multiplexed connection share the `Io` it started on.
+/// alone: the tasks of a multiplexed connection share the `Io` it started on, and
+/// so do the two of a request that goes both ways.
 pub fn adopt(c: *Socket, io: Io) void {
-    c.io = io;
+    if (!c.duplex.on) c.io = io;
+}
+
+/// From here on one task reads the request's body while another writes the response.
+/// The time either has is the silence of both, and a cancel of the one that reads ends
+/// its reads alone. Called before the second task has the request.
+pub fn goBothWays(c: *Socket) void {
+    c.duplex = .{ .on = true };
+    c.sent_beside = 0;
+}
+
+/// The handler returned, and one task has the connection again.
+pub fn goOneWay(c: *Socket) void {
+    c.duplex = .{};
 }
 
 /// Wait for the next HTTP/2 frame: as long as the streams take, and for the
@@ -675,6 +698,7 @@ pub fn flush(c: *Socket) Io.Writer.Error!void {
 
 /// Why a read failed, by name.
 pub fn readError(c: *const Socket) ReadError {
+    if (c.read_canceled) return error.Canceled;
     return switch (c.failed()) {
         .timed_out => error.TimedOut,
         .canceled => error.Canceled,
@@ -746,6 +770,7 @@ fn unfinished(c: *Socket, why: Timed.Error) error{Failed} {
 /// Read into `data` once: how many bytes came, 0 at the stream's end.
 fn readSome(c: *Socket, data: [][]u8) error{Failed}!usize {
     if (c.multiplexed) return c.readMultiplexed(data);
+    if (c.duplex.on and c.phase.current() == .answer) return c.readBeside(data);
     return c.readOnce(data, c.deadline(c.stream.borrow().readOp(data)));
 }
 
@@ -759,6 +784,82 @@ fn readOnce(c: *Socket, data: [][]u8, limit: ?Io.Timestamp) error{Failed}!usize 
         },
         else => |e| c.unfinished(e),
     };
+}
+
+/// The most of a response that is written beside a task that reads with nothing
+/// watched: about what the system's buffers take of one, as a client's
+/// `Connection` has it of a request.
+fn unwatched(c: *const Socket) usize {
+    return switch (c.stream.borrow().*) {
+        .socket => 64 << 10,
+        .unix, .pipe => 4 << 10,
+    };
+}
+
+/// A write beside the task that reads the request's body, whose time does not end
+/// before the silence of both is over. A deadline under way cannot be moved, so past
+/// the first of the response it is made in a task of its own.
+fn performBeside(c: *Socket, op: Io.Operation, all: usize) error{Failed}!Io.Operation.Result {
+    if (c.sent_beside +| all <= c.unwatched()) return c.perform(op);
+    if (c.failed() == .canceled) return error.Failed;
+    const io = c.io;
+    var result: Timed.Error!Io.Operation.Result = undefined;
+    const over = watching.call(io, Timed.perform, .{ &c.timed, io, op, c.answer_by }, &result, Beside{ .socket = c, .since = Io.Clock.awake.now(io) }) catch |err| switch (err) {
+        // With no task to spare the write has a time of its own.
+        error.ConcurrencyUnavailable => return c.perform(op),
+        else => |e| return c.unfinished(e),
+    };
+    // The reader's failure is the connection's.
+    if (over) return error.Failed;
+    return result catch |err| c.unfinished(err);
+}
+
+/// What ends a write beside the task that reads.
+const Beside = struct {
+    socket: *Socket,
+    since: Io.Timestamp,
+
+    pub fn isOver(b: Beside, io: Io) error{TimedOut}!bool {
+        const c = b.socket;
+        if (c.failed() != .none) return true;
+        const silence = c.context.options.timeouts.activity orelse return false;
+        if (!span.before(Io.Clock.awake.now(io), c.duplex.endsAt(b.since, silence))) return error.TimedOut;
+        return false;
+    }
+};
+
+/// A read beside the task that writes the response, whose time ends nothing before
+/// the silence of both is over.
+fn readBeside(c: *Socket, data: [][]u8) error{Failed}!usize {
+    const io = c.io;
+    const since = Io.Clock.awake.now(io);
+    while (true) {
+        if (c.failed() == .canceled or c.read_canceled) return error.Failed;
+        const until = span.nearer(c.answer_by, if (c.context.options.timeouts.activity) |silence| c.duplex.endsAt(since, silence) else null);
+        if (until) |at| if (!span.before(Io.Clock.awake.now(io), at)) {
+            c.note(.timed_out);
+            return error.Failed;
+        };
+        const got = Timed.readWithin(io, c.stream.borrow().*, data, until) catch |err| switch (err) {
+            error.Canceled => {
+                c.read_canceled = true;
+                return error.Failed;
+            },
+        };
+        switch (got) {
+            .read => |n| {
+                c.duplex.mark(io);
+                return n;
+            },
+            .failed => {
+                c.note(.broken);
+                return error.Failed;
+            },
+            .timed_out => {},
+            // Bounded by a deadline that ends the socket, or by none.
+            .unbounded => return c.readOnce(data, until),
+        }
+    }
 }
 
 /// A read on a multiplexed connection, by the one task that reads it: until
@@ -926,11 +1027,17 @@ const SocketWriter = struct {
     fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
         const sw: *SocketWriter = @alignCast(@fieldParentPtr("interface", w)); // safe: this vtable is installed only on a SocketWriter's interface
         const c: *Socket = @alignCast(@fieldParentPtr("output", sw)); // safe: a SocketWriter lives only in a Socket's `output`
-        const result = c.perform(c.stream.borrow().writeOp(w.buffered(), data, splat)) catch return error.WriteFailed;
+        const op = c.stream.borrow().writeOp(w.buffered(), data, splat);
+        const performed = if (c.duplex.on) c.performBeside(op, w.end + Io.Writer.countSplat(data, splat)) else c.perform(op);
+        const result = performed catch return error.WriteFailed;
         const n = stream_owner.Endpoint.writeCount(result) catch {
             c.note(.broken);
             return error.WriteFailed;
         };
+        if (c.duplex.on) {
+            c.sent_beside +|= n;
+            c.duplex.mark(c.io);
+        }
         return w.consume(n);
     }
 

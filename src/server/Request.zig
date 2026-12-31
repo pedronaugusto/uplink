@@ -277,6 +277,46 @@ pub fn reader(r: *Request, io: Io) *Io.Reader {
     return r.open(io, true);
 }
 
+/// Let one task read the body while another writes the response, over any version:
+/// what a handler asks for that answers what it has before it has all, as a proxy and
+/// a call that goes on both ways do. A wait of either for the client then ends when
+/// both ways were silent for `Timeouts.activity`, and not when its own was.
+///
+/// Called before the second task begins, and `reader` before it too. Both tasks have
+/// ended when the handler returns. The response may end first: what the client still
+/// sends then has no use to anybody, and the task that reads it is canceled. Over HTTP/2
+/// and HTTP/3 the client is told to stop; over HTTP/1.1 the connection closes after the
+/// response. A client may read nothing before it has sent all, over HTTP/1.1 above
+/// all: the response then waits for it once the system's buffers are full, and the body
+/// is to be read meanwhile.
+///
+/// `ConcurrencyUnavailable`: the connection's one task does all of its work, as on an
+/// `Io` that has no more of them. The body is read first then, and answered after.
+pub fn bothWays(r: *Request, io: Io) error{ConcurrencyUnavailable}!void {
+    r.carrier.adopt(io);
+    switch (r.carrier) {
+        .socket => |socket| socket.goBothWays(),
+        .stream => |st| try st.goBothWays(),
+    }
+}
+
+/// Whether the next read of the body has some of it, or its end, with nothing more from
+/// the client: a task that passes it on sends what it has before it waits. As
+/// `bodyArrived`.
+pub fn bodyReady(r: *const Request) bool {
+    const st = r.carrier.asStream() orelse return r.body.ready();
+    if (st.interface.bufferedLen() != 0) return true;
+    const came = st.vtable.seen(st);
+    return came.waits or came.ended;
+}
+
+/// Whether all of the body is here, read or not: nothing of it is waited for. For the
+/// task that reads it.
+pub fn bodyArrived(r: *const Request) bool {
+    if (r.carrier.asStream()) |st| return st.dataEnded();
+    return r.body.arrived();
+}
+
 /// Why a request that came early was not confirmed.
 pub const ConfirmError = error{
     /// It was `passed_on`: the client is to ask again. A handler that ends with

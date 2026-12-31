@@ -513,6 +513,7 @@ const Stream = struct {
         .writeData = writeData,
         .awaitReadable = awaitReadable,
         .awaitGone = awaitGone,
+        .goBothWays = goBothWays,
         .seen = seen,
         .reset = reset,
         .canceled = canceled,
@@ -822,6 +823,11 @@ const Stream = struct {
                 error.ConnectionClosed => true,
             };
         }
+    }
+
+    fn goBothWays(base: *Base) error{ConcurrencyUnavailable}!void {
+        base.duplex = .{ .on = true };
+        Stream.of(base).ex.duplex = &base.duplex;
     }
 
     fn seen(base: *Base) Base.Seen {

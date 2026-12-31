@@ -16,6 +16,7 @@ const span = @import("../span.zig");
 const Timed = @import("../net/Timed.zig");
 const BufferPool = @import("../transport/BufferPool.zig");
 const Datagrams = @import("../transport/Datagrams.zig");
+const Duplex = @import("../transport/Duplex.zig");
 const Head = @import("../transport/Head.zig");
 const Context = @import("Context.zig");
 const Peer = @import("Peer.zig");
@@ -70,6 +71,9 @@ read_until: ?Io.Timestamp = null,
 /// What bounds each wait of the writes of a stream taken over. The
 /// writing task's own.
 write_patience: span.Patience = .{},
+/// The request's body and its response go at the same time, each a task's
+/// (`goBothWays`).
+duplex: Duplex = .{},
 
 /// What a version gives, each the function of its name below.
 pub const VTable = struct {
@@ -78,6 +82,7 @@ pub const VTable = struct {
     writeData: *const fn (st: *Stream, io: Io, bytes: []const u8, end_stream: bool) WriteError!void,
     awaitReadable: *const fn (st: *Stream, io: Io, timeout: Io.Timeout) Io.Cancelable!Timed.Readiness,
     awaitGone: *const fn (st: *Stream, io: Io, timeout: Io.Timeout) Io.Cancelable!bool,
+    goBothWays: *const fn (st: *Stream) error{ConcurrencyUnavailable}!void,
     /// What has come for the stream, seen at once.
     seen: *const fn (st: *Stream) Seen,
     reset: *const fn (st: *Stream, io: Io, why: Why) void,
@@ -188,6 +193,22 @@ pub fn awaitReadable(st: *Stream, io: Io, timeout: Io.Timeout) Io.Cancelable!Tim
 /// takes no more waiters.
 pub fn awaitGone(st: *Stream, io: Io, timeout: Io.Timeout) Io.Cancelable!bool {
     return st.vtable.awaitGone(st, io, timeout);
+}
+
+/// From here on one task reads the request's data while another writes the response:
+/// the time either has is the silence of both. Called before the second task has the
+/// stream. `ConcurrencyUnavailable`: the connection has one task for all it does.
+pub fn goBothWays(st: *Stream) error{ConcurrencyUnavailable}!void {
+    return st.vtable.goBothWays(st);
+}
+
+/// For a wait that ran out at `until`: whether that was the silence of its way alone,
+/// and the other goes on; `until` is then when both would be silent for as long.
+pub fn goesOn(st: *const Stream, io: Io, until: *Io.Timeout) bool {
+    if (st.unbound or st.overdue(io)) return false;
+    const end = st.duplex.goesOnUntil(io, st.context.options.timeouts.activity) orelse return false;
+    until.* = awake(span.nearer(end, st.answer_by));
+    return true;
 }
 
 /// The datagrams beside a stream that was taken over, which from here on are to be

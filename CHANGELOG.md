@@ -44,6 +44,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `wire.Priority`: RFC 9218's `Priority` field and the value of a PRIORITY_UPDATE frame, read and written.
 - `wire.hpack.Table` has `addHashed`, `addAgain`, `place`, `hashOf` and `textOf`, which QPACK's table needs.
 - `client.Request.Body.streamed` has `both_ways`: one task writes a request's body while another reads the response, over every version. `Outgoing.flush` sends what is written so far and `Outgoing.end` ends the body; `Outgoing.receive` returns the response as soon as its head is there, with no policy after it. An answer of 300 or above leaves the rest of the body, and `Outgoing.leave` does so for any other; `Outgoing.isLeft` says it to the task that writes, `Outgoing.giveUp` tells the server that the body will not come to its end, `Outgoing.failure` names why a write failed, and `Outgoing.heedEnd` asks a caller's `Outgoing.Heed` while one waits. The activity timeout counts the silence of both ways together, so that one may be quiet for as long as the other is not.
+- `server.Request.bothWays` lets a handler read the body in one task while another writes the response, over every version, with the activity timeout counted over both ways. `server.Request.bodyReady` says whether the next read of the body waits for the client, and `server.Request.bodyArrived` whether any of it is still to come.
 
 ### Fixed
 
