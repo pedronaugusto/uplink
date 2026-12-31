@@ -42,6 +42,7 @@ const Diagnostics = @import("Diagnostics.zig");
 const Proxy = @import("Proxy.zig");
 const ProxyAuth = @import("ProxyAuth.zig");
 const Timed = @import("../net/Timed.zig");
+const watching = @import("../net/watching.zig");
 
 const Connection = @This();
 
@@ -1193,9 +1194,6 @@ fn unwatched(conn: *const Connection) usize {
     return if (dial_options.unix_socket != null or dial_options.named_pipe != null) 4 << 10 else 64 << 10;
 }
 
-/// How long a write of a body waits before the answer is looked for.
-const look_every = aegis.units.Duration(.millisecond, u32).literal("100ms").toIoDuration();
-
 /// `perform` for a write of a body whose server may answer without reading
 /// it: null once the answer is there (`answeredBefore`).
 fn performWatched(conn: *Connection, op: Io.Operation) error{Failed}!?Io.Operation.Result {
@@ -1215,34 +1213,24 @@ fn performWatched(conn: *Connection, op: Io.Operation) error{Failed}!?Io.Operati
 /// once the answer is there. With no task to spare it is called as any other. A
 /// cancel gives the write up too.
 fn answeredBefore(conn: *Connection, comptime write: anytype, args: anytype, result: anytype) Io.Cancelable!bool {
-    const io = conn.io;
     if (try conn.answerCame(null)) return true;
-    const Result = @typeInfo(@TypeOf(result)).pointer.child;
-    const Args = @TypeOf(args);
-    const Writing = struct {
-        fn run(done: *aegis.Signal(void), within: Io, given: Args) Result {
-            defer _ = done.set(within, {});
-            return @call(.auto, write, given);
-        }
+    return watching.call(conn.io, write, args, result, Answer{ .conn = conn }) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        error.ConcurrencyUnavailable => {
+            result.* = @call(.auto, write, args);
+            return false;
+        },
     };
-    var done: aegis.Signal(void) = .init();
-    var writing = io.concurrent(Writing.run, .{ &done, io, args }) catch {
-        result.* = @call(.auto, write, args);
-        return false;
-    };
-    while (true) {
-        const came = if (done.waitTimeout(io, .{ .duration = .{ .raw = look_every, .clock = .awake } })) |_| break else |err| switch (err) {
-            error.Timeout => conn.answerCame(null),
-            error.Canceled => error.Canceled,
-        };
-        // A failure ends the wait as the answer does, and is what the caller is told.
-        if (!(came catch true)) continue;
-        result.* = writing.cancel(io);
-        return came;
-    }
-    result.* = writing.await(io);
-    return false;
 }
+
+/// What ends a write in favour of the answer.
+const Answer = struct {
+    conn: *Connection,
+
+    pub fn isOver(a: Answer, _: Io) Io.Cancelable!bool {
+        return a.conn.answerCame(null);
+    }
+};
 
 /// Why an operation did not complete, recorded as `perform` says.
 fn settled(conn: *Connection, why: Timed.Error, limit: ?Limit, reading: bool) error{Failed} {

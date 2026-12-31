@@ -80,6 +80,7 @@ pub const layers: []const gantry.rules.Layer = &.{
     .{ .name = "net system", .patterns = &.{
         "src/net/stream.zig",
         "src/net/Timed.zig",
+        "src/net/watching.zig",
         "src/net/dns/windows.zig",
     } },
     .{ .name = "net networks", .patterns = &.{

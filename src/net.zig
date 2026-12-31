@@ -25,4 +25,5 @@ test {
     _ = Dns;
     _ = Timed;
     _ = Networks;
+    _ = @import("net/watching.zig");
 }
