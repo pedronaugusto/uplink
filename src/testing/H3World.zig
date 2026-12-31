@@ -55,8 +55,9 @@ sim: *Sim,
 client_node: *Sim.Node,
 server_node: *Sim.Node,
 web_node: *Sim.Node,
-/// What reactor asks of the sockets of the two that speak TCP.
+/// What reactor asks of their sockets, which are not the system's.
 client_seam: reactor_testing.Seam,
+server_seam: reactor_testing.Seam,
 web_seam: reactor_testing.Seam,
 address: Io.net.IpAddress,
 web_address: Io.net.IpAddress,
@@ -136,6 +137,7 @@ fn init(world: *World, setup: Setup) !void {
         .server_node = undefined,
         .web_node = undefined,
         .client_seam = undefined,
+        .server_seam = undefined,
         .web_seam = undefined,
         .address = try .parse("10.8.0.2", 8443),
         .web_address = try .parse(setup.web_ip, 8443),
@@ -156,6 +158,7 @@ fn init(world: *World, setup: Setup) !void {
     world.server_node = try world.sim.node("server", .{ .addresses = &.{world.address} });
     world.web_node = try world.sim.node("web", .{ .addresses = &.{world.web_address} });
     world.client_seam.init(world.client_node.io());
+    world.server_seam.init(world.server_node.io());
     world.web_seam.init(world.web_node.io());
     const net = world.sim.net();
     try net.dns("server.test", if (setup.web == null) world.server_node else world.web_node);
@@ -191,7 +194,7 @@ fn run(world: *World, comptime body: Body) anyerror!void {
 
 fn runQuic(world: *World, comptime body: Body) anyerror!void {
     const io = world.client_seam.io();
-    const server_io = world.server_node.io();
+    const server_io = world.server_seam.io();
     var server_options = world.setup.server;
     const held = if (world.setup.is_stranger) &world.stranger else &world.own;
     server_options.tls = .{ .credentials = .{ .fixed = &held.credentials }, .ech_keys = world.setup.ech_keys };
@@ -228,7 +231,7 @@ pub fn clientOptions(world: *const World) Client.Options {
 /// Shut the server down, on its own machine, on a task whose end is the
 /// shutdown's.
 pub fn stopServer(world: *World) Io.ConcurrentError!Io.Future(void) {
-    const io = world.server_node.io();
+    const io = world.server_seam.io();
     return io.concurrent(Server.shutdown, .{ world.server, io });
 }
 

@@ -90,6 +90,7 @@ pub fn h3(dep: *std.Build.Dependency) ?*std.Build.Module {
             .{ .name = "aegis", .module = d.dependency("aegis", .{ .target = target, .optimize = optimize }).module("aegis") },
             .{ .name = "cloak", .module = d.dependency("cloak", .{ .target = target, .optimize = optimize }).module("cloak") },
             .{ .name = "jumpgate", .module = jumpgate.module("jumpgate") },
+            .{ .name = "reactor", .module = d.dependency("reactor", .{ .target = target, .optimize = optimize }).module("reactor") },
             // The one core `uplink` is made of, so a client and a server are the same type here.
             .{ .name = "uplink.core", .module = base.import_table.get("uplink.core").? }, // `build` gives it
             .{ .name = "uplink.wire", .module = dep.module("uplink.wire") },

@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- HTTP/3 goes in packets as large as the path carries, up to 1472 bytes instead of 1200, with ECN marks, and on Linux with many datagrams in one call of the system's, at both ends. An `Io` whose sockets are simulated is given by `reactor.testing`, as for the options of TCP's.
+
 ## [0.17.0] - 2026-12-31
 
 ### Breaking

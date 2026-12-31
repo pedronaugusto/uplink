@@ -28,6 +28,7 @@ test {
     _ = @import("h3_priority_test.zig");
     _ = @import("h3_proxy_test.zig");
     _ = @import("h3_rules_test.zig");
+    _ = @import("h3_system_test.zig");
     _ = @import("h3_waits_test.zig");
     _ = @import("h3_ways_test.zig");
     _ = @import("h3_ws_test.zig");

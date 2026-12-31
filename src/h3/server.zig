@@ -11,6 +11,7 @@ const Io = std.Io;
 const aegis = @import("aegis");
 const cloak = @import("cloak");
 const jumpgate = @import("jumpgate");
+const reactor = @import("reactor");
 const wire = @import("uplink.wire");
 const core = @import("uplink.core");
 const Exchange = @import("Exchange.zig");
@@ -50,6 +51,10 @@ pub const ServeError = error{
 /// `server.serve` serves the other versions over TCP, most often on the same
 /// port.
 ///
+/// The endpoint sets the socket to what the system can do for it: packets as large
+/// as the path carries, ECN marks, and on Linux many datagrams in one call. A
+/// simulated `Io` is given by `reactor.testing`, and its socket is asked nothing.
+///
 /// Of `Options.http2_settings` HTTP/3 has the windows, the requests at once and
 /// `ping`. `Options.socket`, `Options.proxy_protocol` and `Timeouts.linger` are
 /// TCP's alone: a connection here ends once the client has every answer.
@@ -57,23 +62,11 @@ pub fn serve(server: *Server, io: Io, socket: Io.net.Socket) ServeError!void {
     const context = &server.context;
     const options = &context.options;
     aegis.assert.invariant(options.tls != null, "HTTP/3 goes by TLS alone");
-    var limits: jumpgate.endpoint.Options = .{ .is_serving = true };
-    // The server's own count is the one that holds.
-    if (options.max_connections) |max| limits.limits.connections = @max(limits.limits.connections, max);
     const guard = context.replayGuard(io) catch |err| {
         socket.close(io);
         return err;
     };
-    const endpoint = jumpgate.Endpoint.adopt(context.gpa, io, socket, .{}, limits) catch |err| {
-        socket.close(io);
-        return switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            error.Canceled => error.Canceled,
-            error.ConcurrencyUnavailable => error.ConcurrencyUnavailable,
-            error.EntropyUnavailable => error.EntropyUnavailable,
-            error.OptionUnsupported, error.AddressUnavailable, error.AccessDenied, error.SystemResources, error.Unexpected => aegis.assert.never("the endpoint is kept to no interface"),
-        };
-    };
+    const endpoint = try adopt(context, io, socket);
     var serving: Serving = .{ .server = server, .io = io, .endpoint = endpoint, .guard = guard, .entry = .{ .ends = .{ .told = Serving.told } } };
     // The last to go: the connections are let go before it.
     defer endpoint.deinit(io);
@@ -84,6 +77,28 @@ pub fn serve(server: *Server, io: Io, socket: Io.net.Socket) ServeError!void {
     // A stop from here on is told; one before it is seen.
     if (context.isStopping()) return;
     return serving.run();
+}
+
+/// The endpoint a server's connections come to, on `socket`, which is closed
+/// after an error.
+pub fn adopt(context: *const Context, io: Io, socket: Io.net.Socket) ServeError!jumpgate.Endpoint {
+    var given: jumpgate.endpoint.Options = .{
+        .is_serving = true,
+        // To the system a simulated socket's handle is nothing, or another file.
+        .is_full_speed = reactor.net.hasSystemSockets(io),
+    };
+    // The server's own count is the one that holds.
+    if (context.options.max_connections) |max| given.limits.connections = @max(given.limits.connections, max);
+    return jumpgate.Endpoint.adopt(context.gpa, io, socket, .{}, given) catch |err| {
+        socket.close(io);
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Canceled => error.Canceled,
+            error.ConcurrencyUnavailable => error.ConcurrencyUnavailable,
+            error.EntropyUnavailable => error.EntropyUnavailable,
+            error.OptionUnsupported, error.AddressUnavailable, error.AccessDenied, error.SystemResources, error.Unexpected => aegis.assert.never("the endpoint is kept to no interface"),
+        };
+    };
 }
 
 /// One endpoint being served.

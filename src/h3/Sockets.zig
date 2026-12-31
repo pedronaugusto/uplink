@@ -8,6 +8,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const IpAddress = Io.net.IpAddress;
 const jumpgate = @import("jumpgate");
+const reactor = @import("reactor");
 const core = @import("uplink.core");
 const Context = core.transport.Context;
 const Kept = core.transport.Engine.Kept;
@@ -55,7 +56,11 @@ pub fn acquire(kept: *Kept, ctx: *Context, io: Io, peer: *const IpAddress) Error
     // The addresses tried are of the local one's family, where there is one.
     const local = ctx.dial.local_address orelse any;
     socket.* = .{
-        .endpoint = jumpgate.Endpoint.bind(ctx.gpa, io, &local, .{ .interface = ctx.dial.interface }) catch |err| return switch (err) {
+        .endpoint = jumpgate.Endpoint.bind(ctx.gpa, io, &local, .{
+            .interface = ctx.dial.interface,
+            // To the system a simulated socket's handle is nothing, or another file.
+            .is_full_speed = reactor.net.hasSystemSockets(io),
+        }) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.Canceled => error.Canceled,
             error.ConcurrencyUnavailable => error.ConcurrencyUnavailable,

@@ -430,7 +430,7 @@ const Two = struct {
     fn ask(world: *World, io: Io, client: *Client) anyerror!void {
         const two = Two.of(world);
         try world.sim.net().link(world.client_node, world.web_node, far);
-        const second_io = world.web_node.io();
+        const second_io = world.web_seam.io();
         var options = taking;
         options.tls = .{ .credentials = .{ .fixed = &world.own.credentials } };
         var second: Server = .init(testing.allocator, &two.site.handler, options);
@@ -448,7 +448,7 @@ const Two = struct {
     }
 
     fn askBoth(two: *Two, world: *World, io: Io, client: *Client, second: *Server) anyerror!void {
-        const second_io = world.web_node.io();
+        const second_io = world.web_seam.io();
         try visit(io, client);
         try expect.equal(@as(u64, 0), second.stats(second_io).accepted);
         errdefer std.debug.print("after the visit\n", .{});

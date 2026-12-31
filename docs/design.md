@@ -451,6 +451,10 @@ the lock, and say so where they are declared.
   answer, a keepalive's work is done by the server's own timeouts too, and a
   client cannot mend what the server was asked for. A local address or interface goes to reactor's connect,
   and Happy Eyeballs then tries only the addresses of the local family.
+  HTTP/3's sockets are jumpgate's to ask, for datagrams that go whole, ECN marks
+  and many of them in one call: at both ends, wherever the `Io`'s sockets are the
+  system's (`reactor.net.hasSystemSockets`), with no option for it. What a system
+  refuses is done without.
   Everything else uplink does to a socket goes through the caller's `Io`, or
   through reactor's networking over it.
 

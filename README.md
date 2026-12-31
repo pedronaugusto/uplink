@@ -577,6 +577,10 @@ by `Client.Options.http3`:
 - `.{ .prior_knowledge = &h3.engine }`: HTTP/3 to every `https` origin, and no TCP
   where it fails.
 
+Packets grow to what the path carries, up to 1472 bytes. For that both ends set the
+system's own options on their UDP sockets, so a test on a simulated network gives
+uplink its `Io` by `reactor.testing`, whose sockets are asked nothing.
+
 Handlers, requests and responses are the same, and `http2_settings` has the windows,
 the requests at once and the question to a silent peer. The server sends its answers
 in the order `Request.priority`, the `Priority` field of RFC 9218, asks for.
