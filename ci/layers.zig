@@ -315,6 +315,7 @@ pub const modules: []const gantry.NamedModule = &.{
     .{ .name = "uplink.core", .path = "src/core.zig", .from = "src/h3_system_test.zig" },
     .{ .name = "uplink.core", .path = "src/core.zig", .from = "src/h3_waits_test.zig" },
     .{ .name = "uplink.core", .path = "src/core.zig", .from = "src/h3_ways_test.zig" },
+    .{ .name = "uplink.core", .path = "src/core.zig", .from = "src/h3_window_test.zig" },
     .{ .name = "uplink.core", .path = "src/core.zig", .from = "src/h3_ws_test.zig" },
     .{ .name = "uplink.core", .path = "src/core.zig", .from = "src/testing/H3Chain.zig" },
     .{ .name = "uplink.core", .path = "src/core.zig", .from = "src/testing/H3Raw.zig" },

@@ -8,6 +8,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Over HTTP/3 a server takes 256 KiB of a request's body before its handler reads, instead of 64 KiB, so that a body as long as that waits for no window. What a client may have kept for the asking is 1 MiB a connection, as before: four such bodies that nobody reads leave the others on their connection little room.
 - HTTP/3 goes in packets as large as the path carries, up to 1472 bytes instead of 1200, with ECN marks, and on Linux with many datagrams in one call of the system's, at both ends. An `Io` whose sockets are simulated is given by `reactor.testing`, as for the options of TCP's.
 
 ## [0.17.0] - 2026-12-31

@@ -21,17 +21,18 @@ const question_of_ours: settings.Ping = .{
     .timeout = aegis.units.Duration(.second, u32).literal("15s").toIoDuration(),
 };
 
-/// How much of one request may come at first, before its reader has kept up. A
-/// stream's memory reaches to the last byte that came, so a client may have it
-/// kept for each of its requests with one small packet.
-const first_window = 64 << 10;
+/// How much of one request may come at first, before its reader has kept up. Every
+/// request begins anew with it, on a connection however old, and one that waits for
+/// more waits a round trip.
+const first_window = 256 << 10;
 
 /// How many requests may stand with a whole first window nobody reads before
-/// they hold up the bodies of the others on their connection. What a connection
-/// has kept is bounded by its window, so this is what a client has for the
-/// asking, 1 MiB; it gets more, up to the settings' window, as handlers read
-/// what it sends. Requests without a body take none of it.
-const unread_at_first = 16;
+/// they hold up the bodies of the others on their connection. A stream's memory
+/// reaches to the last byte that came, so a client has it kept with a few small
+/// packets, and what a connection has kept is bounded by its window: so this is
+/// what a client has for the asking, 1 MiB. It gets more, up to the settings'
+/// window, as handlers read what it sends. Requests without a body take none of it.
+const unread_at_first = 4;
 
 /// A client's connections: a server opens no request, and pushes nothing. The
 /// windows are whole from the start, as an answer that waits for a window costs

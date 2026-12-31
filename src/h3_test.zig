@@ -31,6 +31,7 @@ test {
     _ = @import("h3_system_test.zig");
     _ = @import("h3_waits_test.zig");
     _ = @import("h3_ways_test.zig");
+    _ = @import("h3_window_test.zig");
     _ = @import("h3_ws_test.zig");
 }
 
