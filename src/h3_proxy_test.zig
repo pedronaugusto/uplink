@@ -600,6 +600,8 @@ test "a request that names a trusted address waits for its handshake, whatever i
                     try asking.concurrent(io, sendInto, .{ &got, io, client, request });
                     // Its first packets are there, and nothing else of it is to come.
                     try io.sleep(.fromMilliseconds(75), .awake);
+                    // On a connection of its own.
+                    try expect.equal(@as(u64, 2), chain.front.stats(io).accepted);
                     chain.muteClient();
                     try io.sleep(.fromSeconds(15), .awake);
                     // It hears still: what went on is answered, though the proxy never
@@ -619,10 +621,12 @@ test "a request that names a trusted address waits for its handshake, whatever i
 
             /// Be there once, and come back when the connection is gone.
             fn visit(io: Io, client: *Client) anyerror!void {
-                var response = try client.send(io, .{ .url = Chain.url ++ "/early", .early = true });
-                defer response.deinit(io);
-                try expect.equal(std.http.Status.ok, response.status);
-                _ = try response.reader(io).discardRemaining();
+                {
+                    // Held on to, it would keep its connection.
+                    var response = try client.send(io, .{ .url = Chain.url ++ "/early", .early = true });
+                    defer response.deinit(io);
+                    try expect.equal(std.http.Status.ok, response.status);
+                }
                 try io.sleep(.fromSeconds(25), .awake);
             }
         }.ask);
