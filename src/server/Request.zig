@@ -296,6 +296,10 @@ pub const ConfirmError = error{
 /// request that did not come early. One that came both ways, ahead of the handshake
 /// and with `Early-Data`, is waited for too: `remote` and `tls` are its client's
 /// then, and it is `TooEarly` all the same.
+///
+/// It waits for as long as the handshake may take (`Timeouts.handshake`) and the
+/// request has (`Timeouts.request`). With neither, a client that says something now and
+/// then without ever ending its handshake holds its handler for as long as it likes.
 pub fn confirm(r: *Request, io: Io) ConfirmError!void {
     switch (r.early) {
         .no => return,
