@@ -322,8 +322,8 @@ pub fn init(gpa: Allocator, options: Options) Context {
     options.http2_settings.check();
     if (options.http3_early) |early| {
         aegis.assert.invariant(early.max_remembered >= 1 and early.max_remembered <= 1 << 24, "a server remembers 1 to 2^24 clients that ask early");
-        const span_ms = early.window.toMilliseconds();
-        aegis.assert.invariant(span_ms >= 1 and span_ms <= 60_000, "early requests have a window of a millisecond to a minute");
+        const window: aegis.units.Duration(.millisecond, u32) = .fromIoDurationClamped(early.window, .down);
+        aegis.assert.invariant(window.compare(.literal("1ms")) != .lt and window.compare(.literal("1m")) != .gt, "early requests have a window of a millisecond to a minute");
     }
     const own: ?tls.ServerOptions.Rotation = if (options.tls) |t| switch (t.tickets) {
         .own => |r| r,
