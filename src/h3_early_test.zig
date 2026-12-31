@@ -413,6 +413,81 @@ test "a redirect to another origin goes there after the handshake, as the caller
     }.ask);
 }
 
+/// A name with two addresses, a server of its own at each.
+const Two = struct {
+    site: Site = .{},
+    resolved: Resolver.Static,
+    /// What is lost of what goes between the client and the first.
+    lost: enum { requests, answers },
+    path: []const u8,
+    /// How often a handler is asked, at both.
+    calls: u32,
+
+    fn of(world: *const World) *Two {
+        return @alignCast(@fieldParentPtr("site", Site.of(world)));
+    }
+
+    fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+        const two = Two.of(world);
+        try world.sim.net().link(world.client_node, world.web_node, far);
+        const second_io = world.web_node.io();
+        var options = taking;
+        options.tls = .{ .credentials = .{ .fixed = &world.own.credentials } };
+        var second: Server = .init(testing.allocator, &two.site.handler, options);
+        defer second.deinit(second_io);
+        const socket = try world.web_address.bind(second_io, .{ .mode = .dgram });
+        var serving = second_io.concurrent(h3.serve, .{ &second, second_io, socket }) catch |err| {
+            socket.close(second_io);
+            return err;
+        };
+        const asked = two.askBoth(world, io, client, &second);
+        second.shutdown(second_io);
+        const served = serving.await(second_io);
+        try asked;
+        try served;
+    }
+
+    fn askBoth(two: *Two, world: *World, io: Io, client: *Client, second: *Server) anyerror!void {
+        const second_io = world.web_node.io();
+        try visit(io, client);
+        try expect.equal(@as(u64, 0), second.stats(second_io).accepted);
+        two.site.calls = 0;
+        switch (two.lost) {
+            .requests => world.mute(),
+            .answers => world.hush(),
+        }
+        const got = try send(io, client, .{ .url = two.path, .early = true, .retries = .none });
+        try expect.equal(.ok, got.status);
+        // The second is tried 250 ms after the first, and takes two round trips: its
+        // handshake and the request.
+        try within(got.ms, 450, 500);
+        try expect.equal(.no, got.early);
+        try expect.equal(@as(u64, 1), second.stats(second_io).requests);
+        // The connection that lost goes at both ends, and the request with it.
+        try io.sleep(.fromSeconds(15), .awake);
+        try expect.equal(two.calls, two.site.calls);
+        try expect.equal(@as(u32, 0), world.server.stats(world.server_node.io()).open);
+    }
+};
+
+test "a request that went ahead to a name's first address is asked of the one that answers, and goes ahead there no more" {
+    const addresses: [2]Io.net.IpAddress = .{ try .parse("10.8.0.2", 8443), try .parse("10.8.0.3", 8443) };
+    for ([_]Two{
+        .{ .resolved = undefined, .lost = .requests, .path = World.url ++ "/early", .calls = 1 },
+        // The first acted on it, as its caller said that it may.
+        .{ .resolved = undefined, .lost = .answers, .path = World.url ++ "/early", .calls = 2 },
+        // And this handler was never asked by it: its client did not come to prove itself.
+        .{ .resolved = undefined, .lost = .answers, .path = World.url ++ "/", .calls = 1 },
+    }) |case| {
+        errdefer std.debug.print("lost: {t}, {s}\n", .{ case.lost, case.path });
+        var two = case;
+        two.resolved = .init(&.{.{ .host = "server.test", .addresses = &addresses }}, .system);
+        var options = forgetful;
+        options.resolver = two.resolved.resolver();
+        try World.play(.{ .link = far, .handler = &two.site.handler, .client = options, .server = taking }, Two.ask);
+    }
+}
+
 test "neither end does it by itself: a server that was not told to, and a client that resumes nothing" {
     for ([_]bool{ false, true }) |serves| {
         errdefer std.debug.print("the server takes early requests: {}\n", .{serves});

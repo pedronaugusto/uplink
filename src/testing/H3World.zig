@@ -247,6 +247,11 @@ pub fn mute(world: *World) void {
     world.sim.net().partitionOneWay(&.{world.client_node}, &.{world.server_node});
 }
 
+/// Nothing the server sends arrives until `heal`; what the client sends does.
+pub fn hush(world: *World) void {
+    world.sim.net().partitionOneWay(&.{world.server_node}, &.{world.client_node});
+}
+
 pub fn heal(world: *World) void {
     world.sim.net().heal();
 }
