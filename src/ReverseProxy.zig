@@ -77,8 +77,10 @@ pub const Options = struct {
     ///
     /// Who asked is not proven for one that goes on: the address `Forwarded` and
     /// `X-Forwarded-For` name may be one that somebody else wrote on it. One that
-    /// seems to come from a `trusted` proxy itself waits therefore. A route of a
-    /// `Router` has to say that it takes such requests too (`Router.takeEarly`).
+    /// seems to come from a `trusted` proxy itself waits therefore.
+    ///
+    /// This alone says it, whatever a route in front does: a `Router` asks the proxy,
+    /// and with `Router.takeEarly` on the route the request waits here all the same.
     early: bool = false,
 };
 
@@ -193,7 +195,9 @@ pub fn init(gpa: Allocator, client: *Client, options: Options) InitError!Reverse
 }
 
 /// Why a request could not be answered. Every failure upstream is a
-/// status sent instead; these are the downstream's, after its head went.
+/// status sent instead; these are the downstream's, after its head went,
+/// or why one that came early was not confirmed (`Options.early`): a
+/// handler that passes `TooEarly` on has the client told so, with a 425.
 pub const Error = error{
     /// Writing to the client failed.
     WriteFailed,
@@ -219,7 +223,7 @@ pub const Error = error{
     /// exchange's two directions: answered with a 500.
     ConcurrencyUnavailable,
     OutOfMemory,
-};
+} || Request.ConfirmError;
 
 fn handle(h: *Handler, io: Io, request: *Request, response: *Response) anyerror!void {
     const p: *const ReverseProxy = @alignCast(@fieldParentPtr("handler", h));
@@ -228,12 +232,26 @@ fn handle(h: *Handler, io: Io, request: *Request, response: *Response) anyerror!
 
 fn takesEarly(h: *Handler, request: *const Request) bool {
     const p: *const ReverseProxy = @alignCast(@fieldParentPtr("handler", h));
-    // Of a client that is not proven its address says nothing yet.
-    return p.options.early and (request.early == .passed_on or !p.options.trusted.contains(request.remote));
+    return p.mayPass(request);
 }
 
-/// Send `request` upstream and answer it with what came back.
+/// Whether `request` may go on as it stands to its client's handshake.
+fn mayPass(p: *const ReverseProxy, request: *const Request) bool {
+    return switch (request.early) {
+        .no => true,
+        .passed_on => p.options.early,
+        // Of a client that is not proven its address says nothing yet.
+        .ahead => p.options.early and !p.options.trusted.contains(request.remote),
+    };
+}
+
+/// Send `request` upstream and answer it with what came back. One that came early
+/// waits here first where `Options.early` does not have it go on so, whoever called
+/// this for it.
 pub fn forward(p: *const ReverseProxy, io: Io, request: *Request, response: *Response) Error!void {
+    // An upstream that does not know the field may be given no early request (RFC 8470
+    // §6.1).
+    if (!p.mayPass(request)) request.confirm(io) catch |err| if (err != error.TooEarly or !p.mayPass(request)) return err;
     const asked: ?Switch = .of(request);
     if (request.method.eql(.connect) and asked == null) return answer(io, response, .not_implemented);
     // A transfer coding is this hop's alone, and its bytes would go on with

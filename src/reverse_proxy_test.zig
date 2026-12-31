@@ -17,6 +17,7 @@ const Server = @import("server/Server.zig");
 const Request = @import("server/Request.zig");
 const Response = @import("server/Response.zig");
 const Cors = @import("server/Cors.zig");
+const Router = @import("server/Router.zig");
 const Scripted = @import("testing/Server.zig");
 
 const Running = struct {
@@ -437,14 +438,20 @@ test "a request an earlier proxy took early goes on where the upstream knows of 
                 .{ .early = true, .headers = came, .target = "/once", .status = .too_early, .said = "1" },
                 // Answered here, and the upstream not asked.
                 .{ .early = false, .headers = came, .status = .too_early, .said = "" },
-            }, 0..) |case, i| {
-                errdefer std.debug.print("case: {d}\n", .{i});
+            }, 0..) |case, i| for ([_]bool{ false, true }) |is_routed| {
+                errdefer std.debug.print("case: {d}, behind a route that takes early requests: {}\n", .{ i, is_routed });
+                const asked = upstream.server.stats(io).requests;
                 var proxy: ReverseProxy = try .init(gpa, &client, .{ .upstream = upstream.url(&url_buf, ""), .early = case.early, .trusted = case.trusted });
-                var got = try Trial.run(gpa, io, &proxy.handler, .{ .target = case.target, .headers = case.headers, .remote = try Io.net.IpAddress.parse("127.0.0.1", 5000) });
+                var router: Router = .init(gpa);
+                defer router.deinit();
+                try router.add("/", &proxy.handler);
+                try router.takeEarly("/");
+                var got = try Trial.run(gpa, io, if (is_routed) router.handler() else &proxy.handler, .{ .target = case.target, .headers = case.headers, .remote = try Io.net.IpAddress.parse("127.0.0.1", 5000) });
                 defer got.deinit();
                 try expect.equal(case.status, got.status);
                 try testing.expectEqualStrings(case.said, got.body);
-            }
+                try expect.equal(asked + @as(u64, if (case.early) 1 else 0), upstream.server.stats(io).requests);
+            };
         }
     }.inSim, .{});
 }

@@ -34,6 +34,8 @@ pub const Setup = struct {
     /// What the server behind answers with.
     handler: *Server.Handler,
     proxy: ReverseProxy.Options = .{ .upstream = behind_url },
+    /// The proxy stands behind a route that takes early requests.
+    is_routed: bool = false,
     /// What each sets beside TLS and its versions: the client, the proxy's own
     /// client, and the two servers.
     client: Client.Options = .{},
@@ -137,7 +139,12 @@ fn runFront(chain: *Chain, comptime body: Body) anyerror!void {
     var dials: Client = .init(testing.allocator, chain.clientOptions(chain.setup.dials, chain.setup.behind));
     defer dials.deinit(io);
     var proxy: ReverseProxy = try .init(testing.allocator, &dials, chain.setup.proxy);
-    var front: Server = .init(testing.allocator, &proxy.handler, serverOptions(chain.setup.front_server, &chain.front_key));
+    var router: core.server.Router = .init(testing.allocator);
+    defer router.deinit();
+    try router.add("/", &proxy.handler);
+    try router.takeEarly("/");
+    const handler = if (chain.setup.is_routed) router.handler() else &proxy.handler;
+    var front: Server = .init(testing.allocator, handler, serverOptions(chain.setup.front_server, &chain.front_key));
     defer front.deinit(io);
     chain.front = &front;
     const Asking = struct {

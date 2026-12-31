@@ -17,6 +17,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `transport.Observer.Event` (`uplink.Observer.Event`) has one more member, `http3_failed`: an exhaustive `switch` over it names it.
 - A server answers a request with the field `Early-Data`, which a proxy adds to one that came ahead of its client's handshake (RFC 8470), with a 425, over every version, where it handed it over like any other. Migration: name the routes that may be asked twice, `router.takeEarly("GET /page")`, or `.early` as the third part of a route of `server.Routes`; a handler of yours says so in `takesEarlyFn`.
 - `server.Router.routes` (`Router.routes`), a private field, holds pointers to routes that can change.
+- `ReverseProxy.Error` has `TooEarly`, `ConnectionFailed` and `TimedOut` (`server.Request.ConfirmError`): `ReverseProxy.forward` waits by itself for the client of a request that came early, unless `ReverseProxy.Options.early` has it go on. Migration: a `switch` that names each error of `forward` needs a case for the three, and a handler that calls it passes `TooEarly` on, which the server answers with a 425.
 
 ### Added
 

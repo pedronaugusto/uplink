@@ -485,7 +485,7 @@ test "an upstream that dies is a 504 before its head and a body cut short after 
 }
 
 test "a request that came ahead of its client's handshake goes on as one, and what the upstream refuses comes again" {
-    const Case = struct { behind: wire.Version, passes: bool = true, trusts: bool = false };
+    const Case = struct { behind: wire.Version, passes: bool = true, trusts: bool = false, is_routed: bool = false };
     const everybody: core.net.Networks = .{ .ranges = &.{ .of("0.0.0.0/0"), .of("::/0") } };
     for ([_]Case{
         .{ .behind = .h3 },
@@ -495,13 +495,18 @@ test "a request that came ahead of its client's handshake goes on as one, and wh
         // address counts.
         .{ .behind = .h3, .passes = false },
         .{ .behind = .h3, .trusts = true },
+        // Whatever the route in front of it takes.
+        .{ .behind = .h3, .is_routed = true },
+        .{ .behind = .h3, .passes = false, .is_routed = true },
+        .{ .behind = .h3, .trusts = true, .is_routed = true },
     }) |case| {
-        errdefer std.debug.print("{t} behind, passes: {}, trusts: {}\n", .{ case.behind, case.passes, case.trusts });
+        errdefer std.debug.print("{t} behind, passes: {}, trusts: {}, routed: {}\n", .{ case.behind, case.passes, case.trusts, case.is_routed });
         var site: Site = .{};
         try Chain.play(.{
             .behind = case.behind,
             .handler = &site.handler,
             .proxy = .{ .upstream = Chain.behind_url, .early = case.passes, .trusted = if (case.trusts) everybody else .none },
+            .is_routed = case.is_routed,
             .client = .{ .pool = .{ .idle_timeout = .fromSeconds(5) } },
             .front_server = .{ .http3_early = .{ .max_remembered = 64 } },
         }, struct {

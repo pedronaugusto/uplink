@@ -1173,7 +1173,10 @@ goes or is taken early until the program has written the word, at both ends.
   proxy, it is `.ahead` until the handshake is done, and `.passed_on` only then.
 - **A proxy says what it did not wait for.** `Early-Data: 1` stands on such a request,
   whatever a rewrite left of its fields, and the origin's 425 goes back to the client,
-  which knows whether it can ask again. A request that came with the field cannot be
+  which knows whether it can ask again. That its origin knows the field only
+  `ReverseProxy.Options.early` says (RFC 8470 §6.1), so `forward` holds to it itself: a
+  route that takes early requests knows its handler, not what is behind it.
+  A request that came with the field cannot be
   waited for here: the handshake is another machine's. It is answered with the 425 by
   default, over every version, as a proxy in front expects of an origin that does not
   want it.
