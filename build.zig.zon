@@ -1,6 +1,6 @@
 .{
     .name = .uplink,
-    .version = "0.16.0",
+    .version = "0.17.0",
     .minimum_zig_version = "0.17.1",
     .fingerprint = 0x4179bf32652e5d1,
     // What a consumer fetches: the module and its documents. The tests,
@@ -26,13 +26,20 @@
         },
 
         .reactor = .{
-            .url = "git+https://github.com/pedronaugusto/reactor?ref=v0.13.1#acd10fdedbb9fd260bc43103c3ecce932174a891",
-            .hash = "reactor-0.13.1-MjQ-WK96IwCTPGcPc3pG4L6b0WCmmtnoW2RsoBP47dy8",
+            .url = "git+https://github.com/pedronaugusto/reactor?ref=v0.13.2#25c61748ee1eebd0e077c09432c441a7ef044492",
+            .hash = "reactor-0.13.2-MjQ-WLCoIwA9MVmo-zlwmbltjeDQDRG8ycGDzXhv2D34",
         },
 
-        .cloak = .{ .path = "../cloak-pin" },
+        .cloak = .{
+            .url = "git+https://github.com/pedronaugusto/cloak?ref=v0.28.0#2d7467be5bfce73427f5c89c1bfd0f60dfa2be2e",
+            .hash = "cloak-0.28.0-9onwcS_rjADm0b_pfJxAcf7bgH3lB_ozoJaVCZfOCz41",
+        },
         // Fetched only by a program that asks for HTTP/3.
-        .jumpgate = .{ .path = "../jumpgate-group-mends", .lazy = true },
+        .jumpgate = .{
+            .url = "git+https://github.com/pedronaugusto/jumpgate?ref=v0.1.0#2c58c3d66deab633c0b6da86f76c8ad11cae365f",
+            .hash = "jumpgate-0.1.0-3oI_bKq-GgDAc1Dnh3od3B22wERC5-ZnL6op98_hfETW",
+            .lazy = true,
+        },
 
         .warp = .{
             .url = "git+https://github.com/pedronaugusto/warp?ref=v0.8.0#7aaeb5c8c4f82403d979364047096488cfb7a12e",
@@ -56,8 +63,8 @@
     },
     .tools = .{
         .preflight = .{
-            .url = "git+https://github.com/pedronaugusto/preflight?ref=v0.27.1#f137bc487c92033e92ae3cfcbc48b33df5b81e86",
-            .hash = "preflight-0.27.1-LX1ZwhTbSgA7XURqZEEbqXlBcubjLkqYPHHtNZ3mFO3d",
+            .url = "git+https://github.com/pedronaugusto/preflight?ref=v0.28.0#6ef048d5c2f5d3f937fe89c0f96263605af78f65",
+            .hash = "preflight-0.28.0-LX1ZwnHYSwBgs451HqRB_6d2sg_12VjDCaTaHfd7G8Lf",
         },
     },
 }

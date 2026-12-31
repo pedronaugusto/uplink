@@ -23,7 +23,7 @@ are public and do no I/O.
 ## Install
 
 Requires Zig 0.17.1. Fetch with
-`zig fetch --save "git+https://github.com/pedronaugusto/uplink#v0.16.0"` and add the
+`zig fetch --save "git+https://github.com/pedronaugusto/uplink#v0.17.0"` and add the
 `uplink` module to your module's imports. It depends on `std`,
 [aegis](https://github.com/pedronaugusto/aegis),
 [reactor](https://github.com/pedronaugusto/reactor),

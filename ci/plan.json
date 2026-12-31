@@ -107,15 +107,10 @@
       "name": "nightly",
       "dispatch": true,
       "at_once": {
-        "jobs": 16,
+        "jobs": 15,
         "macos": 1
       },
       "jobs": [
-        {
-          "name": "source checks",
-          "os": "ubuntu-latest",
-          "work": "bb956ba26ace3b10e9bd2e9c0b8a90d1b35bac2e2e673760e9a8607bfc500138"
-        },
         {
           "name": "test (ubuntu-latest, ReleaseSafe)",
           "os": "ubuntu-latest",
@@ -170,6 +165,11 @@
           "name": "fuzz",
           "os": "ubuntu-latest",
           "work": "64017b5ab496b4f4ac6f21e0e284f2a88dae94ea5af6708239a6e2eb1ebdfc43"
+        },
+        {
+          "name": "source checks",
+          "os": "ubuntu-latest",
+          "work": "bb956ba26ace3b10e9bd2e9c0b8a90d1b35bac2e2e673760e9a8607bfc500138"
         },
         {
           "name": "compile (riscv64-linux on its kernel under QEMU, ReleaseSafe)",
