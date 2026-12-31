@@ -489,6 +489,9 @@ const Exchange = struct {
             if (hopByHop(h, f.name)) continue;
             if (std.ascii.eqlIgnoreCase(f.name, "host") or std.ascii.eqlIgnoreCase(f.name, "content-length") or
                 std.ascii.eqlIgnoreCase(f.name, "expect")) continue;
+            // Whatever it says and however often, it is one `1` (RFC 8470 §5.1), which
+            // `run` writes.
+            if (std.ascii.eqlIgnoreCase(f.name, "early-data")) continue;
             if (!trusted and saysWhoAsked(f.name)) continue;
             if (x.asked) |asked| if ((asked.key != null or asked.form == .connect) and std.ascii.eqlIgnoreCase(f.name, "sec-websocket-key")) continue;
             out.appendAssumeCapacity(.{ .name = f.name, .value = f.value });

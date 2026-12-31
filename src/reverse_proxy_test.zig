@@ -436,6 +436,8 @@ test "a request an earlier proxy took early goes on where the upstream knows of 
                 // Named as the connection's own it counts none the less.
                 .{ .early = true, .headers = &.{ came[0], .{ .name = "Connection", .value = "early-data" } }, .said = "1" },
                 .{ .early = true, .headers = came, .target = "/once", .status = .too_early, .said = "1" },
+                // The one value it has goes on, whatever came (RFC 8470 §5.1).
+                .{ .early = true, .headers = &.{ .{ .name = "Early-Data", .value = "0" }, came[0] }, .said = "1" },
                 // Answered here, and the upstream not asked.
                 .{ .early = false, .headers = came, .status = .too_early, .said = "" },
             }, 0..) |case, i| for ([_]bool{ false, true }) |is_routed| {
