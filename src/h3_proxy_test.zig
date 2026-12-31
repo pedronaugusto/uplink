@@ -563,6 +563,7 @@ test "a request that names a trusted address waits for its handshake, whatever i
 
             fn ask(chain: *Chain, io: Io, client: *Client) anyerror!void {
                 const at = Site.of(chain);
+                const goes = chain.setup.proxy.trusted.ranges.len == 0;
                 try visit(io, client);
                 at.calls = 0;
                 {
@@ -576,9 +577,11 @@ test "a request that names a trusted address waits for its handshake, whatever i
                     try io.sleep(.fromMilliseconds(75), .awake);
                     chain.muteClient();
                     try io.sleep(.fromSeconds(15), .awake);
-                    try testing.expect(std.meta.isError(got));
+                    // It hears still: what went on is answered, though the proxy never
+                    // learns that anybody is there, and the other waits its time out.
+                    if (goes) try expect.equal(.ok, try got) else try expect.failure(error.TimedOut, got);
                 }
-                try expect.equal(@as(u32, if (chain.setup.proxy.trusted.ranges.len == 0) 1 else 0), at.calls);
+                try expect.equal(@as(u32, @intFromBool(goes)), at.calls);
                 chain.heal();
                 try io.sleep(.fromSeconds(15), .awake);
                 try visit(io, client);
