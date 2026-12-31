@@ -78,6 +78,9 @@ refusing: Io.Reader = .failing,
 /// Private: whether the body reader was asked for, and which.
 started: bool = false,
 raw: bool = false,
+/// Private: `confirm` found the client's connection over: nobody proved to be there,
+/// and nobody is there to be answered.
+abandoned: bool = false,
 /// Private: the client waits for `100 Continue` before it sends the body.
 expects_continue: bool,
 /// Private: `100 Continue` was sent.
@@ -299,7 +302,10 @@ pub fn confirm(r: *Request, io: Io) ConfirmError!void {
         .ahead => {},
     }
     const st = r.carrier.asStream() orelse aegis.assert.never("only a stream has a request ahead of the handshake");
-    const peer = try st.confirm(io);
+    const peer = st.confirm(io) catch |err| {
+        r.abandoned = err == error.ConnectionFailed;
+        return err;
+    };
     r.remote = peer.remote;
     r.tls = peer.tls;
     r.peer_certificate = peer.certificate;

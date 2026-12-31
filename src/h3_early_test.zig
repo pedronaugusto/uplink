@@ -50,6 +50,8 @@ const Site = struct {
         site.told = request.early;
         site.is_agreed = request.tls != null;
         if (std.mem.eql(u8, request.path, "/early/careful")) try request.confirm(io);
+        // As a client of the handler's says it of what is behind it.
+        if (std.mem.eql(u8, request.path, "/early/broken")) return error.ConnectionFailed;
         const is_refused = std.mem.eql(u8, request.path, "/early/never") or (std.mem.eql(u8, request.path, "/early/not") and request.early != .no);
         if (is_refused) response.status = .too_early;
         try response.header("X-Early", @tagName(request.early));
@@ -179,6 +181,23 @@ test "a request ahead of its handshake is no proxy's before that is done, whatev
             try within(before.durationTo(Io.Clock.awake.now(io)).toMilliseconds(), 300, 350);
             try expect.equal(.passed_on, told.told);
             try expect.equal(@as(u32, 2), told.calls);
+        }
+    }.ask);
+}
+
+test "a handler that fails early is answered for as any other, whatever its error is called" {
+    var site: Site = .{};
+    var options = taking;
+    options.observer = &site.observer;
+    try World.play(.{ .link = far, .handler = &site.handler, .client = forgetful, .server = options }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            const told = Site.of(world);
+            try visit(io, client);
+            var response = try client.send(io, .{ .url = World.url ++ "/early/broken", .early = true, .retries = .none });
+            defer response.deinit(io);
+            try expect.equal(.ahead, told.told);
+            try expect.equal(std.http.Status.internal_server_error, response.status);
+            try expect.equal(@as(u32, 1), told.failed);
         }
     }.ask);
 }
