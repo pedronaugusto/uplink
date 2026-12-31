@@ -101,7 +101,7 @@ const Shared = struct {
     /// This end's streams are open (`begin`). Until then what the peer says beside
     /// the requests is left where it is.
     is_begun: bool = false,
-    /// The server refused what was sent ahead of the handshake.
+    /// To a client: the server refused what was sent ahead of the handshake.
     refused_early: bool = false,
     /// The peer broke a rule, and the connection was closed for it: nothing
     /// more is asked of the protocol state.
@@ -251,7 +251,9 @@ pub fn begin(s: *Session, io: Io) Error!void {
     defer held.deinit(io);
     const shared = held.value();
     shared.silent_at = s.quic.heardAt(io).saturatingAdd(s.silence);
-    const early = s.quic.early(io);
+    // A client's own: QUIC says at a server too that it refused some, of which nothing
+    // came here.
+    const early = if (shared.protocol.role == .client) s.quic.early(io) else .none;
     if (early == .refused) {
         shared.protocol.refusedEarly();
         shared.refused_early = true;
