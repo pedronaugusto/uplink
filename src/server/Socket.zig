@@ -789,7 +789,7 @@ fn readOnce(c: *Socket, data: [][]u8, limit: ?Io.Timestamp) error{Failed}!usize 
 /// The most of a response that is written beside a task that reads with nothing
 /// watched: about what the system's buffers take of one, as a client's
 /// `Connection` has it of a request.
-fn unwatched(c: *const Socket) usize {
+fn unwatched(c: *Socket) usize {
     return switch (c.stream.borrow().*) {
         .socket => 64 << 10,
         .unix, .pipe => 4 << 10,
