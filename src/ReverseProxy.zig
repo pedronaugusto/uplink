@@ -66,7 +66,10 @@ pub const Options = struct {
     trusted: Networks = .none,
     /// Each request's time upstream: connecting, the head, each read of
     /// the body. Past it, or past the request's own (`Request.deadline`), a
-    /// 504, or the connection ended when the head has gone out.
+    /// 504, or the connection ended when the head has gone out. With neither, and a
+    /// client without `Timeouts.activity`, an upstream that takes no more of a body
+    /// and says nothing holds the request for as long as it likes, also once whoever
+    /// asked has gone.
     timeout: Io.Timeout = .none,
     /// Whether a request that came ahead of its client's handshake goes on at once,
     /// with `Early-Data: 1` (RFC 8470): for an upstream that knows the field, and
@@ -81,6 +84,8 @@ pub const Options = struct {
     ///
     /// This alone says it, whatever a route in front does: a `Router` asks the proxy,
     /// and with `Router.takeEarly` on the route the request waits here all the same.
+    /// It is said of every upstream a `rewrite` may choose: where one of them does not
+    /// know the field, it is a proxy of its own that has this off.
     early: bool = false,
 };
 
