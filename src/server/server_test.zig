@@ -2449,6 +2449,11 @@ test "a page of an origin that may is told so, any other is told nothing, and wh
                 .{ app, "OPTIONS", from_app ++ asks, "204", "Vary: Origin\nAccess-Control-Allow-Origin: https://app.example\nAccess-Control-Allow-Credentials: true\n" ++ vary_all ++
                     "Access-Control-Allow-Methods: GET\nAccess-Control-Allow-Methods: PUT\nAccess-Control-Allow-Headers: X-Api\nAccess-Control-Max-Age: 600\n" },
                 .{ app, "OPTIONS", "Origin: https://other.example\r\n" ++ asks, "204", "Vary: Origin\n" ++ vary_all },
+                // Of a proxy's early request the page reads that it came too early, and
+                // what a browser asks first may be asked early.
+                .{ app, "GET", from_app ++ "Early-Data: 1\r\n", "425", "Vary: Origin\nAccess-Control-Allow-Origin: https://app.example\nAccess-Control-Allow-Credentials: true\nAccess-Control-Expose-Headers: ETag\n" },
+                .{ .{ .origins = .any, .request_headers = .any, .methods = &.{} }, "OPTIONS", from_app ++ "Early-Data: 1\r\n" ++ asks, "204", "Access-Control-Allow-Origin: *\n" ++ vary_all ++
+                    "Access-Control-Allow-Headers: authorization\nAccess-Control-Allow-Headers: x-api\n" },
                 // An `OPTIONS` that asks nothing of this kind is the handler's.
                 .{ app, "OPTIONS", from_app, "200", "Vary: Origin\nAccess-Control-Allow-Origin: https://app.example\nAccess-Control-Allow-Credentials: true\nAccess-Control-Expose-Headers: ETag\n" },
                 .{ .{ .origins = .any }, "GET", from_app, "200", "Access-Control-Allow-Origin: *\n" },

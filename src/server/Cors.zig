@@ -65,7 +65,9 @@ pub const Origins = union(enum) {
 pub const Judge = struct {
     /// Whether the pages of `from`, an `Origin` as it came, may read. `null`,
     /// said for a page of no origin, is never asked about. A suffix is no
-    /// name: `https://evil-example.com` ends in `example.com`.
+    /// name: `https://evil-example.com` ends in `example.com`. It is asked too
+    /// before the client's handshake is done, or of a proxy's early request
+    /// (`Request.early`), so it goes by `from` and changes nothing.
     allowsFn: *const fn (j: *Judge, io: Io, request: *const Request, from: []const u8) bool,
 };
 
@@ -108,24 +110,30 @@ pub fn handler(c: *Cors) *Handler {
     return &c.handling;
 }
 
-/// As the handler within does.
+/// As the handler within does; and what is answered here, whether that is a browser's
+/// question or that a proxy's early request came too early, so that a page can read it.
 fn takesEarly(h: *Handler, request: *const Request) bool {
     const c: *const Cors = @alignCast(@fieldParentPtr("handling", h));
-    return c.next.takesEarly(request);
+    return asksLeave(request) or request.early == .passed_on or c.next.takesEarly(request);
+}
+
+/// Whether `request` is a browser's question what a page may send (a preflight), which
+/// changes nothing.
+fn asksLeave(request: *const Request) bool {
+    return request.method.eql(.options) and request.headers.get("origin") != null and request.headers.get("access-control-request-method") != null;
 }
 
 fn handled(h: *Handler, io: Io, request: *Request, response: *Response) anyerror!void {
     const c: *Cors = @alignCast(@fieldParentPtr("handling", h));
     const from = request.headers.get("origin");
-    const asks = request.method.eql(.options) and from != null and request.headers.get("access-control-request-method") != null;
     // Said to every request, one without an `Origin` too: a cache that keeps
     // this answer must not give it to a page of another origin.
     if (c.options.origins != .any) try response.header("Vary", "Origin");
     const allowed = if (from) |f| c.allows(io, request, f) else false;
     if (allowed) try c.allow(response, from.?);
-    if (!asks) {
+    if (!asksLeave(request)) {
         if (allowed and c.options.response_headers.len != 0) try each(response, "Access-Control-Expose-Headers", c.options.response_headers);
-        return c.next.handle(io, request, response);
+        return c.next.handleInTurn(io, request, response);
     }
     try response.header("Vary", "Access-Control-Request-Method, Access-Control-Request-Headers");
     // A page that may not is told nothing: that is what its browser reads.
