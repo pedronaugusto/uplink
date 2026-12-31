@@ -104,9 +104,9 @@ pub const Early = enum {
     /// otherwise.
     no,
     /// It came in the first packets of a client that was here before, over
-    /// HTTP/3 (`Server.Options.http3_early`). Until `confirm` it may be a copy,
-    /// `remote` may be an address somebody else wrote on it, so a list of allowed
-    /// ones says nothing of it, and `tls` is null. So it stands whatever its fields
+    /// HTTP/3 (`Server.Options.http3_early`). Until `confirm` it may be a copy, which
+    /// somebody else sent with the address of that client on it: a list of allowed ones
+    /// says nothing of it by `remote`, and `tls` is null. So it stands whatever its fields
     /// say: one with `Early-Data` is `passed_on` once its own client is known.
     ahead,
     /// A proxy in front of this server took it so and passed it on, as its field

@@ -11,6 +11,7 @@ const core = @import("uplink.core");
 const wire = @import("uplink.wire");
 const h3 = @import("h3.zig");
 const RawServer = @import("testing/H3RawServer.zig");
+const Sockets = @import("h3/Sockets.zig");
 const World = @import("testing/H3World.zig");
 const Client = core.client.Client;
 const Server = core.server.Server;
@@ -189,6 +190,29 @@ test "a request ahead of its handshake is no proxy's before that is done, whatev
             try within(before.durationTo(Io.Clock.awake.now(io)).toMilliseconds(), 300, 350);
             try expect.equal(.passed_on, told.told);
             try expect.equal(@as(u32, 2), told.calls);
+        }
+    }.ask);
+}
+
+test "nothing is taken early of a client that does not prove its address, and it has what it takes the next time" {
+    var site: Site = .{};
+    try World.play(.{ .link = far, .handler = &site.handler, .client = forgetful, .server = taking }, struct {
+        fn ask(_: *World, io: Io, client: *Client) anyerror!void {
+            const request: core.client.Request = .{ .url = World.url ++ "/early", .early = true, .retries = .none };
+            try visit(io, client);
+            // As one whose network is another since: it has its ticket and no token.
+            const gpa = client.shared.context.gpa;
+            const tokens = try Sockets.tokens(&client.shared.engine_kept, io);
+            tokens.deinit(gpa);
+            tokens.* = try .init(gpa, .{});
+            const waited = try send(io, client, request);
+            try expect.equal(.no, waited.early);
+            try testing.expect(waited.is_resumed);
+            try within(waited.ms, 200, 250);
+            try io.sleep(.fromSeconds(25), .awake);
+            const got = try send(io, client, request);
+            try expect.equal(.ahead, got.early);
+            try within(got.ms, 100, 150);
         }
     }.ask);
 }

@@ -582,7 +582,8 @@ in the order `Request.priority`, the `Priority` field of RFC 9218, asks for.
 A request can go in the first packets to a server that was reached before, a round
 trip sooner (0-RTT). Whoever sees those packets can send them again, so both ends have
 to say so: a client with `Request.early`, for what does no harm however often it is
-done, and a server with `Options.http3_early`. There it still waits for the client's
+done, and a server with `Options.http3_early`, which takes it from an address the client
+was at before and no other. There it still waits for the client's
 handshake, unless its route takes it at once (`Router.takeEarly`) and its handler asks
 `Request.confirm` before whatever must not happen twice. `ReverseProxy.Options.early`
 passes such a request on, marked as one (RFC 8470).

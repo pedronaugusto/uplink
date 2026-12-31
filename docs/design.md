@@ -1130,9 +1130,12 @@ client's connections, and `h3.serve` a server's.
 
 A client that was at a server before can send requests in its first packets (0-RTT).
 They save a round trip, and whoever saw them go by can send them again. The server's
-memory of what it took (`http3_early`) refuses a copy, but not one sent to another
-server with the same ticket keys, and RFC 8470 says what is left to HTTP. So nothing
-goes or is taken early until the program has written the word, at both ends.
+memory of what it took (`http3_early`) refuses the second of two copies, and a server
+with the same ticket keys but a memory of its own takes neither, as the ticket names the
+one it is good at. What is left is what RFC 8470 §4 says of a copy that is the first:
+whoever holds a client's packets back can send them in its place, and the client, which
+heard nothing, asks again. So nothing goes or is taken early until the program has
+written the word, at both ends.
 
 - **The caller's word is about the request, not the method.** `Request.early` says
   that anybody may repeat it, any number of times. `idempotent` says that this client
@@ -1172,8 +1175,17 @@ goes or is taken early until the program has written the word, at both ends.
   what it does, so the route says it. `Request.confirm` is for a handler that finds
   out on the way. A request whose client never proves to be there reaches no other
   handler, and nobody is answered.
-- **Until then nothing is known of the client.** `Request.remote` may be an address
-  somebody else wrote on the packet, and `tls` is null. A rule by address has to
+- **It is taken from a proven address alone**, one the client shows with its first
+  packets to have been at before: by an address token (RFC 9000 §8.1.3), which the
+  server gave to that address, and which is good once. There is no option for it. An
+  early request has a task and up to 1 MiB kept for its connection while nobody has
+  proven to be there, and without the token one ticket would have that for any number of
+  addresses made up. The price: a client that changed networks since, or opens more
+  connections at once than it has tokens, waits a round trip as if it had not been here.
+  It is given a ticket and a token for the next time all the same.
+- **Until then nothing is known of the client.** Who copied its first packets can send
+  them before it, with its address (`Request.remote`) on them, and `tls` is null. A rule
+  by address has to
   `confirm` first; `ReverseProxy` waits before it believes a `trusted` one. What such a
   request says of itself changes nothing of that: with `Early-Data` on it, as from a
   proxy, it is `.ahead` until the handshake is done, and `.passed_on` only then.
