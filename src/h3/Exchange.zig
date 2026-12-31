@@ -352,7 +352,7 @@ pub fn wait(ex: *Exchange, io: Io, on: On, tends: bool, bound: *Bound) Quic.Wait
     if (blocked) {
         const seen = ex.quic.fate(io);
         if (ex.giveOver(&seen)) return;
-        own[n] = .{ .changed = .{ .stream = ex.quic.id, .since = seen } };
+        own[n] = ex.quic.changedSince(seen);
         n += 1;
     }
     switch (on) {

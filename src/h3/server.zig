@@ -815,7 +815,7 @@ const Stream = struct {
             if (st.isGone(&stands) or stands.sending == .given_up) return true;
             try session.checkCancel(io);
             if (Exchange.isLate(bound.patience, io)) return false;
-            const wanted = [_]jumpgate.Connection.Wanted{.{ .changed = .{ .stream = st.ex.quic.id, .since = stands } }};
+            const wanted = [_]jumpgate.Connection.Wanted{st.ex.quic.changedSince(stands)};
             session.wait(io, &wanted, &heard, .{ .tends = false }, bound.at(io)) catch |err| return switch (err) {
                 error.Canceled => error.Canceled,
                 error.Timeout => false,

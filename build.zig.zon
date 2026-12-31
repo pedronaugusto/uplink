@@ -32,7 +32,7 @@
 
         .cloak = .{ .path = "../cloak-pin" },
         // Fetched only by a program that asks for HTTP/3.
-        .jumpgate = .{ .path = "../jumpgate-last", .lazy = true },
+        .jumpgate = .{ .path = "../jumpgate-group-mends", .lazy = true },
 
         .warp = .{
             .url = "git+https://github.com/pedronaugusto/warp?ref=v0.8.0#7aaeb5c8c4f82403d979364047096488cfb7a12e",
