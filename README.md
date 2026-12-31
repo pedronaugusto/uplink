@@ -215,7 +215,9 @@ std.debug.assert(std.mem.eql(u8, body, "from ping: hello"));
 A body can also come from a reader, with its length or in chunks, or be
 written by the caller: `client.begin` returns an `Outgoing` whose `writer`
 takes it and whose `finish` reads the response; `answered` says when the
-server wants no more of it. `response.reader(io)` streams a body instead of
+server wants no more of it. With `.both_ways` one task writes it while another
+has the response from `receive`; a handler does the same after
+`Request.bothWays`. `response.reader(io)` streams a body instead of
 collecting it; `wire.sse.Reader` reads Server-Sent Events from it.
 
 ## Design
@@ -474,8 +476,8 @@ else is closed.
 request on to an upstream through a `Client` and answers with what came
 back, as Go's `httputil.ReverseProxy` does. A connection's own fields stay
 behind both ways, `Forwarded` and the `X-Forwarded-` fields say who asked,
-and bodies stream through as they came, coded or not, with their length and
-trailer. What a request itself says in those fields is passed on only from
+and bodies stream through as they came, both at the same time, coded or not,
+with their length and trailer. What a request itself says in those fields is passed on only from
 the proxies `Options.trusted` names. No redirect is followed and no status
 tried again. An upstream that cannot be reached is a 502, one out of time a
 504, and a cancel ends the request with no answer. 1xx answers pass back, and

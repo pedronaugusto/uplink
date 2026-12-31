@@ -835,6 +835,137 @@ test "each event of a stream passes through before the next comes" {
     }.inSim, .{});
 }
 
+/// Gives each piece of the body back as it comes; at `/full` refuses the body after its
+/// first four bytes.
+fn answering(io: Io, request: *Request, response: *Response) anyerror!void {
+    const from = request.reader(io);
+    if (std.mem.eql(u8, request.path, "/full")) {
+        try from.discardAll(4);
+        response.status = .payload_too_large;
+        return response.send(io, "enough");
+    }
+    const w = try response.writer(io);
+    try response.flush(io);
+    while (from.peekGreedy(1)) |came| {
+        try w.writeAll(came);
+        try response.flush(io);
+        from.toss(came.len);
+    } else |err| if (err != error.EndOfStream) return err;
+    if (request.trailers()) |t| for (t.fields) |f| try response.trailer(f.name, f.value);
+    try response.end(io);
+}
+
+test "what the upstream says of a body that still comes goes back at once, in either version on either side" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            for ([_]Fixture.Speaks{ .{}, .{ .front = true }, .{ .upstream = true }, .{ .front = true, .upstream = true } }) |speaks| {
+                errdefer std.debug.print("HTTP/2 in front: {}, upstream: {}\n", .{ speaks.front, speaks.upstream });
+                var f: Fixture = undefined;
+                try f.startIn(speaks, .of(answering), "", .{ .upstream = undefined });
+                defer f.stop();
+                var client: Client = .init(testing.allocator, .{ .http2 = if (speaks.front) .prior_knowledge else .off });
+                defer client.deinit(io);
+                var buf: [64]u8 = undefined;
+                for ([_]bool{ true, false }) |is_refused| {
+                    errdefer std.debug.print("a refusal: {}\n", .{is_refused});
+                    var out = try client.begin(io, .{
+                        .method = .post,
+                        .url = f.front.url(&buf, if (is_refused) "/full" else "/"),
+                        .body = .{ .streamed = .{ .both_ways = true } },
+                        .trailers = .{ .fields = &.{.{ .name = "X-Sum", .value = "known" }} },
+                    });
+                    defer out.deinit(io);
+                    const before = Io.Clock.awake.now(io);
+                    try out.writer().writeAll("one,");
+                    try out.flush(io);
+                    var response = try out.receive(io);
+                    defer response.deinit(io);
+                    const from = response.reader(io);
+                    if (is_refused) {
+                        try expect.equal(std.http.Status.payload_too_large, response.status);
+                        try testing.expectEqualStrings("enough", try from.take(6));
+                    } else {
+                        try testing.expectEqualStrings("one,", try from.take(4));
+                        try out.writer().writeAll("two.");
+                        try out.flush(io);
+                        try testing.expectEqualStrings("two.", try from.take(4));
+                    }
+                    try testing.expect(before.durationTo(Io.Clock.awake.now(io)).toMilliseconds() < 1000);
+                    try out.end(io);
+                    try expect.equal(@as(usize, 0), try from.discardRemaining());
+                    if (!is_refused) try testing.expectEqualStrings("known", response.trailers().?.get("x-sum").?);
+                }
+            }
+        }
+    }.inSim, .{});
+}
+
+/// Counts the tasks begun by themselves, and has none to spare where it is told so.
+const Tasks = @import("shakedown").Layer(struct { begun: u32 = 0, has_none: bool = false }, .{
+    .concurrent = struct {
+        fn concurrent(userdata: ?*anyopaque, result_len: usize, result_alignment: std.mem.Alignment, context: []const u8, context_alignment: std.mem.Alignment, start: *const fn (*const anyopaque, *anyopaque) void) Io.ConcurrentError!*Io.AnyFuture {
+            const layer = Tasks.of(userdata);
+            if (layer.state.has_none) return error.ConcurrencyUnavailable;
+            layer.state.begun += 1;
+            return layer.base.vtable.concurrent(layer.base.userdata, result_len, result_alignment, context, context_alignment, start);
+        }
+    }.concurrent,
+});
+
+test "a task is begun for a body that is still to come and for no other, and without one it goes before its answer" {
+    try test_io.simulated(struct {
+        const head = "POST / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n";
+        const Case = struct { first: []const u8, rest: []const u8 = "", tasks: u32, has_none: bool = false };
+
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const base = test_io.io();
+            var f: Fixture = undefined;
+            try f.start(.of(describe), "", .{ .upstream = undefined });
+            defer f.stop();
+            // The proxy's connection upstream is made by the first, and kept.
+            for ([_]Case{
+                .{ .first = head ++ "Content-Length: 0\r\n\r\n", .tasks = 0 },
+                .{ .first = head ++ "Content-Length: 4\r\n\r\nbody", .tasks = 0 },
+                .{ .first = head ++ "Transfer-Encoding: chunked\r\n\r\n4\r\nbody\r\n0\r\n\r\n", .tasks = 0 },
+                .{ .first = head ++ "Content-Length: 4\r\n\r\nbo", .rest = "dy", .tasks = 1 },
+                .{ .first = head ++ "Transfer-Encoding: chunked\r\n\r\n4\r\nbody\r\n", .rest = "0\r\n\r\n", .tasks = 1 },
+                .{ .first = head ++ "Content-Length: 4\r\n\r\nbo", .rest = "dy", .tasks = 0, .has_none = true },
+            }, 0..) |case, i| {
+                errdefer std.debug.print("case: {d}\n", .{i});
+                var tasks: Tasks = .init(base, .{ .has_none = case.has_none });
+                var seamed: test_io.Seamed = .{};
+                var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(base, .{ .reuse_address = true });
+                defer listener.deinit(base);
+                const stream = try listener.socket.address.connect(base, .{ .mode = .stream });
+                defer stream.close(base);
+                const accepted = try listener.accept(base);
+                var server: Server = .init(gpa, &f.proxy.handler, .{});
+                defer server.deinit(base);
+                var wbuf: [256]u8 = undefined;
+                var w = stream.writer(base, &wbuf);
+                // There before the server reads.
+                try w.interface.writeAll(case.first);
+                try w.interface.flush();
+                try base.sleep(.fromMilliseconds(10), .awake);
+                var serving = try base.concurrent(Server.serveConnection, .{ &server, seamed.over(tasks.io()), accepted });
+                defer serving.await(base);
+                try base.sleep(.fromSeconds(1), .awake);
+                try w.interface.writeAll(case.rest);
+                try w.interface.flush();
+                var rbuf: [1024]u8 = undefined;
+                var r = stream.reader(base, &rbuf);
+                const got = try r.interface.allocRemaining(gpa, .limited(1 << 16));
+                defer gpa.free(got);
+                try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 200"));
+                if (i != 0) try testing.expect(std.mem.find(u8, got, "body") != null);
+                try expect.equal(case.tasks, tasks.state.begun);
+            }
+        }
+    }.inSim, .{});
+}
+
 fn hello(io: Io, _: *Request, response: *Response) anyerror!void {
     try response.send(io, "hello");
 }

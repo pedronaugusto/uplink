@@ -196,45 +196,68 @@ test "a request and its answer pass whichever side speaks HTTP/3, large bodies w
         fn ask(chain: *Chain, io: Io, client: *Client) anyerror!void {
             const bytes = try filled(large);
             defer testing.allocator.free(bytes);
-            for ([_]usize{ 0, 100, large }) |len| {
+            for ([_]usize{ 0, 100 }) |len| {
                 errdefer std.debug.print("{d} bytes\n", .{len});
-                var response = try client.send(io, .{
-                    .method = .post,
-                    .url = Chain.url ++ "/echo?a=1",
-                    .headers = &.{.{ .name = "X-Said", .value = "hello" }},
-                    .body = .{ .bytes = bytes[0..len] },
-                });
+                var response = try client.send(io, asking(.{ .bytes = bytes[0..len] }));
                 defer response.deinit(io);
-                try expect.equal(std.http.Status.ok, response.status);
-                try expect.equal(chain.setup.front, response.version);
-                try expect.equal(chain.setup.behind, Site.of(chain).version.?);
-                try testing.expectEqualStrings("/echo?a=1", response.headers.get("x-seen").?);
-                try testing.expectEqualStrings("hello", response.headers.get("x-said").?);
-                try testing.expectEqualStrings("behind.test:8443", response.headers.get("x-host").?);
-                const by = response.headers.get("x-by").?;
-                try testing.expect(std.mem.find(u8, by, "host=\"server.test:8443\";proto=https") != null);
-                const body = try response.collect(testing.allocator, io, .limited(large + 1));
-                defer testing.allocator.free(body);
-                try expect.equalSlices(u8, bytes[0..len], body);
+                try expectBack(chain, io, &response, bytes[0..len]);
+            }
+            // The upstream answers as it reads, and more than the windows on the way
+            // back take: a client that sent all first would stand, and it with it.
+            {
+                errdefer std.debug.print("{d} bytes\n", .{large});
+                var out = try client.begin(io, asking(.{ .streamed = .{ .length = large, .both_ways = true } }));
+                defer out.deinit(io);
+                var writing = try io.concurrent(writeAll, .{ io, &out, bytes });
+                // Told by the answer.
+                errdefer writing.cancel(io) catch {};
+                var response = try out.receive(io);
+                defer response.deinit(io);
+                // The one that writes ends before the response is let go of.
+                errdefer writing.cancel(io) catch {};
+                try expectBack(chain, io, &response, bytes);
+                try writing.await(io);
             }
             // Asked again on the connections there are, where one carries several.
             if (chain.setup.front == .h3) try expect.equal(@as(u64, 1), chain.front.stats(io).accepted);
             if (chain.setup.behind == .h3) try expect.equal(@as(u64, 1), chain.behind.stats(io).accepted);
+        }
+
+        fn asking(body: core.client.Request.Body) core.client.Request {
+            return .{ .method = .post, .url = Chain.url ++ "/echo?a=1", .headers = &.{.{ .name = "X-Said", .value = "hello" }}, .body = body };
+        }
+
+        fn writeAll(io: Io, out: *core.client.Outgoing, bytes: []const u8) anyerror!void {
+            try out.writer().writeAll(bytes);
+            try out.end(io);
+        }
+
+        fn expectBack(chain: *Chain, io: Io, response: *core.client.Response, bytes: []const u8) anyerror!void {
+            try expect.equal(std.http.Status.ok, response.status);
+            try expect.equal(chain.setup.front, response.version);
+            try expect.equal(chain.setup.behind, Site.of(chain).version.?);
+            try testing.expectEqualStrings("/echo?a=1", response.headers.get("x-seen").?);
+            try testing.expectEqualStrings("hello", response.headers.get("x-said").?);
+            try testing.expectEqualStrings("behind.test:8443", response.headers.get("x-host").?);
+            const by = response.headers.get("x-by").?;
+            try testing.expect(std.mem.find(u8, by, "host=\"server.test:8443\";proto=https") != null);
+            const body = try response.collect(testing.allocator, io, .limited(large + 1));
+            defer testing.allocator.free(body);
+            try expect.equalSlices(u8, bytes, body);
         }
     }.ask);
 }
 
 test "each piece of a body goes through the proxy before the next comes, both ways" {
     var site: Site = .{};
-    // A client's own writer over HTTP/1.1 keeps what is less than its buffer.
-    for (Way.all[0..4]) |way| try way.play(&site, .{}, struct {
+    for (Way.all) |way| try way.play(&site, .{}, struct {
         fn ask(chain: *Chain, io: Io, client: *Client) anyerror!void {
             var written = try client.begin(io, .{ .method = .post, .url = Chain.url ++ "/pieces", .body = .{ .streamed = .{} } });
             defer written.deinit(io);
             for ([_][]const u8{ "one,", "two,", "six." }, 0..) |piece, i| {
                 if (i != 0) try io.sleep(.fromSeconds(1), .awake);
                 try written.writer().writeAll(piece);
-                try written.writer().flush();
+                try written.flush(io);
             }
             var response = try written.finish(io);
             defer response.deinit(io);

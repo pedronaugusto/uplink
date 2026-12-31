@@ -352,6 +352,28 @@ the lock, and say so where they are declared.
   stream. With no task to spare a write that waits is not watched. A success is
   no reason to stop, for the server may make it of the body as it goes. The rest
   of the body is dropped and the connection closed after the response.
+- **A request and its response go at the same time where two tasks have them**
+  (`client.Request.Body.streamed.both_ways`, `server.Request.bothWays`), over
+  every version. One writes and one reads, and neither waits for the other:
+  `transport.Duplex` holds what each has to know, whether the body has any use
+  left and when something last moved.
+  - Asked for, and not found out: the common request has one task and its
+    fields, and pays nothing for the second.
+  - A wait ends once both ways were silent for `Timeouts.activity`. A way that is
+    quiet by design, a call that listens for an hour, is no fault while the other
+    moves; two that are quiet together are the silence the timeout is for.
+  - An answer of 300 or above leaves the rest of the body, and any other when the
+    caller says so (`Outgoing.leave`). What is written from then on goes nowhere,
+    so the task that writes comes to its own end without a failure to tell from a
+    real one. Over HTTP/2 and HTTP/3 the stream is reset and the connection goes
+    on; HTTP/1.1 has no other way to say it than to close.
+  - A body given up (`Outgoing.giveUp`) is not ended: the server is not to take
+    a part for the whole. That is a reset, and over HTTP/1.1 a connection cut.
+  - Over HTTP/1.1 a write past what the socket's buffers take has a task of its
+    own, as one that watches for an early answer has: a deadline under way cannot
+    be moved, and this one moves with every byte that comes.
+  - `Outgoing.receive` follows no policy. A redirect or a retry needs the body
+    again, which has gone, and its caller is a task that cannot stop the other.
 - **A write that failed leaves what the server said before it.** Any final head
   is then the response, a success too, on either protocol, and the connection
   carries nothing more; with none the write's failure stands. What came before
@@ -856,7 +878,29 @@ the lock, and say so where they are declared.
 - **Each piece as it comes, both ways.** A body whose length nobody declared may be
   one that a client writes while it reads something else, an event stream or a call
   that lasts. What came of it goes on before the proxy waits for more, over every
-  version. One of a known length is gathered to whole records.
+  version. One of a known length is gathered to whole records, but for an answer
+  that goes beside its request.
+- **A body and its answer go at the same time**, each at its own pace, over every
+  pair of versions. The answer is heard however long the client is silent, a 413
+  among them, and a call that answers what it is sent as it comes passes.
+  - The body has a task and a buffer of its own only where some of it is still to
+    come (`server.Request.bodyArrived`): a request with none, or with one that came
+    whole beside its head, is sent as any client's is.
+  - The answer's head goes to the client before its first piece does, as a client
+    may send nothing until it has seen it.
+  - An answer that is whole ends the exchange. The rest of the body is left, the
+    client told so where its version can (RFC 9113 §8.1, RFC 9114 §4.1), and over
+    HTTP/1.1 by the connection's close (RFC 9112 §9.6).
+  - A client that goes ends the exchange, while its body stands before an upstream
+    that takes nothing, and after its end. The upstream's stream is reset, or its
+    connection closed. Over HTTP/1.1 an end that waits behind more of the body than
+    was read is not seen before that is; and a client that ends its side alone may
+    still read, so its answer is waited for.
+  - The task that has the answer ends the one that has the body, which waits for
+    nothing of it: the body is left first, and then the task canceled, so no write
+    on a connection that others share is cut in the middle.
+  - On an `Io` with no task to spare, and where one task does all the work of an
+    HTTP/2 connection, the body goes first and its answer after it.
 - **HTTP/3 is a side like the others.** The front is served by `h3.serve` and the
   upstream reached by the client's `http3`, each on its own: nothing here names a
   version but where a protocol is switched.

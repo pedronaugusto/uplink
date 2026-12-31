@@ -55,6 +55,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A request whose HTTP/2 connection is over before any of it was sent goes on another connection, whatever its method and `Retries`, as one the server says it did not process does.
 - A request's body of no declared length, from a reader or a source, goes to the server as it comes. 16 KiB of it were gathered first, or it waited in the connection's buffer over HTTP/1.1. So `ReverseProxy` passes on each piece of a body that its client streams.
 - `Client.begin` asks again where a server refuses the request unprocessed, before any of its body is taken, as `Client.send` does. It failed with `ConnectionFailed`.
+- `ReverseProxy` sends a request's body on and its answer back at the same time, over every pair of versions. An answer that came while the client was silent in its body, a 413 for one, was not heard before the activity timeout and was lost then; an upstream that answers as it reads stood once the answer filled the windows, a 502; and a client that went while the upstream took nothing was not noticed. A body that is here whole goes as it did, with no second task.
 - `Early-Data` is refused in a trailer (`wire.fields.mayTrail`), as it has to be known before the body.
 
 ## [0.16.0] - 2026-12-30

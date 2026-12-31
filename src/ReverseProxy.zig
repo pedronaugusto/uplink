@@ -6,9 +6,10 @@
 //! 7239) and the `X-Forwarded-` fields say who asked, no redirect is
 //! followed and no status tried again, and a body streams through without
 //! being decoded or gathered, its trailer after it. A 1xx answer goes back
-//! as it comes, and a WebSocket goes on in whichever version each side
-//! speaks. An upstream that cannot be reached is a 502, one that runs out of
-//! time a 504. Neither `Client` nor `Server` knows a proxy exists.
+//! as it comes, a request's body and its answer go at the same time, and a
+//! WebSocket goes on in whichever version each side speaks. An upstream that
+//! cannot be reached is a 502, one that runs out of time a 504. Neither
+//! `Client` nor `Server` knows a proxy exists.
 //!
 //! A proxy must not move once a server holds its `handler`.
 
@@ -26,6 +27,7 @@ const Client = @import("client/Client.zig");
 const ClientRequest = @import("client/Request.zig");
 const ClientResponse = @import("client/Response.zig");
 const ClientUpgraded = @import("client/Upgraded.zig");
+const Outgoing = @import("client/Outgoing.zig");
 
 const Handler = @import("server/Handler.zig");
 const Request = @import("server/Request.zig");
@@ -322,6 +324,8 @@ const Exchange = struct {
     never_index: []const []const u8 = &.{},
     /// The request's trailer had no room: the exchange fails.
     trailers_lost: bool = false,
+    /// The request's body, where another task writes it while this one has the answer.
+    upload: ?*Upload = null,
     /// The response before anything of the upstream's: with the fields of the
     /// handlers around this one.
     before: Response.Mark,
@@ -346,19 +350,60 @@ const Exchange = struct {
         if (request.early != .no) for (out.headers.items) |f| {
             if (std.ascii.eqlIgnoreCase(f.name, "early-data")) break;
         } else try out.headers.append(x.arena, .{ .name = "Early-Data", .value = "1" });
+        // A body that is not all here goes on while its answer comes.
+        if (x.asked == null and !request.bodyArrived()) if (request.bothWays(io)) |_| return x.passBoth(io, &out) else |err| switch (err) {
+            // One task has the client's connection: the body goes first.
+            error.ConcurrencyUnavailable => {},
+        };
         var upstream = x.send(io, &out) catch |err| return x.failedUpstream(io, err);
         defer upstream.deinit(io);
         if (x.trailers_lost) return error.OutOfMemory;
+        return x.passBack(io, &upstream);
+    }
+
+    /// Send the request on, and its answer back as soon as there is one: the body goes
+    /// meanwhile, a task of its own passing it on.
+    fn passBoth(x: *Exchange, io: Io, out: *Outbound) Error!void {
+        const request = x.request;
+        // A trailer has no place after a declared length.
+        const trailed = request.length() == null or request.headers.get("trailer") != null;
+        var asking = x.outgoing(io, out.url, out.headers.items, .{ .streamed = .{ .length = if (trailed) null else request.length(), .both_ways = true } });
+        if (trailed) asking.trailers = .{ .after = &x.trailers };
+        var upload: Upload = .{
+            .x = x,
+            .sending = x.proxy.client.begin(io, asking) catch |err| return x.failedUpstream(io, err),
+            .arena = .init(x.proxy.gpa),
+        };
+        defer upload.arena.deinit();
+        defer upload.sending.deinit(io);
+        x.upload = &upload;
+        defer upload.stop(io);
+        // One the upstream refused before its body has no use for it.
+        if (!upload.sending.answered()) upload.start(io);
+        var upstream = upload.sending.receive(io) catch |err| switch (err) {
+            error.ExchangeOver => aegis.assert.never("the answer is received once"),
+            else => |e| return x.failedUpstream(io, e),
+        };
+        defer upstream.deinit(io);
+        // The body is done with before the answer is let go of.
+        defer upload.stop(io);
+        // What the client still sends is not read (RFC 9112 §9.6).
+        if (request.carrier == .socket and upload.sending.isLeft()) x.response.closeAfter();
+        return x.passBack(io, &upstream);
+    }
+
+    /// The upstream's answer, back to the client.
+    fn passBack(x: *Exchange, io: Io, upstream: *ClientResponse) Error!void {
         x.response.never_index = try neverIndexed(x.arena, x.response.never_index, upstream.headers.fields);
         const code = @backingInt(upstream.status);
         if (x.asked) |asked| {
-            if (if (x.went == .connect) code / 100 == 2 else code == 101) return x.switchWith(io, asked, &upstream);
+            if (if (x.went == .connect) code / 100 == 2 else code == 101) return x.switchWith(io, asked, upstream);
             // A 2xx to a `CONNECT` would open the stream for good.
             if (asked.form == .connect and code / 100 == 2) return x.fail(io, error.InvalidAnswer);
         }
         // Switched to a protocol nobody asked for.
         if (code == 101) return x.fail(io, error.InvalidAnswer);
-        return x.answerWith(io, &upstream);
+        return x.answerWith(io, upstream);
     }
 
     /// Send the request on, a switch first as an extended `CONNECT` where it
@@ -377,7 +422,6 @@ const Exchange = struct {
     }
 
     fn sendAs(x: *Exchange, io: Io, out: *Outbound, form: ?Switch.Form) Client.SendError!ClientResponse {
-        const p = x.proxy;
         const request = x.request;
         const length = request.length();
         const body: ClientRequest.Body = if (form == .connect or request.method.eql(.connect) or length == 0 or (length == null and request.bodyComplete()))
@@ -388,24 +432,31 @@ const Exchange = struct {
         // A trailer can follow a body of no declared length, and one that
         // was announced.
         const trailed = body != .none and (length == null or request.headers.get("trailer") != null);
-        return p.client.send(io, .{
-            .method = if (form == null) request.method else switch (x.went) {
-                .connect => .connect,
-                .upgrade => if (x.asked.?.form == .connect) .get else request.method,
-            },
-            .url = out.url,
-            .headers = if (form == null) out.headers.items else try x.switchFields(io, out.headers.items),
+        var asking = x.outgoing(io, out.url, if (form == null) out.headers.items else try x.switchFields(io, out.headers.items), body);
+        if (form != null) asking.method = switch (x.went) {
+            .connect => .connect,
+            .upgrade => if (x.asked.?.form == .connect) .get else request.method,
+        };
+        if (form == .connect) asking.protocol = x.asked.?.protocol;
+        if (trailed) asking.trailers = .{ .after = &x.trailers };
+        return x.proxy.client.send(io, asking);
+    }
+
+    /// The request as it goes upstream, but for a switch and a trailer.
+    fn outgoing(x: *Exchange, io: Io, url: []const u8, headers: []const std.http.Header, body: ClientRequest.Body) ClientRequest {
+        return .{
+            .method = x.request.method,
+            .url = url,
+            .headers = headers,
             .never_index = x.never_index,
-            .protocol = if (form == .connect) x.asked.?.protocol else null,
             .body = body,
-            .trailers = if (trailed) .{ .after = &x.trailers } else .none,
             .interim = &x.interim,
             .timeout = x.timeout(io),
             .redirects = .none,
             // A kept connection the upstream just closed is the proxy's to replace.
             .retries = .{ .max_attempts = 1 },
-            .expect_continue = request.headers.hasToken("expect", "100-continue") and body != .none,
-        });
+            .expect_continue = x.request.headers.hasToken("expect", "100-continue") and body != .none,
+        };
     }
 
     /// The nearer of the proxy's time and the request's own.
@@ -466,14 +517,16 @@ const Exchange = struct {
     fn passTrailers(a: *ClientRequest.Trailers.After, _: Io) []const std.http.Header {
         const x: *Exchange = @alignCast(@fieldParentPtr("trailers", a));
         const came = x.request.trailers() orelse return &.{};
+        // The task that has the answer makes its own meanwhile.
+        const arena = if (x.upload) |upload| upload.arena.allocator() else x.arena;
         var passed: std.ArrayList(std.http.Header) = .empty;
         for (came.fields) |f| if (fields.mayTrail(f.name) and !hopByHop(&came, f.name) and !saysWhoAsked(f.name)) {
-            passed.append(x.arena, .{ .name = f.name, .value = f.value }) catch {
+            passed.append(arena, .{ .name = f.name, .value = f.value }) catch {
                 x.trailers_lost = true;
                 return &.{};
             };
         };
-        a.never_index = neverIndexed(x.arena, &.{}, came.fields) catch {
+        a.never_index = neverIndexed(arena, &.{}, came.fields) catch {
             x.trailers_lost = true;
             return &.{};
         };
@@ -585,6 +638,11 @@ const Exchange = struct {
         const to = response.writer(io) catch |err| return sendFailed(err);
         var flushed = false;
         var owed = false;
+        // A client that has more to send may wait for the head first.
+        if (x.upload != null and !upstream.ready(io)) {
+            response.flush(io) catch |err| return sendFailed(err);
+            flushed = true;
+        }
         while (true) {
             // A step moves at most what the response's buffer holds.
             const n = from.stream(to, .limited(to.buffer.len)) catch |err| switch (err) {
@@ -593,16 +651,17 @@ const Exchange = struct {
                 error.ReadFailed => {
                     const failed = upstream.failure();
                     if (failed == error.Canceled) return error.Canceled;
-                    if (response.headSent()) return error.UpstreamFailed;
+                    if (response.headSent()) return x.uploadFailed(io) orelse error.UpstreamFailed;
                     return x.fail(io, failed);
                 },
             };
-            if (length != null) continue;
+            // Of a declared length too, where the client may wait for this to go on.
+            if (length != null and x.upload == null) continue;
             // A body of no declared length streams: what came goes on before the
             // wait for more, as an event stream needs it to. The first piece goes
             // at once, which keeps the server from coding the rest.
             owed = owed or n != 0;
-            if (!owed or (flushed and upstream.ready(io))) continue;
+            if (!owed or ((flushed or length != null) and upstream.ready(io))) continue;
             response.flush(io) catch |err| return sendFailed(err);
             flushed = true;
             owed = false;
@@ -659,8 +718,26 @@ const Exchange = struct {
         };
     }
 
+    /// The body is passed on no further: why, where it was the body that failed the
+    /// exchange. The request is this task's alone after it.
+    fn uploadFailed(x: *Exchange, io: Io) ?Error {
+        const upload = x.upload orelse return null;
+        upload.stop(io);
+        return switch (upload.outcome) {
+            .passed, .canceled => null,
+            .unread => if (x.request.failure() == error.Canceled) error.Canceled else error.BodyFailed,
+            .gone => error.WriteFailed,
+            .out_of_memory => error.OutOfMemory,
+        };
+    }
+
     /// Answer for an upstream that did not, what was set from it forgotten.
     fn fail(x: *Exchange, io: Io, err: Failure.Cause) Error!void {
+        if (x.uploadFailed(io)) |failed| {
+            const status = if (failed == error.BodyFailed) x.request.bodyFault() else null;
+            x.response.resetTo(io, x.before);
+            return answer(io, x.response, status orelse return failed);
+        }
         const status: std.http.Status = if (err == error.TimedOut) .gateway_timeout else .bad_gateway;
         // The time that ran out was for the upstream: the answer has its own.
         if (x.request.overdue(io)) x.request.limit(io, null);
@@ -672,6 +749,125 @@ const Exchange = struct {
             error.OutOfMemory => error.OutOfMemory,
             else => error.FailedHookFailed,
         };
+    }
+};
+
+/// A request's body on its way upstream while its answer comes back: read from the
+/// client and written in a task of its own, which `stop` ends.
+const Upload = struct {
+    x: *Exchange,
+    sending: Outgoing,
+    from: *Io.Reader = undefined,
+    task: ?Io.Future(void) = null,
+    /// Where the body's trailer is made.
+    arena: std.heap.ArenaAllocator,
+    heed: Outgoing.Heed = .{ .endedFn = clientEnded },
+    /// The client went while a write upstream waited.
+    is_gone: bool = false,
+    /// How the task ended. Read once it has.
+    outcome: Outcome = .passed,
+
+    const Outcome = enum {
+        /// The body went, or nobody wanted the rest; or the upstream failed, which its
+        /// answer's reader finds too.
+        passed,
+        canceled,
+        /// The client's body could not be read.
+        unread,
+        /// The client went.
+        gone,
+        out_of_memory,
+    };
+
+    /// Pass the body on from here on. With no task to spare it goes first, and the
+    /// answer is read after it.
+    fn start(u: *Upload, io: Io) void {
+        // This asks the client for its body, before another task writes to it.
+        u.from = u.x.request.rawReader(io);
+        u.sending.heedEnd(&u.heed);
+        u.task = io.concurrent(pass, .{ u, io }) catch |err| switch (err) {
+            error.ConcurrencyUnavailable => {
+                u.outcome = u.send(io);
+                if (u.outcome == .canceled) io.recancel();
+                return;
+            },
+        };
+    }
+
+    /// End the task, whose body has no more use. What it writes is let through or
+    /// left first, so that no connection others share is cut short with it.
+    fn stop(u: *Upload, io: Io) void {
+        if (u.task) |*task| {
+            u.sending.leave(io);
+            task.cancel(io);
+        }
+        u.task = null;
+    }
+
+    fn pass(u: *Upload, io: Io) void {
+        u.outcome = u.send(io);
+        // An HTTP/1.1 client that ended its side may still read.
+        if (u.outcome != .passed or u.sending.isLeft() or u.x.request.carrier == .socket) return;
+        const is_gone = u.x.request.gone(io, .none) catch |err| switch (err) {
+            // Its reader's fault, or the end of the exchange.
+            error.BodyUnread, error.Canceled => false,
+        };
+        if (!is_gone) return;
+        u.outcome = .gone;
+        u.sending.giveUp(io);
+    }
+
+    fn send(u: *Upload, io: Io) Outcome {
+        const request = u.x.request;
+        const to = u.sending.writer();
+        while (!u.sending.answered()) {
+            // What came goes on before the wait for more, the head before any of it.
+            if (!request.bodyReady()) u.sending.flush(io) catch |err| return u.failed(io, err);
+            _ = u.from.stream(to, .limited(to.buffer.len)) catch |err| switch (err) {
+                error.EndOfStream => {
+                    u.sending.end(io) catch |failure| return u.failed(io, failure);
+                    return if (u.x.trailers_lost) u.failed(io, error.OutOfMemory) else .passed;
+                },
+                error.WriteFailed => return u.failed(io, u.sending.failure(io)),
+                error.ReadFailed => {
+                    if (request.failure() == error.Canceled) return .canceled;
+                    u.sending.giveUp(io);
+                    return .unread;
+                },
+            };
+        }
+        if (!u.is_gone) return .passed;
+        u.sending.giveUp(io);
+        return .gone;
+    }
+
+    /// The upstream took no more, for `err`: it is not to take what went for the whole.
+    fn failed(u: *Upload, io: Io, err: Outgoing.FinishError) Outcome {
+        u.sending.giveUp(io);
+        return switch (err) {
+            error.Canceled => .canceled,
+            error.OutOfMemory => .out_of_memory,
+            else => .passed,
+        };
+    }
+
+    /// Whether the client is gone, asked while the upstream takes nothing. Over
+    /// HTTP/1.1 an end that waits behind more of the body than there is room for is not
+    /// seen; a reset is.
+    fn clientEnded(h: *Outgoing.Heed, io: Io) bool {
+        const u: *Upload = @alignCast(@fieldParentPtr("heed", h)); // safe: this function is an Upload's `heed`'s alone
+        const is_gone = switch (u.x.request.carrier) {
+            .socket => |socket| socket.awaitEnd(io, span.within(.zero)),
+            .stream => |st| st.awaitGone(io, span.within(.zero)),
+        };
+        u.is_gone = is_gone catch |err| switch (err) {
+            // Met again where the write waits next.
+            error.Canceled => canceled: {
+                io.recancel();
+                break :canceled false;
+            },
+        };
+        return u.is_gone;
     }
 };
 
