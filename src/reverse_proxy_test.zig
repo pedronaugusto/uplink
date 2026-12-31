@@ -409,19 +409,29 @@ test "a field that came never to be put in a table goes on so, both ways, in the
     }.inSim, .{});
 }
 
-/// Would not do early what is asked for at `/once`, and says what it was told.
-fn wary(io: Io, request: *Request, response: *Response) anyerror!void {
-    const said = request.headers.get("early-data") orelse "";
-    if (said.len != 0 and std.mem.eql(u8, request.path, "/once")) response.status = .too_early;
-    try response.send(io, said);
-}
+/// Takes early requests, but for those at `/waits`, which its server answers for it.
+/// It would not do early what is asked for at `/once`, and says what it was told.
+const Wary = struct {
+    handler: Server.Handler = .{ .handleFn = handle, .takesEarlyFn = takes },
+
+    fn handle(_: *Server.Handler, io: Io, request: *Request, response: *Response) anyerror!void {
+        const said = request.headers.get("early-data") orelse "";
+        if (said.len != 0 and std.mem.eql(u8, request.path, "/once")) response.status = .too_early;
+        try response.send(io, said);
+    }
+
+    fn takes(_: *Server.Handler, request: *const Request) bool {
+        return !std.mem.eql(u8, request.path, "/waits");
+    }
+};
 
 test "a request an earlier proxy took early goes on where the upstream knows of it, and its 425 comes back" {
     try test_io.simulated(struct {
         fn inSim() !void {
             const gpa = testing.allocator;
             const io = test_io.io();
-            const upstream = try Running.start(gpa, .{}, .of(wary));
+            var wary: Wary = .{};
+            const upstream = try Running.start(gpa, .{}, &wary.handler);
             defer upstream.stop();
             var client: Client = .init(gpa, .{});
             defer client.deinit(io);
@@ -430,12 +440,15 @@ test "a request an earlier proxy took early goes on where the upstream knows of 
             const came: []const std.http.Header = &.{.{ .name = "Early-Data", .value = "1" }};
             for ([_]Case{
                 .{ .early = true, .headers = &.{}, .said = "" },
+                // From anybody: nobody has to be trusted for it.
                 .{ .early = true, .headers = came, .said = "1" },
                 // As it is from the proxy that is named for its word.
                 .{ .early = true, .headers = came, .trusted = near, .said = "1" },
                 // Named as the connection's own it counts none the less.
                 .{ .early = true, .headers = &.{ came[0], .{ .name = "Connection", .value = "early-data" } }, .said = "1" },
                 .{ .early = true, .headers = came, .target = "/once", .status = .too_early, .said = "1" },
+                // An upstream of uplink's own says so of whatever its handler does not take.
+                .{ .early = true, .headers = came, .target = "/waits", .status = .too_early, .said = "" },
                 // The one value it has goes on, whatever came (RFC 8470 §5.1).
                 .{ .early = true, .headers = &.{ .{ .name = "Early-Data", .value = "0" }, came[0] }, .said = "1" },
                 // Answered here, and the upstream not asked.

@@ -1194,13 +1194,16 @@ written the word, at both ends.
   which knows whether it can ask again. That its origin knows the field only
   `ReverseProxy.Options.early` says (RFC 8470 §6.1), so `forward` holds to it itself: a
   route that takes early requests knows its handler, not what is behind it.
-- **A request that came with the field is a 425 by default**, over every version. It
-  cannot be waited for here: the handshake is another machine's (RFC 8470 §5.1). A
-  client that knows the status asks again after its handshake, and pays a round trip.
-  One that always goes early and takes the 425 as final gets nothing, and nobody does
-  behind a proxy that puts the field on every request. That is the better mistake: such
-  a server finds out with its first request and says the word, and one that acted on
-  copies would not find out. A page reads the 425 as it does any answer (`Cors`).
+- **A request that came with the field is a 425 by default**, over every version. The
+  field counts from anybody, and no proxy has to be trusted for it, as all it can do is
+  have a request refused. The request cannot be waited for here: the handshake is another
+  machine's (RFC 8470 §5.1). So an origin of uplink's behind a proxy that passes such on
+  says on its handlers what they take, and answers the rest without asking them. A client
+  that knows the status asks again after its handshake, and pays a round trip. One that
+  always goes early and takes the 425 as final gets nothing, and nobody does behind a
+  proxy that puts the field on every request. That is the better mistake: such a server
+  finds out with its first request and says the word, and one that acted on copies would
+  not find out. A page reads the 425 as it does any answer (`Cors`).
 - **What is remembered of early requests is bounded** by `max_remembered`, for `window`.
   Full, just started or in doubt, the server refuses them, and the clients wait a
   round trip.

@@ -74,9 +74,12 @@ pub const Options = struct {
     /// Whether a request that came ahead of its client's handshake goes on at once,
     /// with `Early-Data: 1` (RFC 8470): for an upstream that knows the field, and
     /// answers with a 425 what must not be done twice. That goes back to the
-    /// client, which asks again. Without it such a request waits here for the
+    /// client, which asks again. A `Server` of uplink's is such an upstream, and does so
+    /// for every handler that does not say that it takes them
+    /// (`server.Handler.takesEarlyFn`). With this off such a request waits here for the
     /// handshake, and one that a proxy in front of this one passed on is answered
-    /// with the 425.
+    /// with the 425. The field counts from anybody, `trusted` or not (RFC 8470 §5.1):
+    /// all it can do is have a request refused.
     ///
     /// Who asked is not proven for one that goes on: the address `Forwarded` and
     /// `X-Forwarded-For` name may be one that somebody else wrote on it. One that
