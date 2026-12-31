@@ -143,6 +143,12 @@ fn expectWell(io: Io, client: *Client) !void {
     try expectBody(io, &response, "4");
 }
 
+fn expectWithin(io: Io, since: Io.Timestamp, most_ms: i64) !void {
+    const took = millisecondsSince(io, since);
+    errdefer std.debug.print("{d} ms, where {d} are the most\n", .{ took, most_ms });
+    try testing.expect(took < most_ms);
+}
+
 fn millisecondsSince(io: Io, then: Io.Timestamp) i64 {
     return then.durationTo(Io.Clock.awake.now(io)).toMilliseconds();
 }
@@ -159,10 +165,10 @@ test "an answer that comes in the middle of a body goes to a client that is sile
                     const before = Io.Clock.awake.now(io);
                     var response = try out.receive(io);
                     defer response.deinit(io);
-                    try testing.expect(millisecondsSince(io, before) < 1000);
+                    try expectWithin(io, before, 1000);
                     try expect.equal(if (is_refused) std.http.Status.payload_too_large else .ok, response.status);
                     try expectBody(io, &response, "said");
-                    try testing.expect(millisecondsSince(io, before) < 1000);
+                    try expectWithin(io, before, 1000);
                     // Nobody has a use for the rest.
                     out.leave(io);
                     try out.end(io);
@@ -189,7 +195,7 @@ test "each piece of a body is answered through the proxy before the next is sent
                     const before = Io.Clock.awake.now(io);
                     try write(io, &out, piece);
                     try testing.expectEqualStrings(piece, try from.take(4));
-                    try testing.expect(millisecondsSince(io, before) < 1000);
+                    try expectWithin(io, before, 1000);
                 }
                 try out.end(io);
                 try expect.equal(@as(usize, 0), try from.discardRemaining());
@@ -251,6 +257,8 @@ test "a client that goes ends its exchange at the proxy at once, whatever the up
                     var out = try begin(io, client, Chain.url ++ "/stuck");
                     defer out.deinit(io);
                     try write(io, &out, "some");
+                    // The proxy has begun to pass the body on: one that is whole before that goes one way at a time.
+                    try io.sleep(.fromSeconds(1), .awake);
                     if (ends) try out.end(io);
                     try io.sleep(.fromSeconds(1), .awake);
                     try expect.equal(@as(u32, 0), site.failed);
@@ -293,7 +301,7 @@ test "an upstream that goes in the middle ends both ways, a client that is silen
                 defer response.deinit(io);
                 try testing.expectEqualStrings("half", try response.reader(io).take(4));
                 try expect.failure(error.ReadFailed, response.reader(io).discardRemaining());
-                try testing.expect(millisecondsSince(io, before) < 3000);
+                try expectWithin(io, before, 3000);
                 out.leave(io);
             }
             try expectWell(io, client);
@@ -307,7 +315,7 @@ test "an upstream that goes in the middle ends both ways, a client that is silen
             var response = try out.receive(io);
             defer response.deinit(io);
             try expect.equal(std.http.Status.gateway_timeout, response.status);
-            try testing.expect(millisecondsSince(io, before) < 15_000);
+            try expectWithin(io, before, 15_000);
             chain.heal();
         }
     }.ask);

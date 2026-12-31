@@ -342,8 +342,8 @@ pub const On = enum {
 /// the peer has it, up to a whole window, which may take a slow network longer
 /// than the silence allows, with nothing to read and no room to write
 /// meanwhile, and longer still where answers wanted sooner go before it. So a
-/// silence that ends while the peer took some of it, or lacks some and is heard,
-/// begins anew. A peer that reads nothing takes no more than its window, lacks
+/// silence that ends while the peer took some of it, or lacks some, goes on for
+/// as long from when the peer was last heard. A peer that reads nothing takes no more than its window, lacks
 /// nothing from then on, and is found out before a second one is over.
 pub fn wait(ex: *Exchange, io: Io, on: On, tends: bool, bound: *Bound) Quic.WaitError!void {
     // A section found and not taken waits for the peer's encoder: that it may
@@ -427,22 +427,20 @@ fn giveOver(ex: *Exchange, stands: *const QuicStream.Fate) bool {
 }
 
 /// Whether what was sent is on its way still: the peer took some since the
-/// silence began, or some waits in this end's hands and the peer is there. Then
-/// another silence begins, but for a wait whose time is over.
+/// silence began, or some waits in this end's hands and the peer is there. The
+/// silence then began when the peer was last heard, what it takes being told by a
+/// packet of its own, and the wait goes on to where that is over.
 fn goesOn(ex: *const Exchange, io: Io, bound: *Bound) bool {
     const before = bound.lacked orelse return false;
+    const silence = bound.patience.silence orelse return false;
     if (isLate(bound.patience, io)) return false;
     const lacks = ex.quic.held(io);
-    if (lacks >= before and (lacks == 0 or !ex.isHeard(io, bound.patience.silence))) return false;
-    bound.moved();
+    if (before == 0 and lacks == 0) return false;
+    const end = ex.session.quic.heardAt(io).saturatingAdd(tuning.spanOf(silence)).toTimestamp();
+    if (!span.before(Io.Clock.awake.now(io), end)) return false;
+    bound.timeout = core.serving.Stream.awake(span.nearer(end, bound.patience.until));
     bound.lacked = lacks;
     return true;
-}
-
-/// Whether anything came of the peer within `silence`, on whichever stream.
-fn isHeard(ex: *const Exchange, io: Io, silence: ?Io.Duration) bool {
-    const lasts = tuning.spanOf(silence orelse return false);
-    return ex.session.quic.heardAt(io).saturatingAdd(lasts).compare(jumpgate.Endpoint.now(io)) == .gt;
 }
 
 // Datagrams.

@@ -351,11 +351,13 @@ const Exchange = struct {
         if (request.early != .no) for (out.headers.items) |f| {
             if (std.ascii.eqlIgnoreCase(f.name, "early-data")) break;
         } else try out.headers.append(x.arena, .{ .name = "Early-Data", .value = "1" });
-        // A body that is not all here goes on while its answer comes.
-        if (x.asked == null and !request.bodyArrived()) if (request.bothWays(io)) |_| return x.passBoth(io, &out) else |err| switch (err) {
-            // One task has the client's connection: the body goes first.
-            error.ConcurrencyUnavailable => {},
-        };
+        // A body that is not all here goes on while its answer comes; it goes first where one task has the client's
+        // connection.
+        const both_ways = x.asked == null and !request.bodyArrived() and
+            if (request.bothWays(io)) true else |err| switch (err) {
+                error.ConcurrencyUnavailable => false,
+            };
+        if (both_ways) return x.passBoth(io, &out);
         var upstream = x.send(io, &out) catch |err| return x.failedUpstream(io, err);
         defer upstream.deinit(io);
         if (x.trailers_lost) return error.OutOfMemory;

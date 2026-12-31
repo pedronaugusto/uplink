@@ -1143,9 +1143,18 @@ fn awaitChange(io: Io, held: anytype, on: Awaited, st: ?*Stream, deadline: ?Io.T
 fn pump(h: *H2, io: Io, held: anytype, on: Awaited, st: ?*Stream, wait: Wait) Error!void {
     if (held.value().outbox.ready() and !late(io, wait.writes)) return h.post(io, held, wait.writes);
     if (held.value().reading) return awaitChange(io, held, on, st, wait.end);
-    h.takeFrame(io, held, wait) catch |err| {
+    // The task that writes beside this one cannot wake it from the socket (`giveUp`).
+    const looks_at = if (st) |s| if (on == .frame) s.base.duplex.looksAt(io) else null else null;
+    var turn = wait;
+    turn.end = span.nearer(wait.end, looks_at);
+    h.takeFrame(io, held, turn) catch |err| {
         // A canceled task begins no write: another's does, or its stream's end.
         if (err != error.Canceled) try h.post(io, held, wait.writes);
+        if (err == error.TimedOut and looks_at != null) {
+            const now = Io.Clock.awake.now(io);
+            const is_over = if (wait.end) |end| !span.before(now, end) else false;
+            if (!is_over and !span.before(now, looks_at.?)) return;
+        }
         return err;
     };
     // What the frame asked to be written goes after the token is back. With

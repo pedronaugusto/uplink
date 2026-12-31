@@ -38,7 +38,7 @@ pub const Heed = struct {
     endedFn: *const fn (h: *Heed, io: Io) bool,
 };
 
-/// How often a write that waits asks its `heed`.
+/// How often a write that waits asks its `heed`, and a read of a connection others share looks at its own stream.
 const heed_every = aegis.units.Duration(.second, u32).literal("1s").toIoDuration();
 
 /// Something moved, either way.
@@ -56,7 +56,7 @@ pub fn endsAt(d: *const Duplex, since: Io.Timestamp, silence: Io.Duration) Io.Ti
 /// for both, and for an exchange that goes one way at a time.
 pub fn goesOnUntil(d: *const Duplex, io: Io, silence: ?Io.Duration) ?Io.Timestamp {
     if (!d.on) return null;
-    const end = d.endsAt(.fromNanoseconds(std.math.minInt(i64)), silence orelse return null);
+    const end = d.endsAt(awake.Instant.fromRaw(std.math.minInt(i64)).toTimestamp(), silence orelse return null);
     return if (span.before(Io.Clock.awake.now(io), end)) end else null;
 }
 
@@ -79,6 +79,12 @@ pub fn bodyOver(d: *Duplex) void {
 /// is to be asked.
 pub fn asksAt(d: *const Duplex, io: Io) ?Io.Timestamp {
     return if (d.heed == null) null else span.after(Io.Clock.awake.now(io), heed_every);
+}
+
+/// When a read that waits from now on looks whether the task that writes gave the exchange up, where nothing wakes
+/// it: it reads the connection for every stream. Null for an exchange that goes one way at a time.
+pub fn looksAt(d: *const Duplex, io: Io) ?Io.Timestamp {
+    return if (d.on) span.after(Io.Clock.awake.now(io), heed_every) else null;
 }
 
 /// Whether the body has no use any more, its `heed` asked. For the task that writes.
