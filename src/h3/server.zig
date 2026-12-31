@@ -176,9 +176,12 @@ const Serving = struct {
     fn accept(serving: *Serving) (Io.Cancelable || error{ EndpointClosed, SocketFailed })!noreturn {
         const io = serving.io;
         const context = &serving.server.context;
+        // It hears once that it is to stop, and is told where it waits: beside that it calls the program's allocator, which may
+        // wait for a lock and keep that word to itself.
+        const before = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(before);
         while (true) {
-            if (context.options.max_connections) |max| try context.waitForRoom(io, max);
-            const incoming = try serving.endpoint.accept(io);
+            const incoming = try serving.next();
             sync.bump(&context.counters.accepted);
             // Counted open before its task starts, so the next turn's wait for
             // room sees it.
@@ -189,6 +192,16 @@ const Serving = struct {
                 try incoming.refuse(io, "no room");
             };
         }
+    }
+
+    /// Waits for room and the next client.
+    fn next(serving: *Serving) (Io.Cancelable || error{ EndpointClosed, SocketFailed })!jumpgate.endpoint.Incoming {
+        const io = serving.io;
+        const context = &serving.server.context;
+        const before = io.swapCancelProtection(.unblocked);
+        defer _ = io.swapCancelProtection(before);
+        if (context.options.max_connections) |max| try context.waitForRoom(io, max);
+        return serving.endpoint.accept(io);
     }
 
     fn opened(serving: *Serving) void {
