@@ -901,6 +901,44 @@ test "what the upstream says of a body that still comes goes back at once, in ei
     }.inSim, .{});
 }
 
+/// Says something, and then nothing for an hour.
+fn silent(io: Io, _: *Request, response: *Response) anyerror!void {
+    try (try response.writer(io)).writeAll("said");
+    try response.flush(io);
+    try io.sleep(.fromSeconds(3600), .awake);
+}
+
+test "a shutdown ends a body and its answer that both go on, within its time" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            for ([_]Fixture.Speaks{ .{}, .{ .front = true }, .{ .upstream = true }, .{ .front = true, .upstream = true } }) |speaks| {
+                errdefer std.debug.print("HTTP/2 in front: {}, upstream: {}\n", .{ speaks.front, speaks.upstream });
+                var f: Fixture = undefined;
+                try f.startIn(speaks, .of(silent), "", .{ .upstream = undefined });
+                var client: Client = .init(testing.allocator, .{ .http2 = if (speaks.front) .prior_knowledge else .off });
+                defer client.deinit(io);
+                var buf: [64]u8 = undefined;
+                var out = try client.begin(io, .{ .method = .post, .url = f.front.url(&buf, "/"), .body = .{ .streamed = .{ .both_ways = true } } });
+                defer out.deinit(io);
+                try out.writer().writeAll("some");
+                try out.flush(io);
+                var response = try out.receive(io);
+                defer response.deinit(io);
+                try testing.expectEqualStrings("said", try response.reader(io).take(4));
+                const before = Io.Clock.awake.now(io);
+                f.front.stop();
+                const took = before.durationTo(Io.Clock.awake.now(io)).toMilliseconds();
+                f.client.deinit(io);
+                f.upstream.stop();
+                // `Timeouts.shutdown` is 10 s.
+                try testing.expect(took >= 9_000 and took < 12_000);
+                try expect.failure(error.ReadFailed, response.reader(io).discardRemaining());
+            }
+        }
+    }.inSim, .{});
+}
+
 /// Counts the tasks begun by themselves, and has none to spare where it is told so.
 const Tasks = @import("shakedown").Layer(struct { begun: u32 = 0, has_none: bool = false }, .{
     .concurrent = struct {
