@@ -452,6 +452,123 @@ test "a body that a source gives goes ahead where its length is known, and is re
     }.ask);
 }
 
+/// A body that comes a second after it is asked for. A cancel meanwhile is taken by
+/// its reader, which says as every reader does that it failed.
+const Slow = struct {
+    source: core.client.Request.Source = .{ .openFn = open, .closeFn = close, .length = Counted.text.len },
+    reader: Io.Reader = undefined,
+    buffer: [16]u8 = undefined,
+    io: Io = undefined,
+    is_over: bool = false,
+
+    fn open(source: *core.client.Request.Source, io: Io) core.client.Request.Source.OpenError!*Io.Reader {
+        const slow: *Slow = @alignCast(@fieldParentPtr("source", source));
+        slow.io = io;
+        slow.is_over = false;
+        slow.reader = .{ .vtable = &.{ .stream = stream }, .buffer = &slow.buffer, .seek = 0, .end = 0 };
+        return &slow.reader;
+    }
+
+    fn close(_: *core.client.Request.Source, _: Io) void {}
+
+    fn stream(r: *Io.Reader, w: *Io.Writer, _: Io.Limit) Io.Reader.StreamError!usize {
+        const slow: *Slow = @alignCast(@fieldParentPtr("reader", r));
+        if (slow.is_over) return error.EndOfStream;
+        slow.io.sleep(.fromSeconds(1), .awake) catch return error.ReadFailed;
+        slow.is_over = true;
+        try w.writeAll(Counted.text);
+        return Counted.text.len;
+    }
+};
+
+test "a cancel while a body is read ends a request that was to go ahead, and nothing of it goes" {
+    for ([_]bool{ false, true }) |finds| {
+        errdefer std.debug.print("the client finds HTTP/3 itself: {}\n", .{finds});
+        var site: Site = .{};
+        var published: Published = .{};
+        var options = forgetful;
+        if (finds) options.resolver = .{ .interface = &published.interface };
+        try World.play(.{
+            .link = .{ .latency = .{ .fixed = .fromMilliseconds(10) } },
+            .web = if (finds) .{} else null,
+            .http3 = if (finds) .{ .negotiate = &h3.engine } else .{ .prior_knowledge = &h3.engine },
+            .handler = &site.handler,
+            .client = options,
+            .server = taking,
+        }, struct {
+            fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+                const told = Site.of(world);
+                try visit(io, client);
+                told.calls = 0;
+                var slow: Slow = .{};
+                const request: core.client.Request = .{ .method = .post, .url = World.url ++ "/early", .early = true, .body = .{ .source = &slow.source } };
+                var got: anyerror!Got = error.NotAsked;
+                const before = Io.Clock.awake.now(io);
+                {
+                    var asking = try io.concurrent(sendInto, .{ &got, io, client, request });
+                    defer asking.cancel(io);
+                    try io.sleep(.fromMilliseconds(500), .awake);
+                }
+                try within(before.durationTo(Io.Clock.awake.now(io)).toMilliseconds(), 500, 510);
+                if (got) |_| return error.TestUnexpectedResult else |err| try testing.expect(err == error.Canceled or err == error.BodyReadFailed);
+                try io.sleep(.fromSeconds(2), .awake);
+                try expect.equal(@as(u32, 0), told.calls);
+                // One that is left alone is read first, and goes ahead then.
+                const late = try send(io, client, request);
+                try expect.equal(.ahead, late.early);
+                try expect.equal(Counted.text.len, late.len);
+                try within(late.ms, 1020, 1040);
+            }
+        }.ask);
+    }
+}
+
+test "requests the server left no room for are not begun ahead of the handshake, and TCP is not kept waiting" {
+    var site: Site = .{};
+    var published: Published = .{};
+    var options = forgetful;
+    options.resolver = .{ .interface = &published.interface };
+    // Room for three of the five bodies.
+    var narrow = taking;
+    narrow.http2_settings.connection_window = .fromRaw(65_535);
+    const near: shakedown.Sim.Net.Link = .{ .latency = .{ .fixed = .fromMilliseconds(40) } };
+    try World.play(.{ .link = near, .web = .{}, .http3 = .{ .negotiate = &h3.engine }, .handler = &site.handler, .client = options, .server = narrow }, struct {
+        const body: [16 << 10]u8 = @splat('u');
+
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            try visit(io, client);
+            const there = try askFive(io, client);
+            var ahead: u32 = 0;
+            for (there) |got| {
+                try expect.equal(.h3, got.version);
+                ahead += @intFromBool(got.early == .ahead);
+            }
+            try expect.equal(@as(u32, 3), ahead);
+            try io.sleep(.fromSeconds(25), .awake);
+            world.part();
+            for (try askFive(io, client)) |got| {
+                try expect.equal(.h2, got.version);
+                try within(got.ms, 100, 200);
+            }
+        }
+
+        fn askFive(io: Io, client: *Client) anyerror![5]Got {
+            var results: [5]anyerror!Got = @splat(error.NotAsked);
+            var asking: Io.Group = .init;
+            defer asking.cancel(io);
+            for (&results) |*result| try asking.concurrent(io, sendInto, .{ result, io, client, .{ .method = .post, .url = World.url ++ "/early", .early = true, .body = .{ .bytes = &body } } });
+            try asking.await(io);
+            var all: [5]Got = undefined;
+            for (results, &all) |result, *got| {
+                got.* = try result;
+                try expect.equal(.ok, got.status);
+                try expect.equal(body.len, got.len);
+            }
+            return all;
+        }
+    }.ask);
+}
+
 /// A server made by hand that takes its client, and takes it again when it is back.
 const ByHand = struct {
     handler: Server.Handler = .{ .handleFn = answer },

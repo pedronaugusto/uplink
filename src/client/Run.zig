@@ -153,6 +153,9 @@ early_spent: bool = false,
 begun: ?Begun = null,
 /// Whether the current attempt's request is the one that went ahead.
 went_early: bool = false,
+/// Private: a source's body, read before the connection is made as it may go ahead of
+/// its handshake: the next exchange sends this, and those after it open the source.
+gathered: ?Gathered = null,
 /// The place an `Alt-Svc` named answered that it does not speak for the origin
 /// (421), and the request went again: once at most.
 was_misdirected: bool = false,
@@ -168,6 +171,8 @@ const Begun = struct {
     /// Who makes the connection, where that is not the run itself.
     dial: ?*Ways.Dial,
 };
+
+const Gathered = struct { buffer: BufferPool.Buffer, reader: Io.Reader };
 
 /// The longest body that goes ahead of a handshake: it takes no more of what the
 /// server lets come so than the others may need, and is sent at once.
@@ -287,6 +292,7 @@ fn withDefaults(c: *Shared, io: Io, own: []const std.http.Header) std.mem.Alloca
 /// Give back what the run borrowed and the response did not take.
 pub fn deinit(run: *Run, io: Io) void {
     run.releaseEntry(io);
+    run.dropGathered(io);
     if (run.headers_buffer.len != 0) run.shared.context.buffers.release(io, run.headers_buffer);
     if (run.url_buffer.len != 0) run.shared.context.buffers.release(io, run.url_buffer);
     if (run.target_buffer.len != 0) run.shared.context.buffers.release(io, run.target_buffer);
@@ -572,6 +578,11 @@ pub fn acquire(run: *Run, io: Io, r: Context.Route) Error!Lease {
         if (lease.kind == .shared and lease.kind.shared.version == .h3) run.over_http3 = .now(io);
         return lease;
     }
+    if (r.protocol == .h3 and run.body == .source and run.goesEarly()) {
+        // Before the room for a connection is the run's, as others wait for that one.
+        if (try run.takeOpen(io, &r, .kept)) |lease| return lease;
+        try run.gather(io);
+    }
     return run.acquireOn(io, &r, .asked_for);
 }
 
@@ -609,6 +620,7 @@ fn acquireEither(run: *Run, io: Io, r: *const Context.Route) Error!Lease {
         };
         return lease;
     }
+    try run.gather(io);
     if (run.diagnostics()) |d| d.stage = .connect;
     if (ways.join(io, &quic)) |d| return run.acquireBeside(io, r, &quic, d, .asked_for);
     var binding = try run.serviceRecords(io, r);
@@ -745,6 +757,30 @@ fn goesEarly(run: *const Run) bool {
     return if (length) |n| n <= max_early_body else false;
 }
 
+/// Read the body of a request that may go ahead of a handshake, where a source gives
+/// it. That takes as long as the source likes, and may fail or be canceled, which ends
+/// the run: it is not to happen where others wait for the connection, nor where TCP
+/// is to be tried meanwhile.
+fn gather(run: *Run, io: Io) Error!void {
+    if (run.body != .source or run.gathered != null or !run.goesEarly()) return;
+    const buffers = &run.shared.context.buffers;
+    const source = run.body.source;
+    const len: usize = @intCast(source.length.?); // safe: `goesEarly` found it known and short
+    const buffer = try buffers.atLeast(io, len);
+    errdefer buffers.release(io, buffer);
+    const reader = try source.openFn(source, io);
+    defer source.closeFn(source, io);
+    const got = reader.readSliceShort(buffer[0..len]) catch return error.BodyReadFailed;
+    if (got != len) return error.BodyIncomplete;
+    run.gathered = .{ .buffer = buffer, .reader = .fixed(buffer[0..len]) };
+}
+
+fn dropGathered(run: *Run, io: Io) void {
+    const gathered = run.gathered orelse return;
+    run.gathered = null;
+    run.shared.context.buffers.release(io, gathered.buffer);
+}
+
 /// Send the request on `h`, whose handshake is under way: whether it went. The use
 /// of `h` its caller has is the request's then. Where it did not, it goes after the
 /// handshake, which says why it cannot, if so.
@@ -758,16 +794,17 @@ fn goAhead(run: *Run, io: Io, h: *Multiplexed, d: ?*Ways.Dial) bool {
     return true;
 }
 
+/// The request goes whole or not at all: nothing is waited for here.
 fn sendAhead(run: *Run, io: Io, h: *Multiplexed) StreamError!*Stream {
-    const incoming = try run.openBody(io);
-    defer run.closeBody(io);
+    const body: []const u8 = switch (run.body) {
+        .bytes => |b| b,
+        .source => if (run.gathered) |*g| g.reader.buffered() else return error.Refused,
+        .none, .reader, .streamed => "",
+    };
+    defer run.dropGathered(io);
     try run.prepareAttempt(io);
     run.sent = true;
-    const has_body = run.hasBody();
-    const st = try run.openStream(io, h, run.streamLength(), !has_body, .early);
-    errdefer st.finish(io);
-    if (has_body) try run.sendWhole(io, st, incoming);
-    return st;
+    return run.openStream(io, h, run.streamLength(), true, .{ .early = body });
 }
 
 /// Give up the request that went ahead, for another that goes.
@@ -1043,17 +1080,18 @@ const max_refusals = 3;
 /// A body read as it is sent: where from, and how long it is.
 const Incoming = struct { reader: *Io.Reader, length: ?u64 };
 
-/// The body to read for this attempt, a source's opened for it; null for one
-/// that is not read. `closeBody` follows.
+/// The body to read for this attempt, a source's opened for it where it was not
+/// gathered; null for one that is not read. `closeBody` follows.
 fn openBody(run: *Run, io: Io) Error!?Incoming {
     return switch (run.body) {
         .none, .bytes, .streamed => null,
         .reader => |rd| .{ .reader = rd.reader, .length = rd.length },
-        .source => |s| .{ .reader = try s.openFn(s, io), .length = s.length },
+        .source => |s| .{ .reader = if (run.gathered) |*g| &g.reader else try s.openFn(s, io), .length = s.length },
     };
 }
 
 fn closeBody(run: *Run, io: Io) void {
+    if (run.gathered != null) return run.dropGathered(io);
     if (run.body == .source) run.body.source.closeFn(run.body.source, io);
 }
 
@@ -1219,17 +1257,17 @@ fn gaveUp(run: *Run, io: Io, h: *Multiplexed, st: *Stream) void {
 }
 
 /// How a request's stream begins.
-pub const Opening = enum {
+pub const Opening = union(enum) {
     plain,
     /// With `Expect: 100-continue`.
     expects,
-    /// Ahead of the connection's handshake.
-    early,
+    /// Ahead of the connection's handshake, with this as its whole body.
+    early: []const u8,
 };
 
 /// Open the request's stream on `h`: its head as fields, the
 /// pseudo-fields first, then the fields HTTP/1.1 would write, less those
-/// of a connection's own; `end_stream` when no body follows.
+/// of a connection's own; `end_stream` when nothing is to follow this.
 pub fn openStream(run: *Run, io: Io, h: *Multiplexed, length: ?u64, end_stream: bool, how: Opening) StreamError!*Stream {
     const c = run.shared;
     const buffer = try c.context.buffers.acquire(io, .large);
@@ -1257,7 +1295,7 @@ pub fn openStream(run: *Run, io: Io, h: *Multiplexed, length: ?u64, end_stream: 
     const n = message.appendLines(&list, pseudo, buffer[lines_start..w.end]) catch return error.InvalidHeader;
     for (list[pseudo..n]) |*f| f.never_index = isCredential(f.name);
     message.neverIndex(list[0..n], run.request.never_index);
-    return h.open(io, list[0..n], .{ .end_stream = end_stream, .head = run.method.eql(.head), .early = how == .early, .hears = run.request.interim != null, .deadline = run.deadline }) catch |err| switch (err) {
+    return h.open(io, list[0..n], .{ .end_stream = end_stream, .head = run.method.eql(.head), .early = if (how == .early) how.early else null, .hears = run.request.interim != null, .deadline = run.deadline }) catch |err| switch (err) {
         error.HeadTooLarge => error.InvalidHeader,
         else => |e| run.streamFailure(io, e),
     };

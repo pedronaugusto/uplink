@@ -54,8 +54,9 @@ idempotent: bool = false,
 ///
 /// What may be done again by anybody may be by this client: it is `idempotent` too.
 /// What the server did not take goes once more after the handshake, whatever
-/// `retries` says. A body goes ahead where it is bytes or a source of 16 KiB at most;
-/// with a longer one, with trailers or `expect_continue`, the request waits as
+/// `retries` says. A body goes ahead where it is bytes or a source of 16 KiB at most,
+/// which is read whole before the connection is made: one that is slow holds up its own
+/// request. With a longer one, with trailers or `expect_continue`, the request waits as
 /// others do, and so does one whose client resumes nothing
 /// (`tls.ClientOptions.resumption`). It is said of the origin of `url`: past a redirect
 /// to another the request waits too.
@@ -121,7 +122,8 @@ pub const Body = union(enum) {
 /// request at a time.
 pub const Source = struct {
     /// The body from its start, valid until `closeFn`. Called for each time
-    /// the request is written, before its head is.
+    /// the request is written, before its head is, or before its connection is made
+    /// where it may go `early`.
     openFn: *const fn (source: *Source, io: Io) OpenError!*Io.Reader,
     /// The reader `openFn` gave is done with, read to its end or not.
     closeFn: *const fn (source: *Source, io: Io) void,

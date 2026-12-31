@@ -1143,7 +1143,13 @@ goes or is taken early until the program has written the word, at both ends.
   packets did nothing with them, so the request goes on the same connection after the
   handshake; that is no retry of `Retries`. One answered with a 425 goes again as any
   other request goes, once. Both need the body again, so only `bytes` and a `source`
-  go early, up to 16 KiB: more would wait for the server's window anyway.
+  go early, up to 16 KiB.
+- **It goes whole and at once, or after the handshake.** A source is read before the
+  connection is made, on the request's own time: its failure and its caller's cancel
+  end the request as they do any, and nobody else waits for it. A request that the
+  window the server gave the last time has no room for, others before it having taken
+  it, is not begun: a server gives no more before the handshake is done, and TCP is not
+  to wait for that.
 - **A connection that dies before its handshake is done** says nothing of what the
   server did. The request may go again on a new one, since it may be repeated, and
   goes ahead no more.

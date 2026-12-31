@@ -612,7 +612,7 @@ fn open(m: *Multiplexed, io: Io, fields: []const hpack.Field, opens: Base.Opens)
     const patience: span.Patience = .{ .until = opens.deadline, .silence = ctx.timeouts.activity };
     if (Exchange.isLate(patience, io)) return error.TimedOut;
     var bound: Exchange.Bound = .{ .patience = patience };
-    const quic = if (opens.early) try openAhead(conn, io) else try openStream(conn, io, &bound);
+    const quic = if (opens.early != null) try openAhead(conn, io) else try openStream(conn, io, &bound);
     const st = ctx.gpa.create(Stream) catch |err| {
         quic.deinitWith(io, @backingInt(ErrorCode.request_cancelled));
         return err;
@@ -633,9 +633,11 @@ fn open(m: *Multiplexed, io: Io, fields: []const hpack.Field, opens: Base.Opens)
         else => |e| e,
     };
     defer ctx.buffers.release(io, framed.buffer);
+    var front: [wire.h3.Head.max_len]u8 = undefined;
+    const body = opens.early orelse "";
+    var out: Exchange.Outgoing = .{ .parts = .{ framed.bytes, Exchange.dataHead(&front, body), body }, .end = if (opens.end_stream) .due else .none };
     // One that is answered before its head went has its answer to give.
-    var head: Exchange.Outgoing = .{ .parts = .{ framed.bytes, "", "" }, .end = if (opens.end_stream) .due else .none };
-    _ = try st.send(io, &head, &bound, .body);
+    if (opens.early != null) try st.sendAhead(io, &out) else _ = try st.send(io, &out, &bound, .body);
     return &st.base;
 }
 
@@ -847,6 +849,20 @@ const Stream = struct {
         if (sent == .answered) st.ex.cut();
         if (out.end == .gone) st.base.sent_end = true;
         return sent;
+    }
+
+    /// Send all of `out` ahead of the handshake, or refuse it where the server left too
+    /// little room the last time. Another request may take some of the room meanwhile:
+    /// what went of this one is reset then.
+    fn sendAhead(st: *Stream, io: Io, out: *Exchange.Outgoing) Error!void {
+        const room = st.ex.quic.credit(io) catch 0; // what it is that ended, `push` tells
+        if (room < out.left()) return error.Refused;
+        _ = st.ex.push(io, out) catch |err| return switch (err) {
+            error.Stopped => error.Refused,
+            error.ConnectionClosed => st.conn.ended(io, st.id()),
+            error.OutOfMemory => error.OutOfMemory,
+        };
+        if (!out.isDone()) return error.Refused;
     }
 
     fn sendOn(st: *Stream, io: Io, out: *Exchange.Outgoing, bound: *Exchange.Bound, carries: Base.Carries) Error!Base.Sent {

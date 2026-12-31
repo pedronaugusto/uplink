@@ -534,7 +534,7 @@ pub const Outgoing = struct {
         return o.left() == 0 and o.end != .due;
     }
 
-    fn left(o: *const Outgoing) usize {
+    pub fn left(o: *const Outgoing) usize {
         var n: usize = 0;
         for (o.parts) |part| n += part.len;
         return n;

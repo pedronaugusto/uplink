@@ -109,13 +109,14 @@ const max_interims = 16;
 
 /// What a stream opens with.
 pub const Opens = struct {
-    /// No body follows the head.
+    /// Nothing follows what is sent now.
     end_stream: bool = false,
     /// A `HEAD`, whose response has no body.
     head: bool = false,
-    /// The request goes ahead of its connection's handshake (`Engine.Early`), or is
-    /// refused where it cannot at once.
-    early: bool = false,
+    /// The request goes ahead of its connection's handshake (`Engine.Early`), whole and
+    /// with this as its body, or is refused where it cannot at once: before the
+    /// handshake is done the server gives no more room, so there is none to wait for.
+    early: ?[]const u8 = null,
     /// The request takes the interim heads that come (`takeInterim`).
     hears: bool = false,
     /// When the exchange ends, on the awake clock: what bounds this end's
