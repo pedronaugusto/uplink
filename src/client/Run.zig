@@ -146,7 +146,8 @@ needs_http1: bool = false,
 over_http3: ?Alternatives.Moment = null,
 /// Private: how long the lookup of the records that are given to a dial took.
 records_took: Io.Duration = .zero,
-/// The request went ahead of a handshake once, and does so no more.
+/// The request goes ahead of no handshake any more: it did once, or a redirect led to
+/// another origin, of which its caller said nothing.
 early_spent: bool = false,
 /// It did on the connection the current attempt waits for, or came by.
 begun: ?Begun = null,
@@ -1924,6 +1925,7 @@ fn followRedirect(run: *Run, io: Io, response: *Response) Error!bool {
     run.url_text = resolved.text;
     run.url = next;
     run.left_origin = run.left_origin or !same;
+    run.early_spent = run.early_spent or !same;
     run.body = body;
     run.method = hop.method;
     run.hops += 1;

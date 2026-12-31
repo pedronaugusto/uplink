@@ -57,7 +57,8 @@ idempotent: bool = false,
 /// `retries` says. A body goes ahead where it is bytes or a source of 16 KiB at most;
 /// with a longer one, with trailers or `expect_continue`, the request waits as
 /// others do, and so does one whose client resumes nothing
-/// (`tls.ClientOptions.resumption`).
+/// (`tls.ClientOptions.resumption`). It is said of the origin of `url`: past a redirect
+/// to another the request waits too.
 ///
 /// A server takes such a request on the word of an earlier connection, which has to
 /// have been opened by one that said so too.

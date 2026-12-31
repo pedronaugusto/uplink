@@ -19,6 +19,8 @@ const Response = core.server.Response;
 const Resolver = core.net.Resolver;
 
 const far: shakedown.Sim.Net.Link = .{ .latency = .{ .fixed = .fromMilliseconds(50) } };
+/// Another origin on the same machine, with `World.Setup.is_two`.
+const other = "https://alt.test:8443";
 /// A connection is of use for five seconds after its last request.
 const forgetful: Client.Options = .{ .pool = .{ .idle_timeout = .fromSeconds(5) } };
 const taking: Server.Options = .{ .http3_early = .{ .max_remembered = 64 } };
@@ -51,6 +53,11 @@ const Site = struct {
         site.is_agreed = request.tls != null;
         if (std.mem.eql(u8, request.path, "/early/careful")) try request.confirm(io);
         if (std.mem.eql(u8, request.path, "/early/later") and request.early != .no) return error.TooEarly;
+        if (std.mem.eql(u8, request.path, "/away")) {
+            response.status = .temporary_redirect;
+            try response.header("Location", other ++ "/early");
+            return response.send(io, "");
+        }
         // As a client of the handler's says it of what is behind it.
         if (std.mem.eql(u8, request.path, "/early/broken")) return error.ConnectionFailed;
         const is_refused = std.mem.eql(u8, request.path, "/early/never") or (std.mem.eql(u8, request.path, "/early/not") and request.early != .no);
@@ -358,6 +365,26 @@ test "nothing goes ahead but what the caller said may, and all of which can go a
                 try expect.equal(if (case.goes) Request.Early.ahead else .no, got.early);
                 try io.sleep(.fromSeconds(25), .awake);
             }
+        }
+    }.ask);
+}
+
+test "a redirect to another origin goes there after the handshake, as the caller's word was about the first" {
+    var site: Site = .{};
+    try World.play(.{ .link = far, .is_two = true, .handler = &site.handler, .client = forgetful, .server = taking }, struct {
+        fn ask(_: *World, io: Io, client: *Client) anyerror!void {
+            const early: core.client.Request = .{ .url = other ++ "/early", .early = true };
+            _ = try send(io, client, early);
+            try io.sleep(.fromSeconds(25), .awake);
+            // It takes such requests.
+            try expect.equal(.ahead, (try send(io, client, early)).early);
+            try io.sleep(.fromSeconds(25), .awake);
+            // This goes on a connection that is there, so not ahead of anything yet.
+            _ = try send(io, client, .{ .url = World.url ++ "/" });
+            const got = try send(io, client, .{ .url = World.url ++ "/away", .early = true });
+            try expect.equal(.ok, got.status);
+            try expect.equal(.no, got.early);
+            try testing.expect(got.is_resumed);
         }
     }.ask);
 }

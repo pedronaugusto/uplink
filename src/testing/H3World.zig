@@ -46,6 +46,8 @@ pub const Setup = struct {
     http3: Http3 = .{ .prior_knowledge = &h3.engine },
     /// The server that speaks HTTP/3 has a certificate nobody trusts.
     is_stranger: bool = false,
+    /// It is an origin of its own as well, `alt.test`.
+    is_two: bool = false,
 };
 
 setup: Setup,
@@ -74,10 +76,14 @@ pub const Held = struct {
     credentials: [1]cloak.tls.Credential,
 
     pub fn init(held: *Held, name: []const u8) !void {
+        return held.initFor(&.{name});
+    }
+
+    fn initFor(held: *Held, names: []const []const u8) !void {
         const gpa = testing.allocator;
         held.key = try cloak.PrivateKey.generate(gpa, testing.io, .p256);
         errdefer held.key.deinit();
-        held.leaf = try issue(held.key, name);
+        held.leaf = try issue(held.key, names);
         errdefer gpa.free(held.leaf);
         held.identity = try cloak.Identity.init(gpa, &.{held.leaf}, held.key, .{});
         held.credentials = .{.{ .identity = held.identity }};
@@ -137,7 +143,7 @@ fn init(world: *World, setup: Setup) !void {
         .stranger = undefined,
         .trust = undefined,
     };
-    try world.own.init("server.test");
+    try world.own.initFor(if (setup.is_two) &.{ "server.test", "alt.test" } else &.{"server.test"});
     errdefer world.own.deinit();
     try world.stranger.init("server.test");
     errdefer world.stranger.deinit();
@@ -245,13 +251,15 @@ pub fn heal(world: *World) void {
     world.sim.net().heal();
 }
 
-fn issue(key: cloak.PrivateKey, name: []const u8) ![]u8 {
+fn issue(key: cloak.PrivateKey, names: []const []const u8) ![]u8 {
     var spki: [cloak.PrivateKey.max_public_key_info]u8 = undefined;
+    var every: [2]cloak.certificates.template.AltName = undefined;
+    for (names, every[0..names.len]) |name, *one| one.* = .{ .dns = name };
     return cloak.certificates.issue(testing.allocator, testing.io, &.{
-        .subject = .{ .attributes = &.{.{ .common_name = name }} },
+        .subject = .{ .attributes = &.{.{ .common_name = names[0] }} },
         .not_before = .fromNanoseconds(@as(i96, 1_735_689_600) * std.time.ns_per_s),
         .not_after = .fromNanoseconds(@as(i96, 2_082_758_400) * std.time.ns_per_s),
-        .names = &.{.{ .dns = name }},
+        .names = every[0..names.len],
         .key_usage = .{ .digital_signature = true },
         .purposes = &.{.server_auth},
     }, key.publicKeyInfo(&spki), .{ .key = key });
