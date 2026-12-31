@@ -49,7 +49,9 @@ pub fn answer(handler: *Handler, st: *Stream, peer: *const Peer, version: wire.V
         .expects_continue = std.ascii.eqlIgnoreCase(std.mem.trim(u8, requestExpect(head.fields), " \t"), "100-continue") and body_coming,
     };
     defer request.release(io);
-    if (request.headers.getKnown(.@"early-data") != null) request.early = .passed_on;
+    // Beside a handshake that goes on the field is for `confirm` to heed: until then
+    // the client itself is not known, whatever it says.
+    if (request.early == .no and request.headers.getKnown(.@"early-data") != null) request.early = .passed_on;
     if (context.options.max_body) |max| st.allowance = max.raw();
     // A body declared longer than the server takes is refused before it is read.
     const too_large = if (context.options.max_body) |max| aegis.units.Bytes(u64).fromRaw(head.content_length orelse 0).compare(max) == .gt else false;

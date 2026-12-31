@@ -528,3 +528,70 @@ test "a request that came ahead of its client's handshake goes on as one, and wh
         }.ask);
     }
 }
+
+fn sendInto(got: *anyerror!std.http.Status, io: Io, client: *Client, request: core.client.Request) void {
+    var response = client.send(io, request) catch |err| {
+        got.* = err;
+        return;
+    };
+    defer response.deinit(io);
+    got.* = response.status;
+}
+
+test "a request that names a trusted address waits for its handshake, whatever it says of itself" {
+    const everybody: core.net.Networks = .{ .ranges = &.{ .of("0.0.0.0/0"), .of("::/0") } };
+    for ([_]bool{ false, true }) |trusts| {
+        errdefer std.debug.print("trusts: {}\n", .{trusts});
+        var site: Site = .{};
+        try Chain.play(.{
+            .handler = &site.handler,
+            .link = .{ .latency = .{ .fixed = .fromMilliseconds(50) } },
+            .proxy = .{ .upstream = Chain.behind_url, .early = true, .trusted = if (trusts) everybody else .none },
+            .client = .{ .pool = .{ .idle_timeout = .fromSeconds(5) } },
+            .front_server = .{ .http3_early = .{ .max_remembered = 64 } },
+        }, struct {
+            const said: core.client.Request = .{
+                .url = Chain.url ++ "/early",
+                .early = true,
+                .headers = &.{ .{ .name = "Early-Data", .value = "1" }, .{ .name = "X-Forwarded-For", .value = "203.0.113.9" } },
+            };
+
+            fn ask(chain: *Chain, io: Io, client: *Client) anyerror!void {
+                const at = Site.of(chain);
+                try visit(io, client);
+                at.calls = 0;
+                {
+                    var got: anyerror!std.http.Status = error.NotAsked;
+                    var asking: Io.Group = .init;
+                    defer asking.cancel(io);
+                    var request = said;
+                    request.timeout = .{ .duration = .{ .raw = .fromSeconds(3), .clock = .awake } };
+                    try asking.concurrent(io, sendInto, .{ &got, io, client, request });
+                    // Its first packets are there, and nothing else of it is to come.
+                    try io.sleep(.fromMilliseconds(75), .awake);
+                    chain.muteClient();
+                    try io.sleep(.fromSeconds(15), .awake);
+                    try testing.expect(std.meta.isError(got));
+                }
+                try expect.equal(@as(u32, if (chain.setup.proxy.trusted.ranges.len == 0) 1 else 0), at.calls);
+                chain.heal();
+                try io.sleep(.fromSeconds(15), .awake);
+                try visit(io, client);
+                // Of one that is there the proxy knows that another took it early.
+                var response = try client.send(io, said);
+                defer response.deinit(io);
+                try expect.equal(std.http.Status.ok, response.status);
+                try testing.expectEqualStrings("passed_on", response.headers.get("x-early").?);
+            }
+
+            /// Be there once, and come back when the connection is gone.
+            fn visit(io: Io, client: *Client) anyerror!void {
+                var response = try client.send(io, .{ .url = Chain.url ++ "/early", .early = true });
+                defer response.deinit(io);
+                try expect.equal(std.http.Status.ok, response.status);
+                _ = try response.reader(io).discardRemaining();
+                try io.sleep(.fromSeconds(25), .awake);
+            }
+        }.ask);
+    }
+}

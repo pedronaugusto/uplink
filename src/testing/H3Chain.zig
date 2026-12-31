@@ -213,6 +213,11 @@ pub fn loseClient(chain: *Chain) void {
     chain.sim.net().partition(&.{chain.nodes.get(.client)}, &.{chain.nodes.get(.front)});
 }
 
+/// Nothing the client sends arrives until `heal`; what the proxy sends does.
+pub fn muteClient(chain: *Chain) void {
+    chain.sim.net().partitionOneWay(&.{chain.nodes.get(.client)}, &.{chain.nodes.get(.front)});
+}
+
 /// The machine behind the proxy is gone, until `heal`.
 pub fn loseBehind(chain: *Chain) void {
     chain.sim.net().partition(&.{chain.nodes.get(.front)}, &.{chain.nodes.get(.behind)});

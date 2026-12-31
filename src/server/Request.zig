@@ -103,11 +103,12 @@ pub const Early = enum {
     /// It came in the first packets of a client that was here before, over
     /// HTTP/3 (`Server.Options.http3_early`). Until `confirm` it may be a copy,
     /// `remote` may be an address somebody else wrote on it, so a list of allowed
-    /// ones says nothing of it, and `tls` is null.
+    /// ones says nothing of it, and `tls` is null. So it stands whatever its fields
+    /// say: one with `Early-Data` is `passed_on` once its own client is known.
     ahead,
     /// A proxy in front of this server took it so and passed it on, as its field
     /// `Early-Data` says. Only that proxy knows when its client has proven
-    /// itself: there is nothing to wait for here.
+    /// itself: there is nothing to wait for here. `remote` is who passed it on.
     passed_on,
 };
 
@@ -288,7 +289,9 @@ pub const ConfirmError = error{
 /// Wait until the request is no copy, and its client the one it says: what a
 /// handler that takes early requests does before anything that may happen once
 /// only. `early` is `.no` after it, and `tls` says what was agreed. At once for a
-/// request that did not come early.
+/// request that did not come early. One that came both ways, ahead of the handshake
+/// and with `Early-Data`, is waited for too: `remote` and `tls` are its client's
+/// then, and it is `TooEarly` all the same.
 pub fn confirm(r: *Request, io: Io) ConfirmError!void {
     switch (r.early) {
         .no => return,
@@ -300,7 +303,10 @@ pub fn confirm(r: *Request, io: Io) ConfirmError!void {
     r.remote = peer.remote;
     r.tls = peer.tls;
     r.peer_certificate = peer.certificate;
-    r.early = .no;
+    // The client is there, but it is a proxy that did not wait for its own (RFC 8470
+    // §5.1).
+    r.early = if (r.headers.getKnown(.@"early-data") != null) .passed_on else .no;
+    if (r.early == .passed_on) return error.TooEarly;
 }
 
 /// End this request `time` from now, whatever `Timeouts.request` said; null

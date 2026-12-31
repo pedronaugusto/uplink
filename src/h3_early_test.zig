@@ -158,6 +158,31 @@ test "a request waits for its client's handshake, but where its handler takes ea
     }.ask);
 }
 
+test "a request ahead of its handshake is no proxy's before that is done, whatever its field says" {
+    var site: Site = .{};
+    try World.play(.{ .link = far, .handler = &site.handler, .client = forgetful, .server = taking }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            const told = Site.of(world);
+            const field: []const std.http.Header = &.{.{ .name = "Early-Data", .value = "1" }};
+            try visit(io, client);
+            const got = try send(io, client, .{ .url = World.url ++ "/early", .early = true, .headers = field });
+            try expect.equal(.ahead, got.early);
+            try testing.expect(!told.is_agreed);
+            try io.sleep(.fromSeconds(25), .awake);
+            // Its handler waits, and hears then that this helps nothing: what goes again
+            // after the handshake has the field still.
+            told.calls = 0;
+            const before = Io.Clock.awake.now(io);
+            var response = try client.send(io, .{ .url = World.url ++ "/early/careful", .early = true, .headers = field });
+            defer response.deinit(io);
+            try expect.equal(std.http.Status.too_early, response.status);
+            try within(before.durationTo(Io.Clock.awake.now(io)).toMilliseconds(), 300, 350);
+            try expect.equal(.passed_on, told.told);
+            try expect.equal(@as(u32, 2), told.calls);
+        }
+    }.ask);
+}
+
 test "a request of a client that never proves to be there reaches no handler but one that takes such" {
     var site: Site = .{};
     var options = taking;

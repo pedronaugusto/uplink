@@ -1168,7 +1168,9 @@ goes or is taken early until the program has written the word, at both ends.
   handler, and nobody is answered.
 - **Until then nothing is known of the client.** `Request.remote` may be an address
   somebody else wrote on the packet, and `tls` is null. A rule by address has to
-  `confirm` first; `ReverseProxy` waits before it believes a `trusted` one.
+  `confirm` first; `ReverseProxy` waits before it believes a `trusted` one. What such a
+  request says of itself changes nothing of that: with `Early-Data` on it, as from a
+  proxy, it is `.ahead` until the handshake is done, and `.passed_on` only then.
 - **A proxy says what it did not wait for.** `Early-Data: 1` stands on such a request,
   whatever a rewrite left of its fields, and the origin's 425 goes back to the client,
   which knows whether it can ask again. A request that came with the field cannot be

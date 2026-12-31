@@ -17,8 +17,9 @@ handleFn: *const fn (h: *Handler, io: Io, request: *Request, response: *Response
 /// done (`Request.early`), which is asked of such a request alone: for answers
 /// that do no harm when anybody has them given again. Null for a handler that
 /// takes none: a request then waits for the handshake before the handler is
-/// called, and one that cannot is answered with a 425 (RFC 8470 §3). A handler
-/// around another asks that one.
+/// called, and one that cannot is answered with a 425 (RFC 8470 §3). It is asked
+/// again of one that waited and is a proxy's early one (`Request.Early.passed_on`).
+/// A handler around another asks that one.
 takesEarlyFn: ?*const fn (h: *Handler, request: *const Request) bool = null,
 
 /// Answer `request` through `response`. An error before the response's
@@ -43,7 +44,7 @@ pub fn takesEarly(h: *Handler, request: *const Request) bool {
 /// once it may be answered.
 pub fn handleInTurn(h: *Handler, io: Io, request: *Request, response: *Response) anyerror!void {
     if (request.early == .no) return h.handle(io, request, response);
-    const handled = if (h.takesEarly(request) or try isConfirmed(request, io)) h.handle(io, request, response) else error.TooEarly;
+    const handled = if (try isInTurn(h, request, io)) h.handle(io, request, response) else error.TooEarly;
     handled catch |err| {
         if (err != error.TooEarly or request.early != .passed_on or response.headSent()) return err;
         // Not a failure: whoever passed it on is told that it may ask again.
@@ -53,8 +54,12 @@ pub fn handleInTurn(h: *Handler, io: Io, request: *Request, response: *Response)
     };
 }
 
-fn isConfirmed(request: *Request, io: Io) !bool {
-    request.confirm(io) catch |err| return if (err == error.TooEarly) false else err;
+/// Whether `h` is to have `request`, which waits for its client's handshake where `h`
+/// does not take it before.
+fn isInTurn(h: *Handler, request: *Request, io: Io) !bool {
+    if (h.takesEarly(request)) return true;
+    // One that waited may be a proxy's early one, which `h` was not asked of yet.
+    request.confirm(io) catch |err| return if (err == error.TooEarly) h.takesEarly(request) else err;
     return true;
 }
 
