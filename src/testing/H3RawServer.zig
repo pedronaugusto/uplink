@@ -52,7 +52,7 @@ pub fn take(raw: *RawServer, world: *World, io: Io, incoming: jumpgate.endpoint.
         .tls = offered,
         .tuning = tuning.server(&context.options.http2_settings, false),
         .handshake = .{ .timeout = .literal("10s"), .answerer = raw.shaking.answerer.calls() },
-        .early = if (try context.earlyReplays(io)) |replays| .{ .guard = &replays.guard } else null,
+        .early = if (try context.replayGuard(io)) |guard| .{ .guard = guard } else null,
     });
     errdefer raw.connection.deinit(io);
     raw.control = try raw.connection.open(io, .{ .direction = .unidirectional });

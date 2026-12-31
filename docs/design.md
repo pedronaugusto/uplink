@@ -1177,7 +1177,8 @@ written the word, at both ends.
   handler, and nobody is answered.
 - **It is taken from a proven address alone**, one the client shows with its first
   packets to have been at before: by an address token (RFC 9000 §8.1.3), which the
-  server gave to that address, and which is good once. There is no option for it. An
+  server gave to that address, and which is good once. jumpgate refuses the others
+  theirs, and uplink has no option for it. An
   early request has a task and up to 1 MiB kept for its connection while nobody has
   proven to be there, and without the token one ticket would have that for any number of
   addresses made up. The price: a client that changed networks since, or opens more

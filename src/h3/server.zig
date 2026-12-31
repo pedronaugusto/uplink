@@ -60,7 +60,7 @@ pub fn serve(server: *Server, io: Io, socket: Io.net.Socket) ServeError!void {
     var limits: jumpgate.endpoint.Options = .{ .is_serving = true };
     // The server's own count is the one that holds.
     if (options.max_connections) |max| limits.limits.connections = @max(limits.limits.connections, max);
-    const replays = context.earlyReplays(io) catch |err| {
+    const guard = context.replayGuard(io) catch |err| {
         socket.close(io);
         return err;
     };
@@ -74,7 +74,7 @@ pub fn serve(server: *Server, io: Io, socket: Io.net.Socket) ServeError!void {
             error.OptionUnsupported, error.AddressUnavailable, error.AccessDenied, error.SystemResources, error.Unexpected => aegis.assert.never("the endpoint is kept to no interface"),
         };
     };
-    var serving: Serving = .{ .server = server, .io = io, .endpoint = endpoint, .replays = replays, .entry = .{ .ends = .{ .told = Serving.told } } };
+    var serving: Serving = .{ .server = server, .io = io, .endpoint = endpoint, .guard = guard, .entry = .{ .ends = .{ .told = Serving.told } } };
     // The last to go: the connections are let go before it.
     defer endpoint.deinit(io);
     context.enter(io, &serving.entry);
@@ -92,7 +92,7 @@ const Serving = struct {
     io: Io,
     endpoint: jumpgate.Endpoint,
     /// What early requests are taken by; null takes none.
-    replays: ?*Context.Replays,
+    guard: ?*cloak.tls.quic.ReplayGuard,
     /// What `Server.shutdown` finds it by.
     entry: Context.Entry,
     /// The connections' tasks, started by the accepting one alone.
@@ -255,9 +255,9 @@ const Serving = struct {
                 .timeout = if (context.options.timeouts.handshake) |time| tuning.spanOf(time) else unlimited,
                 .answerer = shaking.answerer.calls(),
             },
-            .early = if (serving.replays) |replays| .{
-                // Before the handshake an address is anybody's to write on a packet.
-                .guard = if (incoming.isProven()) &replays.guard else &replays.closed,
+            // From a proven address alone, as jumpgate has it unless told otherwise.
+            .early = if (serving.guard) |guard| .{
+                .guard = guard,
                 .context = shaking.settled(Session.settingsOf(.server, context.options.limits, context.options.http3_datagrams)),
             } else null,
         }) catch |err| {

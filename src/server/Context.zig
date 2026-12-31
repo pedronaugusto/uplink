@@ -39,8 +39,8 @@ compressors: Compressor.Pool,
 /// Private: the server's own ticket keys, when its TLS options ask for
 /// them.
 tickets: ?cloak.tls.TicketKeys,
-/// Private: what `Options.http3_early` remembers clients by (`earlyReplays`).
-replays: aegis.BlockingGuarded(?*Replays) = .init(null),
+/// Private: what `Options.http3_early` remembers clients by (`replayGuard`).
+replays: aegis.BlockingGuarded(?*ReplayGuard) = .init(null),
 /// Private: the sink every session writes its secrets to, when the TLS
 /// options name a writer for them.
 key_log: ?tls.KeyLogWriter,
@@ -111,7 +111,8 @@ pub const Options = struct {
     ///
     /// They are taken only from an address whose client proves with its first packets
     /// that it was there before, by what the server gave it then (an address token, RFC
-    /// 9000 §8.1.3): nobody has a handler work under an address they made up. A client
+    /// 9000 §8.1.3), or by the answer to a server that was crowded and asked it to come
+    /// again: nobody has a handler work under an address they made up. A client
     /// that changed networks since, or opens more connections at once than it was given
     /// tokens, waits a round trip.
     http3_early: ?EarlyRequests = null,
@@ -370,42 +371,25 @@ pub fn ticketKeys(c: *Context, io: Io) error{ OutOfMemory, EntropyUnavailable, C
     return keys;
 }
 
-/// What early requests are taken by.
-pub const Replays = struct {
-    /// Of a client whose address is proven.
-    guard: ReplayGuard,
-    /// Of any other: it takes none, as if it had not stood for long enough. Its mark is
-    /// `guard`'s, so the tickets such a client gets are good for the next time, when it
-    /// has something to prove its address with.
-    closed: ReplayGuard,
-};
-
 /// What early requests are taken by, one for the server, made at the first call;
 /// null where it takes none.
-pub fn earlyReplays(c: *Context, io: Io) error{ OutOfMemory, EntropyUnavailable, Canceled }!?*Replays {
+pub fn replayGuard(c: *Context, io: Io) error{ OutOfMemory, EntropyUnavailable, Canceled }!?*ReplayGuard {
     const early = c.options.http3_early orelse return null;
     const options = c.options.tls orelse return null;
     if (options.tickets == .none) return null;
     var held = try c.replays.acquire(io);
     defer held.deinit(io);
-    if (held.value().*) |replays| return replays;
+    if (held.value().*) |guard| return guard;
     var random: [32]u8 = undefined;
     try io.randomSecure(&random);
-    const replays = try c.gpa.create(Replays);
-    errdefer c.gpa.destroy(replays);
-    replays.guard = try guardFrom(c.gpa, early, early.max_remembered, &random, Io.Clock.real.now(io));
-    errdefer replays.guard.deinit();
-    // It begins at the end of time.
-    replays.closed = try guardFrom(c.gpa, early, 1, &random, .fromNanoseconds(std.math.maxInt(i96)));
-    held.value().* = replays;
-    return replays;
-}
-
-fn guardFrom(gpa: Allocator, early: EarlyRequests, entries: u32, random: *const [32]u8, now: Io.Timestamp) error{OutOfMemory}!ReplayGuard {
-    return ReplayGuard.init(gpa, .{ .max_entries = .fromRaw(entries), .window = early.window }, random, now) catch |err| return switch (err) {
+    const guard = try c.gpa.create(ReplayGuard);
+    errdefer c.gpa.destroy(guard);
+    guard.* = ReplayGuard.init(c.gpa, .{ .max_entries = .fromRaw(early.max_remembered), .window = early.window }, &random, Io.Clock.real.now(io)) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.InvalidOptions => aegis.assert.never("`init` checked them, and 32 fresh bytes are not all zeros"),
     };
+    held.value().* = guard;
+    return guard;
 }
 
 /// Release what the connections shared; every one must have ended.
@@ -414,10 +398,9 @@ pub fn deinit(c: *Context, io: Io) void {
     if (c.encoders) |*e| e.deinit(io);
     c.compressors.deinit(io);
     if (c.tickets) |*t| t.deinit();
-    if (c.replays.teardown().*) |replays| {
-        replays.guard.deinit();
-        replays.closed.deinit();
-        c.gpa.destroy(replays);
+    if (c.replays.teardown().*) |guard| {
+        guard.deinit();
+        c.gpa.destroy(guard);
     }
     c.buffers.deinit(io);
     c.* = undefined;
