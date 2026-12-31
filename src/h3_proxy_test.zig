@@ -107,6 +107,8 @@ const Site = struct {
             .@"/half" => {
                 try (try response.writer(io)).writeAll("half of it");
                 try response.flush(io);
+                // A stream's reset takes along what it finds on its way (RFC 9000 §3.2).
+                try io.sleep(.fromSeconds(1), .awake);
                 return error.AsAsked;
             },
             .@"/late" => {
@@ -229,10 +231,10 @@ test "each piece of a body goes through the proxy before the next comes, both wa
         fn ask(chain: *Chain, io: Io, client: *Client) anyerror!void {
             var written = try client.begin(io, .{ .method = .post, .url = Chain.url ++ "/pieces", .body = .{ .streamed = .{} } });
             defer written.deinit(io);
-            for ([_][]const u8{ "one,", "two,", "six." }) |piece| {
+            for ([_][]const u8{ "one,", "two,", "six." }, 0..) |piece, i| {
+                if (i != 0) try io.sleep(.fromSeconds(1), .awake);
                 try written.writer().writeAll(piece);
                 try written.writer().flush();
-                try io.sleep(.fromSeconds(1), .awake);
             }
             var response = try written.finish(io);
             defer response.deinit(io);

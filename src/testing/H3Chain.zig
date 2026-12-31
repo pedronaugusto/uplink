@@ -56,14 +56,29 @@ trust: cloak.Trust.Snapshot,
 /// The two servers, while `play`'s body runs.
 front: *Server = undefined,
 behind: *Server = undefined,
+/// Why the upstream last failed a request, which the proxy's 502 does not say.
+upstream_failed: ?anyerror = null,
 
 pub const Body = fn (chain: *Chain, io: Io, client: *Client) anyerror!void;
 
-/// Run `body` on the client's machine, and end all three.
+/// Answers for an upstream that failed as the proxy does by itself, and keeps why.
+const Why = struct {
+    hook: ReverseProxy.Failed = .{ .failedFn = failed },
+    kept: *?anyerror,
+
+    fn failed(hook: *const ReverseProxy.Failed, _: Io, _: *const core.server.Request, _: *core.server.Response, failure: ReverseProxy.Failure) anyerror!void {
+        const why: *const Why = @alignCast(@fieldParentPtr("hook", hook));
+        why.kept.* = failure.err;
+    }
+};
+
+/// Run `body` on the client's machine, and end all three. Where it fails, what the
+/// proxy last heard from its upstream is printed.
 pub fn play(setup: Setup, comptime body: Body) !void {
     var chain: Chain = undefined;
     try chain.init(setup);
     defer chain.deinit();
+    errdefer if (chain.upstream_failed) |err| std.debug.print("the proxy's last request upstream that failed did with {t}\n", .{err});
     const Whole = struct {
         fn run(c: *Chain) anyerror!void {
             return c.run(body);
@@ -138,7 +153,10 @@ fn runFront(chain: *Chain, comptime body: Body) anyerror!void {
     const io = chain.ioOf(.front);
     var dials: Client = .init(testing.allocator, chain.clientOptions(chain.setup.dials, chain.setup.behind));
     defer dials.deinit(io);
-    var proxy: ReverseProxy = try .init(testing.allocator, &dials, chain.setup.proxy);
+    const why: Why = .{ .kept = &chain.upstream_failed };
+    var options = chain.setup.proxy;
+    if (options.failed == null) options.failed = &why.hook;
+    var proxy: ReverseProxy = try .init(testing.allocator, &dials, options);
     var router: core.server.Router = .init(testing.allocator);
     defer router.deinit();
     try router.add("/", &proxy.handler);
