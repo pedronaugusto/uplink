@@ -147,7 +147,22 @@ fn streamLength(b: *Body, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!
     return n;
 }
 
+/// All that is here goes in one call, over however many chunks: a peer may write a body
+/// in very small ones, and its reader, which may send on what each call gave it, is not
+/// to do so for every one of them.
 fn streamChunked(b: *Body, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+    var given = try b.streamChunk(w, limit);
+    while (b.allowed != 0 and b.next() == .data) {
+        const left = limit.subtract(given) orelse break;
+        if (left == .nothing) break;
+        const n = try b.streamChunk(w, left);
+        if (n == 0) break;
+        given += n;
+    }
+    return given;
+}
+
+fn streamChunk(b: *Body, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
     const d = &b.chunked;
     while (true) {
         const pending = d.pending();
@@ -181,16 +196,22 @@ fn streamChunked(b: *Body, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError
 /// is not enough.
 pub fn ready(b: *const Body) bool {
     if (b.interface.bufferedLen() != 0 or b.state.current() != .reading) return true;
+    if (b.framing != .chunked) return b.in.bufferedLen() != 0;
+    return b.next() != .nothing;
+}
+
+/// What a chunked body has next with nothing more from the connection: bytes of its
+/// data, or its end or failure.
+fn next(b: *const Body) enum { data, ending, nothing } {
     const came = b.in.buffered();
-    if (b.framing != .chunked) return came.len != 0;
     // The framing is looked at on a copy, and taken by the read.
     var d = b.chunked;
     var at: usize = 0;
     while (true) {
-        if (d.pending() != 0) return at < came.len;
-        if (d.done()) return true;
-        if (at == came.len) return false;
-        const step = d.feed(came[at..]) catch return true;
+        if (d.pending() != 0) return if (at < came.len) .data else .nothing;
+        if (d.done()) return .ending;
+        if (at == came.len) return .nothing;
+        const step = d.feed(came[at..]) catch return .ending;
         at += step.consumed;
     }
 }
@@ -313,6 +334,34 @@ test "a chunked body is decoded where it lies, and what follows it is left" {
     var malformed: Body = .init(&bad, .chunked, &buf);
     try expect.failure(error.ReadFailed, readAll(&malformed));
     try expect.equal(State.malformed, malformed.state.current());
+}
+
+test "one read of a chunked body gives what is here of all its chunks, and no more than was asked for" {
+    const Case = struct { text: []const u8, limit: Io.Limit = .unlimited, cap: ?u64 = null, given: []const u8, then: State };
+    for ([_]Case{
+        .{ .text = "1\r\na\r\n1;x=y\r\nb\r\n2\r\ncd\r\n0\r\n\r\n", .given = "abcd", .then = .done },
+        .{ .text = "1\r\na\r\n3\r\nbc", .given = "abc", .then = .incomplete },
+        .{ .text = "1\r\na\r\n3\r\n", .given = "a", .then = .incomplete },
+        .{ .text = "1\r\na\r\n3", .given = "a", .then = .incomplete },
+        // What is wrong is told once what came before it was read.
+        .{ .text = "1\r\na\r\nno\r\n", .given = "a", .then = .malformed },
+        .{ .text = "1\r\na\r\n2\r\nbc\r\n0\r\n\r\n", .limit = .limited(2), .given = "ab", .then = .reading },
+        .{ .text = "1\r\na\r\n1\r\nb\r\n1\r\nc\r\n0\r\n\r\n", .cap = 2, .given = "ab", .then = .too_large },
+    }, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        var in: Io.Reader = .fixed(case.text);
+        var buf: [1]u8 = undefined;
+        var b: Body = .init(&in, .chunked, &buf);
+        if (case.cap) |max| b.cap(max);
+        var out: [8]u8 = undefined;
+        var w: Io.Writer = .fixed(&out);
+        try expect.equal(case.given.len, try b.interface.stream(&w, case.limit));
+        try testing.expectEqualStrings(case.given, w.buffered());
+        try expect.equal(State.reading, b.state.current());
+        if (case.then == .reading) continue;
+        try expect.failure(if (case.then == .done) error.EndOfStream else error.ReadFailed, b.interface.stream(&w, .unlimited));
+        try expect.equal(case.then, b.state.current());
+    }
 }
 
 test "a body is ready once a byte of it came, or its end, not at a chunk's framing" {
