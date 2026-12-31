@@ -43,6 +43,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `wire.capsule`: the capsules of RFC 9297 read and written, for any version of HTTP, and `Capsule-Protocol` read.
 - `wire.Priority`: RFC 9218's `Priority` field and the value of a PRIORITY_UPDATE frame, read and written.
 - `wire.hpack.Table` has `addHashed`, `addAgain`, `place`, `hashOf` and `textOf`, which QPACK's table needs.
+- `client.Request.Body.streamed` has `both_ways`: one task writes a request's body while another reads the response, over every version. `Outgoing.flush` sends what is written so far and `Outgoing.end` ends the body; `Outgoing.receive` returns the response as soon as its head is there, with no policy after it. An answer of 300 or above leaves the rest of the body, and `Outgoing.leave` does so for any other; `Outgoing.isLeft` says it to the task that writes, `Outgoing.giveUp` tells the server that the body will not come to its end, `Outgoing.failure` names why a write failed, and `Outgoing.heedEnd` asks a caller's `Outgoing.Heed` while one waits. The activity timeout counts the silence of both ways together, so that one may be quiet for as long as the other is not.
 
 ### Fixed
 
@@ -52,6 +53,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A request that an HTTP/2 server resets with `HTTP_1_1_REQUIRED` goes again over HTTP/1.1, whatever its method, while its body is whole.
 - A request whose HTTP/2 connection is over before any of it was sent goes on another connection, whatever its method and `Retries`, as one the server says it did not process does.
 - A request's body of no declared length, from a reader or a source, goes to the server as it comes. 16 KiB of it were gathered first, or it waited in the connection's buffer over HTTP/1.1. So `ReverseProxy` passes on each piece of a body that its client streams.
+- `Client.begin` asks again where a server refuses the request unprocessed, before any of its body is taken, as `Client.send` does. It failed with `ConnectionFailed`.
 - `Early-Data` is refused in a trailer (`wire.fields.mayTrail`), as it has to be known before the body.
 
 ## [0.16.0] - 2026-12-30

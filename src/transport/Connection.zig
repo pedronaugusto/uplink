@@ -43,6 +43,7 @@ const Proxy = @import("Proxy.zig");
 const ProxyAuth = @import("ProxyAuth.zig");
 const Timed = @import("../net/Timed.zig");
 const watching = @import("../net/watching.zig");
+const Duplex = @import("Duplex.zig");
 
 const Connection = @This();
 
@@ -114,6 +115,12 @@ upload: Upload = .none,
 uploaded: usize = 0,
 /// Whether any of an answer was seen while the request's body was written.
 heard: bool = false,
+/// The request's body and its answer go at the same time, each a task's (`goBothWays`).
+duplex: Duplex = .{},
+/// Private: the bytes written since the reading task looked, for the low-speed window.
+sent_beside: aegis.Atomic(aegis.units.Bytes(u64)) = .init(.fromRaw(0)),
+/// Private: the task that writes gave the exchange up (`giveUpBeside`).
+is_given_up: sync.Latch = .init(.clear),
 /// The exchange this connection serves, for its failure details; null
 /// between exchanges.
 diagnostics: ?*Diagnostics = null,
@@ -587,6 +594,7 @@ fn releaseSocketBuffers(conn: *Connection, io: Io) void {
 pub fn park(conn: *Connection, io: Io) void {
     conn.diagnostics = null;
     conn.deadline = null;
+    conn.duplex = .{};
     const r = &conn.input.interface;
     if (r.buffer.len != 0 and r.seek == r.end) conn.ctx.buffers.release(io, conn.input.reclaim());
     const w = &conn.output.interface;
@@ -635,7 +643,7 @@ const look_reads = 16;
 /// bytes in that reader's buffer, `ended` when a layer was closed or
 /// failed. With the reading token on a shared connection.
 pub fn takeArrived(conn: *Connection, io: Io) Io.Cancelable!Look {
-    if (!conn.shared) conn.io = io;
+    conn.adopt(io);
     for (0..look_reads) |_| {
         // Before the socket: a read may have left something in a session.
         const above = try conn.takeUp(0);
@@ -724,7 +732,7 @@ pub fn readable(conn: *Connection, io: Io, timeout: Io.Timeout) Io.Cancelable!bo
 /// Wait up to `timeout` for the peer to send something, keeping it for
 /// the reader, and say what the wait found; it ends nothing.
 pub fn awaitReadable(conn: *Connection, io: Io, timeout: Io.Timeout) Io.Cancelable!Timed.Readiness {
-    if (!conn.shared) conn.io = io;
+    conn.adopt(io);
     if (conn.reader().bufferedLen() != 0) return .ready;
     // What a read left in the bottom reader may be all there is to come: a
     // record read whole, and not yet taken by the session above.
@@ -735,6 +743,12 @@ pub fn awaitReadable(conn: *Connection, io: Io, timeout: Io.Timeout) Io.Cancelab
     };
     if (found == .ready) conn.noteByte(io);
     return found;
+}
+
+/// Run the connection's adapters on `io` from here on. One that two tasks have stays
+/// on the `Io` it had when the second one came.
+pub fn adopt(conn: *Connection, io: Io) void {
+    if (!conn.shared and !conn.duplex.on) conn.io = io;
 }
 
 /// The exchange is over, and what is left of its body must end by `until`
@@ -765,6 +779,7 @@ pub fn speaksH2(conn: *const Connection) bool {
 /// Whether the connection may carry another exchange: no operation failed,
 /// no deadline fired and no body was left unsent.
 pub fn reusable(conn: *const Connection) bool {
+    if (conn.duplex.on and conn.upload != .none) return false;
     return conn.failed() == .none and !conn.timed.fired() and !conn.answeredEarly();
 }
 
@@ -781,6 +796,27 @@ pub fn heedAnswer(conn: *Connection) void {
     conn.heard = false;
 }
 
+/// `heedAnswer`, for a body that one task writes while another reads the answer: that
+/// one finds the answer, and says whether the body is still wanted (`Duplex.leave`).
+/// Neither way ends the other: a read whose time is over ends nothing by itself, and a
+/// write past the first of the body is made in a task of its own, which is given up
+/// where the body is left or both ways are silent (`sendBeside`).
+pub fn goBothWays(conn: *Connection) void {
+    conn.heedAnswer();
+    conn.duplex = .{ .on = true };
+    conn.sent_beside = .init(.fromRaw(0));
+}
+
+/// The task that writes gives the exchange up: the server is not to take what went for
+/// the whole of it, and the task that reads hears of a failed connection. One that broke
+/// already is left to that one, which may read what the server said last.
+pub fn giveUpBeside(conn: *Connection, io: Io) void {
+    if (conn.failed() == .broken) return;
+    conn.is_given_up.store(.set, .release);
+    _ = conn.duplex.leave();
+    conn.sever(io);
+}
+
 /// The body has been written, or dropped.
 pub fn bodyOver(conn: *Connection) void {
     if (conn.upload == .body) conn.upload = .none;
@@ -788,7 +824,7 @@ pub fn bodyOver(conn: *Connection) void {
 
 /// Whether the server answered without the whole body.
 pub fn answeredEarly(conn: *const Connection) bool {
-    return conn.upload == .answered;
+    return conn.upload == .answered or conn.duplex.isLeft();
 }
 
 /// What the server has said while a request's body is written.
@@ -1044,8 +1080,10 @@ pub fn readError(conn: *Connection) IoError {
 }
 
 /// Why a write failed, by name, for the task whose turn it is to read: it
-/// may read what the server said last, for `last_word`.
+/// may read what the server said last, for `last_word`; beside a task that reads,
+/// `writeErrorUnread`.
 pub fn writeError(conn: *Connection) IoError {
+    if (conn.duplex.on) return conn.writeErrorUnread();
     if (conn.recorded()) |err| return err;
     // A server that refused the client's certificate after a TLS 1.3
     // handshake the client thinks is done has sent its alert and closed:
@@ -1060,8 +1098,8 @@ pub fn writeError(conn: *Connection) IoError {
     return error.ConnectionFailed;
 }
 
-/// `writeError` on a shared connection, which reads nothing: what the server
-/// said last is for the task with the reading token to find.
+/// `writeError` where another task reads the connection: what the server said last is
+/// for that one to find.
 pub fn writeErrorUnread(conn: *Connection) IoError {
     if (conn.recorded()) |err| return err;
     if (conn.missingCertificateReset()) return error.ClientCertificateRejected;
@@ -1092,7 +1130,7 @@ fn firedLimit(conn: *const Connection) ?Diagnostics.Timeout {
 }
 
 fn timedOut(conn: *Connection, kind: Diagnostics.Timeout) IoError {
-    conn.noteTimedOut(kind);
+    conn.noteWriteTimedOut(kind);
     return error.TimedOut;
 }
 
@@ -1128,6 +1166,13 @@ fn noteTimedOut(conn: *Connection, kind: Diagnostics.Timeout) void {
     if (conn.diagnostics) |d| d.timeout = kind;
 }
 
+/// `noteTimedOut`, by the task that writes where another reads: the exchange's details
+/// are that one's.
+fn noteWriteTimedOut(conn: *Connection, kind: Diagnostics.Timeout) void {
+    if (!conn.duplex.on) return conn.noteTimedOut(kind);
+    conn.note(.timed_out);
+}
+
 /// Windows can report a server's refusal of a TLS client certificate as a
 /// socket reset before the alert reaches the reader.
 fn missingCertificateReset(conn: *Connection) bool {
@@ -1144,7 +1189,7 @@ const Limit = struct { at: Io.Timestamp, kind: Diagnostics.Timeout };
 /// Whether the low-speed window counts an operation: every one, but on a
 /// shared connection only reads, which one task does at a time.
 fn paced(conn: *const Connection, reading: bool) bool {
-    return reading or !conn.shared;
+    return reading or !(conn.shared or conn.duplex.on);
 }
 
 /// The deadline of an operation starting now, or null when none applies,
@@ -1232,6 +1277,114 @@ const Answer = struct {
     }
 };
 
+/// A write of a body beside the task that reads the answer: how much of it went, and
+/// null once nobody wants it. What the buffers take is written as any other; past that
+/// it may wait for as long as the other way moves.
+fn sendBeside(conn: *Connection, header: []const u8, data: []const []const u8, splat: usize, all: usize) error{Failed}!?usize {
+    const io = conn.io;
+    const watch = conn.uploaded +| all > conn.unwatched();
+    const beside: Beside = .{ .conn = conn, .since = if (watch) Io.Clock.awake.now(io) else .zero };
+    switch (conn.bottom) {
+        .endpoint => |*owned| {
+            const op = owned.borrow().writeOp(header, data, splat);
+            if (!watch) return try conn.written(try conn.perform(op));
+            var result: Timed.Error!Io.Operation.Result = undefined;
+            const left = watching.call(io, Timed.perform, .{ &conn.timed, io, op, conn.deadline }, &result, beside) catch |err| switch (err) {
+                // With no task to spare the write has a time of its own.
+                error.ConcurrencyUnavailable => return try conn.written(try conn.perform(op)),
+                else => |e| return conn.settled(e, .{ .at = .zero, .kind = .activity }, false),
+            };
+            if (left) return null;
+            return try conn.written(result catch |err| return conn.settled(err, .{ .at = .zero, .kind = .deadline }, false));
+        },
+        .carrier => |carrier| {
+            if (!watch) return try conn.carriedAll(carrier.write(io, header, data, splat, conn.limitAt(false)));
+            var result: Carrier.Error!usize = undefined;
+            const left = watching.call(io, Carrier.write, .{ carrier, io, header, data, splat, conn.deadline }, &result, beside) catch |err| switch (err) {
+                error.ConcurrencyUnavailable => return try conn.carriedAll(carrier.write(io, header, data, splat, conn.limitAt(false))),
+                else => |e| return conn.settled(e, .{ .at = .zero, .kind = .activity }, false),
+            };
+            if (left) return null;
+            conn.armed.set(.deadline, false);
+            return try conn.carriedAll(result);
+        },
+    }
+}
+
+fn written(conn: *Connection, result: Io.Operation.Result) error{Failed}!usize {
+    return stream_owner.Endpoint.writeCount(result) catch return conn.fail(.broken);
+}
+
+/// `carried`, of a write, which has no end to come to.
+fn carriedAll(conn: *Connection, result: Carrier.Error!usize) error{Failed}!usize {
+    return conn.carried(result, false) catch |err| switch (err) {
+        error.EndOfStream => conn.fail(.broken),
+        error.Failed => error.Failed,
+    };
+}
+
+/// What ends a write beside the task that reads the answer.
+const Beside = struct {
+    conn: *Connection,
+    since: Io.Timestamp,
+
+    pub fn isOver(b: Beside, io: Io) error{TimedOut}!bool {
+        const conn = b.conn;
+        // The reader's failure is the exchange's end.
+        if (conn.duplex.isOver(io) or conn.failed() != .none) return true;
+        const silence = conn.ctx.timeouts.activity orelse return false;
+        if (!span.before(Io.Clock.awake.now(io), conn.duplex.endsAt(b.since, silence))) return error.TimedOut;
+        return false;
+    }
+};
+
+/// A read beside the task that writes the request's body, which its time does not end
+/// before the silence of both is over.
+fn readBeside(conn: *Connection, data: [][]u8) error{ EndOfStream, Failed }!usize {
+    const io = conn.io;
+    const since = Io.Clock.awake.now(io);
+    while (true) {
+        if (conn.failed() == .canceled or conn.is_given_up.load(.acquire) == .set) return error.Failed;
+        const limit = conn.besideLimit(io, since);
+        if (limit) |l| if (!span.before(Io.Clock.awake.now(io), l.at)) {
+            conn.noteTimedOut(l.kind);
+            return error.Failed;
+        };
+        const until: ?Io.Timestamp = if (limit) |l| l.at else null;
+        const n = switch (conn.bottom) {
+            .endpoint => |*owned| switch (Timed.readWithin(io, owned.borrow().*, data, until) catch return conn.fail(.canceled)) {
+                .read => |n| n,
+                .failed => return conn.fail(.broken),
+                .timed_out => continue,
+                // Bounded by a deadline that ends the socket, or by none.
+                .unbounded => try conn.readOnce(data),
+            },
+            // A tunnel's stream is not ended from outside (`giveUpBeside`): it is
+            // looked up from.
+            .carrier => |carrier| carrier.vtable.read(carrier, io, data[0], span.nearer(until, span.after(Io.Clock.awake.now(io), watching.look_every))) catch |err| switch (err) {
+                error.TimedOut => continue,
+                else => |e| try conn.carried(e, true),
+            },
+        };
+        conn.duplex.mark(io);
+        return n;
+    }
+}
+
+/// `operationLimit`, of a read that began `since` beside a task that writes. The
+/// low-speed window counts what both moved.
+fn besideLimit(conn: *Connection, io: Io, since: Io.Timestamp) ?Limit {
+    const t = conn.ctx.timeouts;
+    var best: ?Limit = null;
+    if (t.activity) |silence| nearer(&best, .{ .at = conn.duplex.endsAt(since, silence), .kind = .activity });
+    if (conn.deadline) |d| nearer(&best, .{ .at = d, .kind = .deadline });
+    if (t.low_speed) |l| {
+        conn.moved(aegis.int.cast(usize, conn.sent_beside.swap(.fromRaw(0), .monotonic).raw()) catch std.math.maxInt(usize), true);
+        nearer(&best, .{ .at = conn.speed.deadline(Io.Clock.awake.now(io), l), .kind = .low_speed });
+    }
+    return best;
+}
+
 /// Why an operation did not complete, recorded as `perform` says.
 fn settled(conn: *Connection, why: Timed.Error, limit: ?Limit, reading: bool) error{Failed} {
     return switch (why) {
@@ -1247,7 +1400,7 @@ fn settled(conn: *Connection, why: Timed.Error, limit: ?Limit, reading: bool) er
 /// limit that ended the socket under the write is the connection's own.
 fn ranOut(conn: *Connection, kind: Diagnostics.Timeout, reading: bool) error{Failed} {
     if (conn.shared and !reading and kind == .deadline and !conn.timed.firedOn(.reads)) return conn.cutOff(.timed_out);
-    conn.noteTimedOut(kind);
+    if (reading) conn.noteTimedOut(kind) else conn.noteWriteTimedOut(kind);
     return error.Failed;
 }
 
@@ -1454,7 +1607,8 @@ const SocketReader = struct {
         const conn = connection(r);
         var iovecs: [8][]u8 = undefined;
         const dest_n, const data_size = try r.writableVector(&iovecs, data);
-        const read = if (conn.shared) conn.readShared(iovecs[0..dest_n]) else conn.readOnce(iovecs[0..dest_n]);
+        const into = iovecs[0..dest_n];
+        const read = if (conn.shared) conn.readShared(into) else if (conn.duplex.on) conn.readBeside(into) else conn.readOnce(into);
         const n = read catch |err| return switch (err) {
             error.EndOfStream => error.EndOfStream,
             error.Failed => error.ReadFailed,
@@ -1500,6 +1654,7 @@ const SocketWriter = struct {
         const conn: *Connection = @alignCast(@fieldParentPtr("output", sw)); // safe: a SocketWriter lives only in a Connection's `output`
         if (conn.cut != .none) return error.WriteFailed;
         const all = w.end + Io.Writer.countSplat(data, splat);
+        if (conn.duplex.on) return drainBeside(conn, w, data, splat, all);
         if (conn.answeredEarly()) return w.consume(all);
         // What comes after a write that failed partway is no part of a message.
         switch (conn.failed()) {
@@ -1524,6 +1679,18 @@ const SocketWriter = struct {
         };
         if (conn.upload == .body) conn.uploaded +|= n;
         conn.moved(n, false);
+        return w.consume(n);
+    }
+
+    /// `drain` beside the task that reads the answer: once nobody wants the body, what
+    /// is written goes nowhere.
+    fn drainBeside(conn: *Connection, w: *Io.Writer, data: []const []const u8, splat: usize, all: usize) Io.Writer.Error!usize {
+        if (conn.duplex.isLeft()) return w.consume(all);
+        if (conn.failed() != .none) return error.WriteFailed;
+        const n = (conn.sendBeside(w.buffered(), data, splat, all) catch return error.WriteFailed) orelse return w.consume(all);
+        conn.uploaded +|= n;
+        conn.duplex.mark(conn.io);
+        if (conn.ctx.timeouts.low_speed != null) _ = conn.sent_beside.fetchAddWrapping(.fromRaw(n), .monotonic);
         return w.consume(n);
     }
 

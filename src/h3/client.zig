@@ -705,6 +705,9 @@ const Stream = struct {
         .arrived = arrived,
         .waits = waits,
         .awaitReadable = awaitReadable,
+        .goBothWays = goBothWays,
+        .leave = leave,
+        .giveUp = giveUp,
         .endAndFinish = endAndFinish,
         .finish = finish,
         .datagrams = datagrams,
@@ -723,10 +726,25 @@ const Stream = struct {
 
     fn step(st: *Stream, io: Io) Error!Next {
         if (st.failure) |err| return err;
-        return st.stepOn(io) catch |err| {
+        const next = st.stepOn(io) catch |err| {
             st.failure = err;
             return err;
         };
+        // The task that writes beside this one hears of it so.
+        if (st.base.duplex.on and st.base.answered()) st.leaveBody(io);
+        return next;
+    }
+
+    /// The rest of the request's body goes nowhere: the task that writes it finds its
+    /// side given up, and what waits of it is dropped.
+    fn leaveBody(st: *Stream, io: Io) void {
+        if (st.base.duplex.leave()) st.ex.reset(io, .request_cancelled);
+    }
+
+    /// Whether the task that calls writes a body beside another that reads: what came is
+    /// that one's to look at, and tells this one by `leaveBody`.
+    fn isBeside(st: *const Stream, carries: Base.Carries) bool {
+        return carries == .body and st.base.duplex.on;
     }
 
     fn stepOn(st: *Stream, io: Io) Error!Next {
@@ -798,6 +816,8 @@ const Stream = struct {
             error.Timeout => error.TimedOut,
             error.ConnectionClosed => st.conn.ended(io, st.id()),
         };
+        // Beside a task that reads, that one finds it out.
+        if (st.base.duplex.on and on == .writable) return;
         if (!st.base.began and st.conn.session.unprocessed(io, st.id())) return error.Refused;
     }
 
@@ -866,11 +886,13 @@ const Stream = struct {
     }
 
     fn sendOn(st: *Stream, io: Io, out: *Exchange.Outgoing, bound: *Exchange.Bound, carries: Base.Carries) Error!Base.Sent {
+        const is_beside = st.isBeside(carries);
         while (!out.isDone()) {
+            if (is_beside and st.base.duplex.isLeft()) return .answered;
             const n = st.ex.push(io, out) catch |err| return switch (err) {
                 // No answer is to come on a stream that carries bytes both ways,
                 // and what does come is its reader's.
-                error.Stopped => if (carries == .tunnel) error.ConnectionFailed else st.stopped(io, bound),
+                error.Stopped => if (carries == .tunnel) error.ConnectionFailed else if (is_beside) .answered else st.stopped(io, bound),
                 error.ConnectionClosed => st.conn.ended(io, st.id()),
                 error.OutOfMemory => error.OutOfMemory,
             };
@@ -880,7 +902,7 @@ const Stream = struct {
                 continue;
             }
             var on: Exchange.On = .writable;
-            if (carries == .body) {
+            if (carries == .body and !is_beside) {
                 if (try st.step(io) == .nothing) on = .either;
                 if (st.base.answered()) return .answered;
             }
@@ -910,7 +932,9 @@ const Stream = struct {
     }
 
     fn sendData(st: *Stream, io: Io, bytes: []const u8, end_stream: bool, bound: *Exchange.Bound, carries: Base.Carries) Error!Base.Sent {
-        if (carries == .body) {
+        if (st.isBeside(carries)) {
+            if (st.base.duplex.isLeft()) return .answered;
+        } else if (carries == .body) {
             _ = try st.step(io);
             if (st.base.answered()) return .answered;
         }
@@ -934,7 +958,7 @@ fn write(base: *Base, io: Io, bytes: []const u8, end_stream: bool, deadline: ?Io
     return st.sendData(io, bytes, end_stream, &bound, carries) catch |err| {
         // The answer that came goes before what became of the rest; a time that
         // ran out, or a cancel, is the writer's own.
-        if (carries == .tunnel or base.status == null) return err;
+        if (carries == .tunnel or base.duplex.on or base.status == null) return err;
         return switch (err) {
             error.TimedOut, error.Canceled => err,
             else => .answered,
@@ -945,8 +969,12 @@ fn write(base: *Base, io: Io, bytes: []const u8, end_stream: bool, deadline: ?Io
 fn sendTrailers(base: *Base, io: Io, fields: []const hpack.Field) (Error || error{HeadTooLarge})!void {
     const st = Stream.of(base);
     try io.checkCancel();
-    _ = try st.step(io);
-    if (base.answered()) return;
+    if (base.duplex.on) {
+        if (base.duplex.isLeft()) return;
+    } else {
+        _ = try st.step(io);
+        if (base.answered()) return;
+    }
     if (Exchange.isLate(base.write_patience, io)) return error.TimedOut;
     const framed = st.ex.frameHead(io, fields) catch |err| return switch (err) {
         error.ConnectionClosed => st.conn.ended(io, st.id()),
@@ -1021,6 +1049,26 @@ fn awaitReadable(base: *Base, io: Io, timeout: Io.Timeout) Io.Cancelable!Timed.R
         else => .ready,
     };
     return .ready;
+}
+
+fn goBothWays(base: *Base) void {
+    const st = Stream.of(base);
+    base.duplex = .{ .on = true };
+    st.ex.duplex = &base.duplex;
+}
+
+/// What is written waits in QUIC's hands, not on a socket: no write is cut short.
+fn leave(base: *Base, io: Io) void {
+    Stream.of(base).leaveBody(io);
+}
+
+fn giveUp(base: *Base, io: Io) void {
+    const st = Stream.of(base);
+    _ = base.duplex.leave();
+    st.ex.abandon(io, .request_cancelled);
+    st.ex.stop(io, .request_cancelled);
+    // The task that reads may wait for what `stop` drops.
+    st.conn.session.raise(io);
 }
 
 fn datagrams(base: *Base, io: Io) error{OutOfMemory}!?*transport.Datagrams {

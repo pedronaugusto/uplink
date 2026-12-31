@@ -106,7 +106,16 @@ pub const Body = union(enum) {
     source: *Source,
     /// `Client.begin` only: the caller writes it through `Outgoing.writer`,
     /// `length` bytes exactly, or in chunks.
-    streamed: struct { length: ?u64 = null },
+    streamed: struct {
+        length: ?u64 = null,
+        /// One task writes it while another reads the response, over any version
+        /// (`Outgoing.receive`): an answer that comes before the body's end is heard, one
+        /// made of the body as it goes too. A wait of either for the server ends when both
+        /// ways were silent for `Timeouts.activity`, and not when its own was. The
+        /// request's hooks for what is received are called on the task that receives, and
+        /// what is observed as sent is so once that begins.
+        both_ways: bool = false,
+    },
 
     /// Whether it can be sent more than once.
     pub fn replayable(b: Body) bool {

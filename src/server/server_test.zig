@@ -6614,3 +6614,54 @@ test "the PROXY protocol's header comes before TLS, and HTTP/2 hears who asked t
         }
     }.inSim, .{});
 }
+
+/// Answers without a look at the body: a refusal at `/full`, else a success.
+fn curt(io: Io, request: *Request, response: *Response) anyerror!void {
+    if (std.mem.eql(u8, request.path, "/full")) response.status = .payload_too_large;
+    try response.send(io, "said");
+}
+
+test "an answer is heard while the body waits for more, and one the server has no use for is left" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            for ([_]bool{ false, true }) |http2| for ([_][]const u8{ "/full", "/brief" }) |path| {
+                errdefer std.debug.print("HTTP/2: {}, {s}\n", .{ http2, path });
+                const running = try Running.start(gpa, .{ .h2c = if (http2) .only else .off }, .of(curt));
+                defer running.stop();
+                var client: Client = .init(gpa, .{ .http2 = if (http2) .prior_knowledge else .off });
+                defer client.deinit(io);
+                var buf: [64]u8 = undefined;
+                var out = try client.begin(io, .{ .method = .post, .url = running.url(&buf, path), .body = .{ .streamed = .{ .both_ways = true } } });
+                defer out.deinit(io);
+                try out.writer().writeAll("some");
+                try out.flush(io);
+                const before = Io.Clock.awake.now(io);
+                {
+                    var response = try out.receive(io);
+                    defer response.deinit(io);
+                    try testing.expect(before.durationTo(Io.Clock.awake.now(io)).toMilliseconds() < 100);
+                    const is_refused = path[1] == 'f';
+                    try expect.equal(if (is_refused) std.http.Status.payload_too_large else .ok, response.status);
+                    try expect.equal(is_refused, out.isLeft());
+                    const said = try response.collect(gpa, io, .limited(64));
+                    defer gpa.free(said);
+                    try testing.expectEqualStrings("said", said);
+                    // Of a success the caller says so.
+                    out.leave(io);
+                    try testing.expect(out.answered());
+                    try out.writer().writeAll("which goes nowhere");
+                    try out.end(io);
+                }
+                try expect.failure(error.ExchangeOver, out.receive(io));
+                // The connection goes on where the version has a way to say it, and no
+                // half of a body is taken for the next request where it has none.
+                var next = try client.send(io, .{ .url = running.url(&buf, "/") });
+                defer next.deinit(io);
+                try expect.equal(std.http.Status.ok, next.status);
+                try expect.equal(@as(u64, if (http2) 1 else 2), client.stats().connections_opened);
+            };
+        }
+    }.inSim, .{});
+}

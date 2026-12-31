@@ -15,6 +15,7 @@ const Response = @import("Response.zig");
 const Outgoing = @import("Outgoing.zig");
 const Run = @import("Run.zig");
 const BufferPool = @import("../transport/BufferPool.zig");
+const Context = @import("../transport/Context.zig");
 const Stream = @import("../transport/Stream.zig");
 const Head = @import("../transport/Head.zig");
 const Shared = @import("Shared.zig");
@@ -113,15 +114,29 @@ pub fn begin(c: *Client, io: Io, request: Request) SendError!Outgoing {
     if (length != null and request.trailers != .none) return error.InvalidBody;
     const s = &c.shared;
     var written = request;
-    written.body = .{ .streamed = .{ .length = length } };
+    written.body = .{ .streamed = .{ .length = length, .both_ways = request.body == .streamed and request.body.streamed.both_ways } };
     var run: Run = try .init(s, io, written);
     errdefer run.deinit(io);
-    const r = try run.route(io);
-    var lease = try run.acquire(io, r);
-    errdefer run.releaseFailed(io, lease);
-    run.mayGoOn(io, &lease, r) catch |err| return Run.noRefusal(err);
     const buffer = try s.context.buffers.acquire(io, .record);
     errdefer s.context.buffers.release(io, buffer);
+    var r = try run.route(io);
+    var refusals: u8 = 0;
+    // Nothing of the body is taken yet: one that a server refuses unprocessed goes
+    // again, as `send` has it.
+    while (true) return open(io, &run, r, refusals, buffer) catch |err| switch (err) {
+        error.Refused => if (run.goesAgain(&r, &refusals)) continue else return error.ConnectionFailed,
+        else => |e| return e,
+    };
+}
+
+/// One attempt at beginning a request on `r`: a connection, and the head on it.
+fn open(io: Io, run: *Run, r: Context.Route, refusals: u8, buffer: BufferPool.Buffer) Run.StreamError!Outgoing {
+    const s = run.shared;
+    const request = &run.request;
+    const length = request.body.streamed.length;
+    var lease = try run.acquireAgain(io, &r, refusals);
+    errdefer run.releaseFailed(io, lease);
+    try run.mayGoOn(io, &lease, r);
     try run.prepareAttempt(io);
     if (request.diagnostics) |d| d.stage = .write;
     run.sent = true;
@@ -133,24 +148,25 @@ pub fn begin(c: *Client, io: Io, request: Request) SendError!Outgoing {
                 return conn.writeError();
             if (expect) {
                 conn.flush() catch return conn.writeError();
-                if (try run.awaitContinue(io, conn)) |refused| return refusedEarly(run, refused, buffer);
+                if (try run.awaitContinue(io, conn)) |refused| return refusedEarly(run.*, refused, buffer);
             }
-            if ((length orelse 1) != 0) conn.heedAnswer();
+            if (request.body.streamed.both_ways) conn.goBothWays() else if ((length orelse 1) != 0) conn.heedAnswer();
             const out = conn.writer();
             return .{
-                .run = run,
+                .run = run.*,
                 .carrier = .{ .conn = conn },
                 .buffer = buffer,
                 .body = if (length) |n| .{ .length = .init(out, n, buffer) } else .{ .chunked = .init(out, buffer) },
             };
         },
         .shared => |h| {
-            const st = run.openStream(io, h, length, length == 0, if (expect) .expects else .plain) catch |err| return Run.noRefusal(err);
+            const st = try run.openStream(io, h, length, length == 0, if (expect) .expects else .plain);
             errdefer st.finish(io);
             errdefer run.heedFailure(io, h, st);
-            if (expect) if (run.awaitContinueStream(io, h, st) catch |err| return Run.noRefusal(err)) |refused| return refusedEarly(run, refused, buffer);
+            if (expect) if (try run.awaitContinueStream(io, h, st)) |refused| return refusedEarly(run.*, refused, buffer);
+            if (request.body.streamed.both_ways) st.goBothWays();
             var out: Outgoing = .{
-                .run = run,
+                .run = run.*,
                 .carrier = .{ .stream = .{ .shared = h, .stream = st } },
                 .buffer = buffer,
                 .body = .{ .data = .{ .stream = st, .io = io, .deadline = run.deadline, .remaining = length } },

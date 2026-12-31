@@ -224,7 +224,7 @@ pub fn readerBuffered(r: *Response, io: Io, buffer: []u8) *Io.Reader {
 
 fn open(r: *Response, io: Io, buffer: ?[]u8) *Io.Reader {
     if (r.carrier) |on| switch (on) {
-        .conn => |c| c.io = io,
+        .conn => |c| c.adopt(io),
         .stream => |s| s.stream.read_io = io,
     };
     r.body.trailer_io = io;

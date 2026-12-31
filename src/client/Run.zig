@@ -357,8 +357,12 @@ fn nextResponse(run: *Run, io: Io) Error!?Response {
 /// response the cache gives set when it came, and the cache drops what an
 /// unsafe method's success made stale (§4.4). Released on an error.
 fn arrived(run: *Run, io: Io, response: *Response) Error!void {
-    const c = run.shared;
     errdefer response.deinit(io);
+    return run.learn(io, response);
+}
+
+fn learn(run: *Run, io: Io, response: *const Response) Error!void {
+    const c = run.shared;
     if (c.options.cookies) |jar| try jar.storeAll(io, run.url, &response.headers);
     // The first field alone counts (RFC 6797 §8.1).
     if (c.options.hsts) |hsts| if (run.url.secure and c.context.tls.verify == .full) if (response.headers.get("strict-transport-security")) |value| try hsts.learn(io, run.url.host, value);
@@ -413,6 +417,14 @@ fn isMisdirected(run: *Run, response: *const Response) bool {
     return run.was_misdirected;
 }
 
+/// `complete`, of a response to a body that another task may still write: the last one,
+/// whatever it says. On an error `response` stays the caller's.
+pub fn settle(run: *Run, io: Io, response: *Response) Error!Response {
+    try run.learn(io, response);
+    run.cacheSaid(response.cache);
+    return run.finish(response.*);
+}
+
 /// Hand the run's final URL to `response`.
 fn finish(run: *Run, response: Response) Response {
     var r = response;
@@ -451,9 +463,16 @@ fn protocolFor(run: *const Run, r: Context.Route) Context.Route.Protocol {
     if (r.secure) return .negotiate;
     return switch (choice) {
         .prior_knowledge => .h2_prior_knowledge,
-        .upgrade => .h2c_upgrade,
+        // The switch is an answer, which comes before any other: a body that is
+        // written while the answer is read has no place for it.
+        .upgrade => if (run.goesBothWays()) .http1 else .h2c_upgrade,
         .off, .negotiate => .http1,
     };
+}
+
+/// Whether one task writes the body while another reads the response.
+fn goesBothWays(run: *const Run) bool {
+    return run.request.body == .streamed and run.request.body.streamed.both_ways;
 }
 
 /// Whether HTTP/3 has a way for the request.
@@ -1019,12 +1038,7 @@ fn attempt(run: *Run, io: Io) Error!Response {
     var resent = false;
     var refusals: u8 = 0;
     while (true) {
-        run.sent = false;
-        run.progress = false;
-        run.over_http3 = null;
-        run.went_early = false;
-        run.releaseEntry(io);
-        var lease = try if (refusals < max_refusals - 1) run.acquire(io, r) else run.acquireOn(io, &r, .asked_for);
+        var lease = try run.acquireAgain(io, &r, refusals);
         const result: StreamError!Response = result: {
             run.mayGoOn(io, &lease, r) catch |err| break :result err;
             break :result switch (lease.kind) {
@@ -1036,10 +1050,9 @@ fn attempt(run: *Run, io: Io) Error!Response {
             run.releaseFailed(io, lease);
             const err = switch (failure) {
                 error.Refused => {
-                    refusals += 1;
-                    if (run.needs_http1) r.protocol = .http1;
+                    const goes_again = run.goesAgain(&r, &refusals);
                     run.through = r;
-                    if (refusals < max_refusals and run.bodyWhole()) continue;
+                    if (goes_again and run.bodyWhole()) continue;
                     return error.ConnectionFailed;
                 },
                 else => |e| e,
@@ -1055,6 +1068,24 @@ fn attempt(run: *Run, io: Io) Error!Response {
         if (lease.reused) sync.bump(&c.context.counters.reused);
         return response;
     }
+}
+
+/// A connection for an attempt on `r`, after `refusals` others that a server refused.
+pub fn acquireAgain(run: *Run, io: Io, r: *const Context.Route, refusals: u8) Error!Lease {
+    run.sent = false;
+    run.progress = false;
+    run.over_http3 = null;
+    run.went_early = false;
+    run.releaseEntry(io);
+    return if (refusals < max_refusals - 1) run.acquire(io, r.*) else run.acquireOn(io, r, .asked_for);
+}
+
+/// A server refused the request unprocessed, one more of `refusals`: whether it is
+/// asked again, on `r` as that is to be then.
+pub fn goesAgain(run: *const Run, r: *Context.Route, refusals: *u8) bool {
+    refusals.* += 1;
+    if (run.needs_http1) r.protocol = .http1;
+    return refusals.* < max_refusals;
 }
 
 /// Whether the server may act on the request twice, as one that failed may
@@ -1320,6 +1351,19 @@ pub fn streamFailure(run: *Run, io: Io, err: Stream.Error) StreamError {
             if (run.diagnostics()) |d| d.timeout = if (run.deadline) |t| (if (!span.before(Io.Clock.awake.now(io), t)) .deadline else .activity) else .activity;
             return error.TimedOut;
         },
+        else => |e| namedFailure(e),
+    };
+}
+
+/// `streamFailure`, of a write: beside a task that reads, the exchange's details are
+/// that one's.
+pub fn sendFailure(run: *Run, io: Io, err: Stream.Error) StreamError {
+    return if (run.goesBothWays()) namedFailure(err) else run.streamFailure(io, err);
+}
+
+fn namedFailure(err: Stream.Error) StreamError {
+    return switch (err) {
+        error.TimedOut => error.TimedOut,
         error.Refused => error.Refused,
         error.ConnectionFailed => error.ConnectionFailed,
         error.ConcurrencyUnavailable => error.ConcurrencyUnavailable,
@@ -1333,7 +1377,7 @@ pub fn streamFailure(run: *Run, io: Io, err: Stream.Error) StreamError {
 /// Send `bytes` of the body on `st`, unless the server answered without
 /// them.
 pub fn sendData(run: *Run, io: Io, st: *Stream, bytes: []const u8, end_stream: bool) StreamError!Stream.Sent {
-    return st.sendBody(io, bytes, end_stream, run.deadline) catch |err| return run.streamFailure(io, err);
+    return st.sendBody(io, bytes, end_stream, run.deadline) catch |err| return run.sendFailure(io, err);
 }
 
 /// A body from a reader, as data: exactly `length` bytes, or to its end, each
@@ -1394,7 +1438,7 @@ pub fn endData(run: *Run, io: Io, st: *Stream) StreamError!void {
     message.neverIndex(list[0..n], if (run.request.trailers == .after) run.request.trailers.after.never_index else run.request.never_index);
     st.sendTrailers(io, list[0..n]) catch |err| return switch (err) {
         error.HeadTooLarge => error.InvalidHeader,
-        else => |e| run.streamFailure(io, e),
+        else => |e| run.sendFailure(io, e),
     };
 }
 

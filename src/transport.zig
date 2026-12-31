@@ -13,6 +13,8 @@ pub const ProxyAuth = @import("transport/ProxyAuth.zig");
 pub const BufferPool = @import("transport/BufferPool.zig");
 /// Datagrams beside a stream, where its connection has them.
 pub const Datagrams = @import("transport/Datagrams.zig");
+/// An exchange whose two messages go at the same time.
+pub const Duplex = @import("transport/Duplex.zig");
 /// The awake clock as a checked number.
 pub const awake = @import("transport/awake.zig");
 /// Why an exchange failed, in detail.
@@ -44,6 +46,7 @@ test {
     _ = ProxyAuth;
     _ = BufferPool;
     _ = Datagrams;
+    _ = Duplex;
     _ = awake;
     _ = Diagnostics;
     _ = Observer;

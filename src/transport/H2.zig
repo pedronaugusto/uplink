@@ -513,6 +513,10 @@ const Stream = struct {
     /// The tasks listed as waiting for this stream: its reader, and the
     /// writer of its request's body.
     waiters: u8 = 0,
+    /// Another task than the reader is in a call that writes, and what tells of its
+    /// end (`leave`).
+    is_writing: bool = false,
+    wrote: aegis.Condition = .init(),
 
     const stream_calls: Base.VTable = .{
         .write = write,
@@ -525,6 +529,9 @@ const Stream = struct {
         .arrived = arrived,
         .waits = waits,
         .awaitReadable = awaitReadable,
+        .goBothWays = goBothWays,
+        .leave = leave,
+        .giveUp = giveUp,
         .endAndFinish = endAndFinish,
         .finish = finish,
     };
@@ -535,6 +542,17 @@ const Stream = struct {
 
     fn of(base: *Base) *Stream {
         return @alignCast(@fieldParentPtr("base", base)); // safe: these calls are installed only on a Stream's base
+    }
+
+    /// Under the lock, as `endWrite`.
+    fn beginWrite(st: *Stream) void {
+        st.is_writing = st.base.duplex.on;
+    }
+
+    fn endWrite(st: *Stream, io: Io) void {
+        if (!st.is_writing) return;
+        st.is_writing = false;
+        st.wrote.signal(io);
     }
 
     fn streamRead(r: *Io.Reader, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
@@ -554,12 +572,12 @@ const Stream = struct {
         const io = st.base.read_io;
         var held = h.shared.acquire(io) catch return error.Canceled;
         defer letGo(io, &held);
-        const until: Wait = if (st.base.unbound) .by(st.base.read_deadline) else h.waitUntil(io, st.base.read_deadline);
+        var until: Wait = if (st.base.unbound) .by(st.base.read_deadline) else h.waitUntil(io, st.base.read_deadline);
         while (st.recv.len == 0) {
             if (st.base.recv_end) return error.EndOfStream;
             if (st.overran) return error.TimedOut;
             try h.failed(st, held.value());
-            try h.pump(io, &held, .frame, st, until);
+            h.pump(io, &held, .frame, st, until) catch |err| try h.outlast(io, st, err, &until, st.base.read_deadline);
         }
         // The writer may wait for a socket of its own, or use this connection:
         // the lock is let go while it takes the bytes.
@@ -570,6 +588,7 @@ const Stream = struct {
         const n = if (written) |_| bytes.len else |_| 0;
         st.recv.take(&h.ctx.buffers, io, n);
         try written;
+        st.base.duplex.mark(io);
         const shared = held.value();
         shared.proto.giveBack(shared.outbox.writer(), st.id, n) catch {
             shared.failure = .out_of_memory;
@@ -855,7 +874,9 @@ fn sendTrailers(base: *Base, io: Io, fields: []const hpack.Field) (Error || erro
     const h = st.h2;
     var held = h.shared.acquire(io) catch return error.Canceled;
     defer letGo(io, &held);
-    if (st.base.answered()) return;
+    if (st.base.answered() or st.base.duplex.isLeft()) return;
+    st.beginWrite();
+    defer st.endWrite(io);
     const shared = held.value();
     try h.failed(st, shared);
     if (late(io, st.base.write_patience)) return error.TimedOut;
@@ -874,11 +895,13 @@ fn write(base: *Base, io: Io, bytes: []const u8, end_stream: bool, deadline: ?Io
     const h = st.h2;
     var held = h.shared.acquire(io) catch return error.Canceled;
     defer letGo(io, &held);
+    if (carries == .body) st.beginWrite();
+    defer st.endWrite(io);
     const writes = st.base.writesBy(deadline);
     var until = h.writeWait(io, st, writes);
     var rest = bytes;
     while (true) {
-        if (carries == .body and st.base.answered()) return .answered;
+        if (carries == .body and (st.base.answered() or st.base.duplex.isLeft())) return .answered;
         h.failed(st, held.value()) catch |err| return cutShort(st, carries, err);
         if (late(io, writes)) return error.TimedOut;
         if (held.value().outbox.backlog() >= Outbox.high_water) {
@@ -887,7 +910,7 @@ fn write(base: *Base, io: Io, bytes: []const u8, end_stream: bool, deadline: ?Io
             const sends = held.value().outbox.ready();
             try h.post(io, &held, writes);
             if (sends) until = h.writeWait(io, st, writes);
-            if (held.value().outbox.backlog() >= Outbox.high_water) try awaitChange(io, &held, .room, st, until.end);
+            if (held.value().outbox.backlog() >= Outbox.high_water) try h.awaitMore(io, &held, .room, st, &until);
             continue;
         }
         // As many frames as the windows and the room allow go in one write.
@@ -903,6 +926,7 @@ fn write(base: *Base, io: Io, bytes: []const u8, end_stream: bool, deadline: ?Io
                 return error.OutOfMemory;
             };
             rest = rest[n..];
+            if (n != 0) st.base.duplex.mark(io);
             if (rest.len == 0 and (n != 0 or !end_stream or bytes.len == 0)) {
                 if (end_stream) st.base.sent_end = true;
                 try h.post(io, &held, writes);
@@ -922,8 +946,75 @@ fn write(base: *Base, io: Io, bytes: []const u8, end_stream: bool, deadline: ?Io
         if (moved) until = h.writeWait(io, st, writes);
         // The window opens when a WINDOW_UPDATE is read: by this task if no
         // one else is reading.
-        if (shut) h.pump(io, &held, .window, st, until) catch |err| return cutShort(st, carries, err);
+        if (shut) h.awaitMore(io, &held, .window, st, &until) catch |err| return cutShort(st, carries, err);
     }
+}
+
+/// Wait for what lets a write on `st` go on, no longer than `until`; where a task reads
+/// beside it, for as long as something moves either way, and no longer than the body has
+/// a use (`Duplex.heed`). The caller looks again. Called and returns with the lock held.
+fn awaitMore(h: *H2, io: Io, held: anytype, on: Awaited, st: *Stream, until: *Wait) Error!void {
+    const duplex = &st.base.duplex;
+    var wait = until.*;
+    const asks_at = duplex.asksAt(io);
+    wait.end = span.nearer(until.end, asks_at);
+    const turn = if (on == .room) awaitChange(io, held, .room, st, wait.end) else h.pump(io, held, on, st, wait);
+    turn catch |err| {
+        if (err != error.TimedOut) return err;
+        const is_over = if (until.end) |end| !span.before(Io.Clock.awake.now(io), end) else false;
+        if (is_over) try h.outlast(io, st, err, until, until.writes.until) else if (asks_at == null) return err;
+        letGo(io, held);
+        // The next turn finds it left.
+        _ = duplex.isOver(io);
+        held.* = h.shared.acquireUncancelable(io);
+    };
+}
+
+/// A wait on `st` ended with `err`: where that was the silence of its way alone, and
+/// the other way goes on, `until` is when both would be silent for as long, and no later
+/// than `deadline`. Any other end is returned.
+fn outlast(h: *const H2, io: Io, st: *const Stream, err: Error, until: *Wait, deadline: ?Io.Timestamp) Error!void {
+    if (err != error.TimedOut or st.base.unbound) return err;
+    if (deadline) |at| if (!span.before(Io.Clock.awake.now(io), at)) return err;
+    until.end = span.nearer(st.base.duplex.goesOnUntil(io, h.ctx.timeouts.activity) orelse return err, deadline);
+}
+
+/// Before a second task has the stream.
+fn goBothWays(base: *Base) void {
+    base.duplex = .{ .on = true };
+}
+
+fn leave(base: *Base, io: Io) void {
+    const st = Stream.of(base);
+    const h = st.h2;
+    var held = h.shared.acquireUncancelable(io);
+    defer letGo(io, &held);
+    _ = base.duplex.leave();
+    wakeStream(io, held.value(), st);
+    // A write on its way to the socket is let through: cut short, it would end the
+    // connection for every stream.
+    const by: Io.Timeout = .{ .deadline = .{ .raw = span.after(Io.Clock.awake.now(io), Connection.last_word), .clock = .awake } };
+    while (st.is_writing) held.wait(&st.wrote, io, by) catch |err| {
+        if (err == error.Canceled) io.recancel();
+        return;
+    };
+}
+
+/// The reset is a CANCEL.
+fn giveUp(base: *Base, io: Io) void {
+    const st = Stream.of(base);
+    const h = st.h2;
+    var held = h.shared.acquireUncancelable(io);
+    defer letGo(io, &held);
+    _ = base.duplex.leave();
+    const shared = held.value();
+    if (shared.over() or st.reset_code != null or (base.recv_end and base.sent_end)) return;
+    shared.proto.reset(shared.outbox.writer(), st.id, .cancel) catch {
+        shared.failure = .out_of_memory;
+    };
+    st.reset_code = .cancel;
+    wakeStream(io, shared, st);
+    h.postLast(io, &held, base.write_patience);
 }
 
 /// What a write on `st` that nothing more goes on came to: the answer where a
@@ -951,10 +1042,10 @@ fn awaitHead(base: *Base, io: Io, deadline: ?Io.Timestamp) Error!void {
     const h = st.h2;
     var held = h.shared.acquire(io) catch return error.Canceled;
     defer letGo(io, &held);
-    const until = h.waitUntil(io, deadline);
+    var until = h.waitUntil(io, deadline);
     while (st.base.status == null and st.base.interims.items.len == 0) {
         try h.failed(st, held.value());
-        try h.pump(io, &held, .frame, st, until);
+        h.pump(io, &held, .frame, st, until) catch |err| try h.outlast(io, st, err, &until, deadline);
     }
 }
 

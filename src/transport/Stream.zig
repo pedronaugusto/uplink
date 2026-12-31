@@ -18,6 +18,7 @@ const Timed = @import("../net/Timed.zig");
 const BufferPool = @import("BufferPool.zig");
 const Context = @import("Context.zig");
 const Datagrams = @import("Datagrams.zig");
+const Duplex = @import("Duplex.zig");
 const wire = @import("uplink.wire");
 const hpack = wire.hpack;
 const message = wire.message;
@@ -64,6 +65,9 @@ unbound: bool = false,
 /// exchange's deadline, or on an unbound stream what its protocol gave. The
 /// writing task's own.
 write_patience: span.Patience = .{},
+/// The request's body and its response go at the same time, each a task's
+/// (`goBothWays`).
+duplex: Duplex = .{},
 
 /// What a version gives, each the function of its name below.
 pub const VTable = struct {
@@ -77,6 +81,9 @@ pub const VTable = struct {
     arrived: *const fn (st: *Stream, io: Io) Io.Cancelable!bool,
     waits: *const fn (st: *Stream, io: Io) bool,
     awaitReadable: *const fn (st: *Stream, io: Io, timeout: Io.Timeout) Io.Cancelable!Timed.Readiness,
+    goBothWays: *const fn (st: *Stream) void,
+    leave: *const fn (st: *Stream, io: Io) void,
+    giveUp: *const fn (st: *Stream, io: Io) void,
     endAndFinish: *const fn (st: *Stream, io: Io) void,
     finish: *const fn (st: *Stream, io: Io) void,
     /// Null for a version whose streams have none.
@@ -224,6 +231,27 @@ pub fn waits(st: *Stream, io: Io) bool {
 /// the frames that come ask to be written: that is the reads'.
 pub fn awaitReadable(st: *Stream, io: Io, timeout: Io.Timeout) Io.Cancelable!Timed.Readiness {
     return st.vtable.awaitReadable(st, io, timeout);
+}
+
+/// From here on one task writes the request's body (`sendBody`, `sendTrailers`) while
+/// another reads the response. The time either has is the silence of both. Called before
+/// the second task has the stream.
+pub fn goBothWays(st: *Stream) void {
+    st.vtable.goBothWays(st);
+}
+
+/// By the task that reads: the rest of the request's body is not wanted. A write of it
+/// that waits ends as `answered`, as every one after it does. Returns once none is on
+/// its way to the connection, or after `Connection.last_word`: the other task may be
+/// canceled then with the connection as it was for the others.
+pub fn leave(st: *Stream, io: Io) void {
+    st.vtable.leave(st, io);
+}
+
+/// By the task that writes: the request's body will not come to its end, and the
+/// exchange fails for the task that reads. Nothing is written after it.
+pub fn giveUp(st: *Stream, io: Io) void {
+    st.vtable.giveUp(st, io);
 }
 
 /// The datagrams beside a stream that carries bytes both ways, which from here on

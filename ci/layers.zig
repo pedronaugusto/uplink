@@ -106,6 +106,7 @@ pub const layers: []const gantry.rules.Layer = &.{
         "src/transport/Diagnostics.zig",
         "src/transport/BufferPool.zig",
         "src/transport/Datagrams.zig",
+        "src/transport/Duplex.zig",
         "src/transport/Ring.zig",
         "src/transport/http2.zig",
         "src/transport/Scratch.zig",

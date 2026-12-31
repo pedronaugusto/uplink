@@ -23,6 +23,7 @@ const Datagrams = @import("Datagrams.zig");
 const Session = @import("Session.zig");
 const tuning = @import("tuning.zig");
 const BufferPool = core.transport.BufferPool;
+const Duplex = core.transport.Duplex;
 const span = core.span;
 const hpack = wire.hpack;
 const Incoming = wire.h3.Incoming;
@@ -59,6 +60,9 @@ out: aegis.Atomic(Out) = .init(.open),
 /// Private: the datagrams beside the request, the calls on them, and whether who
 /// waits for one tends the connection (`listen`).
 datagrams: Datagrams,
+/// Set where one task reads and another writes, each until both are silent; the
+/// stream's own.
+duplex: ?*Duplex = null,
 beside: core.transport.Datagrams = .{ .vtable = &datagram_calls },
 tends: bool = false,
 
@@ -211,7 +215,10 @@ fn read(ex: *Exchange, io: Io, into: []u8) error{ ConnectionClosed, EarlyRejecte
         error.WrongDirection => aegis.assert.never("a request's stream goes both ways"),
     };
     switch (taken) {
-        .data => |n| return n,
+        .data => |n| {
+            if (ex.duplex) |both| both.mark(io);
+            return n;
+        },
         .empty => {},
         .end => ex.over = .end,
         .reset => |code| ex.over = .{ .reset = code },
@@ -368,11 +375,35 @@ pub fn wait(ex: *Exchange, io: Io, on: On, tends: bool, bound: *Bound) Quic.Wait
     }
     if (bound.patience.silence != null and bound.lacked == null) bound.lacked = ex.quic.held(io);
     while (true) {
-        return ex.session.wait(io, own[0..n], if (reads) &ex.heard_in else &ex.heard_out, .{ .tends = tends, .asks = tends, .blocked = blocked }, bound.at(io)) catch |err| {
-            if (err != error.Timeout or !ex.goesOn(io, bound)) return err;
+        const asks_at = if (reads) null else if (ex.duplex) |both| both.asksAt(io) else null;
+        const until = bound.at(io);
+        const timeout = if (asks_at) |at| core.serving.Stream.awake(span.nearer(span.ending(io, until), at)) else until;
+        return ex.session.wait(io, own[0..n], if (reads) &ex.heard_in else &ex.heard_out, .{ .tends = tends, .asks = tends, .blocked = blocked }, timeout) catch |err| {
+            if (err != error.Timeout) return err;
+            if (asks_at != null) {
+                // The caller finds it left.
+                if (ex.duplex.?.isOver(io)) return;
+                if (!isPast(io, until)) continue;
+            }
+            if (!ex.goesOn(io, bound) and !ex.outlasts(io, bound)) return err;
             continue;
         };
     }
+}
+
+fn isPast(io: Io, until: Io.Timeout) bool {
+    const end = span.ending(io, until) orelse return false;
+    return !span.before(Io.Clock.awake.now(io), end);
+}
+
+/// Whether the silence that ended was that of one way alone, and the other goes on in
+/// another task's hands: the wait goes on to where both would be silent for as long.
+fn outlasts(ex: *const Exchange, io: Io, bound: *Bound) bool {
+    const both = ex.duplex orelse return false;
+    if (isLate(bound.patience, io)) return false;
+    const end = both.goesOnUntil(io, bound.patience.silence) orelse return false;
+    bound.timeout = core.serving.Stream.awake(span.nearer(end, bound.patience.until));
+    return true;
 }
 
 /// Whether the message whose section waits for the peer's encoder was given up, as
@@ -561,6 +592,7 @@ pub fn push(ex: *Exchange, io: Io, o: *Outgoing) SendError!usize {
         else => |e| e,
     };
     o.drop(n);
+    if (n != 0) if (ex.duplex) |both| both.mark(io);
     if (o.end == .due and o.left() == 0) {
         o.end = .gone;
         ex.out.store(.ended, .monotonic);
