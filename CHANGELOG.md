@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.17.1] - 2026-12-31
+
 ### Changed
 
 - Over HTTP/3 a server takes 256 KiB of a request's body before its handler reads, instead of 64 KiB, so that a body as long as that waits for no window. What a client may have kept for the asking is 1 MiB a connection, as before: four such bodies that nobody reads leave the others on their connection little room.
