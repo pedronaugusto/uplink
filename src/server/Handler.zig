@@ -46,8 +46,9 @@ pub fn handleInTurn(h: *Handler, io: Io, request: *Request, response: *Response)
     if (request.early == .no) return h.handle(io, request, response);
     const handled = if (try isInTurn(h, request, io)) h.handle(io, request, response) else error.TooEarly;
     handled catch |err| {
-        if (err != error.TooEarly or request.early != .passed_on or response.headSent()) return err;
-        // Not a failure: whoever passed it on is told that it may ask again.
+        if (err != error.TooEarly or request.early == .no or response.headSent()) return err;
+        // Not a failure: whoever sent it early is told that it may ask again (RFC 8470
+        // §5.2).
         response.reset(io);
         response.status = .too_early;
         return response.send(io, "");

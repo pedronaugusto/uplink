@@ -50,6 +50,7 @@ const Site = struct {
         site.told = request.early;
         site.is_agreed = request.tls != null;
         if (std.mem.eql(u8, request.path, "/early/careful")) try request.confirm(io);
+        if (std.mem.eql(u8, request.path, "/early/later") and request.early != .no) return error.TooEarly;
         // As a client of the handler's says it of what is behind it.
         if (std.mem.eql(u8, request.path, "/early/broken")) return error.ConnectionFailed;
         const is_refused = std.mem.eql(u8, request.path, "/early/never") or (std.mem.eql(u8, request.path, "/early/not") and request.early != .no);
@@ -198,6 +199,24 @@ test "a handler that fails early is answered for as any other, whatever its erro
             try expect.equal(.ahead, told.told);
             try expect.equal(std.http.Status.internal_server_error, response.status);
             try expect.equal(@as(u32, 1), told.failed);
+        }
+    }.ask);
+}
+
+test "a handler that ends with TooEarly has a request ahead of its handshake go again after it" {
+    var site: Site = .{};
+    var options = taking;
+    options.observer = &site.observer;
+    try World.play(.{ .link = far, .handler = &site.handler, .client = forgetful, .server = options }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            const told = Site.of(world);
+            try visit(io, client);
+            told.calls = 0;
+            const got = try send(io, client, .{ .url = World.url ++ "/early/later", .early = true, .retries = .none });
+            try expect.equal(.ok, got.status);
+            try expect.equal(.no, got.early);
+            try expect.equal(@as(u32, 2), told.calls);
+            try expect.equal(@as(u32, 0), told.failed);
         }
     }.ask);
 }

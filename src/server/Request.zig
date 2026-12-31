@@ -280,7 +280,8 @@ pub fn reader(r: *Request, io: Io) *Io.Reader {
 /// Why a request that came early was not confirmed.
 pub const ConfirmError = error{
     /// It was `passed_on`: the client is to ask again. A handler that ends with
-    /// this has it told so, with a 425.
+    /// this has it told so, with a 425, also without a wait for one that is
+    /// `ahead`: it asks again after its handshake.
     TooEarly,
     /// The connection ended first: nobody proved to be there.
     ConnectionFailed,
