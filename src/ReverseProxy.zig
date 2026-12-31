@@ -70,8 +70,9 @@ pub const Options = struct {
     /// the body. Past it, or past the request's own (`Request.deadline`), a
     /// 504, or the connection ended when the head has gone out. With neither, and a
     /// client without `Timeouts.activity`, an upstream that takes no more of a body
-    /// and says nothing holds the request for as long as it likes, also once whoever
-    /// asked has gone.
+    /// and says nothing holds the request for as long as it likes. That whoever asked has
+    /// gone is noticed while a body passes, but not once it is whole, nor, of a client of
+    /// HTTP/1.1 that closed its connection, before the body is read.
     timeout: Io.Timeout = .none,
     /// Whether a request that came ahead of its client's handshake goes on at once,
     /// with `Early-Data: 1` (RFC 8470): for an upstream that knows the field, and
