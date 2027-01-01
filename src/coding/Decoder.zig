@@ -5,7 +5,8 @@
 //! What a coding promises is checked: gzip's CRC-32 and length and zlib's
 //! Adler-32 at the end of each stream, zstd's content checksum where a
 //! frame carries one (Brotli carries none), a gzip body of several members
-//! read whole, and a stream cut short refused rather than ended. A body of
+//! read whole, and a stream cut short, or one that the body goes on after,
+//! refused rather than ended. A body of
 //! no bytes at all is an empty one, whatever its codings. HTTP's `deflate`
 //! is zlib, and a raw DEFLATE stream, which some servers send under that
 //! name, is read too.
@@ -158,7 +159,11 @@ pub fn failure(d: *const Decoder, windows: *const Windows) ?Error {
         const err: ?Error = switch (l.coding) {
             .zstd => if (windows.zstd.split(l.buffer)[1].reader.err()) |e| zstdError(e) else null,
             .br => if (windows.brotli.split(l.buffer)[1].reader.err()) |e| brotliError(e) else null,
-            else => if (flateOf(l).reader.err()) |e| flateError(e) else null,
+            else => flate: {
+                const state = flateOf(l);
+                if (state.went_on) break :flate error.InvalidStream;
+                break :flate if (state.reader.err()) |e| flateError(e) else null;
+            },
         };
         if (err) |e| return e;
     }
@@ -360,6 +365,57 @@ test "a Brotli stream cut short, one that breaks the format and a window past th
     const chained = try decoded(gpa, &.{ .gzip, .br }, outer);
     defer gpa.free(chained);
     try testing.expectEqualStrings(text, chained);
+}
+
+test "a decoded body ends where the body under it does: a source that fails after the coding's last byte fails it" {
+    const gpa = testing.allocator;
+    const io = test_io.io();
+    const text = "a body worth compressing: repeated repeated repeated repeated";
+    const coded = [_][]u8{
+        try compressed(gpa, .gzip, text),
+        try compressed(gpa, .zlib, text),
+        try compressed(gpa, .raw, text),
+        try zstdFrame(gpa, text),
+        try brotliStream(gpa, text, 18),
+    };
+    defer for (coded) |one| gpa.free(one);
+    var buffers: BufferPool = .init(gpa, 2);
+    defer buffers.deinit(io);
+    var windows: Windows = .init(.fromRaw(1 << 20), .fromRaw(1 << 20));
+    defer windows.deinit(gpa);
+    for (coded, [_]ContentCoding{ .gzip, .deflate, .deflate, .zstd, .br }, 0..) |bytes, coding, at| {
+        errdefer std.debug.print("case {d}\n", .{at});
+        for ([_]bool{ false, true }) |fails| {
+            var d = try init(io, gpa, &buffers, &windows, &.{coding});
+            defer d.deinit(io, gpa, &buffers, &windows);
+            var source: Io.Reader = .fixed(bytes);
+            if (fails) source.vtable = Io.Reader.failing.vtable;
+            const r = d.start(&source, &windows);
+            try testing.expectEqualStrings(text, try r.take(text.len));
+            for (0..2) |_| try expect.failure(if (fails) error.ReadFailed else error.EndOfStream, r.takeByte());
+            try expect.equal(null, d.failure(&windows));
+        }
+    }
+}
+
+test "bytes after a body's coding has ended are refused, under every coding" {
+    const gpa = testing.allocator;
+    const text = "a body worth compressing: repeated repeated repeated repeated";
+    const coded = [_][]u8{
+        try compressed(gpa, .gzip, text),
+        try compressed(gpa, .zlib, text),
+        try compressed(gpa, .raw, text),
+        try zstdFrame(gpa, text),
+        try brotliStream(gpa, text, 18),
+    };
+    defer for (coded) |one| gpa.free(one);
+    for (coded, [_]ContentCoding{ .gzip, .deflate, .deflate, .zstd, .br }, 0..) |bytes, coding, at| {
+        errdefer std.debug.print("case {d}\n", .{at});
+        const followed = try std.mem.concat(gpa, u8, &.{ bytes, "\xff\xff\xff\xff\xff\xff\xff\xff" });
+        defer gpa.free(followed);
+        // Brotli has no mark to begin with: these begin a stream of too large a window.
+        try expect.failure(if (coding == .br) error.WindowTooLarge else error.InvalidStream, decoded(gpa, &.{coding}, followed));
+    }
 }
 
 test "only gzip, deflate, zstd and Brotli are decoded" {

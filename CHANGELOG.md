@@ -15,6 +15,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `server.Response.flush` makes all that was written readable to a client that gets the body compressed. Flushed before its head, an answer of no declared length is compressed like any other, where it went as it was, and so is one that `ReverseProxy` streams. Such an answer that holds a secret beside text a stranger chose gives the secret away by its length (BREACH): say `Cache-Control: no-transform` on it, or leave its type out of `server.Compression.types`.
 - A server compresses `text/event-stream` only where `server.Compression.types` names it: `text/` does not cover it.
 
+### Fixed
+
+- A body decoded from `deflate` ends once the body under it has: its trailers are there at its end (`client.Response.trailers`, `server.Request.trailers`), and one cut short after the coding's last byte fails, as does one with bytes after it.
+
 ## [0.18.0] - 2027-01-01
 
 ### Breaking

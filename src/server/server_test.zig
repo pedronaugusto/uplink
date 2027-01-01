@@ -1325,6 +1325,9 @@ test "answers before the answer reach the client in order, over either version, 
     }.inSim, .{});
 }
 
+/// "hello" under `deflate`: a zlib stream, whole.
+const deflated = "\x78\x01\x01\x05\x00\xfa\xff" ++ "hello" ++ "\x06\x2c\x02\x15";
+
 /// Says a request's body, what announces its trailers and its trailers.
 fn trailed(io: Io, request: *Request, response: *Response) anyerror!void {
     const body = try request.collect(testing.allocator, io, .limited(1 << 20));
@@ -1350,6 +1353,38 @@ const Summed = struct {
         return &s.list;
     }
 };
+
+/// A body whole under its coding, and an end that never comes.
+fn cutAfterCoding(io: Io, _: *Request, response: *Response) anyerror!void {
+    try response.header("Content-Encoding", "deflate");
+    const w = try response.writer(io);
+    try w.writeAll(deflated);
+    try response.flush(io);
+    return error.Cut;
+}
+
+test "a body cut short after its coding has ended fails, over either version" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            for ([_]bool{ false, true }) |http2| {
+                errdefer std.debug.print("HTTP/2: {}\n", .{http2});
+                const running = try Running.start(gpa, .{ .h2c = if (http2) .only else .off }, .of(cutAfterCoding));
+                defer running.stop();
+                var client: Client = .init(gpa, .{ .http2 = if (http2) .prior_knowledge else .off });
+                defer client.deinit(io);
+                var url_buf: [64]u8 = undefined;
+                var response = try client.send(io, .{ .url = running.url(&url_buf, "/") });
+                defer response.deinit(io);
+                const r = response.reader(io);
+                try testing.expectEqualStrings("hello", try r.take(5));
+                try expect.failure(error.ReadFailed, r.takeByte());
+                try testing.expect(response.trailers() == null);
+            }
+        }
+    }.inSim, .{});
+}
 
 test "a request's trailers follow its body, whatever kind of body, over either version" {
     try test_io.simulated(struct {
@@ -1391,6 +1426,11 @@ test "a request's trailers follow its body, whatever kind of body, over either v
                 const back = try response.collect(gpa, io, .limited(1 << 10));
                 defer gpa.free(back);
                 try testing.expectEqualStrings("7|X-Sum|known", back);
+                var coded = try client.send(io, .{ .method = .post, .url = url, .headers = &.{.{ .name = "Content-Encoding", .value = "deflate" }}, .body = .{ .bytes = deflated }, .trailers = known });
+                defer coded.deinit(io);
+                const decoded = try coded.collect(gpa, io, .limited(1 << 10));
+                defer gpa.free(decoded);
+                try testing.expectEqualStrings("5|X-Sum|known", decoded);
                 // What has no place in a trailer, and a body with none for it.
                 for ([_][]const u8{ "Content-Length", "host", "Authorization", "Trailer", "Content-Type", "If-Match", "a b", "" }) |name| {
                     try expect.failure(error.InvalidHeader, client.send(io, .{ .method = .post, .url = url, .body = .{ .bytes = "x" }, .trailers = .{ .fields = &.{.{ .name = name, .value = "1" }} } }));
