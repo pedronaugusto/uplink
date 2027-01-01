@@ -1,6 +1,6 @@
 .{
     .name = .uplink,
-    .version = "0.18.0",
+    .version = "0.19.0",
     .minimum_zig_version = "0.17.1",
     .fingerprint = 0x4179bf32652e5d1,
     // What a consumer fetches: the module and its documents. The tests,
@@ -57,8 +57,8 @@
     },
     .dev_dependencies = .{
         .shakedown = .{
-            .url = "git+https://github.com/pedronaugusto/shakedown?ref=v0.11.0#d05613a8c09b7247e22fd6b85ea745d596ff228c",
-            .hash = "shakedown-0.11.0-BR8U4-rzJwDEJvOC3zgB6VopjUc96zF5qt0oCDVq_Jh7",
+            .url = "git+https://github.com/pedronaugusto/shakedown?ref=v0.11.2#21f675ef427a42f4f8a1961afebc635cc287f200",
+            .hash = "shakedown-0.11.2-BR8U4255KQBIMW40ha94QPJgEEpcxR_Ry2GtkN6imOfp",
         },
     },
     .tools = .{

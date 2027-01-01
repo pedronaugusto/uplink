@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.19.0] - 2027-01-01
+
+### Breaking
+
+- uplink is on jumpgate 0.2: a program that uses it beside uplink moves to it.
+
 ### Added
 
 - `wire.media`: media types read strictly (`wire.media.Type`), with their parameters and `charset`, and a whole `Accept` field weighed (`wire.media.Accept`): `weight` says how much a client wants a type, 0 for not at all, and `negotiate` which of several it wants most, the most specific range counting.
@@ -16,7 +22,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - HTTP/3 goes over version 2 of QUIC (RFC 9369) as well as version 1, which a client begins with. A server resumes the sessions of clients that come in version 2 by keys of its own, and those that come so to a ring of the caller's (`tls.ServerOptions.tickets`, `.keys`) shake hands in full.
-- Pins jumpgate 0.2.0: a program that uses jumpgate beside uplink moves to it.
 - `server.Response.flush` makes all that was written readable to a client that gets the body compressed. Flushed before its head, an answer of no declared length is compressed like any other, where it went as it was, and so is one that `ReverseProxy` streams. Such an answer that holds a secret beside text a stranger chose gives the secret away by its length (BREACH): say `Cache-Control: no-transform` on it, or leave its type out of `server.Compression.types`.
 - A server compresses `text/event-stream` only where `server.Compression.types` names it: `text/` does not cover it.
 
