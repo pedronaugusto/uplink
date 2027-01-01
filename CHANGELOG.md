@@ -6,16 +6,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.18.0] - 2027-01-01
+
 ### Breaking
 
 - `wire.h2.Connection` at a server's end takes what is unread of all its streams from the connection's window, `Limits.connection_window`, where only a stream's own window counted it. Migration: a program that drives one itself calls `giveBack` once for every byte of an `Event.data`, also after its stream was reset or forgotten; what is never given back is lost to the connection's window for good. `Server` does so already.
 - A server cancels the handler of a request whose client has gone before it was answered, and with it a proxy's request upstream: at once over HTTP/2, within about a fifth of a second over HTTP/1.1 and HTTP/3. Over HTTP/1.1 a client that closes its sending side and waits counts as gone. Migration: `server.Options.cancel_gone = false` where every handler is to finish, or clients close their side and wait; one handler finishes by `io.swapCancelProtection(.blocked)`.
 - A private field, `server.Server.tasks` (`Server.tasks`), is of another type and has no default, so a `server.Server` (`Server`) is made by its `init` alone. Migration: `server.Server.init(gpa, handler, options)` for one written out by its fields.
+- uplink is on reactor 0.14: a program that uses reactor beside it moves to it.
 
 ### Changed
 
 - A server's `http2_settings.window` is 1 MiB, instead of 256 KiB, for HTTP/2 and HTTP/3: an upload from far away goes faster, as a client waits less often for the handler. What a connection may have the server keep is 16 MiB, its `connection_window`. Migration: a server that is short of memory sets both.
 - Over HTTP/2 a server's `http2_settings.connection_window` bounds what a connection has it keep of bodies no handler has read, all of them together, as over HTTP/3. Once that much waits, no body on the connection goes on until a handler reads its own or ends.
+- Pins reactor 0.14.0; developed on preflight 0.28.1.
 
 ## [0.17.1] - 2026-12-31
 
