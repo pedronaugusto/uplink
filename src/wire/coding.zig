@@ -69,22 +69,26 @@ fn quality(params: []const u8) u16 {
     while (it.next()) |raw| {
         const p = std.mem.trim(u8, raw, " \t");
         if (p.len < 2 or (p[0] != 'q' and p[0] != 'Q') or p[1] != '=') continue;
-        const v = p[2..];
-        if (v.len == 0 or v.len > 5) return 0;
-        if (v[0] == '1') return 1000;
-        if (v[0] != '0') return 0;
-        if (v.len == 1) return 0;
-        if (v[1] != '.') return 0;
-        var n: u16 = 0;
-        var scale: u16 = 100;
-        for (v[2..]) |d| {
-            if (d < '0' or d > '9') return 0;
-            n += (d - '0') * scale;
-            scale /= 10;
-        }
-        return n;
+        return qvalue(p[2..]);
     }
     return 1000;
+}
+
+/// A `qvalue` (RFC 9110 §12.4.2) in thousandths; one that does not parse is 0.
+pub fn qvalue(v: []const u8) u16 {
+    if (v.len == 0 or v.len > 5) return 0;
+    if (v[0] != '0' and v[0] != '1') return 0;
+    if (v.len > 1 and v[1] != '.') return 0;
+    var n: u16 = 0;
+    var scale: u16 = 100;
+    for (v[@min(2, v.len)..]) |d| {
+        if (d < '0' or d > '9') return 0;
+        n += (d - '0') * scale;
+        scale /= 10;
+    }
+    if (v[0] == '0') return n;
+    // Nothing weighs more than 1.
+    return if (n == 0) 1000 else 0;
 }
 
 /// The codings a body was put under, in the order they were applied: its
@@ -152,6 +156,22 @@ test "codings are read in the order they were applied, identity left out" {
     try expect.failure(error.TooManyCodings, Codings.of(&Headers.init(&many)));
     try expect.equal(ContentCoding.br, ContentCoding.parse("BR").?);
     try expect.equal(null, ContentCoding.parse("gzip2"));
+}
+
+test "a weight has one digit before its point and up to three after it, and is 1 at the most; any other text is 0" {
+    const weights = [_]struct { []const u8, u16 }{
+        .{ "1", 1000 },    .{ "1.", 1000 }, .{ "1.0", 1000 }, .{ "1.000", 1000 }, .{ "0", 0 },
+        .{ "0.", 0 },      .{ "0.000", 0 }, .{ "0.5", 500 },  .{ "0.25", 250 },   .{ "0.001", 1 },
+        .{ "0.999", 999 }, .{ "1.5", 0 },   .{ "1.001", 0 },  .{ "1.999", 0 },    .{ "10", 0 },
+        .{ "1x", 0 },      .{ "1abc", 0 },  .{ "1.0x", 0 },   .{ "1,0", 0 },      .{ "1.0000", 0 },
+        .{ "0.1234", 0 },  .{ "0.-1", 0 },  .{ "00", 0 },     .{ "2", 0 },        .{ "-1", 0 },
+        .{ ".5", 0 },      .{ "", 0 },      .{ " 1", 0 },     .{ "\"0.5\"", 0 },
+    };
+    for (weights) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        try expect.equal(case[1], qvalue(case[0]));
+    }
+    try expect.equal(ContentCoding.gzip, negotiate("zstd;q=1.5, gzip;q=0.1", &.{ .zstd, .gzip }).?);
 }
 
 test "a coding is chosen by the client's weights, then the server's order" {

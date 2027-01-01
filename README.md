@@ -362,6 +362,11 @@ put away idle gives its socket buffers back. A small exchange on a kept
 connection is one `writev`, one read and one look at the socket, and allocates
 nothing, cookies and a kept answer to a challenge included.
 
+**Media types.** `wire.media.Type` reads a `Content-Type` with its parameters.
+`wire.media.Accept` reads a whole `Accept`: how much a client wants a type, 0
+for not at all, and which of several it wants most. The server sends no 406 by
+itself; a handler asks and decides.
+
 **TLS** is [cloak](https://github.com/pedronaugusto/cloak)'s: TLS 1.3, and TLS 1.2 with
 ECDHE, AEAD suites and the extended master secret for servers that speak nothing newer.
 A client answers a server's request for a certificate with ECDSA on P-256 and P-384,

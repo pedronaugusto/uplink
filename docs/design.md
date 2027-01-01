@@ -28,7 +28,7 @@ to use it.
             about a client certificate, the shape of the buffers
  wire       sans-I/O codecs: HTTP/1.1 heads and bodies, HTTP/2 and HPACK,
             HTTP/3's frames and QPACK, capsules, WebSocket frames, fields, dates, ranges, cookies, cache rules, auth
-            challenges, SigV4, netrc, DNS, SOCKS, SSE, form, multipart, URLs
+            challenges, SigV4, netrc, DNS, SOCKS, SSE, form, multipart, media types, URLs
 ```
 
 Each layer imports only the ones below it. `wire` imports `std`, aegis and
@@ -192,6 +192,18 @@ the lock, and say so where they are declared.
   exchange. Over HTTP/2 at most sixteen wait for a request that has not come to
   read them; past that they are dropped, as RFC 9110 §15.2 lets a client. A
   server sends them only before its response, and none to HTTP/1.0.
+- **A media type is a value** (`wire.media.Type`), read by RFC 9110's grammar
+  and refused whole where it is none. Names have no case, a parameter's value is
+  compared exactly and a charset without case, and a token is the same as the
+  string that says it.
+- **What a client wants is one number for a type** (`wire.media.Accept`): the
+  weight of the most specific range that holds it, wherever it stands in the
+  field, 0 for a refusal and for a type nobody named. Without the field every
+  type is wanted; an empty one names none. An element that is no range is
+  passed over and a weight that is none is 0, as in `Accept-Encoding`. A range
+  with a parameter holds only the types that have it: a server that means
+  `application/json` for `application/json;charset=utf-8` offers both. One pass
+  over the field answers for one type, and nothing of it is kept.
 
 ### URIs
 

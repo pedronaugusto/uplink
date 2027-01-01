@@ -8,6 +8,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `wire.media`: media types read strictly (`wire.media.Type`), with their parameters and `charset`, and a whole `Accept` field weighed (`wire.media.Accept`): `weight` says how much a client wants a type, 0 for not at all, and `negotiate` which of several it wants most, the most specific range counting.
+- `wire.coding.qvalue` reads a weight, in thousandths.
 - `server.Compression.max_open`: the most bodies a server compresses at once, 64 by default. One more, or one there is no memory to compress, goes as it is; its documentation says what each holds.
 
 ### Changed
@@ -19,6 +21,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - A server with `Options.compression` leaves a response whose `Cache-Control` says `no-transform` as it is, one that `ReverseProxy` passes on too.
 - A body decoded from `deflate` ends once the body under it has: its trailers are there at its end (`client.Response.trailers`, `server.Request.trailers`), and one cut short after the coding's last byte fails, as does one with bytes after it.
+- A weight in `Accept-Encoding` that is none, such as `q=1.5` or `q=10`, counts as 0.
 
 ## [0.18.0] - 2027-01-01
 

@@ -9,6 +9,8 @@ pub const h1 = @import("wire/h1.zig");
 pub const fields = @import("wire/fields.zig");
 /// Content and transfer codings.
 pub const coding = @import("wire/coding.zig");
+/// Media types, and what an `Accept` wants of them.
+pub const media = @import("wire/media.zig");
 /// Authentication challenges and their Basic and Digest answers.
 pub const auth = @import("wire/auth.zig");
 /// AWS Signature Version 4: a request signed, or a URL presigned, for S3
@@ -75,6 +77,7 @@ test {
     _ = h1;
     _ = fields;
     _ = coding;
+    _ = media;
     _ = auth;
     _ = sigv4;
     _ = socks;

@@ -41,6 +41,7 @@ pub const layers: []const gantry.rules.Layer = &.{
         "src/wire/coding.zig",
         "src/wire/cookie.zig",
         "src/wire/form.zig",
+        "src/wire/media.zig",
         "src/wire/multipart.zig",
         "src/wire/socks.zig",
         "src/wire/url.zig",
