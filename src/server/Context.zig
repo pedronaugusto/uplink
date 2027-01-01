@@ -154,7 +154,8 @@ pub const Options = struct {
     /// close their sending side and wait. One handler, or a part of one, finishes by
     /// `io.swapCancelProtection(.blocked)`. A connection with no task of its own, on an `Io`
     /// with none to spare or by `serveConnection`, has nobody to cancel its handler over
-    /// HTTP/1.1.
+    /// HTTP/1.1. A named pipe's client is seen to leave over HTTP/1.1 on reactor's runtime
+    /// alone: no other `Io` reads a pipe without waiting.
     cancel_gone: bool = true,
     /// What the server reads of a request body left unread, after the
     /// handler, to keep the connection: a body that does not end within it

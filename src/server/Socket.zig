@@ -512,7 +512,7 @@ fn awaitEnd(c: *Socket, io: Io, timeout: Io.Timeout) Io.Cancelable!bool {
 }
 
 /// `awaitEnd` on a named pipe: reads within the time where the `Io` can
-/// bound them (a runtime's), and false where it cannot.
+/// bound them (a runtime's), and says false where it cannot.
 fn awaitPipeEnd(c: *Socket, io: Io, until: Io.Timeout) Io.Cancelable!bool {
     const r = &c.input.interface;
     while (true) {
@@ -521,7 +521,7 @@ fn awaitPipeEnd(c: *Socket, io: Io, until: Io.Timeout) Io.Cancelable!bool {
             r.end = 0;
         }
         if (r.end == r.buffer.len) return waitOut(io, until);
-        if (expired(io, until)) return false;
+        // Out of time it takes what is there, the end among it, and waits for nothing.
         const found = reactor.net.pipe.readPipe(io, c.stream.borrow().pipe.get(), r.buffer[r.end..], until) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => return true,

@@ -555,7 +555,8 @@ pub const GoneError = Io.Cancelable || error{BodyUnread};
 /// and may be told as well where it asks: what it must finish it does under
 /// `io.swapCancelProtection(.blocked)`. The body is read to its end first,
 /// on every version. What the client sends meanwhile on HTTP/1.1 is
-/// kept for its next request. One wait at a time, from any task, ended
+/// kept for its next request. Of a named pipe's client it is always false
+/// there but on reactor's runtime. One wait at a time, from any task, ended
 /// before the handler returns.
 pub fn gone(r: *Request, io: Io, timeout: Io.Timeout) GoneError!bool {
     if (!r.bodyComplete()) return error.BodyUnread;
