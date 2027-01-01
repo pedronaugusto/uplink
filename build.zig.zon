@@ -36,8 +36,8 @@
         },
         // Fetched only by a program that asks for HTTP/3.
         .jumpgate = .{
-            .url = "git+https://github.com/pedronaugusto/jumpgate?ref=v0.1.0#2c58c3d66deab633c0b6da86f76c8ad11cae365f",
-            .hash = "jumpgate-0.1.0-3oI_bKq-GgDAc1Dnh3od3B22wERC5-ZnL6op98_hfETW",
+            .url = "git+https://github.com/pedronaugusto/jumpgate?ref=v0.2.0#dc8a535ffeaa1c17cf89e64d0086ba54551815fd",
+            .hash = "jumpgate-0.2.0-3oI_bKBcIQAhX1ztXuICIxsAknTdJpVVqp_R0TEJ4Keg",
             .lazy = true,
         },
 

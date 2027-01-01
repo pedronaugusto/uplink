@@ -4,6 +4,7 @@
 const std = @import("std");
 const Io = std.Io;
 const testing = std.testing;
+const cloak = @import("cloak");
 const jumpgate = @import("jumpgate");
 const shakedown = @import("shakedown");
 const expect = shakedown.expect;
@@ -67,6 +68,52 @@ test "a request that comes once a server takes no more is rejected, and the one 
 /// Greets, and leaves the request's body unread.
 fn hello(io: Io, _: *Request, response: *Response) anyerror!void {
     try response.send(io, greeting);
+}
+
+test "a client that comes in version 2 of QUIC is answered, and resumes its session when it is back" {
+    try World.play(.{ .link = steady, .handler = .of(hello) }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            inline for (.{ .v1, .v2 }) |version| for ([_]bool{ false, true }) |is_back| {
+                errdefer std.debug.print("{t}, is back: {}\n", .{ version, is_back });
+                var raw: Raw = undefined;
+                try raw.openIn(world, io, client, try .init(&.{version}));
+                defer raw.deinit(io);
+                const request = try raw.ask(io, .{});
+                defer request.deinit(io);
+                var bytes: [64]u8 = undefined;
+                try testing.expect(try request.read(io, &bytes) != 0);
+                try expect.equal(version, raw.connection.version(io));
+                // A session of the one version is none of the other.
+                try expect.equal(is_back, raw.connection.info(io).resumed);
+                // The tickets come after the handshake.
+                try io.sleep(moment, .awake);
+            };
+        }
+    }.ask);
+}
+
+test "a ring of the caller's seals the tickets of version 1 alone: who comes back in version 2 shakes hands in full" {
+    var ring: cloak.tls.TicketKeys = try .init(testing.allocator, .{ .lifetime = .fromSeconds(3600), .rotation = .fromSeconds(3600) });
+    defer ring.deinit();
+    try World.play(.{ .link = steady, .handler = .of(hello), .tickets = .{ .keys = &ring } }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            // By the clock the server reads.
+            try world.setup.tickets.keys.rotate(&@splat(7), Io.Clock.real.now(io));
+            inline for (.{ .v1, .v2 }) |version| for ([_]bool{ false, true }) |is_back| {
+                errdefer std.debug.print("{t}, is back: {}\n", .{ version, is_back });
+                var raw: Raw = undefined;
+                try raw.openIn(world, io, client, try .init(&.{version}));
+                defer raw.deinit(io);
+                const request = try raw.ask(io, .{});
+                defer request.deinit(io);
+                var bytes: [64]u8 = undefined;
+                try testing.expect(try request.read(io, &bytes) != 0);
+                try expect.equal(version, raw.connection.version(io));
+                try expect.equal(is_back and version == .v1, raw.connection.info(io).resumed);
+                try io.sleep(moment, .awake);
+            };
+        }
+    }.ask);
 }
 
 test "an answer that is whole is the request's, though the server wanted no more of the body" {

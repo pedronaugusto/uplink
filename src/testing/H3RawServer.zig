@@ -35,8 +35,13 @@ pub fn open(raw: *RawServer, world: *World, io: Io, control: []const u8) anyerro
 
 /// The first half of `open`: `endpoint` alone is there then, and its `deinit` ends it.
 pub fn listen(raw: *RawServer, world: *World, io: Io) anyerror!void {
+    try raw.listenIn(world, io, .default);
+}
+
+/// `listen`, for clients in `versions` of QUIC.
+pub fn listenIn(raw: *RawServer, world: *World, io: Io, versions: jumpgate.wire.VersionOrder) anyerror!void {
     const socket = try world.address.bind(io, .{ .mode = .dgram });
-    raw.endpoint = jumpgate.Endpoint.adopt(testing.allocator, io, socket, .{}, .{ .is_serving = true }) catch |err| {
+    raw.endpoint = jumpgate.Endpoint.adopt(testing.allocator, io, socket, .{}, .{ .is_serving = true, .versions = versions }) catch |err| {
         socket.close(io);
         return err;
     };
@@ -50,6 +55,7 @@ pub fn take(raw: *RawServer, world: *World, io: Io, incoming: jumpgate.endpoint.
     const offered = try raw.shaking.options(context, io, &context.options.tls.?);
     raw.connection = try incoming.accept(io, .{
         .tls = offered,
+        .tickets_v2 = raw.shaking.quic2_tickets,
         .tuning = tuning.server(&context.options.http2_settings, false),
         .handshake = .{ .timeout = .literal("10s"), .answerer = raw.shaking.answerer.calls() },
         .early = if (try context.replayGuard(io)) |guard| .{ .guard = guard } else null,

@@ -38,6 +38,8 @@ pub const Setup = struct {
     server_gpa: std.mem.Allocator = testing.allocator,
     /// The keys the server takes a hidden name with.
     ech_keys: []const cloak.tls.ech.Key = &.{},
+    /// Whose keys seal its tickets.
+    tickets: core.tls.ServerOptions.Tickets = .{ .own = .{} },
     /// Whether the server is there at all.
     serves: bool = true,
     /// The link to the machine that is the origin over TCP, where there is one.
@@ -198,7 +200,7 @@ fn runQuic(world: *World, comptime body: Body) anyerror!void {
     const server_io = world.server_seam.io();
     var server_options = world.setup.server;
     const held = if (world.setup.is_stranger) &world.stranger else &world.own;
-    server_options.tls = .{ .credentials = .{ .fixed = &held.credentials }, .ech_keys = world.setup.ech_keys };
+    server_options.tls = .{ .credentials = .{ .fixed = &held.credentials }, .ech_keys = world.setup.ech_keys, .tickets = world.setup.tickets };
     var server: Server = .init(world.setup.server_gpa, world.setup.handler, server_options);
     defer server.deinit(server_io);
     world.server = &server;

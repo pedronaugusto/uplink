@@ -214,6 +214,8 @@ pub const Server = struct {
     certificates: ?tls.Certificates.Set,
     /// What `settled` wrote.
     settings: [wire.h3.Settings.max_stored_len]u8,
+    /// For `jumpgate.endpoint.Accept.tickets_v2`.
+    quic2_tickets: ?*cloak.tls.TicketKeys,
 
     pub const Error = error{ OutOfMemory, EntropyUnavailable, Canceled, SignerRequired };
 
@@ -226,8 +228,10 @@ pub const Server = struct {
             .suites = undefined,
             .certificates = null,
             .settings = undefined,
+            .quic2_tickets = null,
         };
         const tickets = try context.ticketKeys(io);
+        s.quic2_tickets = try context.quic2TicketKeys(io);
         const credentials = switch (from.credentials) {
             .fixed => |list| list,
             .changing => |certificates| changing: {

@@ -5,6 +5,7 @@
 const std = @import("std");
 const Io = std.Io;
 const testing = std.testing;
+const jumpgate = @import("jumpgate");
 const shakedown = @import("shakedown");
 const expect = shakedown.expect;
 const core = @import("uplink.core");
@@ -710,6 +711,41 @@ const ByHand = struct {
         }
     }
 };
+
+/// A server made by hand that speaks both versions of QUIC, and version 2 alone when
+/// its client is back.
+const Moved = struct {
+    fn serve(world: *World, io: Io) anyerror!void {
+        for ([_]jumpgate.wire.VersionOrder{ .default, try .init(&.{.v2}) }) |versions| {
+            var raw: RawServer = undefined;
+            try raw.listenIn(world, io, versions);
+            defer raw.endpoint.deinit(io);
+            try raw.take(world, io, try raw.endpoint.accept(io), RawServer.plain);
+            defer raw.leave(io);
+            try expect.equal(versions.slice()[0], raw.connection.version(io));
+            try raw.answer(io, &.{RawServer.ok});
+            try raw.connection.closed(io);
+        }
+    }
+};
+
+test "a request that went ahead to a server that left its version of QUIC goes again in the one it speaks" {
+    var by: ByHand = .{};
+    try World.play(.{ .link = far, .handler = &by.handler, .client = forgetful, .server = taking, .serves = false }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            const server_io = world.server_node.io();
+            var serving = try server_io.concurrent(Moved.serve, .{ world, server_io });
+            // what it met is asked for below, or the client failed before
+            defer serving.cancel(server_io) catch {};
+            try askWith(io, client, 1);
+            try io.sleep(.fromSeconds(25), .awake);
+            // Once ahead of the handshake, and once after it.
+            try askWith(io, client, 2);
+            // The client keeps its connection, whose end the server waits for.
+            try expect.failure(error.Canceled, serving.cancel(server_io));
+        }
+    }.ask);
+}
 
 /// Ask over HTTP/3 with a body, which is read `opened` times for it.
 fn askWith(io: Io, client: *Client, opened: u32) anyerror!void {

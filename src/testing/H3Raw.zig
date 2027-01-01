@@ -22,6 +22,11 @@ control: jumpgate.Stream,
 
 /// Connect to the world's server, with the trust and the windows of `client`.
 pub fn open(raw: *Raw, world: *World, io: Io, client: *Client) anyerror!void {
+    try raw.openIn(world, io, client, .default);
+}
+
+/// `open`, in `versions` of QUIC.
+pub fn openIn(raw: *Raw, world: *World, io: Io, client: *Client, versions: jumpgate.wire.VersionOrder) anyerror!void {
     const context = &client.shared.context;
     raw.endpoint = try .bind(testing.allocator, io, &.{ .ip4 = .unspecified(0) }, .{});
     errdefer raw.endpoint.deinit(io);
@@ -29,6 +34,7 @@ pub fn open(raw: *Raw, world: *World, io: Io, client: *Client) anyerror!void {
     const offered = try raw.shaking.options(context, io, "server.test", .unpublished);
     raw.connection = try raw.endpoint.connect(io, &world.address, .{
         .tls = offered,
+        .versions = versions,
         .tuning = tuning.client(&context.http2, context.http3_datagrams),
         .handshake = .{ .timeout = .literal("10s"), .answerer = raw.shaking.answerer.calls() },
     });

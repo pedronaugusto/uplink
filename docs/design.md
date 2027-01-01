@@ -1453,7 +1453,10 @@ carry no UDP, so TCP is there beside it. What is known of an origin is
   client's proxied connections to its direct ones. A server's own keys
   (`tickets = .own`) are a `cloak.tls.TicketKeys` ring with a fresh key drawn
   at the first handshake that finds none issuing; a ring the caller rotates
-  (`.keys`) serves servers that share tickets. TLS 1.2 tickets give up forward
+  (`.keys`) serves servers that share tickets. A ticket of a connection that began in
+  version 2 of QUIC opens in no other (RFC 9369 §5), and what is sealed does not say
+  where it came from. So a server has a second ring of its own for those, and a
+  caller's ring, which is one, seals none of them. TLS 1.2 tickets give up forward
   secrecy between a session's connections and are off unless asked for.
 - **Certificate decoders are warp's**, zstd then zlib, their tables (under
   96 KiB, about 11 KiB) allocated for each compressed certificate, since a

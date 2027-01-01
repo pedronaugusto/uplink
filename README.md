@@ -598,6 +598,9 @@ by `Client.Options.http3`:
 - `.{ .prior_knowledge = &h3.engine }`: HTTP/3 to every `https` origin, and no TCP
   where it fails.
 
+Both versions of QUIC are spoken. A client begins in version 1, and goes over to version
+2 (RFC 9369) where a server speaks no other or likes it better.
+
 Packets grow to what the path carries, up to 1472 bytes. For that both ends set the
 system's own options on their UDP sockets, so a test on a simulated network gives
 uplink its `Io` by `reactor.testing`, whose sockets are asked nothing.

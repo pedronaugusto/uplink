@@ -281,6 +281,7 @@ const Serving = struct {
         };
         return incoming.accept(io, .{
             .tls = offered,
+            .tickets_v2 = shaking.quic2_tickets,
             .tuning = tuning.server(&context.options.http2_settings, context.options.http3_datagrams),
             .handshake = .{
                 .timeout = if (context.options.timeouts.handshake) |time| tuning.spanOf(time) else unlimited,

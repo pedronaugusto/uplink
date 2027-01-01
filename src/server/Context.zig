@@ -39,6 +39,8 @@ compressors: Compressor.Pool,
 /// Private: the server's own ticket keys, when its TLS options ask for
 /// them.
 tickets: ?cloak.tls.TicketKeys,
+/// Private: those for clients that come in version 2 of QUIC.
+quic2_tickets: ?cloak.tls.TicketKeys = null,
 /// Private: what `Options.http3_early` remembers clients by (`replayGuard`).
 replays: aegis.BlockingGuarded(?*ReplayGuard) = .init(null),
 /// Private: the sink every session writes its secrets to, when the TLS
@@ -392,10 +394,15 @@ pub fn init(gpa: Allocator, options: Options) Context {
         .windows = .init(options.max_zstd_window, options.max_brotli_window),
         .encoders = if (options.compression) |c| .init(gpa, c.codecs, c.settings, options.max_free_buffers, c.max_open) else null,
         .compressors = .init(gpa, options.max_free_buffers),
-        .tickets = if (own) |r| cloak.tls.TicketKeys.init(gpa, .{ .lifetime = r.lifetime, .rotation = r.rotation }) catch aegis.assert.never("a ticket lives one second to seven days, its key issues as long, and the two need at most 32 keys") else null,
+        .tickets = if (own) |r| ringOf(gpa, r) else null,
+        .quic2_tickets = if (own) |r| ringOf(gpa, r) else null,
         .key_log = if (options.tls) |t| if (t.key_log) |w| .init(w) else null else null,
         .live = .init(.{}),
     };
+}
+
+fn ringOf(gpa: std.mem.Allocator, r: tls.ServerOptions.Rotation) cloak.tls.TicketKeys {
+    return cloak.tls.TicketKeys.init(gpa, .{ .lifetime = r.lifetime, .rotation = r.rotation }) catch aegis.assert.never("a ticket lives one second to seven days, its key issues as long, and the two need at most 32 keys");
 }
 
 /// The ticket keys a handshake issues and resumes with: the server's own,
@@ -405,14 +412,24 @@ pub fn ticketKeys(c: *Context, io: Io) error{ OutOfMemory, EntropyUnavailable, C
     switch (options.tickets) {
         .none => return null,
         .keys => |keys| return keys,
-        .own => {},
+        .own => return try issuing(&c.tickets.?, io),
     }
-    const keys = &c.tickets.?;
+}
+
+/// The same for a client that comes in version 2 of QUIC, whose tickets open in
+/// no other (RFC 9369 §5): a ring of the server's own beside the other. The
+/// caller's ring is for the others, and seals none of these.
+pub fn quic2TicketKeys(c: *Context, io: Io) error{ OutOfMemory, EntropyUnavailable, Canceled }!?*cloak.tls.TicketKeys {
+    return if (c.quic2_tickets) |*keys| try issuing(keys, io) else null;
+}
+
+/// `keys`, with one among them that issues now.
+fn issuing(keys: *cloak.tls.TicketKeys, io: Io) error{ OutOfMemory, EntropyUnavailable, Canceled }!*cloak.tls.TicketKeys {
     const now = Io.Clock.real.now(io);
     var snapshot = keys.acquire();
-    const issuing = if (snapshot) |*s| s.ring().issuing(span.calendar(io).raw()) != null else false;
+    const has_one = if (snapshot) |*s| s.ring().issuing(span.calendar(io).raw()) != null else false;
     if (snapshot) |*s| s.release();
-    if (issuing) return keys;
+    if (has_one) return keys;
     // Two handshakes that both find no key draw one each: the first is
     // replaced at once and opens the tickets it issued until they expire.
     var material: aegis.Secret([32]u8) = .init(@splat(0));
@@ -453,6 +470,7 @@ pub fn deinit(c: *Context, io: Io) void {
     if (c.encoders) |*e| e.deinit(io);
     c.compressors.deinit(io);
     if (c.tickets) |*t| t.deinit();
+    if (c.quic2_tickets) |*t| t.deinit();
     if (c.replays.teardown().*) |guard| {
         guard.deinit();
         c.gpa.destroy(guard);
