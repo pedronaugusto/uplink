@@ -16,7 +16,8 @@
 //! to a client that accepts a coding the server offers, goes out under that
 //! coding, through warp: whole with its compressed length when that fits a
 //! buffer (and only if compressing made it smaller), chunked as it is
-//! compressed otherwise, with `Vary: Accept-Encoding` either way. A strong
+//! compressed otherwise, with `Vary: Accept-Encoding` either way. `flush`
+//! makes what was compressed so far readable to the client. A strong
 //! `ETag` names the bytes as they are, so a coded body's goes out weak. The
 //! head of a `HEAD` names the coding and no length, since a coded body's is
 //! known only once it is made.
@@ -92,6 +93,9 @@ cut: ?Stream.WriteError = null,
 /// Private: the trailer's fields, for a chunked body.
 trailer_buffer: BufferPool.Buffer = &.{},
 trailer_len: usize = 0,
+/// Private: the encoder below took body bytes since the last `flush`, and may
+/// hold some back.
+unflushed: bool = false,
 /// Private: the encoder of a body sent under a coding, and the writer
 /// that frames what it writes.
 encoder: ?*Encoder = null,
@@ -315,21 +319,34 @@ pub fn send(r: *Response, io: Io, body: []const u8) Error!void {
 
 /// Push what was written so far to the client: the head, when it has not
 /// gone, and the body's buffered bytes, framed. A response that streams as
-/// it is made (an event stream, a long poll) flushes after each piece. One
-/// flushed before its head went is sent without a coding: what must reach
-/// the client as it is written cannot wait in a compressor. One already
-/// under a coding pushes as much as the coding has put out.
+/// it is made (an event stream, a long poll) flushes after each piece. A
+/// body under a coding has its compressor end a block, so that the client
+/// can decode all that was written, and go on with the window it has: each
+/// flush costs a few bytes of coding, and one with nothing new to push
+/// sends nothing. Flushed before its head went, a body of no declared length
+/// is coded as any other of unknown length is, and one of a declared length,
+/// or to an HTTP/1.0 client, goes as it is. So does one that the server has no
+/// compressor for (`Compression.max_open`).
 pub fn flush(r: *Response, io: Io) Error!void {
     r.carrier.adopt(io);
     switch (r.state.current()) {
         .open => {
-            r.compressible = false;
+            // Sent as they are: what has its length said, what ends with
+            // the connection, and what has no body. A 304 keeps the tag and
+            // `Vary` of its 200.
+            const plain = r.http1_0 or r.declared != null or (bodiless(r.status) and r.status != .not_modified);
+            if (plain) r.compressible = false;
             try r.sendHead(.chunked, null);
         },
         .streaming => {},
         .ended, .hijacked => return error.HeadSent,
     }
     r.interface.flush() catch return r.failure();
+    if (r.encoder) |e| if (r.unflushed) {
+        e.writer().flush() catch return r.fail();
+        r.framed.flush() catch return r.fail();
+        r.unflushed = false;
+    };
     r.flushOut() catch return r.fail();
 }
 
@@ -459,16 +476,11 @@ fn finishShort(r: *Response) Error {
 /// framed writer's buffer, and chunked from where it does not
 /// (`drainFramed`), so what is coded is coded once. False, with nothing sent,
 /// where the body goes as it is: coded it is no shorter, it would end an
-/// HTTP/1.0 client's connection, or there is no memory for the encoder, and
-/// coding is optional.
+/// HTTP/1.0 client's connection, or there is no encoder for it.
 fn sendCoded(r: *Response, c: Encoder.Coding, body: []const u8) Error!bool {
     const io = r.carrier.ownIo();
     r.declared = body.len;
-    r.startEncoder(c, .large) catch {
-        r.dropEncoder(io);
-        r.dropFramed(io);
-        return false;
-    };
+    if (!r.startEncoder(c, .large)) return false;
     const e = r.encoder.?;
     const written: Io.Writer.Error!void = if (e.writer().writeAll(body)) |_| e.finish() else |err| err;
     if (r.state.current() == .streaming) {
@@ -870,8 +882,16 @@ fn sendHead(r: *Response, want: Framing, coded: ?Encoder.Coding) Error!void {
 /// known whole, which ends the stream. HTTP/1.1's is the caller's to write.
 fn sendHeadWith(r: *Response, want: Framing, coded: ?Encoder.Coding, whole: []const u8) Error!void {
     aegis.assert.invariant(r.state.current() == .open, "r.state.current() == .open");
-    // A body streamed under a coding is chunked, whatever its length.
-    const streamed = if (want == .chunked) r.coding(r.declared) else null;
+    // A body streamed under a coding is chunked, whatever its length. Its
+    // encoder is had before the head names the coding.
+    const was_coding = r.encoder != null;
+    const streamed = if (want == .chunked) r.startCoding() else null;
+    // With nothing sent the caller may change the head and ask again.
+    errdefer if (!was_coding and r.state.current() == .open) {
+        const io = r.carrier.ownIo();
+        r.dropEncoder(io);
+        r.dropFramed(io);
+    };
     const unsent = r.unsentCoding();
     r.framing = r.framingFor(want, streamed orelse unsent);
     const under = coded orelse streamed orelse unsent;
@@ -879,12 +899,11 @@ fn sendHeadWith(r: *Response, want: Framing, coded: ?Encoder.Coding, whole: []co
     // A 304 has its 200's tag and `Vary`, and says no more of it.
     const named = if (r.status == .not_modified) null else under;
     const length = r.saidLength(want, unsent);
-    if (r.carrier.asStream()) |st| return r.sendStreamHead(st, streamed, named, length, whole);
+    if (r.carrier.asStream()) |st| return r.sendStreamHead(st, named, length, whole);
     const code = @backingInt(r.status);
     if (r.framing == .close) r.closing = true;
     const socket = r.carrier.socket;
     if (socket.context.isStopping()) r.closing = true;
-    if (streamed) |c| try r.startEncoder(c, .small);
     const w = r.out();
     h1.writeStatusLine(w, r.status) catch return r.fail();
     if (!r.has_date) socket.writeDate() catch return r.fail();
@@ -928,12 +947,10 @@ fn weakenTag(r: *Response) Error!void {
 
 /// The head on a stream: the status and the fields with lower-case
 /// names, those of a connection's own left out; the stream ends with them
-/// when neither a body nor a trailer follows. `streamed` is the coding the
-/// body starts under here, `named` the one the head says, `length` the length
-/// it says.
-fn sendStreamHead(r: *Response, st: *Stream, streamed: ?Encoder.Coding, named: ?Encoder.Coding, length: ?u64, whole: []const u8) Error!void {
+/// when neither a body nor a trailer follows. `named` is the coding the head
+/// says, `length` the length it says.
+fn sendStreamHead(r: *Response, st: *Stream, named: ?Encoder.Coding, length: ?u64, whole: []const u8) Error!void {
     const code = @backingInt(r.status);
-    if (streamed) |c| try r.startEncoder(c, .small);
     var list: [max_fields]hpack.Field = undefined;
     var n: usize = 0;
     var status_buf: [4]u8 = undefined;
@@ -970,14 +987,28 @@ fn sendStreamHead(r: *Response, st: *Stream, streamed: ?Encoder.Coding, named: ?
 /// The most fields a head on a stream carries.
 const max_fields = 128;
 
+/// The coding the body is streamed under from here, its encoder started: none
+/// where it goes as it is.
+fn startCoding(r: *Response) ?Encoder.Coding {
+    const c = r.coding(r.declared) orelse return null;
+    return if (r.startEncoder(c, .small)) c else null;
+}
+
 /// Start the encoder of a body, its output framed through a buffer of
 /// `class`. A body given whole has its own at work when its head goes out.
-fn startEncoder(r: *Response, c: Encoder.Coding, class: BufferPool.Class) Error!void {
-    if (r.encoder != null) return;
+/// False, with nothing taken, where the server has as many at work as it may or
+/// no memory for one more: coding is optional, and the body goes as it is.
+fn startEncoder(r: *Response, c: Encoder.Coding, class: BufferPool.Class) bool {
+    if (r.encoder != null) return true;
     const io = r.carrier.ownIo();
-    r.framed_buffer = try r.carrier.context().buffers.acquire(io, class);
+    const context = r.carrier.context();
+    r.framed_buffer = context.buffers.acquire(io, class) catch return false;
     r.framed.buffer = r.framed_buffer;
-    r.encoder = try r.carrier.context().encoders.?.acquire(io, c, &r.framed);
+    r.encoder = context.encoders.?.acquire(io, c, &r.framed) catch {
+        r.dropFramed(io);
+        return false;
+    };
+    return true;
 }
 
 fn dropEncoder(r: *Response, io: Io) void {
@@ -1010,6 +1041,7 @@ fn bodyBytes(r: *Response, data: []const []const u8, splat: usize) Error!void {
     }
     if (r.head_only) return;
     if (r.encoder) |e| {
+        r.unflushed = true;
         const w = e.writer();
         for (data[0 .. data.len - 1]) |d| w.writeAll(d) catch return r.fail();
         w.splatBytesAll(data[data.len - 1], splat) catch return r.fail();

@@ -662,7 +662,8 @@ const Exchange = struct {
             if (length != null and x.upload == null) continue;
             // A body of no declared length streams: what came goes on before the
             // wait for more, as an event stream needs it to. The first piece goes
-            // at once, which keeps the server from coding the rest.
+            // at once. A server that compresses codes each piece so that it can
+            // be read when it comes.
             owed = owed or n != 0;
             if (!owed or ((flushed or length != null) and upstream.ready(io))) continue;
             response.flush(io) catch |err| return sendFailed(err);

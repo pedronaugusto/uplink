@@ -737,7 +737,26 @@ the lock, and say so where they are declared.
   sent has of this: a `HEAD`'s names the coding, the weak tag and `Vary`, and
   no length, since a coded one's is known only once it is made; a 304's has
   its 200's tag and `Vary`, and says nothing else of it.
-  Encoders live in pooled blocks of their own.
+  Encoders live in pooled blocks of their own, so many at work at once
+  (`Compression.max_open`) and no more: megabytes each, held for as long as a
+  client takes over its answer, they would else be a client's to multiply. The
+  encoder is had before the head is written, so that an answer there is none
+  for, or no memory, is a plain one and not a failed one.
+- **A flush ends the compressor's block, not its stream.** Every codec of
+  warp's has such a flush, so none is left out for an answer that streams.
+  What was written so far can be decoded when it arrives, and the window stays
+  for what follows. A flush with nothing new written since the last asks
+  nothing of the compressor, or each would send an empty block. A flush before
+  the head begins an answer of unknown length, which is coded as any other is:
+  `min_size` has no length to go by. One of a declared length keeps its
+  length, and an HTTP/1.0 client gets the body as it is. An event stream under
+  a coding holds its encoder for as long as it is open, mostly idle, so
+  `text/` in `Compression.types` does not cover it: it is named itself.
+- **What compressing gives away is the program's to weigh.** Where a body holds
+  a secret beside text a stranger chose, its compressed length says how much of
+  the text the secret repeats, and the secret is guessed piece by piece
+  (BREACH). A server cannot see which body that is, so compression is off until
+  it is asked for. Flushes make it no safer: each piece shows its own length.
 - **No `sendfile`.** `Io.Writer.sendFile` goes through `netWriteFile`, which
   no deadline bounds; a file is read and written through the response's
   writer with the activity timeout kept, until reactor's deadlines cover it.

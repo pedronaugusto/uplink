@@ -162,7 +162,10 @@ pub const Options = struct {
     /// closes the connection instead.
     drain: Body.Drain = .{},
     /// Compress responses the client accepts a coding for; null sends every
-    /// body as the handler wrote it.
+    /// body as the handler wrote it. A body that holds a secret beside text a
+    /// stranger chose tells the stranger the secret by its compressed length,
+    /// guess by guess (BREACH): send such a one from a server without this, or
+    /// leave its type out of `Compression.types`.
     compression: ?Compression = null,
     /// Told every request, with its status and timing.
     observer: ?*Observer = null,
@@ -196,12 +199,28 @@ pub const Compression = struct {
     /// would compile its codecs into every server.
     codecs: *const Encoder.Codecs,
     settings: Encoder.Settings = .{},
+    /// The most bodies compressed at once, in all codings together. One more, or
+    /// one there is no memory for, goes as it is, decided before its head says so.
+    ///
+    /// Each holds its compressor until it ends: with `settings` as they are 310 KiB
+    /// under gzip or deflate, 3.4 MiB under zstd, and under Brotli 4 MiB, or up to
+    /// 9 MiB for a long body that is not flushed. Brotli alone asks for some of it on
+    /// the way, and a body it then has none for ends cut. A body given whole
+    /// (`Response.send`) is done with it as soon as its client has the answer; one
+    /// that is streamed has it for as long as it is made.
+    ///
+    /// 64 of them are about 220 MiB under zstd, and as many as
+    /// `Options.max_free_buffers` keeps for the next bodies, so that a busy server
+    /// holds no more than it goes on to keep.
+    max_open: u32 = 64,
     /// A shorter body goes as it is: a coding's framing costs more than it
     /// saves on a few hundred bytes.
     min_size: aegis.units.Bytes(u32) = .literal("1KiB"),
     /// The media types compressed: a `Content-Type` that starts with one
     /// (`text/` covers `text/html; charset=utf-8`). Images, audio, video
     /// and archives are compressed already.
+    /// `text/event-stream` is covered where it is named itself, and not by `text/`:
+    /// an event stream is open for hours, and one of `max_open` all that time.
     types: []const []const u8 = &.{
         "text/",                 "application/json",              "application/javascript",    "application/xml",
         "application/xhtml+xml", "application/wasm",              "application/manifest+json", "application/ld+json",
@@ -211,9 +230,12 @@ pub const Compression = struct {
 
     /// Whether a body of `content_type` is compressed.
     pub fn covers(c: Compression, content_type: []const u8) bool {
-        for (c.types) |t| if (content_type.len >= t.len and std.ascii.eqlIgnoreCase(content_type[0..t.len], t)) return true;
+        const least = if (std.ascii.startsWithIgnoreCase(content_type, event_stream)) event_stream.len else 0;
+        for (c.types) |t| if (t.len >= least and std.ascii.startsWithIgnoreCase(content_type, t)) return true;
         return false;
     }
+
+    const event_stream = "text/event-stream";
 };
 
 /// How long each wait may take; null is no limit.
@@ -367,7 +389,7 @@ pub fn init(gpa: Allocator, options: Options) Context {
         .options = options,
         .buffers = .init(gpa, options.max_free_buffers),
         .windows = .init(options.max_zstd_window, options.max_brotli_window),
-        .encoders = if (options.compression) |c| .init(gpa, c.codecs, c.settings, options.max_free_buffers) else null,
+        .encoders = if (options.compression) |c| .init(gpa, c.codecs, c.settings, options.max_free_buffers, c.max_open) else null,
         .compressors = .init(gpa, options.max_free_buffers),
         .tickets = if (own) |r| cloak.tls.TicketKeys.init(gpa, .{ .lifetime = r.lifetime, .rotation = r.rotation }) catch aegis.assert.never("a ticket lives one second to seven days, its key issues as long, and the two need at most 32 keys") else null,
         .key_log = if (options.tls) |t| if (t.key_log) |w| .init(w) else null else null,

@@ -243,20 +243,20 @@ fn events(io: Io, _: *Request, response: *Response) anyerror!void {
     try response.end(io);
 }
 
-test "a flushed response reaches its client as it is written, without a coding" {
+test "a flushed response reaches its client as it is written, under a coding" {
     try test_io.simulated(struct {
         fn inSim() !void {
             const gpa = testing.allocator;
             const io = test_io.io();
             first_read = .unset;
-            const running = try Running.start(gpa, .{ .compression = .{ .codecs = Server.offer(&.{ .zstd, .gzip }), .min_size = .literal("1B") } }, .of(events));
+            const running = try Running.start(gpa, .{ .compression = .{ .codecs = Server.offer(&.{ .zstd, .gzip }), .min_size = .literal("1B"), .types = &.{"text/event-stream"} } }, .of(events));
             defer running.stop();
             var client: Client = .init(gpa, .{});
             defer client.deinit(io);
             var buf: [64]u8 = undefined;
-            var response = try client.send(io, .{ .url = running.url(&buf, "/"), .headers = &.{.{ .name = "Accept-Encoding", .value = "gzip" }} });
+            var response = try client.send(io, .{ .url = running.url(&buf, "/") });
             defer response.deinit(io);
-            try testing.expect(response.headers.get("content-encoding") == null);
+            try testing.expectEqualStrings("zstd", response.headers.get("content-encoding").?);
             const r = response.reader(io);
             const first = try r.takeDelimiterInclusive('\n');
             try testing.expectEqualStrings("data: one\n", first);

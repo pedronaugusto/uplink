@@ -220,7 +220,8 @@ pub fn finish(e: *Encoder) Io.Writer.Error!void {
     return e.codecs.finish(e);
 }
 
-/// Blocks kept for the next body, per coding.
+/// The encoders at work, a bounded number of them, and the blocks kept for the
+/// next bodies.
 pub const Pool = struct {
     gpa: Allocator,
     /// The codings it makes encoders of, and their code.
@@ -230,8 +231,11 @@ pub const Pool = struct {
     lists: aegis.BlockingGuarded(Lists),
     /// The most free blocks kept of each coding.
     max_free: u32,
+    /// The most encoders at work at once, whatever their codings.
+    max_out: u32,
 
     const Lists = struct {
+        out: u32 = 0,
         free: [codings]?*Node = @splat(null),
         counts: [codings]u32 = @splat(0),
     };
@@ -239,8 +243,8 @@ pub const Pool = struct {
     /// A free block's first bytes: the next free one, and the block itself.
     const Node = struct { next: ?*Node, block: []align(64) u8 };
 
-    pub fn init(gpa: Allocator, codecs: *const Codecs, settings: Settings, max_free: u32) Pool {
-        return .{ .gpa = gpa, .codecs = codecs, .settings = settings, .lists = .init(.{}), .max_free = max_free };
+    pub fn init(gpa: Allocator, codecs: *const Codecs, settings: Settings, max_free: u32, max_out: u32) Pool {
+        return .{ .gpa = gpa, .codecs = codecs, .settings = settings, .lists = .init(.{}), .max_free = max_free, .max_out = max_out };
     }
 
     /// Free every kept block. Encoders still out must not be given back.
@@ -268,14 +272,16 @@ pub const Pool = struct {
     }
 
     /// An encoder for `coding`, one the pool offers, writing onto `output`, in a
-    /// kept block when there is one.
-    pub fn acquire(p: *Pool, io: Io, coding: Coding, output: *Io.Writer) Allocator.Error!*Encoder {
+    /// kept block when there is one. `AllAtWork` past `max_out`.
+    pub fn acquire(p: *Pool, io: Io, coding: Coding, output: *Io.Writer) (Allocator.Error || error{AllAtWork})!*Encoder {
         aegis.assert.invariant(std.mem.findScalar(Coding, p.codecs.offered, coding) != null, "the pool offers the coding asked for");
         const len = blockLen(p.codecs, p.settings, coding);
         const kept: ?[]align(64) u8 = taken: {
             var held = p.lists.acquireUncancelable(io);
             defer held.deinit(io);
             const lists = held.value();
+            if (lists.out >= p.max_out) return error.AllAtWork;
+            lists.out += 1;
             const i = @backingInt(coding);
             if (lists.free[i]) |node| {
                 lists.free[i] = node.next;
@@ -285,6 +291,7 @@ pub const Pool = struct {
             }
             break :taken null;
         };
+        errdefer p.left(io);
         const block: []align(64) u8 = kept orelse try p.gpa.alignedAlloc(u8, .@"64", len);
         const codec = p.codecs.codec_len(p.settings, coding);
         const e = place.one(Encoder, block, len - @sizeOf(Encoder));
@@ -295,6 +302,13 @@ pub const Pool = struct {
         return e;
     }
 
+    /// One encoder fewer is at work: it could not be made.
+    fn left(p: *Pool, io: Io) void {
+        var held = p.lists.acquireUncancelable(io);
+        defer held.deinit(io);
+        held.value().out -= 1;
+    }
+
     /// Give `e`'s block back: kept when there is room, freed otherwise.
     pub fn release(p: *Pool, io: Io, e: *Encoder) void {
         const block = e.block;
@@ -303,6 +317,7 @@ pub const Pool = struct {
             var held = p.lists.acquireUncancelable(io);
             defer held.deinit(io);
             const lists = held.value();
+            lists.out -= 1;
             if (lists.counts[i] < p.max_free) {
                 const node = place.one(Node, block, 0);
                 node.* = .{ .next = lists.free[i], .block = block };
@@ -322,7 +337,7 @@ const test_io = @import("../testing/io.zig");
 test "Brotli encoders past what the pool keeps are freed with what they grew" {
     const gpa = testing.allocator;
     const io = test_io.io();
-    var pool: Pool = .init(gpa, offer(&.{.br}), .{}, 1);
+    var pool: Pool = .init(gpa, offer(&.{.br}), .{}, 1, 2);
     defer pool.deinit(io);
     var out: Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
@@ -334,10 +349,121 @@ test "Brotli encoders past what the pool keeps are freed with what they grew" {
     pool.release(io, b);
 }
 
+test "a pool has so many encoders at work and no more, one that could not be made not counted" {
+    const io = test_io.io();
+    var memory: testing.FailingAllocator = .init(testing.allocator, .{});
+    var pool: Pool = .init(memory.allocator(), offer(&.{ .gzip, .br }), .{}, 1, 2);
+    defer pool.deinit(io);
+    var out: Io.Writer.Discarding = .init(&.{});
+    for ([_]Coding{ .gzip, .br }) |coding| for (0..3) |_| {
+        memory.fail_index = memory.alloc_index;
+        try expect.failure(error.OutOfMemory, pool.acquire(io, coding, &out.writer));
+    };
+    memory.fail_index = std.math.maxInt(usize);
+    for (0..2) |_| {
+        const a = try pool.acquire(io, .gzip, &out.writer);
+        const b = try pool.acquire(io, .br, &out.writer);
+        for ([_]Coding{ .gzip, .br }) |coding| try expect.failure(error.AllAtWork, pool.acquire(io, coding, &out.writer));
+        pool.release(io, a);
+        const c = try pool.acquire(io, .br, &out.writer);
+        try expect.failure(error.AllAtWork, pool.acquire(io, .gzip, &out.writer));
+        pool.release(io, b);
+        pool.release(io, c);
+    }
+}
+
+/// The testing allocator, and the most that was ever out of it at once.
+const Peak = struct {
+    now: usize = 0,
+    most: usize = 0,
+
+    fn allocator(p: *Peak) Allocator {
+        return .{ .ptr = p, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn changed(p: *Peak, from: usize, to: usize) void {
+        p.now = p.now - from + to;
+        p.most = @max(p.most, p.now);
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
+        const p: *Peak = @ptrCast(@alignCast(ctx));
+        const got = testing.allocator.rawAlloc(len, alignment, ret) orelse return null;
+        p.changed(0, len);
+        return got;
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ret: usize) bool {
+        const p: *Peak = @ptrCast(@alignCast(ctx));
+        if (!testing.allocator.rawResize(memory, alignment, len, ret)) return false;
+        p.changed(memory.len, len);
+        return true;
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ret: usize) ?[*]u8 {
+        const p: *Peak = @ptrCast(@alignCast(ctx));
+        const got = testing.allocator.rawRemap(memory, alignment, len, ret) orelse return null;
+        p.changed(memory.len, len);
+        return got;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret: usize) void {
+        const p: *Peak = @ptrCast(@alignCast(ctx));
+        testing.allocator.rawFree(memory, alignment, ret);
+        p.changed(memory.len, 0);
+    }
+};
+
+/// What the bodies of the next test are made of.
+const Made = enum { noise, text, runs, lines };
+
+fn make(random: *std.Random.DefaultPrng, of: Made, bytes: []u8) void {
+    random.fill(bytes);
+    switch (of) {
+        .noise => {},
+        .text => for (bytes) |*b| {
+            b.* = "abcdefghijklmnop qrstuvwxyz,.123"[b.* % 32];
+        },
+        .runs => @memset(bytes, bytes[0]),
+        .lines => for (bytes, 0..) |*b, i| {
+            if (i % 64 < 48) b.* = "{\"name\": \"a line much like the one before it\", "[i % 48];
+        },
+    }
+}
+
+test "an encoder at work holds what `Compression.max_open` says of its coding" {
+    const io = test_io.io();
+    const said = [_]struct { Coding, usize }{ .{ .gzip, 310 << 10 }, .{ .deflate, 310 << 10 }, .{ .zstd, 3482 << 10 }, .{ .br, 9 << 20 } };
+    for (said) |case| {
+        var most: usize = 0;
+        for (std.enums.values(Made)) |made| for ([_]bool{ false, true }) |flushes| {
+            var memory: Peak = .{};
+            var pool: Pool = .init(memory.allocator(), offer(&.{ .gzip, .deflate, .zstd, .br }), .{}, 1, 1);
+            defer pool.deinit(io);
+            var room: [4096]u8 = undefined;
+            var out: Io.Writer.Discarding = .init(&room);
+            const e = try pool.acquire(io, case[0], &out.writer);
+            defer pool.release(io, e);
+            var random: std.Random.DefaultPrng = .init(1);
+            var bytes: [4096]u8 = undefined;
+            // Twice any window.
+            for (0..512) |i| {
+                make(&random, made, &bytes);
+                try e.writer().writeAll(&bytes);
+                if (flushes and i % 7 == 0) try e.writer().flush();
+            }
+            most = @max(most, memory.most);
+        };
+        errdefer std.debug.print("{t}: {d}\n", .{ case[0], most });
+        try testing.expect(most <= case[1]);
+        try testing.expect(most > case[1] / 10 * 8);
+    }
+}
+
 test "each coding encodes a body that its decoder reads back, checksums included" {
     const gpa = testing.allocator;
     const io = test_io.io();
-    var pool: Pool = .init(gpa, offer(&.{ .gzip, .deflate, .zstd, .br }), .{}, 1);
+    var pool: Pool = .init(gpa, offer(&.{ .gzip, .deflate, .zstd, .br }), .{}, 1, 1);
     defer pool.deinit(io);
     const text = "a response body worth compressing, repeated, repeated, repeated, repeated";
     for ([_]Coding{ .gzip, .deflate, .zstd, .br }) |coding| {
@@ -378,7 +504,7 @@ test "a pool offers the codings it was made with, the preferred first, and encod
     const codecs = offer(&.{ .zstd, .gzip });
     try expect.equalSlices(Coding, &.{ .zstd, .gzip }, codecs.offered);
     try testing.expect(offer(&.{ .zstd, .gzip }) == codecs);
-    var pool: Pool = .init(gpa, codecs, .{}, 1);
+    var pool: Pool = .init(gpa, codecs, .{}, 1, 1);
     defer pool.deinit(io);
     for (codecs.offered) |coding| {
         var out: Io.Writer.Allocating = .init(gpa);

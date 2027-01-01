@@ -406,7 +406,12 @@ a reset: the client's read fails, where a whole body ends with a FIN. `100 Conti
 Request bodies under gzip, deflate, zstd or Brotli are decoded, their checksums
 verified; a handler that reads one in any other coding has its client told 415, and
 `Request.rawReader` gives a body as it came. Responses of a compressible type are compressed when the client
-accepts a coding the server offers (`Options.compression`, its codecs named at compile time by `Server.offer`, so a server that compresses nothing compiles no encoder). Every wait is bounded: the whole
+accepts a coding the server offers (`Options.compression`, its codecs named at compile time by `Server.offer`, so a server that compresses nothing compiles no encoder). `Response.flush` has the
+compressor end a block, so a page or an event stream made in pieces is coded and the client reads each piece when it
+comes. Such an answer keeps its compressor until it ends, so an event stream is compressed only where `Compression.types`
+names `text/event-stream`, and no more than `Compression.max_open` bodies are compressed at once (64): one past them goes
+as it is. A page that holds a secret beside text a stranger chose gives the secret
+away by its compressed length, guess by guess (BREACH): do not compress such a page. Every wait is bounded: the whole
 of a request's head (10 seconds, however slowly it trickles in), the time
 between requests (60), each read and write while answering (30), the TLS
 handshake (10), by the same reactor deadlines the client keeps. `Timeouts.request`
