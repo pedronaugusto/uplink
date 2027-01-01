@@ -405,8 +405,8 @@ connection's end to go by, so over TCP a handler that fails partway ends it with
 a reset: the client's read fails, where a whole body ends with a FIN. `100 Continue` goes out when the handler first reads the body.
 Request bodies under gzip, deflate, zstd or Brotli are decoded, their checksums
 verified; a handler that reads one in any other coding has its client told 415, and
-`Request.rawReader` gives a body as it came. Responses of a compressible type are compressed when the client
-accepts a coding the server offers (`Options.compression`, its codecs named at compile time by `Server.offer`, so a server that compresses nothing compiles no encoder). `Response.flush` has the
+`Request.rawReader` gives a body as it came. Responses of a compressible type are compressed, unless they say
+`Cache-Control: no-transform`, when the client accepts a coding the server offers (`Options.compression`, its codecs named at compile time by `Server.offer`, so a server that compresses nothing compiles no encoder). `Response.flush` has the
 compressor end a block, so a page or an event stream made in pieces is coded and the client reads each piece when it
 comes. Such an answer keeps its compressor until it ends, so an event stream is compressed only where `Compression.types`
 names `text/event-stream`, and no more than `Compression.max_open` bodies are compressed at once (64): one past them goes

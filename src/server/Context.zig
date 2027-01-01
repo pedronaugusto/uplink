@@ -218,7 +218,8 @@ pub const Compression = struct {
     min_size: aegis.units.Bytes(u32) = .literal("1KiB"),
     /// The media types compressed: a `Content-Type` that starts with one
     /// (`text/` covers `text/html; charset=utf-8`). Images, audio, video
-    /// and archives are compressed already.
+    /// and archives are compressed already. A response whose `Cache-Control`
+    /// says `no-transform` goes as it is, whatever its type.
     /// `text/event-stream` is covered where it is named itself, and not by `text/`:
     /// an event stream is open for hours, and one of `max_open` all that time.
     types: []const []const u8 = &.{

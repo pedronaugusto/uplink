@@ -85,6 +85,8 @@ has_content_encoding: bool = false,
 has_vary: bool = false,
 /// Private: the `Content-Type` is one compression covers.
 compressible: bool = false,
+/// Private: a `Cache-Control` that says `no-transform`.
+kept_as_is: bool = false,
 /// Private: a write failed; the connection is closed after.
 broken: bool = false,
 /// Private: why a write on the stream failed: part of it may have
@@ -187,6 +189,7 @@ pub fn header(r: *Response, name: []const u8, value: []const u8) Error!void {
     if (std.ascii.eqlIgnoreCase(name, "content-encoding")) r.has_content_encoding = true;
     if (std.ascii.eqlIgnoreCase(name, "vary") and fields.ListIterator.contains(value, "accept-encoding")) r.has_vary = true;
     if (std.ascii.eqlIgnoreCase(name, "content-type")) r.compressible = r.covers(value);
+    if (std.ascii.eqlIgnoreCase(name, "cache-control") and fields.ListIterator.contains(value, "no-transform")) r.kept_as_is = true;
     if (std.ascii.eqlIgnoreCase(name, "connection") and fields.ListIterator.contains(value, "close")) r.closing = true;
     try r.appendField(&r.fields_buffer, &r.fields_len, name, value);
 }
@@ -727,6 +730,7 @@ pub const Mark = struct {
     has_content_encoding: bool = false,
     has_vary: bool = false,
     compressible: bool = false,
+    kept_as_is: bool = false,
     never_index: []const []const u8 = &.{},
 };
 
@@ -738,6 +742,7 @@ pub fn mark(r: *const Response) Mark {
         .has_content_encoding = r.has_content_encoding,
         .has_vary = r.has_vary,
         .compressible = r.compressible,
+        .kept_as_is = r.kept_as_is,
         .never_index = r.never_index,
     };
 }
@@ -758,6 +763,7 @@ pub fn resetTo(r: *Response, io: Io, to: Mark) void {
         .has_content_encoding = to.has_content_encoding,
         .has_vary = to.has_vary,
         .compressible = to.compressible,
+        .kept_as_is = to.kept_as_is,
         .never_index = to.never_index,
         .carrier = kept.carrier,
         .request = kept.request,
@@ -835,12 +841,20 @@ fn unsentCoding(r: *const Response) ?Encoder.Coding {
     return if (r.head_only and !bodiless(r.status)) r.codingOf(r.declared) else null;
 }
 
+/// Whether what the handler set lets a body go under a coding: its type is
+/// covered, nothing else coded it, and it is not to stay as it is
+/// (`no-transform`, which whoever passes a response on has to heed: RFC 9110
+/// §7.7). The answer then varies by what the client accepts.
+fn mayCode(r: *const Response) bool {
+    return r.compressible and !r.has_content_encoding and !r.kept_as_is;
+}
+
 /// The coding a body `length` long goes under: none unless compression is
-/// on, the body is one it covers and long enough, nothing else coded it, and
-/// the client accepts one offered.
+/// on, the body may go under one and is long enough, and the client accepts
+/// one offered.
 fn codingOf(r: *const Response, length: ?u64) ?Encoder.Coding {
     const c = r.carrier.context().options.compression orelse return null;
-    if (r.has_content_encoding or !r.compressible or r.status == .partial_content) return null;
+    if (!r.mayCode() or r.status == .partial_content) return null;
     if (length) |n| if (aegis.units.Bytes(u64).fromRaw(n).compare(c.min_size.convert(u64)) == .lt) return null;
     var offered: [std.enums.values(Encoder.Coding).len]wire.coding.ContentCoding = undefined;
     const codings = c.codecs.offered;
@@ -911,7 +925,7 @@ fn sendHeadWith(r: *Response, want: Framing, coded: ?Encoder.Coding, whole: []co
     if (r.framing == .chunked) w.writeAll("Transfer-Encoding: chunked\r\n") catch return r.fail();
     if (r.declared) |n| r.remaining = n;
     if (named) |c| w.print("Content-Encoding: {s}\r\n", .{c.name()}) catch return r.fail();
-    if (r.compressible and !r.has_content_encoding and !r.has_vary) w.writeAll("Vary: Accept-Encoding\r\n") catch return r.fail();
+    if (r.mayCode() and !r.has_vary) w.writeAll("Vary: Accept-Encoding\r\n") catch return r.fail();
     // An HTTP/1.0 client that asked for its connection to be kept reads to
     // the end unless it is told that it was (RFC 9112 §C.2.2).
     if (r.closing and code != 101) {
@@ -971,7 +985,7 @@ fn sendStreamHead(r: *Response, st: *Stream, named: ?Encoder.Coding, length: ?u6
         list[n] = .{ .name = "content-encoding", .value = c.name() };
         n += 1;
     }
-    if (r.compressible and !r.has_content_encoding and !r.has_vary) {
+    if (r.mayCode() and !r.has_vary) {
         list[n] = .{ .name = "vary", .value = "accept-encoding" };
         n += 1;
     }

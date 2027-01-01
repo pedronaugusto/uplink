@@ -726,8 +726,8 @@ the lock, and say so where they are declared.
   rest their grace.
 - **Compression is negotiated, not assumed.** The client's weights decide
   between the codings offered, ties going to the server's order; a body
-  shorter than `min_size`, of a type not listed, already coded or partial
-  goes as it is; a whole body is compressed into a buffer and
+  shorter than `min_size`, of a type not listed, already coded, partial or
+  marked `no-transform` goes as it is; a whole body is compressed into a buffer and
   sent with its own length when that is shorter, a streamed one is chunked. A
   whole body whose coded form outgrows the buffer goes on as a streamed one
   from there, so nothing is coded twice or thrown away; an HTTP/1.0 client,

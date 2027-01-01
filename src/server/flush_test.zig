@@ -328,6 +328,7 @@ fn variously(io: Io, request: *Request, response: *Response) anyerror!void {
     const path = request.path;
     try response.header("ETag", "\"v1\"");
     try response.header("Content-Type", if (std.mem.eql(u8, path, "/image")) "image/png" else "text/plain");
+    if (std.mem.eql(u8, path, "/kept")) try response.header("Cache-Control", "max-age=60, No-Transform");
     if (std.mem.eql(u8, path, "/own")) try response.header("Content-Encoding", "x-own");
     if (std.mem.eql(u8, path, "/length")) try response.setLength(text.len);
     if (std.mem.eql(u8, path, "/none")) response.status = .no_content;
@@ -398,6 +399,9 @@ test "a flush begins a coding where an answer of unknown length has one, with it
         // A type that is not covered, and a coding the handler put it under.
         .{ .path = "/image" },
         .{ .path = "/own", .coding = "x-own" },
+        // One that says it is to stay as it is.
+        .{ .path = "/kept" },
+        .{ .method = .head, .path = "/kept", .body = "" },
         // What has its length said has it said still.
         .{ .path = "/length", .length = length },
         // No body at all: a 204 says nothing of one, a 304 has the tag and the Vary

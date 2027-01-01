@@ -17,6 +17,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A server with `Options.compression` leaves a response whose `Cache-Control` says `no-transform` as it is, one that `ReverseProxy` passes on too.
 - A body decoded from `deflate` ends once the body under it has: its trailers are there at its end (`client.Response.trailers`, `server.Request.trailers`), and one cut short after the coding's last byte fails, as does one with bytes after it.
 
 ## [0.18.0] - 2027-01-01

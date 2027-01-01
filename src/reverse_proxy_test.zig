@@ -6,6 +6,7 @@ const std = @import("std");
 const Io = std.Io;
 const testing = std.testing;
 const expect = @import("shakedown").expect;
+const repeat = @import("shakedown").corpus.repeat;
 const test_io = @import("testing/io.zig");
 const ReverseProxy = @import("ReverseProxy.zig");
 const Networks = @import("net/Networks.zig");
@@ -1389,6 +1390,52 @@ test "an answer comes back as the upstream sent it though a rewrite leaves no Ac
                 defer gpa.free(back);
                 try expect.equalSlices(u8, body, back);
             }
+        }
+    }.inSim, .{});
+}
+
+const passed_on = repeat("a page long enough to be worth a coding, were it to have one. ", 40);
+
+/// Two kilobytes of text, whole at `/whole`, which stay as they are where the query says so.
+fn page(io: Io, request: *Request, response: *Response) anyerror!void {
+    try response.header("Content-Type", "text/plain");
+    try response.header("ETag", "\"v1\"");
+    try response.header("Cache-Control", if (std.mem.endsWith(u8, request.target, "?kept")) "public, no-transform" else "public");
+    if (std.mem.eql(u8, request.path, "/whole")) return response.send(io, passed_on);
+    const w = try response.writer(io);
+    try w.writeAll(passed_on);
+    try response.end(io);
+}
+
+test "a proxy on a server that compresses codes what it passes on, and not what says no-transform" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            for ([_]bool{ false, true }) |http2| for ([_][]const u8{ "/whole", "/whole?kept", "/", "/?kept" }, 0..) |target, i| {
+                errdefer std.debug.print("HTTP/2: {}, {s}\n", .{ http2, target });
+                try passed(http2, target, i % 2 == 0);
+            };
+        }
+
+        fn passed(http2: bool, target: []const u8, is_coded: bool) !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            var f: Fixture = undefined;
+            f.upstream = try Running.start(gpa, .{}, .of(page));
+            f.client = .init(gpa, .{});
+            f.proxy = try .init(gpa, &f.client, .{ .upstream = f.upstream.url(&f.upstream_url, "") });
+            f.front = try Running.start(gpa, .{ .h2c = if (http2) .only else .off, .compression = .{ .codecs = Server.offer(&.{.gzip}) } }, &f.proxy.handler);
+            defer f.stop();
+            var client: Client = .init(gpa, .{ .http2 = if (http2) .prior_knowledge else .off });
+            defer client.deinit(io);
+            var url_buf: [64]u8 = undefined;
+            var response = try client.send(io, .{ .url = f.front.url(&url_buf, target) });
+            defer response.deinit(io);
+            try expect.equal(is_coded, response.headers.get("content-encoding") != null);
+            try expect.equal(is_coded, response.headers.get("vary") != null);
+            try testing.expectEqualStrings(if (is_coded) "W/\"v1\"" else "\"v1\"", response.headers.get("etag").?);
+            const back = try response.collect(gpa, io, .limited(1 << 14));
+            defer gpa.free(back);
+            try testing.expectEqualStrings(passed_on, back);
         }
     }.inSim, .{});
 }
