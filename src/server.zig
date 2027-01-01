@@ -51,6 +51,7 @@ test {
     _ = @import("server/Context.zig");
     _ = @import("server/Peer.zig");
     _ = @import("server/Stream.zig");
+    _ = @import("server/Tasks.zig");
     _ = @import("server/answer.zig");
     _ = @import("server/Socket.zig");
     _ = @import("server/host.zig");

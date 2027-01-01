@@ -303,12 +303,13 @@ test "all are canceled and waited for, also with no task to spare for a cancel, 
         }
     };
     for ([_]usize{ 3, 4, 64 }) |most| {
-        var threaded: Io.Threaded = .init(gpa, .{ .concurrent_limit = .limited(most) });
-        defer threaded.deinit();
-        const io = threaded.io();
         for ([_]bool{ false, true }) |by_waiter| {
             // Who waits has a task of its own.
             if (by_waiter and most == 3) continue;
+            // One `Io` each: a task's place is free a moment after its end is told.
+            var threaded: Io.Threaded = .init(gpa, .{ .concurrent_limit = .limited(most) });
+            defer threaded.deinit();
+            const io = threaded.io();
             var tasks: Tasks = .init(gpa);
             defer tasks.deinit(io);
             var trials: [3]Trial = @splat(.{});
