@@ -221,12 +221,24 @@ the lock, and say so where they are declared.
   ASCII in the `uri` charset, and in the `iri` charset invalid UTF-8, code
   points outside `ucschar` and the bidi formatting characters RFC 3987 §4.1
   forbids.
+- **Two URIs are compared by RFC 3986 §6.2, and no further**
+  (`uri.equivalent`): case of scheme, host and hex digits, an unreserved
+  character encoded for nothing, dot segments, the scheme's own port, no path
+  for `/`. It serves checks a credential hangs on, as DPoP's `htu`, so where the
+  RFCs leave room two URIs are not equal: no reserved character equals its
+  encoding, nothing is decoded twice, a userinfo counts, and a host's other
+  spellings are other hosts. The caller says whether the query and the fragment
+  count (`uri.Extent`). The two are compared as they are walked, a path from
+  its end, where a `..` says what before it is gone; `uri.normalize` writes the
+  same form into the caller's buffer, and the tests hold each to the other.
 - **`wire.url` is a different job**: an `http` or `https` request's parts,
   read leniently, as written, as a browser takes a `Location`. It is not to
   be made strict; what must be exactly a URI is asked of `wire.uri`.
 - The proof is JSON-Schema-Test-Suite's format cases (vendored under
   testdata/, MIT), RFC 3986 §5.4's 41 resolution examples, every IPv6 form and
-  its near misses, recomposition and resolution properties, and fuzzing.
+  its near misses, recomposition and resolution properties, the equivalent URIs
+  of RFC 3986 §6.2 and RFC 9110 §4.2.3 beside pairs that only look so, and
+  fuzzing.
 
 ### Connections and the pool
 

@@ -1,8 +1,9 @@
 //! URIs and IRIs, strictly: RFC 3986's generic syntax with every component's grammar, and RFC
 //! 3987's IRIs, which allow `ucschar` in every component and `iprivate` in the query. The family's
 //! one URI recognizer: JSON Schema's `uri`, `uri-reference`, `iri` and `iri-reference` formats are
-//! `check`, and `$id` and `$ref` resolve through `resolve`. Sans I/O and allocation-free; it reads
-//! only the text it is given.
+//! `check`, and `$id` and `$ref` resolve through `resolve`. Two URIs are compared under §6.2's
+//! normalization by `equivalent`, and `normalize` writes the form they are compared in. Sans I/O and
+//! allocation-free; it reads only the text it is given.
 //!
 //! Every slice in a `Reference` (and its `Authority` and `Host`) points into the text it was parsed
 //! from: a caller may compute a component's offset as `component.ptr - text.ptr`.
@@ -388,7 +389,7 @@ pub fn split(text: []const u8) Split {
 }
 
 pub const ResolveError = error{
-    /// The base has no scheme: only a `URI` can be resolved against.
+    /// The base, or what is to be normalized, has no scheme: it has to be a `URI`.
     NotAbsolute,
     /// The result does not fit `out`.
     NoSpaceLeft,
@@ -450,6 +451,213 @@ pub fn resolve(base: Reference, reference: Reference, out: []u8) ResolveError![]
     return w.buffer[0..w.end];
 }
 
+/// How much of two URIs `equivalent` compares.
+pub const Extent = enum {
+    /// All of them.
+    whole,
+    /// All before the fragment, which is never sent: what two requests ask for.
+    without_fragment,
+    /// All before the query: RFC 9449's `htu`.
+    without_query,
+};
+
+/// Whether `a` and `b`, each a `URI`, are the same under RFC 3986 §6.2.2's and §6.2.3's
+/// normalization, which is RFC 9110 §4.2.3's for `http`. Equal are:
+///
+/// - a scheme and a host in capitals and in small letters, and the hex digits of an encoding;
+/// - an unreserved character (a letter, a digit, `-`, `.`, `_`, `~`) and its encoding, `%7E` and `~`;
+/// - a path with `.` and `..` segments, encoded ones too, and the path they lead to;
+/// - no port, an empty one, and the scheme's own: 80 for `http` and `ws`, 443 for `https` and `wss`;
+/// - after an authority, no path and `/`.
+///
+/// Nothing else is: `false` may be said of two names of one resource. Not equal are:
+///
+/// - any other character and its encoding, `/` and `%2F` above all, and a character past ASCII and
+///   its encoding. An encoding is undone once: `%252E` is not `%2E`;
+/// - a userinfo and none, an empty one included; its letters have their case;
+/// - an empty query or fragment and none, and a path with a `/` at its end and one without;
+/// - an IP address in two spellings (`[::1]` and `[0::1]`), a name with a dot at its end and without,
+///   a name's Unicode and its `xn--` form, a port with zeros before it (`080`);
+/// - dot segments in a path that does not begin with `/` (`urn:a/./b`), which is no hierarchy;
+/// - what a scheme's own rules add: the case of `mailto:`'s host, `file://localhost/` and `file:///`.
+///
+/// As the target of an `OPTIONS` request no path is not `/` (RFC 9110 §4.2.3): a caller that compares
+/// those sees to it. A reference without a scheme names nothing until it is resolved, and equals
+/// nothing, itself included.
+pub fn equivalent(a: Reference, b: Reference, extent: Extent) bool {
+    const scheme = a.scheme orelse return false;
+    if (!sameText(scheme, b.scheme orelse return false, .lower)) return false;
+    if (a.authority) |x| {
+        if (!sameAuthority(scheme, x, b.authority orelse return false)) return false;
+    } else if (b.authority != null) return false;
+    if (!samePath(a, b)) return false;
+    if (extent == .without_query) return true;
+    if (!samePart(a.query, b.query)) return false;
+    return extent == .without_fragment or samePart(a.fragment, b.fragment);
+}
+
+/// The normal form of `r`, a `URI`, written to `out`: two URIs are `equivalent` as a whole exactly
+/// where these are the same bytes. Scheme and host in small letters, hex digits in capitals, no
+/// unreserved character encoded, no dot segments, no default port, `/` for an empty path after an
+/// authority. One byte more than the URI's own text is always room enough.
+pub fn normalize(r: Reference, out: []u8) ResolveError![]u8 {
+    const scheme = r.scheme orelse return error.NotAbsolute;
+    var w: Out = .{ .buffer = out };
+    try w.normal(scheme, .lower);
+    try w.write(":");
+    if (r.authority) |a| {
+        try w.write("//");
+        if (a.userinfo) |u| {
+            try w.normal(u, .kept);
+            try w.write("@");
+        }
+        try w.normal(a.host_text, .lower);
+        if (ownPort(scheme, a.port)) |p| {
+            try w.write(":");
+            try w.write(p);
+        }
+    }
+    const path_start = w.end;
+    if (r.path.len == 0 and r.authority != null) try w.write("/") else try w.normal(r.path, .kept);
+    if (isRooted(r)) {
+        w.end = path_start + removeDotSegments(w.buffer[path_start..w.end]);
+        // As in `resolve`: "/." before a path that would read back as an authority (§3.3).
+        if (r.authority == null and std.mem.startsWith(u8, w.buffer[path_start..w.end], "//")) try w.insert(path_start, "/.");
+    }
+    if (r.query) |q| {
+        try w.write("?");
+        try w.normal(q, .kept);
+    }
+    if (r.fragment) |f| {
+        try w.write("#");
+        try w.normal(f, .kept);
+    }
+    return w.buffer[0..w.end];
+}
+
+/// Whether a component's letters have their case, or are all taken as small ones.
+const Letters = enum { kept, lower };
+
+/// A component's characters as they are compared: an unreserved one that was encoded is itself, and
+/// any other encoding is its octet with `Units.encoded` set, which no character is.
+const Units = struct {
+    text: []const u8,
+    letters: Letters,
+    at: usize = 0,
+
+    const encoded = 0x100;
+
+    fn next(u: *Units) ?u16 {
+        if (u.at == u.text.len) return null;
+        const written = u.text[u.at];
+        const octet = octetOf(u.text[u.at..]) orelse {
+            u.at += 1;
+            return u.cased(written);
+        };
+        u.at += 3;
+        if (octet < 0x80 and unreserved.isSet(octet)) return u.cased(octet);
+        return encoded | @as(u16, octet);
+    }
+
+    fn cased(u: *const Units, c: u8) u8 {
+        return switch (u.letters) {
+            .kept => c,
+            .lower => std.ascii.toLower(c),
+        };
+    }
+};
+
+/// The octet of the percent-encoding `s` begins with; null where it begins with none.
+fn octetOf(s: []const u8) ?u8 {
+    if (s.len < 3 or s[0] != '%') return null;
+    const high = std.fmt.charToDigit(s[1], 16) catch return null;
+    const low = std.fmt.charToDigit(s[2], 16) catch return null;
+    return high * 16 + low;
+}
+
+fn sameText(a: []const u8, b: []const u8, letters: Letters) bool {
+    var x: Units = .{ .text = a, .letters = letters };
+    var y: Units = .{ .text = b, .letters = letters };
+    while (x.next()) |unit| if (unit != (y.next() orelse return false)) return false;
+    return y.next() == null;
+}
+
+/// Whether two parts that may be absent are both absent, or the same.
+fn samePart(a: ?[]const u8, b: ?[]const u8) bool {
+    const x = a orelse return b == null;
+    return sameText(x, b orelse return false, .kept);
+}
+
+fn sameAuthority(scheme: []const u8, a: Authority, b: Authority) bool {
+    return samePart(a.userinfo, b.userinfo) and sameText(a.host_text, b.host_text, .lower) and
+        samePart(ownPort(scheme, a.port), ownPort(scheme, b.port));
+}
+
+/// The port where it says more than the scheme does; null for an empty one and the scheme's own.
+fn ownPort(scheme: []const u8, port: ?[]const u8) ?[]const u8 {
+    const p = port orelse return null;
+    if (p.len == 0) return null;
+    const defaults = [_][2][]const u8{ .{ "http", "80" }, .{ "https", "443" }, .{ "ws", "80" }, .{ "wss", "443" } };
+    for (defaults) |d| if (std.ascii.eqlIgnoreCase(scheme, d[0])) return if (std.mem.eql(u8, p, d[1])) null else p;
+    return p;
+}
+
+/// Whether the path is one of segments from a root, where "." and ".." mean something.
+fn isRooted(r: Reference) bool {
+    return if (r.path.len == 0) r.authority != null else r.path[0] == '/';
+}
+
+fn samePath(a: Reference, b: Reference) bool {
+    if (isRooted(a) != isRooted(b)) return false;
+    if (!isRooted(a)) return sameText(a.path, b.path, .kept);
+    var x: Segments = .of(a.path);
+    var y: Segments = .of(b.path);
+    while (x.next()) |segment| if (!sameText(segment, y.next() orelse return false, .kept)) return false;
+    return y.next() == null;
+}
+
+/// The segments `removeDotSegments` leaves of a path that begins with '/', the last first: from the
+/// end a ".." says how many segments before it are gone, and no buffer is needed.
+const Segments = struct {
+    /// The path after its first '/', less the segments walked; null when all are.
+    rest: ?[]const u8,
+    /// How many of the segments ahead a ".." takes away.
+    gone: usize = 0,
+    /// Whether the path's last segment is still to come.
+    last: bool = true,
+
+    fn of(path: []const u8) Segments {
+        return .{ .rest = if (path.len == 0) path else path[1..] };
+    }
+
+    fn next(s: *Segments) ?[]const u8 {
+        while (s.rest) |rest| {
+            const slash = std.mem.findScalarLast(u8, rest, '/');
+            const segment = if (slash) |i| rest[i + 1 ..] else rest;
+            s.rest = if (slash) |i| rest[0..i] else null;
+            const last = s.last;
+            s.last = false;
+            const dots = dotsOf(segment);
+            if (dots != 0) {
+                if (dots == 2) s.gone += 1;
+                // The path ends with the '/' before it.
+                if (last) return "";
+            } else if (s.gone > 0) {
+                s.gone -= 1;
+            } else return segment;
+        }
+        return null;
+    }
+};
+
+/// 1 for the segment ".", 2 for "..", encoded or not; 0 for any other.
+fn dotsOf(segment: []const u8) u8 {
+    var units: Units = .{ .text = segment, .letters = .kept };
+    var n: u8 = 0;
+    while (units.next()) |unit| : (n += 1) if (n == 2 or unit != '.') return 0;
+    return n;
+}
+
 const Out = struct {
     buffer: []u8,
     end: usize = 0,
@@ -458,6 +666,16 @@ const Out = struct {
         if (s.len > o.buffer.len - o.end) return error.NoSpaceLeft;
         @memcpy(o.buffer[o.end..][0..s.len], s);
         o.end += s.len;
+    }
+
+    /// Writes the component `s` in its normal form.
+    fn normal(o: *Out, s: []const u8, letters: Letters) ResolveError!void {
+        const hex = "0123456789ABCDEF";
+        var units: Units = .{ .text = s, .letters = letters };
+        while (units.next()) |unit| {
+            const octet: u8 = @truncate(unit);
+            if (unit < Units.encoded) try o.write(&.{octet}) else try o.write(&.{ '%', hex[octet >> 4], hex[octet & 15] });
+        }
     }
 
     /// Puts `s` at `at`, moving what follows it.

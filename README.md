@@ -367,6 +367,11 @@ nothing, cookies and a kept answer to a challenge included.
 for not at all, and which of several it wants most. The server sends no 406 by
 itself; a handler asks and decides.
 
+**URIs compared.** `wire.uri.equivalent` says whether two URIs are the same
+under the normalization of RFC 3986 and RFC 9110, as a whole or without query
+and fragment, and `wire.uri.normalize` writes the normal form. `%2F` is never
+`/`, and a userinfo counts; its documentation lists what else is not equated.
+
 **TLS** is [cloak](https://github.com/pedronaugusto/cloak)'s: TLS 1.3, and TLS 1.2 with
 ECDHE, AEAD suites and the extended master secret for servers that speak nothing newer.
 A client answers a server's request for a certificate with ECDSA on P-256 and P-384,

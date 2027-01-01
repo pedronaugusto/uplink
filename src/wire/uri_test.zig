@@ -1,7 +1,8 @@
 //! `wire.uri` against RFC 3986 and RFC 3987: JSON-Schema-Test-Suite's `uri`, `uri-reference`,
 //! `iri` and `iri-reference` cases (testdata/json-schema, release 23.2.0), every IPv6 form and its
-//! near misses, the IRI ranges, the components pointing into the text, and properties that what
-//! is accepted recomposes to the same text, on mutated references and raw bytes.
+//! near misses, the IRI ranges, the components pointing into the text, which URIs are equivalent
+//! and which only look so, and properties that what is accepted recomposes to the same text, on
+//! mutated references and raw bytes, and that comparing says what the normal forms say.
 const std = @import("std");
 const aegis = @import("aegis");
 const shakedown = @import("shakedown");
@@ -266,4 +267,181 @@ fn anyResolution(_: void, case: *shakedown.Case) !void {
 
 test "property: a resolution is a URI with no dot segments left" {
     try shakedown.check(testing.allocator, {}, anyResolution, .{ .cases = 3000, .seed = 0x3987, .regressions = &.{"0:2:0:0:6:1:0:3:2f"} });
+}
+
+/// The normal form of `s`, in a buffer as long as `normalize` says is enough.
+fn normal(s: []const u8, out: []u8) ![]const u8 {
+    return try uri.normalize(try parse(s, .uri, .iri), out[0 .. s.len + 1]);
+}
+
+test "URIs that RFC 3986 §6.2 and RFC 9110 §4.2.3 call equivalent are, and have one normal form" {
+    for ([_]struct { []const u8, []const []const u8 }{
+        // RFC 3986 §6.2.2.
+        .{ "example://a/b/c/%7Bfoo%7D", &.{ "example://a/b/c/%7Bfoo%7D", "eXAMPLE://a/./b/../b/%63/%7bfoo%7d" } },
+        // §6.2.2.1.
+        .{ "http://www.example.com/", &.{ "HTTP://www.EXAMPLE.com/", "http://www.example.com/" } },
+        // §6.2.3.
+        .{ "http://example.com/", &.{ "http://example.com", "http://example.com/", "http://example.com:/", "http://example.com:80/" } },
+        // RFC 9110 §4.2.3.
+        .{ "http://example.com/~smith/home.html", &.{
+            "http://example.com:80/~smith/home.html",
+            "http://EXAMPLE.com/%7Esmith/home.html",
+            "http://EXAMPLE.com:/%7esmith/home.html",
+        } },
+        .{ "https://a.example/?q#f", &.{ "https://a.example:443?q#f", "https://%41.example/?%71#%66", "https://a.example/b/..?q#f" } },
+        .{ "wss://a/", &.{ "wss://a:443", "WSS://A:" } },
+        .{ "ws://a/", &.{ "ws://a:80", "ws://a" } },
+        // Another scheme's empty port and empty path, and its default that is not known here.
+        .{ "ftp://a/", &.{ "ftp://a:", "ftp://a" } },
+        .{ "ftp://a:21/", &.{"ftp://a:21"} },
+        // Dot segments, encoded ones too; none goes above the root.
+        .{ "http://a/b", &.{ "http://a/../b", "http://a/c/%2E%2e/b", "http://a/.%2E/./b", "http://a/c/d/../../../b" } },
+        .{ "http://a/b/", &.{ "http://a/b/.", "http://a/b/c/..", "http://a/b/%2e", "http://a/c/../b/" } },
+        .{ "http://a//b", &.{ "http://a//b", "http://a/./c/..//b", "http://a//c/../b" } },
+        // A path left with "//" at its start is no authority (§3.3).
+        .{ "foo:/.//b", &.{ "foo:/.//b", "foo:/a/..//b", "foo:/%2e//b" } },
+        // Hex digits in an address, and in a userinfo.
+        .{ "http://u%3A:P@[fe80::a]/", &.{ "http://u%3a:P@[FE80::A]", "http://%75%3A:P@[fe80::a]:80/" } },
+    }) |class| for (class[1]) |text| {
+        errdefer std.debug.print("for \"{s}\"\n", .{text});
+        var out: [64]u8 = undefined;
+        try testing.expectEqualStrings(class[0], try normal(text, &out));
+        const r = try parse(text, .uri, .uri);
+        for (class[1]) |other| try testing.expect(uri.equivalent(r, try parse(other, .uri, .uri), .whole));
+    };
+}
+
+test "URIs that only look alike are not equivalent" {
+    for ([_][2][]const u8{
+        // A reserved character is not its encoding, and nothing is decoded twice.
+        .{ "http://a/b/c", "http://a/b%2Fc" },
+        .{ "http://a/b/../c", "http://a/b%2F..%2Fc" },
+        .{ "http://a/b?c", "http://a/b%3Fc" },
+        .{ "http://a/b;c", "http://a/b%3Bc" },
+        .{ "http://a/%2E", "http://a/%252E" },
+        .{ "http://a/~", "http://a/%257E" },
+        .{ "http://a/%2525", "http://a/%25" },
+        .{ "http://a/", "http://a%2F" },
+        .{ "http://u:p@a/", "http://u%3Ap@a/" },
+        .{ "http://a:81/", "http://a%3A81/" },
+        // A userinfo counts, an empty one too, and so does its case.
+        .{ "http://a/", "http://u@a/" },
+        .{ "http://a/", "http://@a/" },
+        .{ "http://u@a/", "http://U@a/" },
+        .{ "http://a@b/", "http://b@a/" },
+        // The case of a path, a query and a fragment.
+        .{ "http://a/b", "http://a/B" },
+        .{ "http://a/?b", "http://a/?B" },
+        .{ "http://a/#b", "http://a/#B" },
+        // RFC 3986 §6.2.3: a delimiter with nothing behind it counts.
+        .{ "http://example.com/", "http://example.com/?" },
+        .{ "http://example.com/", "http://example.com/#" },
+        // §6.2.4's `/data` and `/data/`, and an empty segment.
+        .{ "http://example.com/data", "http://example.com/data/" },
+        .{ "http://a/b/c", "http://a/b//c" },
+        .{ "http://a/b/..", "http://a/b" },
+        .{ "http://a/...", "http://a/" },
+        // Another scheme, its port, and another spelling of a port.
+        .{ "http://a/", "https://a/" },
+        .{ "http://a:443/", "https://a:443/" },
+        .{ "http://a/", "http://a:443/" },
+        .{ "http://a/", "http://a:080/" },
+        // Hosts by another name.
+        .{ "http://a.example/", "http://a.example./" },
+        .{ "http://[::1]/", "http://[0::1]/" },
+        .{ "file:///b", "file://localhost/b" },
+        .{ "file:///b", "file:/b" },
+        .{ "http://a/\xc3\xa9", "http://a/%C3%A9" },
+        // What only the scheme knows, and a path that is no hierarchy.
+        .{ "mailto:Joe@Example.COM", "mailto:Joe@example.com" },
+        .{ "urn:a/./b", "urn:a/b" },
+        .{ "foo:a", "foo:/a" },
+        .{ "foo:", "foo:/" },
+    }) |pair| {
+        errdefer std.debug.print("for \"{s}\" and \"{s}\"\n", .{ pair[0], pair[1] });
+        const a = try parse(pair[0], .uri, .iri);
+        const b = try parse(pair[1], .uri, .iri);
+        try testing.expect(!uri.equivalent(a, b, .whole));
+        try testing.expect(!uri.equivalent(b, a, .whole));
+        var first: [64]u8 = undefined;
+        var second: [64]u8 = undefined;
+        try testing.expect(!std.mem.eql(u8, try normal(pair[0], &first), try normal(pair[1], &second)));
+    }
+}
+
+test "a caller says how much of two URIs counts, and what has no scheme equals nothing" {
+    const a = try parse("https://a.example/a%2fb?q=1#x", .uri, .uri);
+    const other_fragment = try parse("https://a.example/a%2Fb?q=1#y", .uri, .uri);
+    const other_query = try parse("https://a.example/a%2Fb", .uri, .uri);
+    const other_path = try parse("https://a.example/a/b?q=1#x", .uri, .uri);
+    try testing.expect(!uri.equivalent(a, other_fragment, .whole));
+    try testing.expect(uri.equivalent(a, other_fragment, .without_fragment));
+    try testing.expect(!uri.equivalent(a, other_query, .without_fragment));
+    try testing.expect(uri.equivalent(a, other_query, .without_query));
+    try testing.expect(!uri.equivalent(a, other_path, .without_query));
+    const relative = try parse("//a.example/a", .reference, .uri);
+    try testing.expect(!uri.equivalent(relative, relative, .whole));
+    try testing.expect(!uri.equivalent(a, relative, .whole));
+    var out: [64]u8 = undefined;
+    try expect.failure(error.NotAbsolute, uri.normalize(relative, &out));
+    // `https://a.example/a%2Fb?q=1#x` is 29 bytes.
+    try testing.expectEqualStrings("https://a.example/a%2Fb?q=1#x", try uri.normalize(a, out[0..29]));
+    try expect.failure(error.NoSpaceLeft, uri.normalize(a, out[0..28]));
+}
+
+test "comparing and normalizing agree on every pair of paths of five characters" {
+    const count = 3 * 3 * 3 * 3 * 3;
+    var texts: [count]["http://h/".len + 5]u8 = undefined;
+    var forms: [count][16]u8 = undefined;
+    var references: [count]uri.Reference = undefined;
+    var normals: [count][]const u8 = undefined;
+    for (0..count) |i| {
+        texts[i] = "http://h/.....".*;
+        var n = i;
+        for (texts[i]["http://h/".len..]) |*c| {
+            c.* = "/.a"[n % 3];
+            n /= 3;
+        }
+        references[i] = try parse(&texts[i], .uri, .uri);
+        normals[i] = try uri.normalize(references[i], &forms[i]);
+    }
+    for (references, normals) |a, x| for (references, normals) |b, y| {
+        errdefer std.debug.print("for \"{s}\" and \"{s}\"\n", .{ x, y });
+        try expect.equal(std.mem.eql(u8, x, y), uri.equivalent(a, b, .whole));
+    };
+}
+
+fn anyPair(_: void, case: *shakedown.Case) !void {
+    const alike = [_][]const u8{
+        "http://a/b",                 "HTTP://A:80/%62",      "http://a:/c/../b", "http://a/b?#", "http://u@a/b",
+        "http://a/%2E%2E/b/",         "http://a",             "http://a/",        "http://a/%2F", "http://a/%252F",
+        "foo:/.//b",                  "foo:/a/..//b",         "foo:a/../b",       "foo:b",        "http://[::A]/?q#f",
+        "http://a/\xc3\xa9?\xc3\xa9", "http://a/%C3%A9/./..",
+    };
+    var buffers: [2][96]u8 = undefined;
+    var forms: [2][97]u8 = undefined;
+    const a_text = shakedown.gen.mutated(case.source, &buffers[0], &alike);
+    const b_text = shakedown.gen.mutated(case.source, &buffers[1], &alike);
+    const a = parse(a_text, .uri, .iri) catch return;
+    const b = parse(b_text, .uri, .iri) catch return;
+    const x = try uri.normalize(a, forms[0][0 .. a_text.len + 1]);
+    const y = try uri.normalize(b, forms[1][0 .. b_text.len + 1]);
+    const same = uri.equivalent(a, b, .whole);
+    try expect.equal(same, uri.equivalent(b, a, .whole));
+    try expect.equal(same, std.mem.eql(u8, x, y));
+    // To compare less is to compare URIs without those parts.
+    var bare = [2]uri.Reference{ a, b };
+    for (&bare) |*r| r.fragment = null;
+    try expect.equal(uri.equivalent(bare[0], bare[1], .whole), uri.equivalent(a, b, .without_fragment));
+    for (&bare) |*r| r.query = null;
+    try expect.equal(uri.equivalent(bare[0], bare[1], .whole), uri.equivalent(a, b, .without_query));
+    // A URI is its own normal form's equal, and that form is a URI whose normal form it is.
+    const form = try parse(x, .uri, .iri);
+    try testing.expect(uri.equivalent(a, form, .whole));
+    var again: [98]u8 = undefined;
+    try testing.expectEqualStrings(x, try uri.normalize(form, &again));
+}
+
+test "property: comparing is symmetric and says what the normal forms say, and a URI equals its own" {
+    try shakedown.check(testing.allocator, {}, anyPair, .{ .cases = 8000, .seed = 0x6230 });
 }

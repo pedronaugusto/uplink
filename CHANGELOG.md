@@ -11,6 +11,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `wire.media`: media types read strictly (`wire.media.Type`), with their parameters and `charset`, and a whole `Accept` field weighed (`wire.media.Accept`): `weight` says how much a client wants a type, 0 for not at all, and `negotiate` which of several it wants most, the most specific range counting.
 - `wire.coding.qvalue` reads a weight, in thousandths.
 - `server.Compression.max_open`: the most bodies a server compresses at once, 64 by default. One more, or one there is no memory to compress, goes as it is; its documentation says what each holds.
+- `wire.uri.equivalent` says whether two URIs are the same under the normalization of RFC 3986 §6.2 and RFC 9110 §4.2.3, as a whole or without query and fragment (`wire.uri.Extent`), and `wire.uri.normalize` writes the normal form into the caller's buffer.
 
 ### Changed
 

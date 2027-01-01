@@ -23,7 +23,8 @@ pub const proxy = @import("wire/proxy.zig");
 /// The parts of an `http` or `https` URL a request is made from, and
 /// references resolved against one.
 pub const url = @import("wire/url.zig");
-/// URIs and IRIs, strictly: RFC 3986 and RFC 3987, and RFC 3986 §5's resolution.
+/// URIs and IRIs, strictly: RFC 3986 and RFC 3987, RFC 3986 §5's resolution, and two compared
+/// under §6.2's normalization.
 pub const uri = @import("wire/uri.zig");
 /// `Strict-Transport-Security` read: a host that asks for TLS alone.
 pub const hsts = @import("wire/hsts.zig");
