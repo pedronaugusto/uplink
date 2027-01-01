@@ -5179,6 +5179,494 @@ test "a handler learns its client left while it computes: a stream the client re
     }.inSim, .{});
 }
 
+/// Waits for its client to leave, and then puts things in order for longer than a look
+/// for a client is away.
+fn tidies(io: Io, request: *Request, response: *Response) anyerror!void {
+    Working.started.store(true, .release);
+    if (!try request.gone(io, .{ .duration = .{ .raw = .fromSeconds(20), .clock = .awake } })) return response.send(io, "stayed");
+    return Working.work(io, .fromMilliseconds(500));
+}
+
+test "a handler that waits for its client to leave is told, and not canceled for it" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            for ([_]bool{ false, true }) |is_h2| {
+                errdefer std.debug.print("over HTTP/2: {}\n", .{is_h2});
+                Working.reset();
+                const running = try Running.start(gpa, .{ .h2c = if (is_h2) .only else .off }, .of(tidies));
+                defer running.stop();
+                var client: Client = .init(gpa, .{ .http2 = if (is_h2) .prior_knowledge else .off });
+                defer client.deinit(io);
+                var url: [64]u8 = undefined;
+                var sending = io.concurrent(sendTo, .{ &client, running.url(&url, "/") }) catch return error.SkipZigTest;
+                try Working.untilStarted();
+                try io.sleep(.fromMilliseconds(50), .awake);
+                // a canceled send ends as it does; what the test checks is the handler's side
+                _ = sending.cancel(io) catch {};
+                try Working.expectEnd(Working.finished, .fromSeconds(5));
+            }
+        }
+    }.inSim, .{});
+}
+
+/// A handler at work of its own, which never asks for its client, and how it ended.
+const Working = struct {
+    var started: std.atomic.Value(bool) = .init(false);
+    var ended: std.atomic.Value(u8) = .init(0);
+
+    const canceled = 1;
+    const finished = 2;
+
+    fn reset() void {
+        started.store(false, .release);
+        ended.store(0, .release);
+    }
+
+    fn handle(io: Io, request: *Request, response: *Response) anyerror!void {
+        if (std.mem.eql(u8, request.path, "/quick")) return response.send(io, "quick");
+        if (request.length() != 0) _ = try request.reader(io).discardRemaining();
+        const before = if (std.mem.eql(u8, request.path, "/finish")) io.swapCancelProtection(.blocked) else null;
+        defer if (before) |protection| {
+            _ = io.swapCancelProtection(protection);
+        };
+        started.store(true, .release);
+        try work(io, .fromSeconds(5));
+        try response.send(io, "worked");
+    }
+
+    fn work(io: Io, time: Io.Duration) !void {
+        io.sleep(time, .awake) catch |err| {
+            ended.store(canceled, .release);
+            return err;
+        };
+        ended.store(finished, .release);
+    }
+
+    fn expectEnd(want: u8, within: Io.Duration) !void {
+        const io = test_io.io();
+        const since = Io.Clock.awake.now(io);
+        while (ended.load(.acquire) == 0 and since.durationTo(Io.Clock.awake.now(io)).toMilliseconds() < within.toMilliseconds()) try io.sleep(.fromMilliseconds(10), .awake);
+        try expect.equal(want, ended.load(.acquire));
+    }
+
+    fn untilStarted() !void {
+        const io = test_io.io();
+        for (0..1000) |_| {
+            if (started.load(.acquire)) return;
+            try io.sleep(.fromMilliseconds(10), .awake);
+        }
+        return error.TestHandlerNeverStarted;
+    }
+};
+
+test "a handler at work of its own is canceled when its client leaves, over every version on TCP and TLS, with no body and with one read" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            const t = try ServerTls.make(gpa);
+            defer t.destroy(gpa);
+            const Case = struct { options: Server.Options, scheme: []const u8, client: Client.Options };
+            const secure: @FieldType(Server.Options, "tls") = .{ .credentials = .{ .fixed = &t.credentials } };
+            const cases = [_]Case{
+                .{ .options = .{}, .scheme = "http", .client = .{} },
+                .{ .options = .{ .http2 = false, .tls = secure }, .scheme = "https", .client = .{ .tls = .{ .trust = t.servers } } },
+                .{ .options = .{ .h2c = .only }, .scheme = "http", .client = .{ .http2 = .prior_knowledge } },
+                .{ .options = .{ .tls = secure }, .scheme = "https", .client = .{ .tls = .{ .trust = t.servers } } },
+            };
+            for (cases, 0..) |case, i| for ([_]Request_.Body{ .none, .{ .bytes = "body" } }) |body| {
+                errdefer std.debug.print("case {d}, {t}\n", .{ i, body });
+                Working.reset();
+                const running = try Running.start(gpa, case.options, .of(Working.handle));
+                defer running.stop();
+                var client: Client = .init(gpa, case.client);
+                defer client.deinit(io);
+                var url_buf: [64]u8 = undefined;
+                const url = try std.mem.print(&url_buf, "{s}://127.0.0.1:{d}/", .{ case.scheme, running.port });
+                var sending = io.concurrent(sendBodyTo, .{ &client, url, body }) catch return error.SkipZigTest;
+                try Working.untilStarted();
+                // a canceled send ends as it does; what the test checks is the handler's side
+                _ = sending.cancel(io) catch {};
+                try Working.expectEnd(Working.canceled, .fromSeconds(1));
+            };
+        }
+    }.inSim, .{});
+}
+
+fn sendBodyTo(client: *Client, url: []const u8, body: Request_.Body) !void {
+    var response = try client.send(test_io.io(), .{ .url = url, .method = if (body == .none) .get else .post, .body = body });
+    response.deinit(test_io.io());
+}
+
+test "a handler that blocks cancelation finishes though its client left, and the server serves on" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            Working.reset();
+            const running = try Running.start(gpa, .{}, .of(Working.handle));
+            defer running.stop();
+            const stream = try dialRaw(running);
+            {
+                defer stream.close(io);
+                var w = stream.writer(io, &.{});
+                try w.interface.writeAll("GET /finish HTTP/1.1\r\nHost: x\r\n\r\n");
+                try Working.untilStarted();
+            }
+            try Working.expectEnd(Working.finished, .fromSeconds(10));
+            const got = try running.raw(gpa, "GET /quick HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+            defer gpa.free(got);
+            try testing.expect(std.mem.endsWith(u8, got, "\r\n\r\nquick"));
+        }
+    }.inSim, .{});
+}
+
+test "a client that closes its sending side behind its request has a quick handler's answer" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            const running = try Running.start(gpa, .{}, .of(Working.handle));
+            defer running.stop();
+            const stream = try dialRaw(running);
+            defer stream.close(io);
+            var w = stream.writer(io, &.{});
+            try w.interface.writeAll("GET /quick HTTP/1.1\r\nHost: x\r\n\r\n");
+            try stream.shutdown(io, .send);
+            const got, _ = try readToEnd(stream, gpa);
+            defer gpa.free(got);
+            try testing.expect(std.mem.endsWith(u8, got, "\r\n\r\nquick"));
+        }
+    }.inSim, .{});
+}
+
+test "requests sent behind one a handler works on are kept for their turn, and the client is there" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            Working.reset();
+            const running = try Running.start(gpa, .{}, .of(Working.handle));
+            defer running.stop();
+            const got = try running.raw(gpa, "GET /work HTTP/1.1\r\nHost: x\r\n\r\nGET /quick HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+            defer gpa.free(got);
+            try expect.equal(@as(u8, Working.finished), Working.ended.load(.acquire));
+            try testing.expect(std.mem.find(u8, got, "worked") != null);
+            try testing.expect(std.mem.endsWith(u8, got, "\r\n\r\nquick"));
+        }
+    }.inSim, .{});
+}
+
+test "a client that closes its sending side and waits counts as gone from a handler that works on, unless the server says that it does not" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            for ([_]bool{ true, false }) |cancels| {
+                Working.reset();
+                const running = try Running.start(gpa, .{ .cancel_gone = cancels }, .of(Working.handle));
+                defer running.stop();
+                const stream = try dialRaw(running);
+                defer stream.close(io);
+                var w = stream.writer(io, &.{});
+                try w.interface.writeAll("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+                try stream.shutdown(io, .send);
+                const got, _ = try readToEnd(stream, gpa);
+                defer gpa.free(got);
+                try expect.equal(@as(u8, if (cancels) Working.canceled else Working.finished), Working.ended.load(.acquire));
+                try expect.equal(!cancels, std.mem.endsWith(u8, got, "\r\n\r\nworked"));
+            }
+        }
+    }.inSim, .{});
+}
+
+test "a server told so has every handler finish, whoever left, over HTTP/2 as well" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            Working.reset();
+            const running = try Running.start(testing.allocator, .{ .h2c = .only, .cancel_gone = false }, .of(Working.handle));
+            defer running.stop();
+            {
+                var client: RawClient = undefined;
+                try client.connect(running, .{ .enable_push = false });
+                defer client.close();
+                const id = try client.request("GET", "/", &.{}, true);
+                try Working.untilStarted();
+                try client.proto.reset(&client.writer.interface, id, .cancel);
+                try client.writer.interface.flush();
+            }
+            try Working.expectEnd(Working.finished, .fromSeconds(10));
+        }
+    }.inSim, .{});
+}
+
+/// Answers whole and works on after it, past several looks for its client.
+const WorksOn = struct {
+    var ended: std.atomic.Value(u8) = .init(0);
+
+    fn handle(io: Io, _: *Request, response: *Response) anyerror!void {
+        try response.send(io, "whole");
+        return workOn(io);
+    }
+
+    /// As `handle`, with a wait for the client beside the answer, which ends after it.
+    fn handleAsking(io: Io, request: *Request, response: *Response) anyerror!void {
+        var waiting = try io.concurrent(Request.gone, .{ request, io, Io.Timeout{ .duration = .{ .raw = .fromMilliseconds(300), .clock = .awake } } });
+        // awaited below; what it says is not what the test checks
+        defer _ = waiting.cancel(io) catch {};
+        try io.sleep(.fromMilliseconds(50), .awake);
+        try response.send(io, "whole");
+        _ = try waiting.await(io);
+        return workOn(io);
+    }
+
+    fn workOn(io: Io) !void {
+        io.sleep(.fromSeconds(1), .awake) catch |err| {
+            ended.store(1, .release);
+            return err;
+        };
+        ended.store(2, .release);
+    }
+};
+
+test "what a handler does after its whole answer is not canceled when the client leaves" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            for ([_]bool{ false, true }) |is_h2| {
+                errdefer std.debug.print("over HTTP/2: {}\n", .{is_h2});
+                WorksOn.ended.store(0, .release);
+                const running = try Running.start(gpa, .{ .h2c = if (is_h2) .only else .off }, .of(WorksOn.handle));
+                defer running.stop();
+                {
+                    var client: Client = .init(gpa, .{ .http2 = if (is_h2) .prior_knowledge else .off });
+                    defer client.deinit(io);
+                    var url: [64]u8 = undefined;
+                    var response = try client.send(io, .{ .url = running.url(&url, "/") });
+                    defer response.deinit(io);
+                    const got = try response.collect(gpa, io, .limited(64));
+                    defer gpa.free(got);
+                    try testing.expectEqualStrings("whole", got);
+                }
+                for (0..300) |_| {
+                    if (WorksOn.ended.load(.acquire) != 0) break;
+                    try io.sleep(.fromMilliseconds(10), .awake);
+                }
+                try expect.equal(@as(u8, 2), WorksOn.ended.load(.acquire));
+            }
+        }
+    }.inSim, .{});
+}
+
+test "nor is it where the handler waited for its client when the answer went out" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            WorksOn.ended.store(0, .release);
+            const running = try Running.start(testing.allocator, .{}, .of(WorksOn.handleAsking));
+            defer running.stop();
+            {
+                const stream = try dialRaw(running);
+                defer stream.close(io);
+                var w = stream.writer(io, &.{});
+                try w.interface.writeAll("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+                try io.sleep(.fromMilliseconds(150), .awake);
+            }
+            for (0..300) |_| {
+                if (WorksOn.ended.load(.acquire) != 0) break;
+                try io.sleep(.fromMilliseconds(10), .awake);
+            }
+            try expect.equal(@as(u8, 2), WorksOn.ended.load(.acquire));
+        }
+    }.inSim, .{});
+}
+
+/// Says how long it is to work, in milliseconds, in its path.
+fn worksFor(io: Io, request: *Request, response: *Response) anyerror!void {
+    try io.sleep(.fromMilliseconds(try std.fmt.parseUnsigned(u32, request.path[1..], 10)), .awake);
+    try response.send(io, "worked");
+}
+
+test "a cancel for one request reaches no other, beside it or after it in its place" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const running = try Running.start(testing.allocator, .{ .h2c = .only }, .of(worksFor));
+            defer running.stop();
+            var client: RawClient = undefined;
+            try client.connect(running, .{ .enable_push = false });
+            defer client.close();
+            const beside = try client.request("GET", "/2500", &.{}, true);
+            for (0..20) |i| {
+                // Reset at each moment of its work: as it begins, in its middle, as it ends.
+                const given_up = try client.request("GET", "/10", &.{}, true);
+                try test_io.io().sleep(.fromMilliseconds(@intCast(i)), .awake);
+                try client.proto.reset(&client.writer.interface, given_up, .cancel);
+                const after = try client.request("GET", "/30", &.{}, true);
+                try expect.equal(@as(u10, 200), (try client.answer(after)).status);
+            }
+            try expect.equal(@as(u10, 200), (try client.answer(beside)).status);
+        }
+    }.inSim, .{});
+}
+
+test "a connection that carries many slow requests in turn cancels none of them" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            const running = try Running.start(gpa, .{}, .of(worksFor));
+            defer running.stop();
+            var client: Client = .init(gpa, .{});
+            defer client.deinit(io);
+            var url: [64]u8 = undefined;
+            for ([_][]const u8{ "/0", "/99", "/100", "/101", "/199", "/200", "/201", "/350", "/0", "/250" }) |path| {
+                var response = try client.send(io, .{ .url = running.url(&url, path) });
+                defer response.deinit(io);
+                try expect.equal(std.http.Status.ok, response.status);
+                _ = try response.reader(io).discardRemaining();
+            }
+            try expect.equal(@as(u64, 1), client.stats().connections_opened);
+        }
+    }.inSim, .{});
+}
+
+test "over TLS a close_notify alone leaves the client there, and the end of its socket behind it does not" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            const t = try ServerTls.make(gpa);
+            defer t.destroy(gpa);
+            for ([_]bool{ false, true }) |leaves| {
+                errdefer std.debug.print("leaves: {}\n", .{leaves});
+                Working.reset();
+                const running = try Running.start(gpa, .{ .http2 = false, .tls = .{ .credentials = .{ .fixed = &t.credentials } } }, .of(Working.handle));
+                defer running.stop();
+                const stream = try dialRaw(running);
+                defer stream.close(io);
+                var buffers: [4][tls.record_buffer_len]u8 = undefined;
+                var in = stream.reader(io, &buffers[0]);
+                var out = stream.writer(io, &buffers[1]);
+                var session: cloak.tls.Session = undefined;
+                try session.open(gpa, io, .fromStream(&in), .fromStream(&out), &buffers[2], &buffers[3], .{
+                    .identity = tls.reference("127.0.0.1"),
+                    .trust = .{ .snapshot = t.servers },
+                });
+                defer session.deinit();
+                try session.writer().writeAll("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+                try session.writer().flush();
+                try out.interface.flush();
+                try Working.untilStarted();
+                try session.finish();
+                try out.interface.flush();
+                if (leaves) try stream.shutdown(io, .send);
+                try Working.expectEnd(if (leaves) Working.canceled else Working.finished, .fromSeconds(10));
+            }
+        }
+    }.inSim, .{});
+}
+
+test "a client whose connection is reset is gone from a handler at work" {
+    // On the system's sockets: a simulated one has no reset.
+    const gpa = testing.allocator;
+    const io = testing.io;
+    Working.reset();
+    var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    var server: Server = .init(gpa, .of(Working.handle), .{});
+    defer server.deinit(io);
+    var serving = io.concurrent(Server.serve, .{ &server, io, &listener }) catch return error.SkipZigTest;
+    // serve ends with the shutdown; its result is not what the test checks
+    defer serving.await(io) catch {};
+    defer server.shutdown(io);
+    const client = try listener.socket.address.connect(io, .{ .mode = .stream });
+    {
+        errdefer client.close(io);
+        var w = client.writer(io, &.{});
+        try w.interface.writeAll("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+        for (0..1000) |_| {
+            if (Working.started.load(.acquire)) break;
+            try io.sleep(.fromMilliseconds(10), .awake);
+        } else return error.TestHandlerNeverStarted;
+    }
+    @import("reactor").net.reset(io, client.socket);
+    for (0..1000) |_| {
+        if (Working.ended.load(.acquire) != 0) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try expect.equal(@as(u8, Working.canceled), Working.ended.load(.acquire));
+}
+
+/// Works before it reads the body, and says how each went.
+const WorksFirst = struct {
+    var worked: std.atomic.Value(bool) = .init(false);
+    var read: std.atomic.Value(u8) = .init(0);
+
+    fn handle(io: Io, request: *Request, response: *Response) anyerror!void {
+        try io.sleep(.fromSeconds(1), .awake);
+        worked.store(true, .release);
+        _ = request.reader(io).discardRemaining() catch |err| {
+            read.store(1, .release);
+            return err;
+        };
+        read.store(2, .release);
+        try response.send(io, "read");
+    }
+};
+
+test "a handler whose client left with the body on its way hears of it where it reads" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const io = test_io.io();
+            WorksFirst.worked.store(false, .release);
+            WorksFirst.read.store(0, .release);
+            const running = try Running.start(testing.allocator, .{}, .of(WorksFirst.handle));
+            defer running.stop();
+            {
+                const stream = try dialRaw(running);
+                defer stream.close(io);
+                var w = stream.writer(io, &.{});
+                try w.interface.writeAll("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nhalf");
+                try io.sleep(.fromMilliseconds(50), .awake);
+            }
+            for (0..300) |_| {
+                if (WorksFirst.read.load(.acquire) != 0) break;
+                try io.sleep(.fromMilliseconds(10), .awake);
+            }
+            try testing.expect(WorksFirst.worked.load(.acquire));
+            try expect.equal(@as(u8, 1), WorksFirst.read.load(.acquire));
+        }
+    }.inSim, .{});
+}
+
+test "with no task to spare a handler at work finishes though its client left" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const base = test_io.io();
+            Working.reset();
+            var serial: Serial = .init(base, 0);
+            var listener = try (try Io.net.IpAddress.parse("127.0.0.1", 0)).listen(base, .{ .reuse_address = true });
+            defer listener.deinit(base);
+            const stream = try listener.socket.address.connect(base, .{ .mode = .stream });
+            const accepted = accepted: {
+                defer stream.close(base);
+                const accepted = try listener.accept(base);
+                errdefer accepted.close(base);
+                var w = stream.writer(base, &.{});
+                try w.interface.writeAll("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+                break :accepted accepted;
+            };
+            var server: Server = .init(testing.allocator, .of(Working.handle), .{});
+            defer server.deinit(base);
+            var seamed: test_io.Seamed = .{};
+            server.serveConnection(seamed.over(serial.io()), accepted);
+            try expect.equal(@as(u8, Working.finished), Working.ended.load(.acquire));
+        }
+    }.inSim, .{});
+}
+
 /// An HTTP/2 client of raw frames on a socket of its own: what the test
 /// says, when it says it, its protocol state kept as a client's is.
 const RawClient = struct {
@@ -6196,30 +6684,33 @@ test "no more handlers run for a connection than the streams it may have, whatev
     try test_io.simulated(struct {
         fn inSim() !void {
             const io = test_io.io();
-            Crowd.now = 0;
-            Crowd.most = 0;
-            const running = try Running.start(testing.allocator, .{ .h2c = .only }, .of(Crowd.handle));
-            defer running.stop();
-            var client: RawClient = undefined;
-            try client.connect(running, .{});
-            defer client.close();
-            // The client leaves each stream as soon as it has asked.
-            const get = "\x82\x84\x86\x41\x01a";
-            const h2 = RawClient.h2;
-            var id: u31 = 1;
-            for (0..150) |_| {
+            for ([_]bool{ false, true }) |cancels| {
+                errdefer std.debug.print("cancels: {}\n", .{cancels});
+                Crowd.now = 0;
+                Crowd.most = 0;
+                const running = try Running.start(testing.allocator, .{ .h2c = .only, .cancel_gone = cancels }, .of(Crowd.handle));
+                defer running.stop();
+                var client: RawClient = undefined;
+                try client.connect(running, .{});
+                defer client.close();
+                // The client leaves each stream as soon as it has asked.
+                const get = "\x82\x84\x86\x41\x01a";
+                const h2 = RawClient.h2;
+                var id: u31 = 1;
+                for (0..150) |_| {
+                    try client.frame(.headers, h2.Flags.end_headers | h2.Flags.end_stream, id, get);
+                    try client.frame(.rst_stream, 0, id, "\x00\x00\x00\x08");
+                    id += 2;
+                }
+                try io.sleep(.fromMilliseconds(500), .awake);
+                try expect.equal(@as(u32, if (cancels) 0 else 100), Crowd.now);
+                // Once they return the connection answers as before.
+                try io.sleep(.fromSeconds(1), .awake);
                 try client.frame(.headers, h2.Flags.end_headers | h2.Flags.end_stream, id, get);
-                try client.frame(.rst_stream, 0, id, "\x00\x00\x00\x08");
-                id += 2;
+                try io.sleep(.fromMilliseconds(500), .awake);
+                try expect.equal(@as(u32, 1), Crowd.now);
+                if (cancels) try testing.expect(Crowd.most <= 100) else try expect.equal(@as(u32, 100), Crowd.most);
             }
-            try io.sleep(.fromMilliseconds(500), .awake);
-            try expect.equal(@as(u32, 100), Crowd.now);
-            // Once they return the connection answers as before.
-            try io.sleep(.fromSeconds(1), .awake);
-            try client.frame(.headers, h2.Flags.end_headers | h2.Flags.end_stream, id, get);
-            try io.sleep(.fromMilliseconds(500), .awake);
-            try expect.equal(@as(u32, 1), Crowd.now);
-            try expect.equal(@as(u32, 100), Crowd.most);
         }
     }.inSim, .{});
 }

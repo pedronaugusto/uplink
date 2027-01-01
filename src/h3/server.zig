@@ -27,6 +27,7 @@ const Handler = core.server.Handler;
 const Context = core.serving.Context;
 const Peer = core.serving.Peer;
 const Base = core.serving.Stream;
+const Tasks = core.serving.Tasks;
 const WriteError = Base.WriteError;
 const ReadError = Base.ReadError;
 const hpack = wire.hpack;
@@ -76,6 +77,7 @@ pub fn serve(server: *Server, io: Io, socket: Io.net.Socket) ServeError!void {
     defer serving.connections.cancel(io);
     // A stop from here on is told; one before it is seen.
     if (context.isStopping()) return;
+    server.askAfterClients(io);
     return serving.run();
 }
 
@@ -249,7 +251,8 @@ const Serving = struct {
             .context = context,
             .handler = serving.server.handler,
             .io = io,
-            .entry = .{ .ends = .{ .told = Conn.told } },
+            .entry = .{ .ends = .{ .told = Conn.told }, .look = Conn.look },
+            .requests = .init(context.gpa),
             .unproven = .{ .remote = quic.address(io), .secure = true },
             .session = Session.init(context.gpa, &context.buffers, .server, quic, context.options.limits, context.options.http3_datagrams, tuning.silence(context.options.http2_settings.ping)) catch {
                 quic.deinitWith(io, @backingInt(ErrorCode.internal_error), "");
@@ -323,8 +326,10 @@ const Conn = struct {
     peer: ?Peer = null,
     session: Session,
     /// The requests' tasks, and how many of them there are.
-    requests: Io.Group = .init,
+    requests: Tasks,
     working: sync.Gauge = .init(.fromRaw(0)),
+    /// The streams whose requests the handler works on, while it does.
+    asked: aegis.BlockingGuarded(std.DoublyLinkedList) = .init(.{}),
 
     /// How this end leaves (§5.2): the client hears first that it does, and
     /// which request was the last only once it knows that, so that none on its
@@ -360,15 +365,36 @@ const Conn = struct {
         }
     }
 
+    /// Cancel each handler whose client refused the answer, or whose connection is over, and
+    /// whose request came whole (`Context.Entry.look`): whether any is at work.
+    fn look(entry: *Context.Entry, io: Io) bool {
+        const conn: *Conn = @alignCast(@fieldParentPtr("entry", entry)); // safe: this function is installed only on a Conn's entry
+        var held = conn.asked.acquireUncancelable(io);
+        defer held.deinit(io);
+        var at_work = false;
+        var it = held.value().first;
+        while (it) |node| : (it = node.next) {
+            const st: *Stream = @alignCast(@fieldParentPtr("node", node)); // safe: the list holds Streams' nodes alone
+            if (st.base.let_go.load(.acquire) == .set) continue;
+            at_work = true;
+            if (st.is_asking) continue;
+            if (st.hasLeft(io)) _ = conn.requests.cancel(io, st.task);
+        }
+        return at_work;
+    }
+
     /// Take requests until the connection ends, or nobody asks anything for too
     /// long, or a client with a request open says nothing at all, or does not take
     /// the last of its answers, or the server stops.
     fn run(conn: *Conn) void {
         const io = conn.io;
-        // The connection is over by then, which whoever waits on it was told: a
-        // handler ends by that, or goes on with what it does until it asks. It is
-        // canceled only where this task is, whose cancel stays asked for.
-        defer conn.requests.await(io) catch io.recancel();
+        // The connection is over by then, which whoever waits on it was told, and a
+        // handler at work of its own is canceled for it (`look`), or goes on with what it
+        // does until it asks. All are where this task is, whose cancel stays asked for.
+        defer {
+            conn.requests.finish(io);
+            conn.requests.deinit(io);
+        }
         conn.session.begin(io) catch |err| {
             if (err == error.OutOfMemory) sync.bump(&conn.context.counters.dropped);
             return;
@@ -474,8 +500,11 @@ const Conn = struct {
     /// one.
     fn begin(conn: *Conn, stream: QuicStream) bool {
         const peer = conn.known();
+        const task = conn.requests.reserve(conn.io) catch |err| switch (err) {
+            error.OutOfMemory => return false,
+        };
         _ = conn.working.fetchAddWrapping(.fromRaw(1), .monotonic);
-        conn.requests.concurrent(conn.io, serveRequest, .{ conn, stream, peer }) catch |err| switch (err) {
+        conn.requests.launch(conn.io, task, serveRequest, .{ conn, stream, peer, task }) catch |err| switch (err) {
             error.ConcurrencyUnavailable => {
                 _ = conn.working.fetchSubWrapping(.fromRaw(1), .monotonic);
                 return false;
@@ -507,19 +536,40 @@ const Conn = struct {
         return .init(&conn.session, stream, .{ .request = .{ .connect_protocol = true } }, conn.context.options.limits);
     }
 
-    fn serveRequest(conn: *Conn, quic: QuicStream, peer: ?*const Peer) void {
+    fn serveRequest(conn: *Conn, quic: QuicStream, peer: ?*const Peer, task: *Tasks.Task) void {
         const io = conn.io;
         // Once the stream is let go of: what is on its way is the client's to take.
         defer _ = conn.working.fetchSubWrapping(.fromRaw(1), .release);
-        var st: Stream = .{ .base = undefined, .conn = conn, .ex = conn.exchange(quic) };
+        var st: Stream = .{ .base = undefined, .conn = conn, .task = task, .ex = conn.exchange(quic) };
         defer st.ex.deinit(io, st.code);
         const asked = st.readHead() orelse return;
         st.base = .init(&Stream.calls, &.{ .stream = Stream.streamRead }, conn.context, io, asked.kept, asked.end);
         defer st.base.release();
         st.base.early = peer == null;
+        st.is_bare = asked.end;
+        conn.worksOn(&st);
+        defer conn.isDoneWith(&st);
         core.serving.answer(conn.handler, &st.base, peer orelse &conn.unproven, .h3);
         // One given up while it was answered cost its handler's work.
         if (!st.base.ended and st.isGone(&quic.fate(io))) conn.session.gaveUp(io);
+    }
+
+    /// The handler begins on `st`, whose client is asked after meanwhile.
+    fn worksOn(conn: *Conn, st: *Stream) void {
+        if (!conn.context.options.cancel_gone) return;
+        {
+            var held = conn.asked.acquireUncancelable(conn.io);
+            defer held.deinit(conn.io);
+            held.value().append(&st.node);
+        }
+        conn.context.works(conn.io);
+    }
+
+    fn isDoneWith(conn: *Conn, st: *Stream) void {
+        if (!conn.context.options.cancel_gone) return;
+        var held = conn.asked.acquireUncancelable(conn.io);
+        defer held.deinit(conn.io);
+        held.value().remove(&st.node);
     }
 };
 
@@ -528,6 +578,14 @@ const Conn = struct {
 const Stream = struct {
     base: Base,
     conn: *Conn,
+    /// Who is at work (`Conn.asked`).
+    node: std.DoublyLinkedList.Node = .{},
+    /// The task that answers it.
+    task: *Tasks.Task,
+    /// The request ended with its head.
+    is_bare: bool = false,
+    /// The handler waits for its client to leave, and is told (`Conn.asked`).
+    is_asking: bool = false,
     ex: Exchange,
     /// What the client is told of a side that is not over in the end. The
     /// answering task's.
@@ -576,6 +634,17 @@ const Stream = struct {
     /// over.
     fn isGone(st: *const Stream, stands: *const QuicStream.Fate) bool {
         return stands.sending == .stopped or stands.receiving == .reset or st.conn.session.quic.ending(st.conn.io) != null;
+    }
+
+    /// Whether the client left a request that came whole unanswered, for another task
+    /// than the answering one: of one that did not the handler hears where it reads.
+    fn hasLeft(st: *const Stream, io: Io) bool {
+        const stands = st.ex.quic.fate(io);
+        const is_whole = st.is_bare or switch (stands.receiving) {
+            .none, .whole, .given_up => true,
+            .open, .reset => false,
+        };
+        return is_whole and st.isGone(&stands);
     }
 
     // The request's head, before there is a `base`.
@@ -832,6 +901,23 @@ const Stream = struct {
 
     fn awaitGone(base: *Base, io: Io, timeout: Io.Timeout) Io.Cancelable!bool {
         const st = Stream.of(base);
+        st.asks(io, true, false);
+        var is_gone = false;
+        defer st.asks(io, false, is_gone);
+        is_gone = try st.awaitLeave(io, timeout);
+        return is_gone;
+    }
+
+    /// The handler waits for its client to leave, or does no more, told or not: at once for
+    /// who looks (`Conn.look`).
+    fn asks(st: *Stream, io: Io, is_asking: bool, is_told: bool) void {
+        var held = st.conn.asked.acquireUncancelable(io);
+        defer held.deinit(io);
+        st.is_asking = is_asking;
+        if (is_told) st.base.let_go.store(.set, .release);
+    }
+
+    fn awaitLeave(st: *Stream, io: Io, timeout: Io.Timeout) Io.Cancelable!bool {
         const session = &st.conn.session;
         var bound: Exchange.Bound = .{ .patience = .{ .until = span.ending(io, timeout) } };
         // The news this wait knows: the reader's is the reader's.

@@ -30,6 +30,7 @@ const hpack = wire.hpack;
 const Context = @import("../Context.zig");
 const Socket = @import("../Socket.zig");
 const Base = @import("../Stream.zig");
+const Tasks = @import("../Tasks.zig");
 const span = @import("../../span.zig");
 const Timed = @import("../../net/Timed.zig");
 const Outbox = @import("../../transport/Outbox.zig");
@@ -66,6 +67,8 @@ pulse: Socket.Pulse = .{ .askFn = askClient },
 /// There is no task to spare: the reading task answers the streams, one at
 /// a time, and reads the connection where one of them waits.
 alone: bool,
+/// Private: the streams' tasks, each of which a client's leaving cancels alone.
+tasks: Tasks,
 /// Private: the bytes the sending task is writing, outside the lock.
 sending: std.ArrayList(u8) = .empty,
 
@@ -170,6 +173,7 @@ pub fn init(context: *Context, socket: *Socket, alone: bool) Allocator.Error!Ses
         .context = context,
         .max_streams = max,
         .alone = alone,
+        .tasks = .init(context.gpa),
         .shared = .init(.{ .conn = conn, .outbox = .init(context.gpa), .scratch = scratch }),
         .memory = memory,
     };
@@ -245,7 +249,20 @@ pub fn hangUp(s: *Session, shared: *Shared) void {
     s.to_send.signal(io);
     s.room.broadcast(io);
     s.opened.broadcast(io);
-    for (shared.streams.items) |st| st.changed.broadcast(io);
+    for (shared.streams.items) |st| {
+        st.changed.broadcast(io);
+        s.leaves(st);
+    }
+}
+
+/// The client of `st` has gone, under the lock: its handler is canceled if it is at work
+/// on the answer still, and its request came whole. One whose body does not hears of it
+/// where it reads, and so does one there is no task to spare to cancel.
+fn leaves(s: *Session, st: *const Stream) void {
+    if (!s.context.options.cancel_gone or !st.base.recv_end or st.base.ended) return;
+    if (st.is_asking or st.base.let_go.load(.acquire) == .set) return;
+    const task = st.task orelse return;
+    _ = s.tasks.cancel(s.socket.io, task);
 }
 
 /// `st` was reset with `code`, by either end, under the lock: whatever its
@@ -529,7 +546,10 @@ fn handle(s: *Session, shared: *Shared, event: h2.Connection.Event) error{OutOfM
             try st.deliver(d.bytes, d.end_stream);
             st.changed.broadcast(s.socket.io);
         },
-        .reset => |rs| if (find(shared, rs.stream)) |st| s.noteReset(st, rs.code),
+        .reset => |rs| if (find(shared, rs.stream)) |st| {
+            s.noteReset(st, rs.code);
+            s.leaves(st);
+        },
         .reset_sent => |rs| if (find(shared, rs.stream)) |st| s.noteReset(st, rs.code),
         .window => |id| if (id == 0) s.opened.broadcast(s.socket.io) else if (find(shared, id)) |st| st.changed.broadcast(s.socket.io),
         // The window streams start with moves every stream's.
@@ -566,7 +586,9 @@ pub fn startStream(s: *Session, shared: *Shared, id: u31, fields: []const hpack.
     const gpa = s.context.gpa;
     const st = shared.spare.pop() orelse try gpa.create(Stream);
     errdefer gpa.destroy(st);
-    st.* = .{ .session = s, .id = id, .base = .init(&Stream.calls, &.{ .stream = Stream.streamRead }, s.context, s.socket.io, kept, end_stream) };
+    const task = if (s.alone) null else try s.tasks.reserve(s.socket.io);
+    errdefer if (task) |reserved| s.tasks.release(s.socket.io, reserved);
+    st.* = .{ .session = s, .task = task, .id = id, .base = .init(&Stream.calls, &.{ .stream = Stream.streamRead }, s.context, s.socket.io, kept, end_stream) };
     try shared.streams.append(gpa, st);
     s.stir(shared);
     return st;
@@ -631,6 +653,10 @@ pub const Stream = struct {
     base: Base,
     session: *Session,
     id: u31,
+    /// Private: the task that answers it; null where the reading one does.
+    task: ?*Tasks.Task,
+    /// Private: the handler waits for its client to leave, and is told, under the lock.
+    is_asking: bool = false,
     /// Private: the stream's tasks wait here for its data, its window, its
     /// reset or the connection's end.
     changed: aegis.Condition = .init(),
@@ -833,13 +859,22 @@ pub const Stream = struct {
         var held = try s.shared.acquire(io);
         defer held.deinit(io);
         const deadline = aegis.units.clampTimeout(timeout).toDeadline(io);
-        while (st.reset_code == null and !held.value().closed) {
-            s.awaitChange(&st.changed, io, &held, deadline) catch |err| return switch (err) {
-                error.TimedOut, error.WaiterLimit => false,
-                error.Canceled => error.Canceled,
-            };
-        }
-        return true;
+        st.is_asking = true;
+        const waited: (Io.Cancelable || error{ TimedOut, WaiterLimit })!void = while (st.reset_code == null and !held.value().closed) {
+            s.awaitChange(&st.changed, io, &held, deadline) catch |err| break err;
+        } else {};
+        st.is_asking = false;
+        const is_gone = st.reset_code != null or held.value().closed;
+        waited catch |err| switch (err) {
+            // It may have left at the last moment.
+            error.TimedOut, error.WaiterLimit => {},
+            error.Canceled => {
+                if (is_gone) s.leaves(st);
+                return error.Canceled;
+            },
+        };
+        if (is_gone) st.base.let_go.store(.set, .release);
+        return is_gone;
     }
 
     fn goBothWays(base: *Base) error{ConcurrencyUnavailable}!void {

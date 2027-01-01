@@ -860,7 +860,7 @@ const Upload = struct {
     fn clientEnded(h: *Outgoing.Heed, io: Io) bool {
         const u: *Upload = @alignCast(@fieldParentPtr("heed", h)); // safe: this function is an Upload's `heed`'s alone
         const is_gone = switch (u.x.request.carrier) {
-            .socket => |socket| socket.awaitEnd(io, span.within(.zero)),
+            .socket => |socket| socket.awaitGone(io, span.within(.zero)),
             .stream => |st| st.awaitGone(io, span.within(.zero)),
         };
         u.is_gone = is_gone catch |err| switch (err) {

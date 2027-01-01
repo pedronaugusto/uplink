@@ -411,7 +411,11 @@ of a request's head (10 seconds, however slowly it trickles in), the time
 between requests (60), each read and write while answering (30), the TLS
 handshake (10), by the same reactor deadlines the client keeps. `Timeouts.request`
 adds one for a request as a whole, which `Request.limit` changes for one and
-`Request.deadline` passes on to what a handler waits for. `shutdown`
+`Request.deadline` passes on to what a handler waits for. A handler whose client
+has gone is canceled (`Options.cancel_gone`), a proxy's request upstream with it:
+at once over HTTP/2, and over HTTP/1.1 and HTTP/3 once it has worked for about a
+tenth of a second. Over HTTP/1.1 a client that closes its sending side and waits
+counts as gone from then on. `shutdown`
 stops accepting, ends idle connections at once, lets requests under way finish
 with `Connection: close` for up to `Timeouts.shutdown`, then ends the rest. But
 for a cut body's reset, a connection the server ends goes with its FIN, and what

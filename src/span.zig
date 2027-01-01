@@ -102,6 +102,11 @@ pub fn sum(a: Io.Duration, b: Io.Duration) Io.Duration {
     return aegis.units.clampSpan(Span.fromIoDuration(a, .exact).saturatingAdd(.fromIoDuration(b, .exact)).toIoDuration());
 }
 
+/// `n` times `a`, clamped as one span is.
+pub fn times(a: Io.Duration, n: u32) Io.Duration {
+    return aegis.units.clampSpan(Span.fromIoDuration(a, .exact).saturatingMul(n).toIoDuration());
+}
+
 /// Whether what is left of a wait is nothing: none, or less, its deadline
 /// passed.
 pub fn spent(left: Io.Duration) bool {
@@ -171,12 +176,14 @@ test "patience ends at its moment or after its silence, whichever is first" {
     try expect.equal(soon, (Patience{ .until = soon, .silence = .fromSeconds(3) }).end(io).?);
 }
 
-test "spans compare and add as they are, a sum held to what one span may be" {
+test "spans compare and add as they are, a sum and a multiple held to what one span may be" {
     try std.testing.expect(shorter(.fromSeconds(-1), .zero));
     try std.testing.expect(shorter(.fromMilliseconds(999), .fromSeconds(1)));
     try std.testing.expect(!shorter(.max, .max));
     try expect.equal(Io.Duration.fromMilliseconds(1250), sum(.fromSeconds(1), .fromMilliseconds(250)));
     try expect.equal(Io.Duration.fromNanoseconds(std.math.maxInt(u64)), sum(.max, .max));
+    try expect.equal(Io.Duration.fromMilliseconds(750), times(.fromMilliseconds(250), 3));
+    try expect.equal(Io.Duration.fromNanoseconds(std.math.maxInt(u64)), times(.max, 2));
 }
 
 test "timestamps order as their clock's moments, and a span left is spent at zero or less" {

@@ -448,6 +448,26 @@ test "a client that goes away ends its request behind the proxy, and no other" {
     }.ask);
 }
 
+test "a client that leaves while the upstream works ends the work, whichever version each side speaks" {
+    var site: Site = .{};
+    for (Way.all) |way| try way.play(&site, .{}, struct {
+        fn ask(chain: *Chain, io: Io, client: *Client) anyerror!void {
+            const at = Site.of(chain);
+            var got: anyerror!std.http.Status = error.Unasked;
+            var sending = try io.concurrent(sendInto, .{ &got, io, client, .{ .url = Chain.url ++ "/late" } });
+            defer sending.cancel(io);
+            try io.sleep(.fromSeconds(1), .awake);
+            try expect.equal(@as(u32, 1), at.calls);
+            try expect.equal(@as(?anyerror, null), at.failed);
+            sending.cancel(io);
+            try io.sleep(.fromSeconds(1), .awake);
+            try expect.equal(@as(?anyerror, error.Canceled), at.failed);
+            at.failed = null;
+            try expectWell(io, client);
+        }
+    }.ask);
+}
+
 test "an upstream that dies is a 504 before its head and a body cut short after it, and is asked again once it is back" {
     var site: Site = .{};
     const patient: Client.Options = .{ .timeouts = .{ .connect = .fromSeconds(5), .activity = .fromSeconds(20) } };

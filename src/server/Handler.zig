@@ -30,6 +30,10 @@ takesEarlyFn: ?*const fn (h: *Handler, request: *const Request) bool = null,
 /// socket has no reset to show it by. A handler's own errors pass through
 /// whatever they are: the server needs to know only that one happened, and
 /// the observer is told its name.
+///
+/// Its task is canceled when the client leaves before the answer is whole
+/// (`Server.Options.cancel_gone`), and when the server ends: what has to be done
+/// whoever waits goes under `io.swapCancelProtection(.blocked)`.
 pub fn handle(h: *Handler, io: Io, request: *Request, response: *Response) anyerror!void {
     return h.handleFn(h, io, request, response);
 }

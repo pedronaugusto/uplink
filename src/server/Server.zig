@@ -39,6 +39,7 @@ const OwnedEndpoint = stream_owner.Owned;
 const reactor = @import("reactor");
 const Context = @import("Context.zig");
 const Connection = @import("Connection.zig");
+const Tasks = @import("Tasks.zig");
 
 const Server = @This();
 
@@ -75,7 +76,10 @@ handler: *Handler,
 /// Private: the connection tasks `serve` started. One is started under
 /// `accepting`'s lock, and none once the server is stopping, so `shutdown`
 /// never cancels the group while a task starts in it.
-tasks: Io.Group = .init,
+tasks: Tasks,
+/// Private: the task that asks after the clients of handlers at work
+/// (`Options.cancel_gone`), started under `accepting`'s lock as well.
+looker: Io.Group = .init,
 /// Private: where the accept loop is, and how `serve` and `shutdown` tell
 /// each other. `Context.stopping` is set under its lock too.
 accepting: aegis.BlockingGuarded(Accepting) = .init(.{}),
@@ -86,6 +90,8 @@ accepting_changed: aegis.Condition = .initLimit(std.math.maxInt(usize)),
 const Accepting = struct {
     loop: Loop = .none,
     grace: Grace = .given,
+    /// Whether `looker` has its task.
+    is_looking: bool = false,
 
     const Loop = enum {
         /// `serve` was not called yet, or its loop has stopped.
@@ -106,13 +112,15 @@ const Accepting = struct {
 /// A server answering every request with `handler`. `gpa`, `handler` and
 /// what `options` points to outlive the server.
 pub fn init(gpa: Allocator, handler: *Handler, options: Options) Server {
-    return .{ .context = .init(gpa, options), .handler = handler };
+    return .{ .context = .init(gpa, options), .handler = handler, .tasks = .init(gpa) };
 }
 
 /// Release what the server holds. `serve` and `shutdown` must have returned
 /// and every `serveConnection` ended.
 pub fn deinit(s: *Server, io: Io) void {
-    s.tasks.cancel(io);
+    s.looker.cancel(io);
+    s.tasks.cancelAll(io);
+    s.tasks.deinit(io);
     s.context.deinit(io);
     s.* = undefined;
 }
@@ -352,7 +360,7 @@ fn acceptLoop(s: *Server, io: Io, listener: Listener, result: *ServeError!void) 
             .started => {},
             // No task to spare: this connection is served here, to its end.
             .here => {
-                s.serveOpened(io, endpoint, options);
+                s.serveOpened(io, endpoint, options, null);
                 s.servedHere(io);
             },
             .stopping => {
@@ -372,11 +380,34 @@ fn startServing(s: *Server, io: Io, endpoint: Endpoint, options: reactor.net.Soc
     var held = s.accepting.acquireUncancelable(io);
     defer held.deinit(io);
     if (s.context.isStopping()) return .stopping;
-    s.tasks.concurrent(io, serveOpened, .{ s, io, endpoint, options }) catch {
+    s.startTask(io, endpoint, options) catch {
         if (held.value().loop == .accepting) held.value().loop = .serving;
         return .here;
     };
+    s.startLooking(io, held.value());
     return .started;
+}
+
+fn startTask(s: *Server, io: Io, endpoint: Endpoint, options: reactor.net.SocketOptions) (Io.ConcurrentError || error{OutOfMemory})!void {
+    const task = try s.tasks.reserve(io);
+    try s.tasks.launch(io, task, serveOpened, .{ s, io, endpoint, options, Tasks.Handle{ .tasks = &s.tasks, .task = task } });
+}
+
+/// Private: ask after the clients of handlers at work from here on, for a version of HTTP
+/// that is served beside this server's own.
+pub fn askAfterClients(s: *Server, io: Io) void {
+    var held = s.accepting.acquireUncancelable(io);
+    defer held.deinit(io);
+    if (!s.context.isStopping()) s.startLooking(io, held.value());
+}
+
+/// Start the task that asks after clients, under the lock, unless it is there. Without one
+/// to spare nobody is asked after, until the next connection finds one.
+fn startLooking(s: *Server, io: Io, accepting: *Accepting) void {
+    if (accepting.is_looking or !s.context.options.cancel_gone) return;
+    accepting.is_looking = if (s.looker.concurrent(io, Context.lookAround, .{ &s.context, io })) |_| true else |err| switch (err) {
+        error.ConcurrencyUnavailable => false,
+    };
 }
 
 /// Say the accept loop is done with the connection it served itself.
@@ -392,7 +423,7 @@ fn servedHere(s: *Server, io: Io) void {
 pub fn serveConnection(s: *Server, io: Io, stream: Io.net.Stream) void {
     s.opened(io);
     const unix = reactor.net.isUnix(io, stream.socket.handle);
-    s.serveOpened(io, ofKind(unix, stream), s.optionsOf(unix));
+    s.serveOpened(io, ofKind(unix, stream), s.optionsOf(unix), null);
 }
 
 /// The options an accepted socket is given. One known for a Unix one takes
@@ -432,15 +463,16 @@ fn setEachOption(s: *const Server, io: Io, socket: Io.net.Socket, asked: reactor
     }
 }
 
-/// Serve a connection already counted open, and count it closed.
-fn serveOpened(s: *Server, io: Io, endpoint: Endpoint, options: reactor.net.SocketOptions) void {
+/// Serve a connection already counted open, and count it closed. `task` is the one this
+/// runs in, where it is the connection's own.
+fn serveOpened(s: *Server, io: Io, endpoint: Endpoint, options: reactor.net.SocketOptions, task: ?Tasks.Handle) void {
     defer s.context.ended(io);
     // A pipe has no socket options, and no address to tell.
     if (endpoint.socketStream()) |stream| {
         reactor.net.setOptions(io, stream.socket, options) catch s.setEachOption(io, stream.socket, options);
         if (s.context.options.observer) |o| o.emit(.{ .accepted = .{ .remote = stream.socket.address } });
     }
-    Connection.serve(&s.context, s.handler, io, endpoint);
+    Connection.serve(&s.context, s.handler, io, endpoint, task);
 }
 
 /// Stop: accept no more, end the connections waiting for a request at
@@ -456,5 +488,6 @@ pub fn shutdown(s: *Server, io: Io) void {
     s.stopAccepting(io, .given);
     s.context.stop(io);
     s.stopAccepting(io, .over);
-    s.tasks.cancel(io);
+    s.looker.cancel(io);
+    s.tasks.cancelAll(io);
 }

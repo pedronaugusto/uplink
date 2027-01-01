@@ -23,6 +23,7 @@ const stream_owner = @import("../net/stream.zig");
 const reactor = @import("reactor");
 const Context = @import("Context.zig");
 const Peer = @import("Peer.zig");
+const Tasks = @import("Tasks.zig");
 const BufferPool = @import("../transport/BufferPool.zig");
 
 const Socket = @This();
@@ -82,6 +83,8 @@ pulse: ?*Pulse = null,
 unanswered: bool = false,
 /// The handler took the connection over.
 hijacked: bool = false,
+/// Private: HTTP/1.1's handler at work, whose client is asked after meanwhile.
+turn: Turn = .{},
 /// The final head of the request being answered went out, on HTTP/1.1.
 responded: bool = false,
 /// HTTP/1.1: a request's body and its response go at the same time, each a task's
@@ -93,6 +96,33 @@ sent_beside: usize = 0,
 read_canceled: bool = false,
 /// Private: `close` ends the connection with a reset (`resetOnClose`).
 reset_on_close: bool = false,
+
+/// A handler's turn to answer on an HTTP/1.1 connection, which is canceled when its
+/// client leaves. The task that answers begins and ends it, and another one asks.
+pub const Turn = struct {
+    /// The connection's own task, where somebody may cancel it.
+    task: ?Tasks.Handle = null,
+    stands: aegis.Atomic(Stands) = .init(.off),
+    /// The request's body was read: what comes after it is the client's next request, or
+    /// its end.
+    whole: sync.Latch = .init(.clear),
+
+    const Stands = enum(u8) {
+        /// No handler works, or one that is not canceled when its client leaves.
+        off,
+        /// One began since the last look.
+        fresh,
+        /// One was at work at the last look.
+        worked,
+        /// A look reads from the connection.
+        looking,
+        /// The handler asks for itself (`awaitGone`).
+        asking,
+        /// The client is gone, and the connection's task canceled for it: it serves no
+        /// other request.
+        gone,
+    };
+};
 
 /// What asks an HTTP/2 client whether it is there: the session's, called by
 /// the task that reads.
@@ -198,7 +228,7 @@ pub fn init(context: *Context, io: Io, endpoint: stream_owner.Endpoint) Socket {
         .context = context,
         .io = io,
         .stream = .init(endpoint),
-        .entry = .{ .ends = .{ .endpoint = endpoint } },
+        .entry = .{ .ends = .{ .endpoint = endpoint }, .look = askAfter },
         .timed = .init(endpoint),
         .peer = .{ .remote = addressOf(endpoint) },
         .input = .init(&.{}),
@@ -342,6 +372,84 @@ pub fn awaitReadable(c: *Socket, io: Io, timeout: Io.Timeout) Io.Cancelable!Time
     return Timed.awaitReadable(io, c.stream.borrow().*, &c.input.interface, timeout);
 }
 
+/// A handler begins to answer a request, whose body came whole with its head or is none
+/// where `whole`; what reads the rest of it says when it was read, by `Turn.whole`.
+pub fn beginTurn(c: *Socket, whole: bool) void {
+    if (c.turn.task == null) return;
+    c.turn.whole.store(if (whole) .set else .clear, .monotonic);
+    c.turn.stands.store(.fresh, .seq_cst);
+    c.context.works(c.io);
+}
+
+/// The client is asked after no more until the next request: whether it was, or is gone
+/// already.
+pub fn letGo(c: *Socket, io: Io) LookedFor {
+    return c.noLook(io, .off);
+}
+
+const LookedFor = enum { off, on, gone };
+
+/// Nobody looks for the client from here on, which stands as `to` says.
+fn noLook(c: *Socket, io: Io, to: Turn.Stands) LookedFor {
+    var was = c.turn.stands.load(.acquire);
+    while (true) switch (was) {
+        .off => return .off,
+        .gone => return .gone,
+        .fresh, .worked, .looking, .asking => was = c.turn.stands.cmpxchgWeak(was, to, .acq_rel, .acquire) orelse {
+            // Once it is done, the connection's buffer is the caller's again.
+            if (was == .looking) c.context.awaitLook(io);
+            return .on;
+        },
+    };
+}
+
+/// Ask whether the client is still there once its handler has worked for a while, and
+/// cancel it if not (`Context.Entry.look`).
+fn askAfter(entry: *Context.Entry, io: Io) bool {
+    const c: *Socket = @alignCast(@fieldParentPtr("entry", entry)); // safe: this function is installed only on a Socket's entry
+    const stands = &c.turn.stands;
+    switch (stands.load(.seq_cst)) {
+        .off, .gone => return false,
+        .fresh => {
+            _ = stands.cmpxchgStrong(.fresh, .worked, .acq_rel, .acquire);
+            return true;
+        },
+        .asking => return true,
+        .worked => {},
+        .looking => aegis.assert.never("one look at a time, under the list's lock"),
+    }
+    if (c.turn.whole.load(.acquire) == .clear) return true;
+    if (stands.cmpxchgStrong(.worked, .looking, .acq_rel, .acquire) != null) return true;
+    const is_gone = c.awaitEnd(io, span.within(.zero)) catch canceled: {
+        io.recancel();
+        break :canceled false;
+    };
+    // The handler may have returned meanwhile, whose task then waits for the lock.
+    if (stands.cmpxchgStrong(.looking, if (is_gone) .gone else .worked, .acq_rel, .acquire) != null) return true;
+    if (!is_gone) return true;
+    if (c.turn.task.?.cancel(io)) return false;
+    // No task to spare for it: asked again at the next look.
+    _ = stands.cmpxchgStrong(.gone, .worked, .acq_rel, .acquire);
+    return true;
+}
+
+/// `awaitEnd` for a handler, or what answers for it, which nobody asks beside.
+pub fn awaitGone(c: *Socket, io: Io, timeout: Io.Timeout) Io.Cancelable!bool {
+    switch (c.noLook(io, .asking)) {
+        .gone => return true,
+        .off => return c.awaitEnd(io, timeout),
+        .on => {},
+    }
+    var is_gone = false;
+    defer {
+        // Who waited and is told is not canceled for it. Unless the answer went out whole meanwhile.
+        _ = c.turn.stands.cmpxchgStrong(.asking, if (is_gone) .off else .fresh, .seq_cst, .acquire);
+        c.context.works(io);
+    }
+    is_gone = try c.awaitEnd(io, timeout);
+    return is_gone;
+}
+
 /// Wait up to `timeout` for the client to end the connection while a
 /// request is answered, its body read: whether it did (its FIN or a reset),
 /// or the connection failed. What the client sends meanwhile (its next
@@ -349,7 +457,7 @@ pub fn awaitReadable(c: *Socket, io: Io, timeout: Io.Timeout) Io.Cancelable!Time
 /// reader; once that buffer is full the wait can only run out. False too
 /// when the `Io` cannot wait for a bounded time. One wait at a time, from
 /// any task, while the handler runs.
-pub fn awaitEnd(c: *Socket, io: Io, timeout: Io.Timeout) Io.Cancelable!bool {
+fn awaitEnd(c: *Socket, io: Io, timeout: Io.Timeout) Io.Cancelable!bool {
     if (c.failed() != .none) return true;
     const until = aegis.units.clampTimeout(timeout).toDeadline(io);
     if (c.offline != null) return waitOut(io, until);

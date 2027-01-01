@@ -196,6 +196,9 @@ pub const layers: []const gantry.rules.Layer = &.{
     .{ .name = "ws compressor", .patterns = &.{
         "src/ws/Compressor.zig",
     } },
+    .{ .name = "server tasks", .patterns = &.{
+        "src/server/Tasks.zig",
+    } },
     .{ .name = "server context", .patterns = &.{
         "src/server/Context.zig",
     } },

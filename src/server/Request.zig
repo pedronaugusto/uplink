@@ -153,6 +153,15 @@ pub const Carrier = union(enum) {
         }
     }
 
+    /// The handler has answered, or takes the connection or stream over: whether its
+    /// client leaves is no reason to cancel it any more.
+    pub fn letGo(c: Carrier) void {
+        switch (c) {
+            .socket => |socket| _ = socket.letGo(socket.io),
+            .stream => |st| st.let_go.store(.set, .release),
+        }
+    }
+
     /// Whether a cancel of the connection's task ended its reads or writes.
     pub fn canceled(c: Carrier) bool {
         return switch (c) {
@@ -539,16 +548,19 @@ pub const GoneError = Io.Cancelable || error{BodyUnread};
 /// connection (HTTP/1.1, its FIN or a reset; a half-close counts, as it
 /// does for proxies), reset the request's stream (HTTP/2), or the
 /// connection failed. Waits up to `timeout` for that (`.none`: until it
-/// happens or the task is canceled): a handler that computes for long runs
-/// its work beside this wait and stops it when the client leaves, and one
-/// that loops asks with a zero duration. The body is read to its end
-/// first, on both versions. What the client sends meanwhile on HTTP/1.1 is
+/// happens or the task is canceled): a handler that computes for long, where
+/// no cancel reaches it (`Server.Options.cancel_gone`), asks with a zero
+/// duration from time to time. A handler that waits here as its client
+/// leaves is told so, and not canceled for it; one at work then is canceled,
+/// and may be told as well where it asks: what it must finish it does under
+/// `io.swapCancelProtection(.blocked)`. The body is read to its end first,
+/// on every version. What the client sends meanwhile on HTTP/1.1 is
 /// kept for its next request. One wait at a time, from any task, ended
 /// before the handler returns.
 pub fn gone(r: *Request, io: Io, timeout: Io.Timeout) GoneError!bool {
     if (!r.bodyComplete()) return error.BodyUnread;
     return switch (r.carrier) {
-        .socket => |socket| socket.awaitEnd(io, timeout),
+        .socket => |socket| socket.awaitGone(io, timeout),
         .stream => |st| st.awaitGone(io, timeout),
     };
 }

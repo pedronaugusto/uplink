@@ -13,6 +13,7 @@ const Io = std.Io;
 const aegis = @import("aegis");
 const place = @import("../place.zig");
 const span = @import("../span.zig");
+const sync = @import("../sync.zig");
 const Timed = @import("../net/Timed.zig");
 const BufferPool = @import("../transport/BufferPool.zig");
 const Datagrams = @import("../transport/Datagrams.zig");
@@ -58,6 +59,9 @@ ended: bool = false,
 /// No activity timeout bounds the stream's waits: a handler took it
 /// over, and its protocol keeps its own time.
 unbound: bool = false,
+/// The handler is not canceled for a client that leaves (`Options.cancel_gone`): it has
+/// answered, took the stream over, or was told where it waited (`awaitGone`).
+let_go: sync.Latch = .init(.clear),
 /// When the request ends, on the awake clock; null for no end. The
 /// answering task's own, and cleared when the stream is taken over.
 answer_by: ?Io.Timestamp = null,
@@ -190,7 +194,7 @@ pub fn awaitReadable(st: *Stream, io: Io, timeout: Io.Timeout) Io.Cancelable!Tim
 
 /// Wait up to `timeout` for the peer to reset the stream or for the
 /// connection to end: whether one did. False too when the condition
-/// takes no more waiters.
+/// takes no more waiters. Who waits here as the client leaves is not canceled for it.
 pub fn awaitGone(st: *Stream, io: Io, timeout: Io.Timeout) Io.Cancelable!bool {
     return st.vtable.awaitGone(st, io, timeout);
 }

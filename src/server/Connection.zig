@@ -17,6 +17,7 @@ const Head = @import("../transport/Head.zig");
 const Context = @import("Context.zig");
 const Peer = @import("Peer.zig");
 const Socket = @import("Socket.zig");
+const Tasks = @import("Tasks.zig");
 const Request = @import("Request.zig");
 const Response = @import("Response.zig");
 const Handler = @import("Handler.zig");
@@ -28,9 +29,11 @@ const Connection = @This();
 socket: Socket,
 handler: *Handler,
 
-/// Serve `endpoint` to its end on the caller's task, then close it.
-pub fn serve(context: *Context, handler: *Handler, io: Io, endpoint: Endpoint) void {
+/// Serve `endpoint` to its end on the caller's task, then close it. `task` is that task,
+/// where it is the connection's own.
+pub fn serve(context: *Context, handler: *Handler, io: Io, endpoint: Endpoint, task: ?Tasks.Handle) void {
     var c: Connection = .{ .socket = .init(context, io, endpoint), .handler = handler };
+    if (context.options.cancel_gone) c.socket.turn.task = task;
     context.enter(io, &c.socket.entry);
     defer context.leave(io, &c.socket.entry);
     defer c.socket.close();
@@ -238,10 +241,7 @@ fn serveOne(c: *Connection) bool {
     if (!keep_alive) response.closeAfter();
     sync.bump(&s.counters.requests);
 
-    const handled = c.handler.handleInTurn(io, &request, &response);
-    // The `Io` the handler answered with may have been its own, gone with it.
-    c.socket.goOneWay();
-    c.socket.adopt(io);
+    const handled, const client = c.handle(&request, &response);
     // A handler that did not end its response has it ended now; one that
     // cannot be ended is the handler's failure, as its own error is.
     const answered: anyerror!void = if (handled) |_| ended: {
@@ -258,8 +258,22 @@ fn serveOne(c: *Connection) bool {
         return false;
     };
     if (options.observer) |o| o.emit(.{ .answered = .{ .method = rh.method.name, .path = target.path, .status = @backingInt(response.status), .took = span.since(io, arrived) } });
-    if (!response.keepsConnection() or c.socket.failed() != .none or c.socket.timed.fired()) return false;
+    if (client == .gone or !response.keepsConnection() or c.socket.failed() != .none or c.socket.timed.fired()) return false;
     return c.finishBody(&request);
+}
+
+/// Have the handler answer, its client asked after meanwhile: how it ended, and whether the
+/// client had left. Where it had, the task may still be canceled, and takes no other request.
+fn handle(c: *Connection, request: *Request, response: *Response) struct { anyerror!void, enum { there, gone } } {
+    const io = c.socket.io;
+    request.body.whole = &c.socket.turn.whole;
+    c.socket.beginTurn(request.body.state.current() == .done);
+    const handled = c.handler.handleInTurn(io, request, response);
+    const is_gone = c.socket.letGo(io) == .gone;
+    // The `Io` the handler answered with may have been its own, gone with it.
+    c.socket.goOneWay();
+    c.socket.adopt(io);
+    return .{ handled, if (is_gone) .gone else .there };
 }
 
 /// The handler failed with `err`: a 500 when nothing of its answer went out,

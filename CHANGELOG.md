@@ -9,6 +9,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Breaking
 
 - `wire.h2.Connection` at a server's end takes what is unread of all its streams from the connection's window, `Limits.connection_window`, where only a stream's own window counted it. Migration: a program that drives one itself calls `giveBack` once for every byte of an `Event.data`, also after its stream was reset or forgotten; what is never given back is lost to the connection's window for good. `Server` does so already.
+- A server cancels the handler of a request whose client has gone before it was answered, and with it a proxy's request upstream: at once over HTTP/2, within about a fifth of a second over HTTP/1.1 and HTTP/3. Over HTTP/1.1 a client that closes its sending side and waits counts as gone. Migration: `server.Options.cancel_gone = false` where every handler is to finish, or clients close their side and wait; one handler finishes by `io.swapCancelProtection(.blocked)`.
+- A private field, `server.Server.tasks` (`Server.tasks`), is of another type and has no default, so a `server.Server` (`Server`) is made by its `init` alone. Migration: `server.Server.init(gpa, handler, options)` for one written out by its fields.
 
 ### Changed
 

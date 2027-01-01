@@ -895,6 +895,106 @@ test "a handler hears that its connection is over, whichever way it waits and wh
     };
 }
 
+/// A handler at work of its own, which waits for nothing of its connection's.
+const Laboring = struct {
+    handler: Server.Handler = .{ .handleFn = answer },
+    /// Those at work, those canceled, and those that finished.
+    at_work: u32 = 0,
+    canceled: u32 = 0,
+    finished: u32 = 0,
+
+    fn of(world: *const World) *Laboring {
+        return @alignCast(@fieldParentPtr("handler", world.setup.handler));
+    }
+
+    fn answer(handler: *Server.Handler, io: Io, _: *Request, response: *Response) anyerror!void {
+        const laboring: *Laboring = @alignCast(@fieldParentPtr("handler", handler));
+        laboring.at_work += 1;
+        defer laboring.at_work -= 1;
+        io.sleep(.fromSeconds(20), .awake) catch |err| {
+            laboring.canceled += 1;
+            return err;
+        };
+        laboring.finished += 1;
+        try response.send(io, greeting);
+    }
+
+    /// Waits for its client to leave, and works on then.
+    fn tidies(handler: *Server.Handler, io: Io, request: *Request, response: *Response) anyerror!void {
+        const laboring: *Laboring = @alignCast(@fieldParentPtr("handler", handler));
+        laboring.at_work += 1;
+        defer laboring.at_work -= 1;
+        if (!try request.gone(io, .none)) return response.send(io, greeting);
+        io.sleep(.fromSeconds(20), .awake) catch |err| {
+            laboring.canceled += 1;
+            return err;
+        };
+        laboring.finished += 1;
+    }
+};
+
+test "a handler that waits for its client to refuse the answer is told, and not canceled for it" {
+    var laboring: Laboring = .{ .handler = .{ .handleFn = Laboring.tidies } };
+    try World.play(.{ .handler = &laboring.handler }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            const at = Laboring.of(world);
+            var raw: Raw = undefined;
+            try raw.open(world, io, client);
+            defer raw.deinit(io);
+            const given_up = try raw.ask(io, .{});
+            defer given_up.deinit(io);
+            try io.sleep(.fromSeconds(1), .awake);
+            try expect.equal(@as(u32, 1), at.at_work);
+            try given_up.stop(io, @backingInt(wire.h3.ErrorCode.request_cancelled));
+            try io.sleep(.fromSeconds(30), .awake);
+            try expect.equal(@as(u32, 0), at.canceled);
+            try expect.equal(@as(u32, 1), at.finished);
+        }
+    }.ask);
+}
+
+test "a handler at work of its own is canceled when its client refuses the answer or the connection is over, and no other is" {
+    for ([_]bool{ true, false }) |cancels| {
+        errdefer std.debug.print("cancels: {}\n", .{cancels});
+        var laboring: Laboring = .{};
+        try World.play(.{ .handler = &laboring.handler, .server = .{ .cancel_gone = cancels } }, struct {
+            fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+                const at = Laboring.of(world);
+                const does = world.setup.server.cancel_gone;
+                const given_up = @backingInt(wire.h3.ErrorCode.request_cancelled);
+                var raw: Raw = undefined;
+                try raw.open(world, io, client);
+                defer raw.deinit(io);
+                const whole = try raw.ask(io, .{});
+                defer whole.deinit(io);
+                // Its body is still to come: where it is read says that it will not.
+                const part = try raw.ask(io, .{ .ends = false });
+                defer part.deinit(io);
+                const stays = try raw.ask(io, .{});
+                defer stays.deinit(io);
+                try io.sleep(.fromSeconds(1), .awake);
+                try expect.equal(@as(u32, 3), at.at_work);
+                try whole.stop(io, given_up);
+                try part.stop(io, given_up);
+                try io.sleep(.fromSeconds(1), .awake);
+                try expect.equal(@as(u32, if (does) 1 else 0), at.canceled);
+                // The others finish, long after.
+                try io.sleep(.fromSeconds(20), .awake);
+                try expect.equal(@as(u32, if (does) 2 else 3), at.finished);
+                const last = try raw.ask(io, .{});
+                defer last.deinit(io);
+                try io.sleep(.fromSeconds(1), .awake);
+                raw.connection.close(io, @backingInt(wire.h3.ErrorCode.no_error), "");
+                try io.sleep(.fromSeconds(1), .awake);
+                try expect.equal(@as(u32, if (does) 2 else 0), at.canceled);
+                try io.sleep(.fromSeconds(20), .awake);
+                try expect.equal(@as(u32, 0), at.at_work);
+                try expect.equal(@as(u32, 0), world.server.stats(io).open);
+            }
+        }.ask);
+    }
+}
+
 test "a peer that is silent is gone at the end of the ping's own time, at both ends" {
     var seen: Seen = .{};
     var waiting: Waiting = .{ .way = .gone, .end = .silence };

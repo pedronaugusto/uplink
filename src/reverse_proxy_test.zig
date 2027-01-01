@@ -1476,6 +1476,66 @@ test "a proxy whose task is canceled while it reaches the upstream ends with no 
     }.inSim, .{});
 }
 
+/// An upstream at work of its own, and how it ended.
+const Upstream = struct {
+    var started: std.atomic.Value(bool) = .init(false);
+    var left: std.atomic.Value(bool) = .init(false);
+
+    fn handle(io: Io, request: *Request, response: *Response) anyerror!void {
+        if (std.mem.eql(u8, request.path, "/answering")) {
+            const w = try response.writer(io);
+            try w.writeAll("some");
+            try response.flush(io);
+        }
+        started.store(true, .release);
+        io.sleep(.fromSeconds(20), .awake) catch |err| {
+            left.store(true, .release);
+            return err;
+        };
+    }
+
+    fn until(flag: *std.atomic.Value(bool), within: u32) !void {
+        const io = test_io.io();
+        for (0..within / 10) |_| {
+            if (flag.load(.acquire)) return;
+            try io.sleep(.fromMilliseconds(10), .awake);
+        }
+        return error.TestNeverCame;
+    }
+
+    fn ask(client: *Client, url: []const u8) !void {
+        const io = test_io.io();
+        var response = try client.send(io, .{ .url = url });
+        defer response.deinit(io);
+        _ = try response.reader(io).discardRemaining();
+    }
+};
+
+test "a client that leaves ends its request upstream, before the answer and in its middle, in either version on either side" {
+    try test_io.simulated(struct {
+        fn inSim() !void {
+            const gpa = testing.allocator;
+            const io = test_io.io();
+            for ([_]bool{ false, true }) |front| for ([_]bool{ false, true }) |upstream| for ([_][]const u8{ "/", "/answering" }) |path| {
+                errdefer std.debug.print("h2 in front {}, upstream {}, {s}\n", .{ front, upstream, path });
+                Upstream.started.store(false, .release);
+                Upstream.left.store(false, .release);
+                var f: Fixture = undefined;
+                try f.startIn(.{ .front = front, .upstream = upstream }, .of(Upstream.handle), "", .{ .upstream = undefined });
+                defer f.stop();
+                var client: Client = .init(gpa, .{ .http2 = if (front) .prior_knowledge else .off });
+                defer client.deinit(io);
+                var buffer: [64]u8 = undefined;
+                var asking = io.concurrent(Upstream.ask, .{ &client, f.front.url(&buffer, path) }) catch return error.SkipZigTest;
+                try Upstream.until(&Upstream.started, 10_000);
+                // a canceled request ends as it does; what the test checks is the upstream's side
+                _ = asking.cancel(io) catch {};
+                try Upstream.until(&Upstream.left, 1_000);
+            };
+        }
+    }.inSim, .{});
+}
+
 /// Switch to `echo` when asked, and echo lines until the client leaves;
 /// switch to `other` when asked for `wrong`.
 fn upgrading(io: Io, request: *Request, response: *Response) anyerror!void {

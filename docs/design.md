@@ -103,6 +103,7 @@ because a module's tests run only from the build that has it as root.
 | Body framing state | the exchange's `transport.Body` |
 | Everything a request of one client shares | `client.Shared` |
 | What a server's connections share: options, buffers, encoders, counters, the live list | `server.Context` |
+| A server's tasks, each canceled alone: its connections', and the requests' on one that carries several | `server.Tasks` |
 | One served connection's socket, TLS session and wait, and who its client is | `server.Socket` |
 | A served HTTP/2 connection's streams and protocol state | `h2.Session`, behind `server.Stream`, which a request and its response go by |
 | The patterns and their tree | `server.Router` |
@@ -695,6 +696,25 @@ the lock, and say so where they are declared.
   follows from that: a handler that computes, or waits for something else, is
   not stopped. `Request.deadline` is for the second, and nothing in this server
   could stop the first.
+- **A client that leaves cancels its handler** (`Options.cancel_gone`), as Go's server
+  does, once its request is whole: before that the read of the body says so. After its
+  whole answer a handler may go on, and is let be.
+  - The cancel is of the task the handler is on, which costs a request no other one. Who
+    cancels a task waits for its end, so `server.Tasks` gives every task a group of its
+    own and every cancel a task, and nobody who reads a connection waits for either.
+  - Over HTTP/2 the reading task knows at once that a stream was reset or the connection
+    ended. Over HTTP/1.1 nobody reads while a handler works, and over HTTP/3 nobody waits
+    for a request's fate, so there one task for the whole server asks (`Context.lookAround`):
+    every 100 ms, of the connections whose handlers were at work the last time already.
+    A quick answer costs no call of the system's, and with no handler at work that task
+    sleeps.
+  - Over HTTP/1.1 the question is a read that does not wait. What it finds of a next
+    request stays in the connection's buffer, and the end behind more of them than that
+    holds is not seen. The end of the client's sending side is all that TCP tells of a
+    client that closed, so a half-closed one counts as gone, as it does for nginx and
+    hyper. With TLS it is the socket's end that counts: a close_notify alone is none.
+  - A task canceled so takes no other request: an HTTP/1.1 connection ends with it, and a
+    stream's task has ended before its place is given to the next.
 - **One connection's failure is not the listener's.** An accept that fails for
   the connection that came asks for the next; one the system has nothing for,
   or fails without a name of its own, is asked again after a wait that doubles
@@ -898,8 +918,9 @@ the lock, and say so where they are declared.
   - A client that goes ends the exchange, while its body stands before an upstream
     that takes nothing, and after its end. The upstream's stream is reset, or its
     connection closed. Over HTTP/1.1 an end that waits behind more of the body than
-    was read is not seen before that is; and a client that ends its side alone may
-    still read, so its answer is waited for.
+    was read is not seen before that is; and a client that ends its side alone has
+    its answer if that comes soon, and is gone after that as for any handler
+    (`cancel_gone`).
   - The task that has the answer ends the one that has the body, which waits for
     nothing of it: the body is left first, and then the task canceled, so no write
     on a connection that others share is cut in the middle.
@@ -1140,6 +1161,7 @@ client's connections, and `h3.serve` a server's.
   once. One that waits for its body, for room to write or for its client to leave
   hears that the connection is over, whichever of the two woke it, and meets the
   cancel at its next wait that is none of the connection's (`Session.wait`).
+  The cancel for a client that left comes later still, by a look.
 - **A WebSocket is a request that goes on.** Its stream is open until both ends
   close, so its connection is never idle meanwhile, and no timeout of a request's
   ends it: how long it may say nothing is its `ping_interval`'s to say. QUIC's

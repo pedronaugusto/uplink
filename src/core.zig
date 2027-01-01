@@ -25,6 +25,7 @@ pub const serving = struct {
     pub const Context = @import("server/Context.zig");
     pub const Peer = @import("server/Peer.zig");
     pub const Stream = @import("server/Stream.zig");
+    pub const Tasks = @import("server/Tasks.zig");
 };
 
 test {

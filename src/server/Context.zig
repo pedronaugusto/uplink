@@ -52,6 +52,11 @@ stopping: sync.Latch = .init(.clear),
 /// Private: signaled when a connection leaves the live list or ends, for
 /// the accept loop's wait for room and `stop`'s wait for the last one.
 changed: aegis.Condition = .initLimit(std.math.maxInt(usize)),
+/// Private: no handler was at work when `lookAround` last asked, so it waits for
+/// one that is (`works`).
+asleep: sync.Latch = .init(.clear),
+/// Private: signaled when `lookAround` is to go on.
+woken: aegis.Condition = .init(),
 counters: Counters = .{},
 
 /// How plain connections may speak HTTP/2.
@@ -132,6 +137,25 @@ pub const Options = struct {
     /// without it. Buffers that should fix the window scale are set on the
     /// listener, before it listens (`reactor.net.listen`).
     socket: reactor.net.SocketOptions = .{ .nodelay = true },
+    /// Cancel the handler of a request whose client has gone before it was answered: one
+    /// without a body, or whose body came whole, as a handler hears of the rest where it
+    /// reads. The client ended the connection, or the connection failed, or over HTTP/2
+    /// and HTTP/3 it reset the request's stream. Over HTTP/2 that is at once. Over
+    /// HTTP/1.1 and HTTP/3 the server asks after the client of a handler that has worked
+    /// for a while, about a tenth of a second, with one task for all connections; and over
+    /// HTTP/1.1 once the handler has read the body, and not past requests the client sent
+    /// behind this one where they fill the connection's buffer. There a client that closes
+    /// its sending side and waits for the answer counts as gone too. A connection or stream
+    /// that a handler took over is its own. A handler that waits in `Request.gone` as its
+    /// client leaves is told so, and not canceled for it; one at work then is canceled, and
+    /// may be told as well where it asks.
+    ///
+    /// Turn it off for handlers that are all to finish whoever waits, and for clients that
+    /// close their sending side and wait. One handler, or a part of one, finishes by
+    /// `io.swapCancelProtection(.blocked)`. A connection with no task of its own, on an `Io`
+    /// with none to spare or by `serveConnection`, has nobody to cancel its handler over
+    /// HTTP/1.1.
+    cancel_gone: bool = true,
     /// What the server reads of a request body left unread, after the
     /// handler, to keep the connection: a body that does not end within it
     /// closes the connection instead.
@@ -284,6 +308,8 @@ const Live = struct {
     /// Connections open: counted from their accept, before their task
     /// starts and their entry joins the list, until they end.
     open: u32 = 0,
+    /// Where `lookAround` goes on.
+    next: ?*std.DoublyLinkedList.Node = null,
 };
 
 /// One connection on the live list: what `stop` needs of it.
@@ -296,6 +322,11 @@ pub const Entry = struct {
     /// socket. Under the list's lock.
     closed: bool = false,
     ends: Ends,
+    /// Asks whether the clients that handlers work for are still there, and cancels
+    /// the handler of one that is not: whether any handler is at work. Called by
+    /// `lookAround`, under the list's lock: it waits for nothing, and does not come
+    /// back here.
+    look: ?*const fn (entry: *Entry, io: Io) bool = null,
 
     /// How `stop` ends it.
     pub const Ends = union(enum) {
@@ -471,9 +502,89 @@ pub fn leave(c: *Context, io: Io, entry: *Entry) void {
     var held = c.live.acquireUncancelable(io);
     defer held.deinit(io);
     const live = held.value();
+    if (live.next == &entry.node) live.next = entry.node.next;
     live.list.remove(&entry.node);
     live.count -= 1;
     if (live.count == 0 and c.isStopping()) c.changed.broadcast(io);
+}
+
+/// A handler begins to work on a connection that `lookAround` asks: it wakes up for
+/// it. What `Entry.look` reads is written before, `.seq_cst` or under its lock.
+pub fn works(c: *Context, io: Io) void {
+    if (c.asleep.load(.seq_cst) == .clear) return;
+    {
+        var held = c.live.acquireUncancelable(io);
+        defer held.deinit(io);
+        c.asleep.store(.clear, .seq_cst);
+    }
+    c.woken.signal(io);
+}
+
+/// How long a handler works, and up to as long again, before its client is asked
+/// after: most are done by then, and cost no call of the system's. A client that left
+/// is not missed by anybody for so long.
+const look_every = aegis.units.Duration(.millisecond, u32).literal("100ms").toIoDuration();
+
+/// How many times as long as it took to ask all clients passes before the next time, at
+/// least: one part in so many of a processor at most.
+const look_share = 20;
+
+/// How many connections are asked before the others have the list again.
+const look_batch = 64;
+
+/// Ask all over again whether the clients that handlers work for are still there, until
+/// canceled: on one task for the whole server, which sleeps while no handler works.
+pub fn lookAround(c: *Context, io: Io) Io.Cancelable!void {
+    var pause = look_every;
+    while (true) {
+        try io.sleep(pause, .awake);
+        pause = look_every;
+        // Before it asks: who begins to work after that sees it.
+        c.asleep.store(.set, .seq_cst);
+        const began = Io.Clock.awake.now(io);
+        if (c.lookOnce(io)) {
+            c.asleep.store(.clear, .seq_cst);
+            const share = span.times(span.since(io, began), look_share);
+            if (span.shorter(pause, share)) pause = share;
+        } else try c.awaitWork(io);
+    }
+}
+
+/// Ask every connection once: whether any handler is at work.
+fn lookOnce(c: *Context, io: Io) bool {
+    var at_work = false;
+    var is_first = true;
+    while (true) {
+        var held = c.live.acquireUncancelable(io);
+        defer held.deinit(io);
+        const live = held.value();
+        if (is_first) live.next = live.list.first;
+        is_first = false;
+        for (0..look_batch) |_| {
+            const node = live.next orelse return at_work;
+            live.next = node.next;
+            const entry: *Entry = @alignCast(@fieldParentPtr("node", node)); // safe: the list holds Entries' nodes alone
+            if (entry.look) |look| {
+                if (look(entry, io)) at_work = true;
+            }
+        }
+    }
+}
+
+/// Wait until a handler begins to work.
+fn awaitWork(c: *Context, io: Io) Io.Cancelable!void {
+    var held = try c.live.acquire(io);
+    defer held.deinit(io);
+    while (c.asleep.load(.seq_cst) == .set) held.wait(&c.woken, io, .none) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        error.Timeout, error.WaiterLimit => aegis.assert.never("no deadline, and one task waits"),
+    };
+}
+
+/// Wait for a look that is going on, which the caller's connection is no longer part of.
+pub fn awaitLook(c: *Context, io: Io) void {
+    var held = c.live.acquireUncancelable(io);
+    held.deinit(io);
 }
 
 /// `entry`'s socket is closing: nothing ends it from here on.

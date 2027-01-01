@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const aegis = @import("aegis");
+const sync = @import("../sync.zig");
 const cloak = @import("cloak");
 const Io = std.Io;
 const wire = @import("uplink.wire");
@@ -36,6 +37,8 @@ chunked: h1.ChunkedDecoder = .{},
 allowed: ?u64 = null,
 /// Where reading stands: `state.current()`.
 state: Reading.Runtime(void) = .init({}),
+/// Private: set once the body was read to its end, for another task that is to know.
+whole: ?*sync.Latch = null,
 /// Private: where trailer bytes go, and the `Io` to borrow it with;
 /// null keeps none.
 trailer_pool: ?*BufferPool = null,
@@ -92,6 +95,7 @@ pub fn init(in: *Io.Reader, framing: h1.Framing, buffer: []u8) Body {
 /// End the body as `how` says. It ends once.
 fn end(b: *Body, how: Ending) void {
     _ = b.state.step(how) catch aegis.assert.never("every ending is taken from reading, and reading stops at it");
+    if (how == .done) if (b.whole) |whole| whole.store(.set, .release);
 }
 
 /// A request's body, read as a server reads one: its chunk framing

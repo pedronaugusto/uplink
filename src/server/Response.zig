@@ -136,6 +136,7 @@ const Stages = aegis.state.Machine(State, Event, .{ .initial = .open, .terminal 
 /// Take `event`'s edge; every caller is at a state it leaves from.
 fn advance(r: *Response, event: Event) void {
     _ = r.state.step(event) catch aegis.assert.never("each caller is open or streaming, as its event needs");
+    if (event != .head) r.carrier.letGo();
 }
 
 pub const Framing = enum {
