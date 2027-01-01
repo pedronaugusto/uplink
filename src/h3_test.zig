@@ -1201,6 +1201,30 @@ test "an answer that takes longer than a request may is cut, and the connection 
 
 // What goes beside a body.
 
+/// "hello" under `deflate`: a zlib stream, whole.
+const deflated = "\x78\x01\x01\x05\x00\xfa\xff" ++ "hello" ++ "\x06\x2c\x02\x15";
+
+/// A body whole under its coding, and an end that never comes. Cut once the client has
+/// read it: a stream's reset overtakes what was sent before.
+const CutAfterCoding = struct {
+    handler: Server.Handler = .{ .handleFn = answer },
+    read: Io.Semaphore = .{},
+
+    fn of(handler: *Server.Handler) *CutAfterCoding {
+        return @alignCast(@fieldParentPtr("handler", handler));
+    }
+
+    fn answer(handler: *Server.Handler, io: Io, _: *Request, response: *Response) anyerror!void {
+        const cut: *CutAfterCoding = .of(handler);
+        try response.header("Content-Encoding", "deflate");
+        const w = try response.writer(io);
+        try w.writeAll(deflated);
+        try response.flush(io);
+        try cut.read.wait(io);
+        return error.Cut;
+    }
+};
+
 /// Sends back the request's body, and its trailers after that.
 fn trailing(io: Io, request: *Request, response: *Response) anyerror!void {
     const w = try response.writer(io);
@@ -1228,6 +1252,15 @@ test "trailers follow a body both ways, whether it is empty, small or large" {
             var response = try written.finish(io);
             defer response.deinit(io);
             try expectTrailing(io, &response, sent, "8");
+            // The body's coding ends well before its trailers come.
+            var early = try client.begin(io, .{ .method = .post, .url = World.url ++ "/", .headers = &.{.{ .name = "Content-Encoding", .value = "deflate" }}, .body = .{ .streamed = .{} }, .trailers = trailers });
+            defer early.deinit(io);
+            try early.writer().writeAll(deflated);
+            try early.flush(io);
+            try io.sleep(.fromSeconds(1), .awake);
+            var coded = try early.finish(io);
+            defer coded.deinit(io);
+            try expectTrailing(io, &coded, "hello", "8");
             // One without has none back.
             var without = try client.send(io, .{ .method = .post, .url = World.url ++ "/", .body = .{ .bytes = "x" } });
             defer without.deinit(io);
@@ -1244,6 +1277,86 @@ test "trailers follow a body both ways, whether it is empty, small or large" {
             if (sum) |wanted| try testing.expectEqualStrings(wanted, back orelse return error.TrailersMissing) else try testing.expect(back == null);
         }
     }.ask);
+}
+
+test "a body cut short after its coding has ended fails" {
+    var cut: CutAfterCoding = .{};
+    try World.play(.{ .link = bad, .handler = &cut.handler }, struct {
+        fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+            var response = try client.send(io, .{ .url = World.url ++ "/" });
+            defer response.deinit(io);
+            const r = response.reader(io);
+            try testing.expectEqualStrings("hello", try r.take(5));
+            CutAfterCoding.of(world.setup.handler).read.post(io);
+            try expect.failure(error.ReadFailed, r.takeByte());
+            try testing.expect(response.trailers() == null);
+        }
+    }.ask);
+}
+
+/// Writes each of `lens` once the client has read the one before, so each can only
+/// have arrived through `flush`. Flushed first, last and twice, with a trailer.
+const Pieces = struct {
+    handler: Server.Handler = .{ .handleFn = answer },
+    /// The client posts it for the head and for each piece.
+    read: Io.Semaphore = .{},
+
+    const lens = [_]usize{ 1, 11, 4096, 70_001, 3, 200 };
+
+    fn of(handler: *Server.Handler) *Pieces {
+        return @alignCast(@fieldParentPtr("handler", handler));
+    }
+
+    fn answer(handler: *Server.Handler, io: Io, _: *Request, response: *Response) anyerror!void {
+        const pieces: *Pieces = .of(handler);
+        try response.header("Content-Type", "text/plain");
+        for (0..2) |_| try response.flush(io);
+        try pieces.read.wait(io);
+        const w = try response.writer(io);
+        var at: usize = 0;
+        for (lens) |len| {
+            for (at..at + len) |offset| try w.writeByte(byteAt(offset));
+            at += len;
+            for (0..2) |_| try response.flush(io);
+            try pieces.read.wait(io);
+        }
+        try response.trailer("X-Sum", "8");
+        try response.end(io);
+    }
+
+    fn byteAt(offset: usize) u8 {
+        var byte: [1]u8 = undefined;
+        fill(&byte, offset);
+        return byte[0];
+    }
+};
+
+test "each piece flushed is read, decoded, before the next is written, under every coding" {
+    inline for ([_]Server.Coding{ .gzip, .deflate, .zstd, .br }) |coding| {
+        errdefer std.debug.print("{t}\n", .{coding});
+        var pieces: Pieces = .{};
+        try World.play(.{ .link = bad, .handler = &pieces.handler, .server = .{ .compression = .{ .codecs = Server.offer(&.{coding}) } } }, struct {
+            fn ask(world: *World, io: Io, client: *Client) anyerror!void {
+                const made: *Pieces = .of(world.setup.handler);
+                var response = try client.send(io, .{ .url = World.url ++ "/" });
+                defer response.deinit(io);
+                try testing.expect(response.version == .h3);
+                try testing.expectEqualStrings(coding.name(), response.headers.get("content-encoding").?);
+                try testing.expectEqualStrings("accept-encoding", response.headers.get("vary").?);
+                made.read.post(io);
+                const r = response.reader(io);
+                var at: usize = 0;
+                for (Pieces.lens) |len| {
+                    for (at..at + len) |offset| try expect.equal(Pieces.byteAt(offset), try r.takeByte());
+                    at += len;
+                    made.read.post(io);
+                }
+                try expect.failure(error.EndOfStream, r.takeByte());
+                const trailers = response.trailers() orelse return error.TrailersMissing;
+                try testing.expectEqualStrings("8", trailers.get("x-sum").?);
+            }
+        }.ask);
+    }
 }
 
 /// Two early answers, then the answer.

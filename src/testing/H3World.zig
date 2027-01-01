@@ -151,8 +151,9 @@ fn init(world: *World, setup: Setup) !void {
     errdefer world.stranger.deinit();
     world.trust = try trusting(&.{world.own.leaf});
     errdefer world.trust.deinit();
-    // A handshake's key share needs more than a task's stack has.
-    world.sim = try Sim.init(gpa, .{ .watchdog = null, .seed = setup.seed, .stack_size = .fromRaw(1024 * 1024) });
+    // A handshake's key share needs more than a task's stack has, and a Debug
+    // build's decoder 1.5 MiB as it starts.
+    world.sim = try Sim.init(gpa, .{ .watchdog = null, .seed = setup.seed, .stack_size = .fromRaw(4 << 20) });
     errdefer world.sim.deinit();
     world.client_node = try world.sim.node("client", .{});
     world.server_node = try world.sim.node("server", .{ .addresses = &.{world.address} });
