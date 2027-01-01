@@ -57,6 +57,7 @@ test {
     _ = @import("server/host.zig");
     _ = @import("server/h2.zig");
     _ = @import("server/server_test.zig");
+    _ = @import("server/flush_test.zig");
     _ = @import("server/span_test.zig");
     _ = @import("server/readable_test.zig");
     _ = @import("server/reset_test.zig");
