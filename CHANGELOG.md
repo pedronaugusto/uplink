@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.19.1] - 2027-01-02
+
+### Changed
+
+- Pins airlock 0.11.1; developed on preflight 0.28.1.
+
 ## [0.19.0] - 2027-01-01
 
 ### Breaking
