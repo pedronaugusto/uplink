@@ -25,6 +25,7 @@ const Context = @import("Context.zig");
 const Peer = @import("Peer.zig");
 const Tasks = @import("Tasks.zig");
 const BufferPool = @import("../transport/BufferPool.zig");
+const pooled = @import("../transport/pooled.zig");
 
 const Socket = @This();
 
@@ -253,7 +254,7 @@ pub fn initOffline(context: *Context, io: Io, sink: *Io.Writer, peer: Peer, requ
     c.offline = sink;
     c.peer = peer;
     c.input.interface = .fixed(request);
-    c.output.interface.vtable = &.{ .drain = SocketWriter.drainOffline };
+    c.output.interface.vtable = &.{ .drain = drainOffline };
     return c;
 }
 
@@ -1052,113 +1053,39 @@ pub fn noteBroken(c: *Socket) void {
     c.note(.broken);
 }
 
-const SocketReader = struct {
-    interface: Io.Reader,
-    /// The pool buffer the interface reads into, as the pool gave it.
-    pooled: BufferPool.Buffer,
+const SocketReader = pooled.Reader(Socket, fill);
+const SocketWriter = pooled.Writer(Socket, drain);
 
-    fn init(buffer: BufferPool.Buffer) SocketReader {
-        return .{ .interface = .{ .vtable = &.{ .stream = streamImpl, .readVec = readVec }, .buffer = buffer, .seek = 0, .end = 0 }, .pooled = buffer };
+fn fill(c: *Socket, into: [][]u8) Io.Reader.Error!usize {
+    const n = c.readSome(into) catch return error.ReadFailed;
+    if (n == 0) return error.EndOfStream;
+    return n;
+}
+
+fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
+    const c = SocketWriter.ownerOf(w);
+    const op = c.stream.borrow().writeOp(w.buffered(), data, splat);
+    const performed = if (c.duplex.on) c.performBeside(op, w.end + Io.Writer.countSplat(data, splat)) else c.perform(op);
+    const result = performed catch return error.WriteFailed;
+    const n = stream_owner.Endpoint.writeCount(result) catch {
+        c.note(.broken);
+        return error.WriteFailed;
+    };
+    if (c.duplex.on) {
+        c.sent_beside +|= n;
+        c.duplex.mark(c.io);
     }
+    return w.consume(n);
+}
 
-    /// Read into `buffer` from now on, the reader having none.
-    pub fn give(sr: *SocketReader, buffer: BufferPool.Buffer) void {
-        aegis.assert.invariant(sr.pooled.len == 0, "sr.pooled.len == 0");
-        sr.pooled = buffer;
-        sr.interface.buffer = buffer;
-    }
-
-    /// The reader's buffer, for the pool: the reader is left with none,
-    /// and what it held unread is dropped.
-    pub fn reclaim(sr: *SocketReader) BufferPool.Buffer {
-        const buffer = sr.pooled;
-        sr.pooled = &.{};
-        sr.interface.buffer = &.{};
-        sr.interface.seek = 0;
-        sr.interface.end = 0;
-        return buffer;
-    }
-
-    fn socket(r: *Io.Reader) *Socket {
-        const sr: *SocketReader = @alignCast(@fieldParentPtr("interface", r)); // safe: this vtable is installed only on a SocketReader's interface
-        return @alignCast(@fieldParentPtr("input", sr)); // safe: a SocketReader lives only in a Socket's `input`
-    }
-
-    fn streamImpl(r: *Io.Reader, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
-        const dest = limit.slice(try w.writableSliceGreedy(1));
-        var data: [1][]u8 = .{dest};
-        const n = try readVec(r, &data);
-        w.advance(n);
-        return n;
-    }
-
-    fn readVec(r: *Io.Reader, data: [][]u8) Io.Reader.Error!usize {
-        const c = socket(r);
-        var iovecs: [8][]u8 = undefined;
-        const dest_n, const data_size = try r.writableVector(&iovecs, data);
-        const n = c.readSome(iovecs[0..dest_n]) catch return error.ReadFailed;
-        if (n == 0) return error.EndOfStream;
-        if (n > data_size) {
-            r.end += n - data_size;
-            return data_size;
-        }
-        return n;
-    }
-};
-
-const SocketWriter = struct {
-    interface: Io.Writer,
-    /// The pool buffer the interface writes through, as the pool gave it.
-    pooled: BufferPool.Buffer,
-
-    fn init(buffer: BufferPool.Buffer) SocketWriter {
-        return .{ .interface = .{ .vtable = &.{ .drain = drain }, .buffer = buffer }, .pooled = buffer };
-    }
-
-    /// Write through `buffer` from now on, the writer having none.
-    pub fn give(sw: *SocketWriter, buffer: BufferPool.Buffer) void {
-        aegis.assert.invariant(sw.pooled.len == 0, "sw.pooled.len == 0");
-        sw.pooled = buffer;
-        sw.interface.buffer = buffer;
-    }
-
-    /// The writer's buffer, for the pool: the writer is left with none,
-    /// and what it held unsent is dropped.
-    pub fn reclaim(sw: *SocketWriter) BufferPool.Buffer {
-        const buffer = sw.pooled;
-        sw.pooled = &.{};
-        sw.interface.buffer = &.{};
-        sw.interface.end = 0;
-        return buffer;
-    }
-
-    fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
-        const sw: *SocketWriter = @alignCast(@fieldParentPtr("interface", w)); // safe: this vtable is installed only on a SocketWriter's interface
-        const c: *Socket = @alignCast(@fieldParentPtr("output", sw)); // safe: a SocketWriter lives only in a Socket's `output`
-        const op = c.stream.borrow().writeOp(w.buffered(), data, splat);
-        const performed = if (c.duplex.on) c.performBeside(op, w.end + Io.Writer.countSplat(data, splat)) else c.perform(op);
-        const result = performed catch return error.WriteFailed;
-        const n = stream_owner.Endpoint.writeCount(result) catch {
-            c.note(.broken);
-            return error.WriteFailed;
-        };
-        if (c.duplex.on) {
-            c.sent_beside +|= n;
-            c.duplex.mark(c.io);
-        }
-        return w.consume(n);
-    }
-
-    fn drainOffline(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
-        const sw: *SocketWriter = @alignCast(@fieldParentPtr("interface", w)); // safe: this vtable is installed only on a SocketWriter's interface
-        const c: *Socket = @alignCast(@fieldParentPtr("output", sw)); // safe: a SocketWriter lives only in a Socket's `output`
-        const n = c.offline.?.writeSplatHeader(w.buffered(), data, splat) catch |err| {
-            c.note(.broken);
-            return err;
-        };
-        return w.consume(n);
-    }
-};
+fn drainOffline(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
+    const c = SocketWriter.ownerOf(w);
+    const n = c.offline.?.writeSplatHeader(w.buffered(), data, splat) catch |err| {
+        c.note(.broken);
+        return err;
+    };
+    return w.consume(n);
+}
 
 const testing = std.testing;
 const expect = @import("shakedown").expect;

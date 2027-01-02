@@ -36,6 +36,7 @@ const Resolver = @import("../net/Resolver.zig");
 const stream_owner = @import("../net/stream.zig");
 const Context = @import("Context.zig");
 const BufferPool = @import("BufferPool.zig");
+const pooled = @import("pooled.zig");
 const span = @import("../span.zig");
 const awake = @import("awake.zig");
 const Diagnostics = @import("Diagnostics.zig");
@@ -1563,157 +1564,83 @@ fn note(conn: *Connection, failure: Failure) void {
     _ = conn.failure.cmpxchgStrong(.none, failure, .monotonic, .monotonic);
 }
 
-const SocketReader = struct {
-    interface: Io.Reader,
-    /// The pool buffer the interface reads into, as the pool gave it.
-    pooled: BufferPool.Buffer,
+const SocketReader = pooled.Reader(Connection, fill);
+const SocketWriter = pooled.Writer(Connection, drain);
 
-    fn init(buffer: BufferPool.Buffer) SocketReader {
-        return .{ .interface = .{ .vtable = &.{ .stream = streamImpl, .readVec = readVec }, .buffer = buffer, .seek = 0, .end = 0 }, .pooled = buffer };
+fn fill(conn: *Connection, into: [][]u8) Io.Reader.Error!usize {
+    const read = if (conn.shared) conn.readShared(into) else if (conn.duplex.on) conn.readBeside(into) else conn.readOnce(into);
+    const n = read catch |err| return switch (err) {
+        error.EndOfStream => error.EndOfStream,
+        error.Failed => error.ReadFailed,
+    };
+    if (n == 0) return error.EndOfStream;
+    conn.moved(n, true);
+    return n;
+}
+
+fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
+    const conn = SocketWriter.ownerOf(w);
+    if (conn.cut != .none) return error.WriteFailed;
+    const all = w.end + Io.Writer.countSplat(data, splat);
+    if (conn.duplex.on) return drainBeside(conn, w, data, splat, all);
+    if (conn.answeredEarly()) return w.consume(all);
+    // What comes after a write that failed partway is no part of a message.
+    switch (conn.failed()) {
+        .broken, .out_of_memory => return error.WriteFailed,
+        .none, .timed_out, .canceled, .unbounded => {},
     }
-
-    /// Read into `buffer` from now on, the reader having none.
-    fn give(sr: *SocketReader, buffer: BufferPool.Buffer) void {
-        aegis.assert.invariant(sr.pooled.len == 0, "sr.pooled.len == 0");
-        sr.pooled = buffer;
-        sr.interface.buffer = buffer;
-    }
-
-    /// The reader's buffer, for the pool: the reader is left with none,
-    /// and what it held unread is dropped.
-    fn reclaim(sr: *SocketReader) BufferPool.Buffer {
-        const buffer = sr.pooled;
-        sr.pooled = &.{};
-        sr.interface.buffer = &.{};
-        sr.interface.seek = 0;
-        sr.interface.end = 0;
-        return buffer;
-    }
-
-    fn connection(r: *Io.Reader) *Connection {
-        const sr: *SocketReader = @alignCast(@fieldParentPtr("interface", r)); // safe: this vtable is installed only on a SocketReader's interface
-        return @alignCast(@fieldParentPtr("input", sr)); // safe: a SocketReader lives only in a Connection's `input`
-    }
-
-    fn streamImpl(r: *Io.Reader, w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
-        const dest = limit.slice(try w.writableSliceGreedy(1));
-        var data: [1][]u8 = .{dest};
-        const n = try readVec(r, &data);
-        w.advance(n);
-        return n;
-    }
-
-    fn readVec(r: *Io.Reader, data: [][]u8) Io.Reader.Error!usize {
-        const conn = connection(r);
-        var iovecs: [8][]u8 = undefined;
-        const dest_n, const data_size = try r.writableVector(&iovecs, data);
-        const into = iovecs[0..dest_n];
-        const read = if (conn.shared) conn.readShared(into) else if (conn.duplex.on) conn.readBeside(into) else conn.readOnce(into);
-        const n = read catch |err| return switch (err) {
-            error.EndOfStream => error.EndOfStream,
-            error.Failed => error.ReadFailed,
+    const sent = send(conn, w.buffered(), data, splat, all) catch failed: {
+        // A server that answered and closed breaks the write; its answer
+        // came before that.
+        if (conn.upload != .body or conn.failed() != .broken) return error.WriteFailed;
+        const came = conn.answerCame(conn.lastWordBy()) catch {
+            // The cancel stays asked for at the task's next cancelation point.
+            conn.io.recancel();
+            return error.WriteFailed;
         };
-        if (n == 0) return error.EndOfStream;
-        conn.moved(n, true);
-        if (n > data_size) {
-            r.end += n - data_size;
-            return data_size;
-        }
-        return n;
-    }
-};
+        if (!came) return error.WriteFailed;
+        break :failed null;
+    };
+    const n = sent orelse {
+        conn.upload = .answered;
+        return w.consume(all);
+    };
+    if (conn.upload == .body) conn.uploaded +|= n;
+    conn.moved(n, false);
+    return w.consume(n);
+}
 
-const SocketWriter = struct {
-    interface: Io.Writer,
-    /// The pool buffer the interface writes through, as the pool gave it.
-    pooled: BufferPool.Buffer,
+/// `drain` beside the task that reads the answer: once nobody wants the body, what
+/// is written goes nowhere.
+fn drainBeside(conn: *Connection, w: *Io.Writer, data: []const []const u8, splat: usize, all: usize) Io.Writer.Error!usize {
+    if (conn.duplex.isLeft()) return w.consume(all);
+    if (conn.failed() != .none) return error.WriteFailed;
+    const n = (conn.sendBeside(w.buffered(), data, splat, all) catch return error.WriteFailed) orelse return w.consume(all);
+    conn.uploaded +|= n;
+    conn.duplex.mark(conn.io);
+    if (conn.ctx.timeouts.low_speed != null) _ = conn.sent_beside.fetchAddWrapping(.fromRaw(n), .monotonic);
+    return w.consume(n);
+}
 
-    fn init(buffer: BufferPool.Buffer) SocketWriter {
-        return .{ .interface = .{ .vtable = &.{ .drain = drain }, .buffer = buffer }, .pooled = buffer };
+/// Write some of the `all` bytes there are; null once the server answered
+/// without them.
+fn send(conn: *Connection, header: []const u8, data: []const []const u8, splat: usize, all: usize) error{ EndOfStream, Failed }!?usize {
+    const watch = conn.upload == .body and conn.uploaded +| all > conn.unwatched();
+    switch (conn.bottom) {
+        .endpoint => |*owned| {
+            const op = owned.borrow().writeOp(header, data, splat);
+            const result = if (watch) (try conn.performWatched(op)) orelse return null else try conn.perform(op);
+            return stream_owner.Endpoint.writeCount(result) catch return conn.fail(.broken);
+        },
+        .carrier => |carrier| {
+            const args = .{ carrier, conn.io, header, data, splat, conn.limitAt(false) };
+            if (!watch) return try conn.carried(@call(.auto, Carrier.write, args), false);
+            var wrote: Carrier.Error!usize = undefined;
+            if (conn.answeredBefore(Carrier.write, args, &wrote) catch return conn.fail(.canceled)) return null;
+            return try conn.carried(wrote, false);
+        },
     }
-
-    /// Write through `buffer` from now on, the writer having none.
-    fn give(sw: *SocketWriter, buffer: BufferPool.Buffer) void {
-        aegis.assert.invariant(sw.pooled.len == 0, "sw.pooled.len == 0");
-        sw.pooled = buffer;
-        sw.interface.buffer = buffer;
-    }
-
-    /// The writer's buffer, for the pool: the writer is left with none,
-    /// and what it held unsent is dropped.
-    fn reclaim(sw: *SocketWriter) BufferPool.Buffer {
-        const buffer = sw.pooled;
-        sw.pooled = &.{};
-        sw.interface.buffer = &.{};
-        sw.interface.end = 0;
-        return buffer;
-    }
-
-    fn drain(w: *Io.Writer, data: []const []const u8, splat: usize) Io.Writer.Error!usize {
-        const sw: *SocketWriter = @alignCast(@fieldParentPtr("interface", w)); // safe: this vtable is installed only on a SocketWriter's interface
-        const conn: *Connection = @alignCast(@fieldParentPtr("output", sw)); // safe: a SocketWriter lives only in a Connection's `output`
-        if (conn.cut != .none) return error.WriteFailed;
-        const all = w.end + Io.Writer.countSplat(data, splat);
-        if (conn.duplex.on) return drainBeside(conn, w, data, splat, all);
-        if (conn.answeredEarly()) return w.consume(all);
-        // What comes after a write that failed partway is no part of a message.
-        switch (conn.failed()) {
-            .broken, .out_of_memory => return error.WriteFailed,
-            .none, .timed_out, .canceled, .unbounded => {},
-        }
-        const sent = send(conn, w.buffered(), data, splat, all) catch failed: {
-            // A server that answered and closed breaks the write; its answer
-            // came before that.
-            if (conn.upload != .body or conn.failed() != .broken) return error.WriteFailed;
-            const came = conn.answerCame(conn.lastWordBy()) catch {
-                // The cancel stays asked for at the task's next cancelation point.
-                conn.io.recancel();
-                return error.WriteFailed;
-            };
-            if (!came) return error.WriteFailed;
-            break :failed null;
-        };
-        const n = sent orelse {
-            conn.upload = .answered;
-            return w.consume(all);
-        };
-        if (conn.upload == .body) conn.uploaded +|= n;
-        conn.moved(n, false);
-        return w.consume(n);
-    }
-
-    /// `drain` beside the task that reads the answer: once nobody wants the body, what
-    /// is written goes nowhere.
-    fn drainBeside(conn: *Connection, w: *Io.Writer, data: []const []const u8, splat: usize, all: usize) Io.Writer.Error!usize {
-        if (conn.duplex.isLeft()) return w.consume(all);
-        if (conn.failed() != .none) return error.WriteFailed;
-        const n = (conn.sendBeside(w.buffered(), data, splat, all) catch return error.WriteFailed) orelse return w.consume(all);
-        conn.uploaded +|= n;
-        conn.duplex.mark(conn.io);
-        if (conn.ctx.timeouts.low_speed != null) _ = conn.sent_beside.fetchAddWrapping(.fromRaw(n), .monotonic);
-        return w.consume(n);
-    }
-
-    /// Write some of the `all` bytes there are; null once the server answered
-    /// without them.
-    fn send(conn: *Connection, header: []const u8, data: []const []const u8, splat: usize, all: usize) error{ EndOfStream, Failed }!?usize {
-        const watch = conn.upload == .body and conn.uploaded +| all > conn.unwatched();
-        switch (conn.bottom) {
-            .endpoint => |*owned| {
-                const op = owned.borrow().writeOp(header, data, splat);
-                const result = if (watch) (try conn.performWatched(op)) orelse return null else try conn.perform(op);
-                return stream_owner.Endpoint.writeCount(result) catch return conn.fail(.broken);
-            },
-            .carrier => |carrier| {
-                const args = .{ carrier, conn.io, header, data, splat, conn.limitAt(false) };
-                if (!watch) return try conn.carried(@call(.auto, Carrier.write, args), false);
-                var wrote: Carrier.Error!usize = undefined;
-                if (conn.answeredBefore(Carrier.write, args, &wrote) catch return conn.fail(.canceled)) return null;
-                return try conn.carried(wrote, false);
-            },
-        }
-    }
-};
+}
 
 fn startTls(conn: *Connection, slot: usize, host: []const u8, offer: Offer) (OpenError || error{EchRejected})!void {
     const ctx = conn.ctx;
